@@ -368,6 +368,11 @@ fn parse_issue_obj(val: &Value) -> Result<Issue, RpcError> {
             .map_err(|_| RpcError::invalid_params(format!("Invalid currency: {cur_str}")))?
     };
     if cur.is_xrp() {
+        if val.get("issuer").is_some() {
+            return Err(RpcError::invalid_params(
+                "XRP issue must not specify 'issuer'.",
+            ));
+        }
         return Ok(Issue::Xrp);
     }
     let iss_str = val
@@ -379,8 +384,66 @@ fn parse_issue_obj(val: &Value) -> Result<Issue, RpcError> {
     Issue::iou(cur, iss).map_err(|e| RpcError::invalid_params(e.to_string()))
 }
 
+fn amm_asset_is_frozen(view: &OpenView, amm_acct: AccountId, issue: Issue) -> Option<bool> {
+    let Issue::Iou { currency, issuer } = issue else {
+        return None;
+    };
+    // Global freeze on issuer or individual freeze on the AMM trustline.
+    if let Ok(Some(iss_sle)) = view.read(&Keylet::account(&issuer)) {
+        if (iss_sle.get_u32(&sf::FLAGS).unwrap_or(0) & 0x0040_0000) != 0 {
+            return Some(true);
+        }
+    }
+    if let Ok(Some(line)) = view.read(&Keylet::ripple_state(&amm_acct, &issuer, &currency)) {
+        let flags = line.get_u32(&sf::FLAGS).unwrap_or(0);
+        if let Some(low_lim) = line.get_amount(&sf::LOW_LIMIT) {
+            if let Issue::Iou {
+                issuer: low_acct, ..
+            } = low_lim.issue()
+            {
+                let iss_is_low = low_acct == issuer;
+                let frozen = (flags & if iss_is_low { LSF_LOW_FREEZE } else { LSF_HIGH_FREEZE }) != 0;
+                return Some(frozen);
+            }
+        }
+    }
+    Some(false)
+}
+
 fn amm_info(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
-    let amm_sle = if let Some(acct_str) = params.get("amm_account").and_then(Value::as_str) {
+    let has_amm_acct = params.get("amm_account").is_some();
+    let has_assets = params.get("asset").is_some() || params.get("asset2").is_some();
+    if has_amm_acct && has_assets {
+        return Err(RpcError::invalid_params(
+            "Cannot specify both 'amm_account' and 'asset'/'asset2'.",
+        ));
+    }
+
+    let holder_acct = match params.get("account") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| RpcError::act_malformed("Malformed 'account'."))?;
+            let acct = AccountId::from_base58(s)
+                .map_err(|_| RpcError::act_malformed("Malformed 'account'."))?;
+            if view
+                .read(&Keylet::account(&acct))
+                .ok()
+                .flatten()
+                .is_none()
+            {
+                return Err(RpcError::act_not_found("Account not found."));
+            }
+            Some(acct)
+        }
+    };
+
+    let (amm_sle, req_issues) = if has_amm_acct {
+        let acct_str = params
+            .get("amm_account")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::act_malformed("Malformed 'amm_account'."))?;
         let acct = AccountId::from_base58(acct_str)
             .map_err(|_| RpcError::act_malformed("Malformed 'amm_account'."))?;
         let acct_sle = view
@@ -391,10 +454,12 @@ fn amm_info(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
         let amm_id = acct_sle
             .get_h256(&sf::AMMID)
             .ok_or_else(|| RpcError::act_not_found("Account is not an AMM."))?;
-        view.read(&Keylet::unchecked(amm_id))
+        let sle = view
+            .read(&Keylet::unchecked(amm_id))
             .ok()
             .flatten()
-            .ok_or_else(|| RpcError::act_not_found("AMM entry not found."))?
+            .ok_or_else(|| RpcError::act_not_found("AMM entry not found."))?;
+        (sle, None)
     } else {
         let a1 = params.get("asset").ok_or_else(|| {
             RpcError::invalid_params("Specify 'amm_account' or 'asset' and 'asset2'.")
@@ -404,46 +469,70 @@ fn amm_info(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
             .ok_or_else(|| RpcError::invalid_params("Missing field 'asset2'."))?;
         let i1 = parse_issue_obj(a1)?;
         let i2 = parse_issue_obj(a2)?;
-        view.read(&Keylet::amm(&i1, &i2))
+        let sle = view
+            .read(&Keylet::amm(&i1, &i2))
             .ok()
             .flatten()
-            .ok_or_else(|| RpcError::act_not_found("AMM not found."))?
+            .ok_or_else(|| RpcError::act_not_found("AMM not found."))?;
+        (sle, Some((i1, i2)))
     };
 
     let amm_acct = amm_sle
         .get_account(&sf::ACCOUNT)
         .ok_or_else(|| RpcError::act_not_found("AMM missing Account."))?;
-    let issue1 = amm_sle
-        .get_issue(&sf::ASSET)
-        .ok_or_else(|| RpcError::act_not_found("AMM missing Asset."))?;
-    let issue2 = amm_sle
-        .get_issue(&sf::ASSET2)
-        .ok_or_else(|| RpcError::act_not_found("AMM missing Asset2."))?;
+    let (issue1, issue2) = match req_issues {
+        Some((i1, i2)) => (i1, i2),
+        None => (
+            amm_sle
+                .get_issue(&sf::ASSET)
+                .ok_or_else(|| RpcError::act_not_found("AMM missing Asset."))?,
+            amm_sle
+                .get_issue(&sf::ASSET2)
+                .ok_or_else(|| RpcError::act_not_found("AMM missing Asset2."))?,
+        ),
+    };
 
     let bal1 = amm_pool_balance(view, amm_acct, issue1);
     let bal2 = amm_pool_balance(view, amm_acct, issue2);
-    let lp_token = amm_sle
-        .get_amount(&sf::LP_TOKEN_BALANCE)
-        .map(|a| amount_to_json(&a))
-        .unwrap_or(Value::Null);
+    let total_lp = amm_sle.get_amount(&sf::LP_TOKEN_BALANCE);
+    let lp_token = if let (Some(holder), Some(lp_amt)) = (holder_acct, total_lp.as_ref()) {
+        if let Issue::Iou { currency, issuer } = lp_amt.issue() {
+            amm_pool_balance(view, holder, Issue::Iou { currency, issuer })
+        } else {
+            amount_to_json(lp_amt)
+        }
+    } else {
+        total_lp.as_ref().map(amount_to_json).unwrap_or(Value::Null)
+    };
     let trading_fee = amm_sle.get_u16(&sf::TRADING_FEE).unwrap_or(0);
 
     let mut amm_obj = serde_json::Map::new();
     amm_obj.insert("account".to_owned(), Value::String(amm_acct.to_base58()));
     amm_obj.insert("amount".to_owned(), bal1);
     amm_obj.insert("amount2".to_owned(), bal2);
+    if let Some(f1) = amm_asset_is_frozen(view, amm_acct, issue1) {
+        amm_obj.insert("asset_frozen".to_owned(), json!(f1));
+    }
+    if let Some(f2) = amm_asset_is_frozen(view, amm_acct, issue2) {
+        amm_obj.insert("asset2_frozen".to_owned(), json!(f2));
+    }
     amm_obj.insert("lp_token".to_owned(), lp_token);
     amm_obj.insert("trading_fee".to_owned(), json!(trading_fee));
     if let Ok(full_json) = stobject_to_json(&amm_sle) {
         if let Some(slot) = full_json.get("AuctionSlot") {
-            let ref_time = view.parent_close_time();
-            amm_obj.insert(
-                "auction_slot".to_owned(),
-                format_amm_auction_slot(slot, ref_time),
-            );
+            if slot.get("Account").or_else(|| slot.get("account")).is_some() {
+                let ref_time = view.parent_close_time();
+                amm_obj.insert(
+                    "auction_slot".to_owned(),
+                    format_amm_auction_slot(slot, ref_time),
+                );
+            }
         }
         if let Some(votes) = full_json.get("VoteSlots") {
-            amm_obj.insert("vote_slots".to_owned(), format_amm_vote_slots(votes));
+            let formatted = format_amm_vote_slots(votes);
+            if formatted.as_array().is_some_and(|a| !a.is_empty()) {
+                amm_obj.insert("vote_slots".to_owned(), formatted);
+            }
         }
     }
 
@@ -645,6 +734,12 @@ fn account_channels(view: &OpenView, params: &Value) -> Result<Value, RpcError> 
                     ch.insert("balance".to_owned(), amount_to_json(&bal));
                 }
                 if let Some(pk) = sle.get_vl(&sf::PUBLIC_KEY) {
+                    if let Ok(pub_key) = PublicKey::from_slice(pk) {
+                        ch.insert(
+                            "public_key".to_owned(),
+                            Value::String(AccountPublicKey::from_public_key(pub_key).to_base58()),
+                        );
+                    }
                     ch.insert(
                         "public_key_hex".to_owned(),
                         Value::String(hex::encode_upper(pk)),
@@ -682,6 +777,45 @@ fn account_channels(view: &OpenView, params: &Value) -> Result<Value, RpcError> 
     Ok(Value::Object(out))
 }
 
+/// Compares the numeric values of two IOU [`STAmount`]s ignoring issuer (for trustline
+/// `Balance` vs `LowLimit`/`HighLimit` comparisons matching rippled `AccountCurrencies.cpp`).
+fn cmp_iou_magnitude(a: &STAmount, b: &STAmount) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if a.is_zero() && b.is_zero() {
+        return Ordering::Equal;
+    }
+    if a.is_negative() != b.is_negative() {
+        return if a.is_negative() {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    if a.is_zero() {
+        return if b.is_negative() {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+    }
+    if b.is_zero() {
+        return if a.is_negative() {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    let mag = a
+        .exponent()
+        .cmp(&b.exponent())
+        .then_with(|| a.mantissa().cmp(&b.mantissa()));
+    if a.is_negative() {
+        mag.reverse()
+    } else {
+        mag
+    }
+}
+
 fn account_currencies(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
     let account = parse_account_field(params, "account")?;
     if view
@@ -692,16 +826,15 @@ fn account_currencies(view: &OpenView, params: &Value) -> Result<Value, RpcError
     {
         return Err(RpcError::act_not_found("Account not found."));
     }
-    let limit = params
-        .get("limit")
-        .and_then(Value::as_u64)
-        .unwrap_or(200)
-        .clamp(10, MAX_SCAN_ENTRIES as u64) as usize;
-    let marker = parse_dir_page_marker(params)?;
 
     let mut recv = BTreeSet::new();
     let mut send = BTreeSet::new();
-    let next_marker = owner_dir_for_each_paginated(view, &account, marker, limit, |_key, sle| {
+    let mut scanned = 0usize;
+    dir_for_each(view, &Keylet::owner_dir(&account), |_key, sle| {
+        scanned += 1;
+        if scanned > MAX_AGGREGATE_SCAN_ENTRIES {
+            return Ok(false);
+        }
         if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::RippleState as u16) {
             if let (Some(low_lim), Some(high_lim), Some(bal)) = (
                 sle.get_amount(&sf::LOW_LIMIT),
@@ -718,26 +851,28 @@ fn account_currencies(view: &OpenView, params: &Value) -> Result<Value, RpcError
                     Some(cur),
                 ) = (low_lim.issue(), high_lim.issue(), bal.currency())
                 {
-                    let cur_s = cur.to_string();
-                    if low_acct == account {
-                        if !low_lim.is_zero() {
+                    if cur != Currency::XRP {
+                        let (my_bal, my_lim, peer_lim) = if low_acct == account {
+                            (bal, low_lim, high_lim)
+                        } else if high_acct == account {
+                            (bal.neg(), high_lim, low_lim)
+                        } else {
+                            return Ok(true);
+                        };
+                        let cur_s = cur.to_string();
+                        if cmp_iou_magnitude(&my_bal, &my_lim) == std::cmp::Ordering::Less {
                             recv.insert(cur_s.clone());
                         }
-                        if (!bal.is_zero() && !bal.is_negative()) || !high_lim.is_zero() {
-                            send.insert(cur_s);
-                        }
-                    } else if high_acct == account {
-                        if !high_lim.is_zero() {
-                            recv.insert(cur_s.clone());
-                        }
-                        if bal.is_negative() || !low_lim.is_zero() {
+                        if cmp_iou_magnitude(&my_bal.neg(), &peer_lim) == std::cmp::Ordering::Less {
                             send.insert(cur_s);
                         }
                     }
                 }
             }
         }
-    })?;
+        Ok(true)
+    })
+    .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?;
 
     let mut out = serde_json::Map::new();
     out.insert(
@@ -748,12 +883,6 @@ fn account_currencies(view: &OpenView, params: &Value) -> Result<Value, RpcError
         "send_currencies".to_owned(),
         json!(send.into_iter().collect::<Vec<_>>()),
     );
-    if let Some((m_key, m_page)) = next_marker {
-        out.insert(
-            "marker".to_owned(),
-            Value::String(format!("{m_key},{m_page}")),
-        );
-    }
     Ok(Value::Object(out))
 }
 
@@ -990,11 +1119,24 @@ fn account_offers(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
                             "seq".to_owned(),
                             json!(sle.get_u32(&sf::SEQUENCE).unwrap_or(0)),
                         );
-                        if let Some(tg) = sle.get_amount(&sf::TAKER_GETS) {
-                            o.insert("taker_gets".to_owned(), amount_to_json(&tg));
+                        let tg_opt = sle.get_amount(&sf::TAKER_GETS);
+                        let tp_opt = sle.get_amount(&sf::TAKER_PAYS);
+                        if let Some(ref tg) = tg_opt {
+                            o.insert("taker_gets".to_owned(), amount_to_json(tg));
                         }
-                        if let Some(tp) = sle.get_amount(&sf::TAKER_PAYS) {
-                            o.insert("taker_pays".to_owned(), amount_to_json(&tp));
+                        if let Some(ref tp) = tp_opt {
+                            o.insert("taker_pays".to_owned(), amount_to_json(tp));
+                        }
+                        if let (Some(tp), Some(tg)) = (tp_opt.as_ref(), tg_opt.as_ref()) {
+                            if !tg.is_zero() {
+                                let no_issue = Issue::Iou {
+                                    currency: Currency::NO_CURRENCY,
+                                    issuer: AccountId::ZERO,
+                                };
+                                if let Ok(q) = tp.div(tg, Some(no_issue)) {
+                                    o.insert("quality".to_owned(), Value::String(q.value_text()));
+                                }
+                            }
                         }
                         if let Some(exp) = sle.get_u32(&sf::EXPIRATION) {
                             o.insert("expiration".to_owned(), json!(exp));
@@ -1148,17 +1290,22 @@ fn account_nfts(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
     Ok(res)
 }
 
+const LSF_LOW_FREEZE: u32 = 0x0040_0000;
+const LSF_HIGH_FREEZE: u32 = 0x0080_0000;
+
 #[derive(Default)]
 struct GatewayBalancesAcc {
     obligations: BTreeMap<String, f64>,
     balances: BTreeMap<String, Vec<Value>>,
     assets: BTreeMap<String, Vec<Value>>,
+    frozen_balances: BTreeMap<String, Vec<Value>>,
 }
 
 struct GatewayLineContribution {
     peer: AccountId,
     currency: String,
     acct_bal_val: f64,
+    frozen: bool,
 }
 
 fn extract_gateway_line_contribution(
@@ -1185,10 +1332,15 @@ fn extract_gateway_line_contribution(
     else {
         return None;
     };
-    let (peer, acct_bal_val) = if low_acct == account {
-        (high_acct, amount_to_f64(&bal))
+    let flags = sle.get_u32(&sf::FLAGS).unwrap_or(0);
+    let (peer, acct_bal_val, frozen) = if low_acct == account {
+        (high_acct, amount_to_f64(&bal), (flags & LSF_LOW_FREEZE) != 0)
     } else if high_acct == account {
-        (low_acct, -amount_to_f64(&bal))
+        (
+            low_acct,
+            -amount_to_f64(&bal),
+            (flags & LSF_HIGH_FREEZE) != 0,
+        )
     } else {
         return None;
     };
@@ -1199,6 +1351,7 @@ fn extract_gateway_line_contribution(
         peer,
         currency: cur.to_string(),
         acct_bal_val,
+        frozen,
     })
 }
 
@@ -1207,19 +1360,14 @@ fn apply_gateway_contribution(
     hotwallets: &HashSet<AccountId>,
     acc: &mut GatewayBalancesAcc,
 ) {
-    if c.acct_bal_val < 0.0 {
-        let owed = -c.acct_bal_val;
-        if hotwallets.contains(&c.peer) {
-            acc.balances
-                .entry(c.peer.to_base58())
-                .or_default()
-                .push(json!({
-                    "currency": c.currency,
-                    "value": format!("{owed}"),
-                }));
-        } else {
-            *acc.obligations.entry(c.currency).or_insert(0.0) += owed;
-        }
+    if hotwallets.contains(&c.peer) {
+        acc.balances
+            .entry(c.peer.to_base58())
+            .or_default()
+            .push(json!({
+                "currency": c.currency,
+                "value": format!("{}", -c.acct_bal_val),
+            }));
     } else if c.acct_bal_val > 0.0 {
         acc.assets
             .entry(c.peer.to_base58())
@@ -1228,6 +1376,16 @@ fn apply_gateway_contribution(
                 "currency": c.currency,
                 "value": format!("{}", c.acct_bal_val),
             }));
+    } else if c.frozen {
+        acc.frozen_balances
+            .entry(c.peer.to_base58())
+            .or_default()
+            .push(json!({
+                "currency": c.currency,
+                "value": format!("{}", -c.acct_bal_val),
+            }));
+    } else if c.acct_bal_val < 0.0 {
+        *acc.obligations.entry(c.currency).or_insert(0.0) += -c.acct_bal_val;
     }
 }
 
@@ -1278,6 +1436,9 @@ fn finish_gateway_balances(account: AccountId, acc: GatewayBalancesAcc) -> Value
     if !acc.assets.is_empty() {
         res.insert("assets".to_owned(), json!(acc.assets));
     }
+    if !acc.frozen_balances.is_empty() {
+        res.insert("frozen_balances".to_owned(), json!(acc.frozen_balances));
+    }
     Value::Object(res)
 }
 
@@ -1316,14 +1477,23 @@ struct ParsedRippleLine {
     high_issuer: AccountId,
     currency: String,
     balance_val: f64,
+    flags: u32,
 }
 
 impl ParsedRippleLine {
     fn contribution_for(&self, account: AccountId) -> Option<GatewayLineContribution> {
-        let (peer, acct_bal_val) = if self.low_issuer == account {
-            (self.high_issuer, self.balance_val)
+        let (peer, acct_bal_val, frozen) = if self.low_issuer == account {
+            (
+                self.high_issuer,
+                self.balance_val,
+                (self.flags & LSF_LOW_FREEZE) != 0,
+            )
         } else if self.high_issuer == account {
-            (self.low_issuer, -self.balance_val)
+            (
+                self.low_issuer,
+                -self.balance_val,
+                (self.flags & LSF_HIGH_FREEZE) != 0,
+            )
         } else {
             return None;
         };
@@ -1334,6 +1504,7 @@ impl ParsedRippleLine {
             peer,
             currency: self.currency.clone(),
             acct_bal_val,
+            frozen,
         })
     }
 }
@@ -1533,6 +1704,7 @@ fn parse_ripple_line_raw_strict(raw: &[u8]) -> Result<Option<ParsedRippleLine>, 
         high_issuer,
         currency: cur.to_string(),
         balance_val: amount_to_f64(&bal),
+        flags: sle.get_u32(&sf::FLAGS).unwrap_or(0),
     }))
 }
 
@@ -1641,6 +1813,7 @@ fn try_incremental_gateway_balances(
                     peer: c.peer,
                     currency: c.currency.clone(),
                     acct_bal_val: c.acct_bal_val,
+                    frozen: c.frozen,
                 },
                 hotwallets,
                 &mut acc,
@@ -1709,6 +1882,7 @@ fn try_incremental_gateway_balances(
                     peer: c.peer,
                     currency: c.currency.clone(),
                     acct_bal_val: c.acct_bal_val,
+                    frozen: c.frozen,
                 },
                 hotwallets,
                 &mut acc,
@@ -1794,6 +1968,7 @@ fn fast_parse_ripple_line(raw: &[u8]) -> Option<Option<ParsedRippleLine>> {
         return Some(None);
     }
     let mut pos = 3usize;
+    let mut flags: u32 = 0;
     let mut balance: Option<(f64, Currency)> = None;
     let mut low_issuer: Option<AccountId> = None;
     let mut high_issuer: Option<AccountId> = None;
@@ -1823,7 +1998,21 @@ fn fast_parse_ripple_line(raw: &[u8]) -> Option<Option<ParsedRippleLine>> {
         }
         match type_code {
             1 => pos = pos.checked_add(2)?,
-            2 => pos = pos.checked_add(4)?,
+            2 => {
+                let end = pos.checked_add(4)?;
+                if end > raw.len() {
+                    return None;
+                }
+                if field_code == sf::FLAGS.field_code {
+                    flags = u32::from_be_bytes([
+                        raw[pos],
+                        raw[pos + 1],
+                        raw[pos + 2],
+                        raw[pos + 3],
+                    ]);
+                }
+                pos = end;
+            }
             3 => pos = pos.checked_add(8)?,
             4 => pos = pos.checked_add(16)?,
             5 => pos = pos.checked_add(32)?,
@@ -1878,6 +2067,7 @@ fn fast_parse_ripple_line(raw: &[u8]) -> Option<Option<ParsedRippleLine>> {
         high_issuer,
         currency: cur.to_string(),
         balance_val,
+        flags,
     }))
 }
 
@@ -2169,6 +2359,7 @@ fn gateway_balances_from_snapshot(
                     peer: c.peer,
                     currency: c.currency.clone(),
                     acct_bal_val: c.acct_bal_val,
+                    frozen: c.frozen,
                 },
             );
         }
@@ -2242,6 +2433,15 @@ fn deposit_authorized(view: &OpenView, params: &Value) -> Result<Value, RpcError
     let src = parse_account_field(params, "source_account")?;
     let dst = parse_account_field(params, "destination_account")?;
 
+    if view
+        .read(&Keylet::account(&src))
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return Err(RpcError::src_act_not_found("Source account not found."));
+    }
+
     let dst_sle = view
         .read(&Keylet::account(&dst))
         .ok()
@@ -2286,11 +2486,32 @@ fn noripple_check(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
     let flags = acct_sle.get_u32(&sf::FLAGS).unwrap_or(0);
     let has_default_ripple = (flags & LSF_DEFAULT_RIPPLE) != 0;
 
+    let include_txs = params
+        .get("transactions")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut seq = acct_sle.get_u32(&sf::SEQUENCE).unwrap_or(0);
+    let base_fee = view.fees().base_drops.to_string();
+    let mut txs: Vec<Value> = Vec::new();
+
     let mut problems = Vec::new();
     if is_gateway && !has_default_ripple {
         problems.push("You should immediately set your default ripple flag".to_owned());
+        if include_txs {
+            txs.push(json!({
+                "Account": account.to_base58(),
+                "Fee": base_fee,
+                "Sequence": seq,
+                "SetFlag": 8,
+                "TransactionType": "AccountSet",
+            }));
+            seq = seq.saturating_add(1);
+        }
     } else if !is_gateway && has_default_ripple {
-        problems.push("You should clear the default ripple flag on your account".to_owned());
+        problems.push(
+            "You appear to have set your default ripple flag even though you are not a gateway. This is not recommended unless you are experimenting"
+                .to_owned(),
+        );
     }
 
     let limit = params
@@ -2298,8 +2519,12 @@ fn noripple_check(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
         .and_then(Value::as_u64)
         .unwrap_or(300)
         .clamp(10, MAX_SCAN_ENTRIES as u64) as usize;
-    let marker = parse_dir_page_marker(params)?;
-    let next_marker = owner_dir_for_each_paginated(view, &account, marker, limit, |_key, sle| {
+    let mut scanned = 0usize;
+    dir_for_each(view, &Keylet::owner_dir(&account), |_key, sle| {
+        scanned += 1;
+        if problems.len() >= limit || scanned > MAX_AGGREGATE_SCAN_ENTRIES {
+            return Ok(false);
+        }
         if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::RippleState as u16) {
             if let (Some(low_lim), Some(high_lim), Some(bal)) = (
                 sle.get_amount(&sf::LOW_LIMIT),
@@ -2317,34 +2542,63 @@ fn noripple_check(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
                 ) = (low_lim.issue(), high_lim.issue(), bal.currency())
                 {
                     let line_flags = sle.get_u32(&sf::FLAGS).unwrap_or(0);
-                    let (no_ripple, peer) = if low_acct == account {
-                        ((line_flags & LSF_LOW_NO_RIPPLE) != 0, high_acct)
+                    let (no_ripple, peer, my_lim) = if low_acct == account {
+                        ((line_flags & LSF_LOW_NO_RIPPLE) != 0, high_acct, low_lim)
                     } else {
-                        ((line_flags & LSF_HIGH_NO_RIPPLE) != 0, low_acct)
+                        ((line_flags & LSF_HIGH_NO_RIPPLE) != 0, low_acct, high_lim)
                     };
                     if is_gateway && no_ripple {
                         problems.push(format!(
                             "You should clear the no ripple flag on your {cur} line to {}",
                             peer.to_base58()
                         ));
+                        if include_txs {
+                            txs.push(json!({
+                                "Account": account.to_base58(),
+                                "Fee": base_fee,
+                                "Flags": 0x0004_0000u32,
+                                "LimitAmount": {
+                                    "currency": cur.to_string(),
+                                    "issuer": peer.to_base58(),
+                                    "value": my_lim.value_text(),
+                                },
+                                "Sequence": seq,
+                                "TransactionType": "TrustSet",
+                            }));
+                            seq = seq.saturating_add(1);
+                        }
                     } else if !is_gateway && !no_ripple {
                         problems.push(format!(
                             "You should probably set the no ripple flag on your {cur} line to {}",
                             peer.to_base58()
                         ));
+                        if include_txs {
+                            txs.push(json!({
+                                "Account": account.to_base58(),
+                                "Fee": base_fee,
+                                "Flags": 0x0002_0000u32,
+                                "LimitAmount": {
+                                    "currency": cur.to_string(),
+                                    "issuer": peer.to_base58(),
+                                    "value": my_lim.value_text(),
+                                },
+                                "Sequence": seq,
+                                "TransactionType": "TrustSet",
+                            }));
+                            seq = seq.saturating_add(1);
+                        }
                     }
                 }
             }
         }
-    })?;
+        Ok(true)
+    })
+    .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?;
 
     let mut out = serde_json::Map::new();
     out.insert("problems".to_owned(), json!(problems));
-    if let Some((m_key, m_page)) = next_marker {
-        out.insert(
-            "marker".to_owned(),
-            Value::String(format!("{m_key},{m_page}")),
-        );
+    if include_txs {
+        out.insert("transactions".to_owned(), json!(txs));
     }
     Ok(Value::Object(out))
 }
@@ -2354,18 +2608,56 @@ fn nft_offers(view: &OpenView, params: &Value, is_buy: bool) -> Result<Value, Rp
     let limit = params
         .get("limit")
         .and_then(Value::as_u64)
-        .unwrap_or(200)
-        .min(MAX_SCAN_ENTRIES as u64) as usize;
+        .unwrap_or(250)
+        .clamp(50, 500) as usize;
+    let marker_key: Option<Hash256> = match params.get("marker") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| RpcError::invalid_params("Malformed 'marker'."))?;
+            let h = s
+                .parse::<Hash256>()
+                .map_err(|_| RpcError::invalid_params("Malformed 'marker'."))?;
+            let offer_sle = view
+                .read(&Keylet::unchecked(h))
+                .ok()
+                .flatten()
+                .ok_or_else(|| RpcError::invalid_params("Marker offer not found."))?;
+            if offer_sle.get_u16(&sf::LEDGER_ENTRY_TYPE)
+                != Some(LedgerEntryType::NFTokenOffer as u16)
+                || offer_sle.get_h256(&sf::NFTOKEN_ID) != Some(nft_id)
+            {
+                return Err(RpcError::invalid_params("Invalid 'marker' for nft_id."));
+            }
+            Some(h)
+        }
+    };
 
     let dir_keylet = if is_buy {
         Keylet::nft_buys(&nft_id)
     } else {
         Keylet::nft_sells(&nft_id)
     };
+    if view.read(&dir_keylet).ok().flatten().is_none() {
+        return Err(RpcError::object_not_found(
+            "The requested object was not found.",
+        ));
+    }
 
     let mut offers = Vec::new();
+    let mut past_marker = marker_key.is_none();
+    let mut next_marker: Option<Hash256> = None;
     dir_for_each(view, &dir_keylet, |key, sle| {
+        if !past_marker {
+            if Some(key) == marker_key.as_ref() {
+                past_marker = true;
+            } else {
+                return Ok(true);
+            }
+        }
         if offers.len() >= limit {
+            next_marker = Some(*key);
             return Ok(false);
         }
         let mut o = serde_json::Map::new();
@@ -2391,10 +2683,15 @@ fn nft_offers(view: &OpenView, params: &Value, is_buy: bool) -> Result<Value, Rp
     })
     .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?;
 
-    Ok(json!({
+    let mut res = json!({
         "nft_id": nft_id.to_string(),
         "offers": offers,
-    }))
+    });
+    if let Some(mk) = next_marker {
+        res["limit"] = json!(limit);
+        res["marker"] = Value::String(mk.to_string());
+    }
+    Ok(res)
 }
 
 fn vault_info(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
@@ -2553,27 +2850,29 @@ fn get_aggregate_price(view: &OpenView, params: &Value) -> Result<Value, RpcErro
         ),
     };
 
-    let mut prices: Vec<f64> = Vec::with_capacity(oracles.len());
+    let mut raw_prices: Vec<(u32, f64)> = Vec::with_capacity(oracles.len());
+    let mut seen_oracles: HashSet<(AccountId, u32)> = HashSet::with_capacity(oracles.len());
     let mut max_time: u32 = 0;
 
     for entry in oracles {
         let account = parse_account_field(entry, "account")?;
         let doc_id = entry
             .get("oracle_document_id")
-            .and_then(Value::as_u64)
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+            })
             .and_then(|n| u32::try_from(n).ok())
             .ok_or_else(|| {
                 RpcError::invalid_params("Oracle entry missing 'oracle_document_id'.")
             })?;
+        if !seen_oracles.insert((account, doc_id)) {
+            continue;
+        }
         let Ok(Some(sle)) = view.read(&Keylet::oracle(&account, doc_id)) else {
             continue;
         };
         let last_update = sle.get_u32(&sf::LAST_UPDATE_TIME).unwrap_or(0);
-        if let Some(thresh) = time_threshold {
-            if last_update < thresh {
-                continue;
-            }
-        }
         let Some(series) = sle.get_array(&sf::PRICE_DATA_SERIES) else {
             continue;
         };
@@ -2587,7 +2886,7 @@ fn get_aggregate_price(view: &OpenView, params: &Value) -> Result<Value, RpcErro
                 let scale = pd.get_u8(&sf::SCALE).unwrap_or(0) as i32;
                 let price = (raw_price as f64) * 10f64.powi(-scale);
                 if price.is_finite() {
-                    prices.push(price);
+                    raw_prices.push((last_update, price));
                     if last_update > max_time {
                         max_time = last_update;
                     }
@@ -2595,6 +2894,15 @@ fn get_aggregate_price(view: &OpenView, params: &Value) -> Result<Value, RpcErro
             }
         }
     }
+
+    let cutoff = time_threshold
+        .map(|thresh| max_time.saturating_sub(thresh))
+        .unwrap_or(0);
+    let mut prices: Vec<f64> = raw_prices
+        .into_iter()
+        .filter(|(t, _)| *t >= cutoff)
+        .map(|(_, p)| p)
+        .collect();
 
     if prices.is_empty() {
         return Err(RpcError::object_not_found(
@@ -3289,6 +3597,7 @@ mod tests {
                 peer: holder1,
                 currency: "USD".to_owned(),
                 acct_bal_val: -100.0,
+                frozen: false,
             },
         );
         gateway_incremental_cache()
@@ -3340,5 +3649,125 @@ mod tests {
 
         // Discontinuous ledger hash returns None (forces full rescan).
         assert!(try_incremental_gateway_balances(issuer, h_gap, &hw).is_none());
+    }
+
+    #[test]
+    fn gateway_balances_separates_issuer_frozen_balances() {
+        let issuer = AccountId([0x21; 20]);
+        let holder_frozen_low = AccountId([0x22; 20]);
+        let holder_frozen_high = AccountId([0x10; 20]);
+        let holder_peer_froze = AccountId([0x23; 20]);
+        let btc = Currency::from_iso("BTC").unwrap();
+
+        // 1. Issuer is low account, issuer sets lsfLowFreeze -> goes to frozen_balances.
+        let mut rs_low = STObject::new();
+        rs_low
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+            .unwrap();
+        rs_low.set_u32(sf::FLAGS, LSF_LOW_FREEZE).unwrap();
+        rs_low
+            .set_amount(
+                sf::BALANCE,
+                STAmount::iou_from_u64(125, -1, true, btc, issuer).unwrap(),
+            )
+            .unwrap();
+        rs_low
+            .set_amount(sf::LOW_LIMIT, STAmount::zero_iou(btc, issuer).unwrap())
+            .unwrap();
+        rs_low
+            .set_amount(
+                sf::HIGH_LIMIT,
+                STAmount::iou_from_u64(100, 0, false, btc, holder_frozen_low).unwrap(),
+            )
+            .unwrap();
+        let raw_low = serialize(&rs_low).unwrap();
+        let fast_low = fast_extract_gateway_line_contribution(&raw_low, issuer)
+            .unwrap()
+            .unwrap();
+        let slow_low = extract_gateway_line_contribution(&rs_low, issuer).unwrap();
+        assert!(fast_low.frozen && slow_low.frozen);
+        assert_eq!(fast_low.acct_bal_val, slow_low.acct_bal_val);
+
+        // 2. Issuer is high account, issuer sets lsfHighFreeze -> goes to frozen_balances.
+        let mut rs_high = STObject::new();
+        rs_high
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+            .unwrap();
+        rs_high.set_u32(sf::FLAGS, LSF_HIGH_FREEZE).unwrap();
+        rs_high
+            .set_amount(
+                sf::BALANCE,
+                STAmount::iou_from_u64(50, -1, false, btc, issuer).unwrap(),
+            )
+            .unwrap();
+        rs_high
+            .set_amount(
+                sf::LOW_LIMIT,
+                STAmount::iou_from_u64(100, 0, false, btc, holder_frozen_high).unwrap(),
+            )
+            .unwrap();
+        rs_high
+            .set_amount(sf::HIGH_LIMIT, STAmount::zero_iou(btc, issuer).unwrap())
+            .unwrap();
+        let raw_high = serialize(&rs_high).unwrap();
+        let fast_high = fast_extract_gateway_line_contribution(&raw_high, issuer)
+            .unwrap()
+            .unwrap();
+        assert!(fast_high.frozen);
+
+        // 3. Issuer is low account, counterparty sets lsfHighFreeze -> stays in obligations.
+        let mut rs_peer = STObject::new();
+        rs_peer
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+            .unwrap();
+        rs_peer.set_u32(sf::FLAGS, LSF_HIGH_FREEZE).unwrap();
+        rs_peer
+            .set_amount(
+                sf::BALANCE,
+                STAmount::iou_from_u64(300, 0, true, btc, issuer).unwrap(),
+            )
+            .unwrap();
+        rs_peer
+            .set_amount(sf::LOW_LIMIT, STAmount::zero_iou(btc, issuer).unwrap())
+            .unwrap();
+        rs_peer
+            .set_amount(
+                sf::HIGH_LIMIT,
+                STAmount::iou_from_u64(1000, 0, false, btc, holder_peer_froze).unwrap(),
+            )
+            .unwrap();
+        let raw_peer = serialize(&rs_peer).unwrap();
+        let fast_peer = fast_extract_gateway_line_contribution(&raw_peer, issuer)
+            .unwrap()
+            .unwrap();
+        assert!(!fast_peer.frozen);
+
+        let mut acc = GatewayBalancesAcc::default();
+        let empty_hw = HashSet::new();
+        apply_gateway_contribution(fast_low, &empty_hw, &mut acc);
+        apply_gateway_contribution(fast_high, &empty_hw, &mut acc);
+        apply_gateway_contribution(fast_peer, &empty_hw, &mut acc);
+        let res = finish_gateway_balances(issuer, acc);
+        assert_eq!(res["obligations"]["BTC"], "300");
+        assert_eq!(
+            res["frozen_balances"][holder_frozen_low.to_base58()][0]["value"],
+            "12.5"
+        );
+        assert_eq!(
+            res["frozen_balances"][holder_frozen_high.to_base58()][0]["value"],
+            "5"
+        );
+
+        // 4. Hotwallet takes precedence over frozen_balances (matches rippled GatewayBalances.cpp).
+        let mut hw = HashSet::new();
+        hw.insert(holder_frozen_low);
+        let mut acc_hw = GatewayBalancesAcc::default();
+        apply_gateway_contribution(slow_low, &hw, &mut acc_hw);
+        let res_hw = finish_gateway_balances(issuer, acc_hw);
+        assert!(res_hw.get("frozen_balances").is_none());
+        assert_eq!(
+            res_hw["balances"][holder_frozen_low.to_base58()][0]["value"],
+            "12.5"
+        );
     }
 }

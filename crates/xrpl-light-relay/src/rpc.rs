@@ -408,15 +408,36 @@ async fn handle_rippled_rpc_inner(
                 return err("actNotFound", "Account not found.");
             }
             let flags = verified.flags.unwrap_or(0);
+            let account_data = path
+                .first()
+                .and_then(|leaf| {
+                    match xrpl_shamap::DecodedNode::from_wire_bytes(leaf).ok()? {
+                        xrpl_shamap::DecodedNode::Leaf { key, data, .. } => {
+                            let sle = xrpl_codec::deserialize(&data).ok()?;
+                            let mut val = xrpl_codec::stobject_to_json(&sle).ok()?;
+                            if let Some(m) = val.as_object_mut() {
+                                m.insert(
+                                    "index".to_owned(),
+                                    serde_json::Value::String(hex::encode_upper(key)),
+                                );
+                            }
+                            Some(val)
+                        }
+                        _ => None,
+                    }
+                })
+                .unwrap_or_else(|| {
+                    serde_json::json!({
+                        "Account": verified.address,
+                        "Balance": verified.balance_drops.unwrap_or_else(|| "0".to_owned()),
+                        "Flags": flags,
+                        "LedgerEntryType": "AccountRoot",
+                        "OwnerCount": verified.owner_count.unwrap_or(0),
+                        "Sequence": verified.sequence.unwrap_or(0),
+                    })
+                });
             let result = serde_json::json!({
-                "account_data": {
-                    "Account": verified.address,
-                    "Balance": verified.balance_drops.unwrap_or_else(|| "0".to_owned()),
-                    "Flags": flags,
-                    "LedgerEntryType": "AccountRoot",
-                    "OwnerCount": verified.owner_count.unwrap_or(0),
-                    "Sequence": verified.sequence.unwrap_or(0),
-                },
+                "account_data": account_data,
                 "account_flags": account_flags_json(flags),
                 "ledger_hash": hex::encode_upper(h.as_bytes()),
                 "ledger_index": seq,
@@ -1989,7 +2010,7 @@ async fn proxy_rippled_rpc_inner(
     // 0) Fast-path Lakehouse RAM cache & clearly-historical ledgers BEFORE touching the live hub.
     // Avoids a wasted ~90ms hub `txnNotFound` / `lgrNotFound` round-trip on cached or old history.
     if let Some(lh) = &state.lakehouse {
-        if matches!(cmd, "tx" | "transaction_entry") {
+        if cmd == "tx" {
             if let Some(txh) = ws_req
                 .get("transaction")
                 .or_else(|| ws_req.get("tx_hash"))
@@ -2402,7 +2423,7 @@ async fn proxy_rippled_rpc_inner(
                     }
                 }
             }
-            "tx" | "transaction_entry" => {
+            "tx" => {
                 if let Some(txh) = ws_req
                     .get("transaction")
                     .or_else(|| ws_req.get("tx_hash"))

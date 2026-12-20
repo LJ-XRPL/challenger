@@ -111,6 +111,26 @@ impl RpcError {
         }
     }
 
+    /// `rpcSRC_ACT_NOT_FOUND` (`67`).
+    #[must_use]
+    pub fn src_act_not_found(message: impl Into<String>) -> Self {
+        Self {
+            error: "srcActNotFound",
+            code: Some(67),
+            message: message.into(),
+        }
+    }
+
+    /// `rpcBAD_MARKET` (`42`).
+    #[must_use]
+    pub fn bad_market(message: impl Into<String>) -> Self {
+        Self {
+            error: "badMarket",
+            code: Some(42),
+            message: message.into(),
+        }
+    }
+
     /// `rpcLGR_NOT_FOUND` (`21`).
     #[must_use]
     pub fn lgr_not_found(message: impl Into<String>) -> Self {

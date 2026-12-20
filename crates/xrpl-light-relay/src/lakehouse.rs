@@ -2478,7 +2478,13 @@ impl LakehouseReader {
                 .and_then(|v| v.as_str())
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0.0);
-            if my_bal > 0.0 {
+            let peer_lim: f64 = obj
+                .get(if is_low { "HighLimit" } else { "LowLimit" })
+                .and_then(|l| l.get("value"))
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.0);
+            if (-my_bal) < peer_lim {
                 send_set.insert(cur.to_owned());
             }
             if my_bal < my_lim {
@@ -2575,6 +2581,7 @@ impl LakehouseReader {
         let mut obligations: HashMap<String, f64> = HashMap::new();
         let mut balances: HashMap<String, Vec<Value>> = HashMap::new();
         let mut assets: HashMap<String, Vec<Value>> = HashMap::new();
+        let mut frozen_balances: HashMap<String, Vec<Value>> = HashMap::new();
         for (_idx, obj) in all {
             if obj.get("LedgerEntryType").and_then(|v| v.as_str()) != Some("RippleState") {
                 continue;
@@ -2603,44 +2610,57 @@ impl LakehouseReader {
                 .and_then(|l| l.get("issuer"))
                 .and_then(|s| s.as_str())
                 .unwrap_or("");
+            let flags = obj.get("Flags").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             let is_low = low_acc == account_str;
             let peer = if is_low { high_acc } else { low_acc };
             let my_bal = if is_low { bal_f } else { -bal_f };
-            if my_bal < 0.0 {
-                let owed = -my_bal;
-                if hotwallets.iter().any(|h| h == peer) {
-                    balances
-                        .entry(peer.to_owned())
-                        .or_default()
-                        .push(json!({ "currency": cur, "value": format!("{owed}") }));
-                } else {
-                    *obligations.entry(cur.to_owned()).or_insert(0.0) += owed;
-                }
+            let frozen = if is_low {
+                (flags & 0x0040_0000) != 0
+            } else {
+                (flags & 0x0080_0000) != 0
+            };
+            if hotwallets.iter().any(|h| h == peer) {
+                balances
+                    .entry(peer.to_owned())
+                    .or_default()
+                    .push(json!({ "currency": cur, "value": format!("{}", -my_bal) }));
             } else if my_bal > 0.0 {
                 assets
                     .entry(peer.to_owned())
                     .or_default()
                     .push(json!({ "currency": cur, "value": format!("{my_bal}") }));
+            } else if frozen {
+                frozen_balances
+                    .entry(peer.to_owned())
+                    .or_default()
+                    .push(json!({ "currency": cur, "value": format!("{}", -my_bal) }));
+            } else if my_bal < 0.0 {
+                *obligations.entry(cur.to_owned()).or_insert(0.0) += -my_bal;
             }
         }
         let ob_json: serde_json::Map<String, Value> = obligations
             .into_iter()
-            .map(|(k, v)| (k, json!(format!("{v:.6}"))))
+            .map(|(k, v)| (k, json!(format!("{v}"))))
             .collect();
         let mut resp = json!({
             "status": "success",
             "account": account_str,
-            "obligations": ob_json,
             "ledger_index": hi,
             "checkpoint_ledger": cp_seq,
             "validated": true,
             "lakehouse": true,
         });
+        if !ob_json.is_empty() {
+            resp["obligations"] = Value::Object(ob_json);
+        }
         if !balances.is_empty() {
             resp["balances"] = json!(balances);
         }
         if !assets.is_empty() {
             resp["assets"] = json!(assets);
+        }
+        if !frozen_balances.is_empty() {
+            resp["frozen_balances"] = json!(frozen_balances);
         }
         Ok(Some(resp))
     }
@@ -3009,7 +3029,9 @@ fn insert_ripple_state_fields(
         .to_owned();
     let bal_val = bal.get("value").and_then(|v| v.as_str()).unwrap_or("0");
 
-    let (peer, balance, limit, limit_peer) = if low_iss == account_str {
+    let flags = f.get("Flags").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let is_low = low_iss == account_str;
+    let (peer, balance, limit, limit_peer, qin, qout) = if is_low {
         (
             high_iss.to_owned(),
             bal_val.to_owned(),
@@ -3021,6 +3043,8 @@ fn insert_ripple_state_fields(
                 .and_then(|v| v.as_str())
                 .unwrap_or("0")
                 .to_owned(),
+            f.get("LowQualityIn").and_then(|v| v.as_u64()).unwrap_or(0),
+            f.get("LowQualityOut").and_then(|v| v.as_u64()).unwrap_or(0),
         )
     } else if high_iss == account_str {
         (
@@ -3034,6 +3058,8 @@ fn insert_ripple_state_fields(
                 .and_then(|v| v.as_str())
                 .unwrap_or("0")
                 .to_owned(),
+            f.get("HighQualityIn").and_then(|v| v.as_u64()).unwrap_or(0),
+            f.get("HighQualityOut").and_then(|v| v.as_u64()).unwrap_or(0),
         )
     } else {
         return;
@@ -3046,16 +3072,42 @@ fn insert_ripple_state_fields(
     if is_deleted {
         lines_map.insert(key, None);
     } else {
-        lines_map.insert(
-            key,
-            Some(json!({
-                "account": peer,
-                "balance": balance,
-                "currency": currency,
-                "limit": limit,
-                "limit_peer": limit_peer,
-            })),
-        );
+        let mut line = json!({
+            "account": peer,
+            "balance": balance,
+            "currency": currency,
+            "limit": limit,
+            "limit_peer": limit_peer,
+            "quality_in": qin,
+            "quality_out": qout,
+        });
+        if let Some(m) = line.as_object_mut() {
+            if (flags & if is_low { 0x0004_0000 } else { 0x0008_0000 }) != 0 {
+                m.insert("authorized".to_owned(), json!(true));
+            }
+            if (flags & if is_low { 0x0008_0000 } else { 0x0004_0000 }) != 0 {
+                m.insert("peer_authorized".to_owned(), json!(true));
+            }
+            if (flags & if is_low { 0x0010_0000 } else { 0x0020_0000 }) != 0 {
+                m.insert("no_ripple".to_owned(), json!(true));
+            }
+            if (flags & if is_low { 0x0020_0000 } else { 0x0010_0000 }) != 0 {
+                m.insert("no_ripple_peer".to_owned(), json!(true));
+            }
+            if (flags & if is_low { 0x0040_0000 } else { 0x0080_0000 }) != 0 {
+                m.insert("freeze".to_owned(), json!(true));
+            }
+            if (flags & if is_low { 0x0080_0000 } else { 0x0040_0000 }) != 0 {
+                m.insert("freeze_peer".to_owned(), json!(true));
+            }
+            if (flags & if is_low { 0x0200_0000 } else { 0x0400_0000 }) != 0 {
+                m.insert("deep_freeze".to_owned(), json!(true));
+            }
+            if (flags & if is_low { 0x0400_0000 } else { 0x0200_0000 }) != 0 {
+                m.insert("deep_freeze_peer".to_owned(), json!(true));
+            }
+        }
+        lines_map.insert(key, Some(line));
     }
 }
 
@@ -3335,6 +3387,34 @@ fn lh_apply_v2_deliver_max(tx_j: &mut Value) {
     }
 }
 
+/// Synthesizes `meta.delivered_amount` on succeeded `Payment`/`CheckCash`/`AccountDelete`
+/// transactions matching `rippled`'s `DeliveredAmount.cpp` rules.
+fn lh_inject_delivered_amount(tx_j: &Value, meta_j: &mut Value, ledger_seq: u32, close_time: u32) {
+    let tx_type = tx_j.get("TransactionType").and_then(Value::as_str);
+    if !matches!(tx_type, Some("Payment" | "CheckCash" | "AccountDelete")) {
+        return;
+    }
+    if meta_j.get("TransactionResult").and_then(Value::as_str) != Some("tesSUCCESS") {
+        return;
+    }
+    let delivered = if let Some(da) = meta_j.get("DeliveredAmount").cloned() {
+        da
+    } else {
+        let amt = tx_j
+            .get("Amount")
+            .or_else(|| tx_j.get("DeliverMax"))
+            .cloned();
+        if let Some(a) = amt.filter(|_| ledger_seq >= 4_594_095 || close_time > 446_000_000) {
+            a
+        } else {
+            Value::String("unavailable".to_owned())
+        }
+    };
+    if let Some(m) = meta_j.as_object_mut() {
+        m.insert("delivered_amount".to_owned(), delivered);
+    }
+}
+
 fn format_ledger_rpc_response(
     bl: &BinaryLedger,
     include_txs: bool,
@@ -3478,17 +3558,17 @@ fn extract_tx_from_ledger(
             let mut tx_j = decode_stobject(tx_b)
                 .and_then(|o| stobject_to_json(&o))
                 .map_err(|e| e.to_string())?;
-            let meta_j = match meta_obj_opt {
+            let mut meta_j = match meta_obj_opt {
                 Some(ref o) => stobject_to_json(o).map_err(|e| e.to_string())?,
                 None => decode_stobject(meta_b)
                     .and_then(|o| stobject_to_json(&o))
                     .map_err(|e| e.to_string())?,
             };
+            lh_inject_delivered_amount(&tx_j, &mut meta_j, bl.seq, close_time);
             if api_version >= 2 {
                 lh_apply_v2_deliver_max(&mut tx_j);
                 if let Some(m) = tx_j.as_object_mut() {
                     m.insert("date".to_owned(), json!(close_time));
-                    m.insert("ledger_index".to_owned(), json!(bl.seq));
                 }
                 let mut out = json!({
                     "status": "success",
@@ -3612,8 +3692,10 @@ fn extract_account_txs_from_ledger(
                 .as_ref()
                 .and_then(|o| stobject_to_json(o).ok())
                 .unwrap_or_else(|| json!({}));
-            let meta_j = meta_j_opt.unwrap_or_else(|| json!({}));
+            let mut meta_j = meta_j_opt.unwrap_or_else(|| json!({}));
+            lh_inject_delivered_amount(&tx_j, &mut meta_j, bl.seq, close_time);
             if is_v2 {
+                lh_apply_v2_deliver_max(&mut tx_j);
                 if let Some(m) = tx_j.as_object_mut() {
                     m.insert("date".to_owned(), json!(close_time));
                 }

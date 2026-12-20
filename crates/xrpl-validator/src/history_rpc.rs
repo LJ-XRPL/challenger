@@ -355,7 +355,9 @@ fn parse_ledger_data_params(params: &Value) -> Result<(bool, usize, Option<Hash2
     Ok((binary, lim, marker))
 }
 
-fn parse_book_offers_params(params: &Value) -> Result<(Keylet, Keylet, usize), RpcError> {
+type BookOffersQuery = (Keylet, Keylet, Issue, Issue, Option<AccountId>, usize);
+
+fn parse_book_offers_params(params: &Value) -> Result<BookOffersQuery, RpcError> {
     let taker_gets = parse_issue(
         params
             .get("taker_gets")
@@ -368,11 +370,22 @@ fn parse_book_offers_params(params: &Value) -> Result<(Keylet, Keylet, usize), R
             .ok_or_else(|| RpcError::invalid_params("`taker_pays` is required"))?,
         "taker_pays",
     )?;
+    if taker_gets == taker_pays {
+        return Err(RpcError::bad_market("No such market."));
+    }
+    let taker = params
+        .get("taker")
+        .filter(|v| !v.is_null())
+        .map(|v| parse_account(Some(v), "taker"))
+        .transpose()?;
     let domain = parse_domain(params)?;
-    let lim = limit(params, 400)?;
+    let lim = match params.get("limit") {
+        None => 60usize,
+        Some(_) => limit(params, 400)?,
+    };
     let book_base = Keylet::book(&taker_pays, &taker_gets, domain);
     let book_end = Keylet::next(&book_base);
-    Ok((book_base, book_end, lim))
+    Ok((book_base, book_end, taker_gets, taker_pays, taker, lim))
 }
 
 fn parse_tx_lookup_params(params: &Value) -> Result<(Hash256, bool), RpcError> {
@@ -485,6 +498,10 @@ fn entry_type_filter(type_str: &str) -> Result<LedgerEntryType, RpcError> {
         "credential" => Ok(LedgerEntryType::Credential),
         "mptoken" => Ok(LedgerEntryType::MPToken),
         "mpt_issuance" => Ok(LedgerEntryType::MPTokenIssuance),
+        "bridge" => Ok(LedgerEntryType::Bridge),
+        "permissioned_domain" => Ok(LedgerEntryType::PermissionedDomain),
+        "delegate" => Ok(LedgerEntryType::Delegate),
+        "vault" => Ok(LedgerEntryType::Vault),
         other => Err(RpcError::invalid_params(format!(
             "unsupported account_objects type filter `{other}`"
         ))),
@@ -594,10 +611,14 @@ fn format_ripple_state(
     let limit_peer_str = sle
         .get_amount(peer_limit_field)
         .map_or_else(|| "0".to_owned(), |a| a.value_text());
+    let authorized = (flags & if is_low { 0x0004_0000 } else { 0x0008_0000 }) != 0;
+    let peer_authorized = (flags & if is_low { 0x0008_0000 } else { 0x0004_0000 }) != 0;
     let no_ripple = (flags & if is_low { 0x0010_0000 } else { 0x0020_0000 }) != 0;
     let no_ripple_peer = (flags & if is_low { 0x0020_0000 } else { 0x0010_0000 }) != 0;
     let freeze = (flags & if is_low { 0x0040_0000 } else { 0x0080_0000 }) != 0;
     let freeze_peer = (flags & if is_low { 0x0080_0000 } else { 0x0040_0000 }) != 0;
+    let deep_freeze = (flags & if is_low { 0x0200_0000 } else { 0x0400_0000 }) != 0;
+    let deep_freeze_peer = (flags & if is_low { 0x0400_0000 } else { 0x0200_0000 }) != 0;
     let mut entry = json!({
         "account": peer.to_base58(),
         "balance": balance_str,
@@ -607,6 +628,12 @@ fn format_ripple_state(
         "quality_in": sle.get_u32(qin_field).unwrap_or(0),
         "quality_out": sle.get_u32(qout_field).unwrap_or(0),
     });
+    if authorized {
+        entry["authorized"] = json!(true);
+    }
+    if peer_authorized {
+        entry["peer_authorized"] = json!(true);
+    }
     if no_ripple {
         entry["no_ripple"] = json!(true);
     }
@@ -618,6 +645,12 @@ fn format_ripple_state(
     }
     if freeze_peer {
         entry["freeze_peer"] = json!(true);
+    }
+    if deep_freeze {
+        entry["deep_freeze"] = json!(true);
+    }
+    if deep_freeze_peer {
+        entry["deep_freeze_peer"] = json!(true);
     }
     Some(entry)
 }
@@ -768,10 +801,14 @@ fn fast_format_ripple_state(
             high_qout,
         )
     };
+    let authorized = (flags & if is_low { 0x0004_0000 } else { 0x0008_0000 }) != 0;
+    let peer_authorized = (flags & if is_low { 0x0008_0000 } else { 0x0004_0000 }) != 0;
     let no_ripple = (flags & if is_low { 0x0010_0000 } else { 0x0020_0000 }) != 0;
     let no_ripple_peer = (flags & if is_low { 0x0020_0000 } else { 0x0010_0000 }) != 0;
     let freeze = (flags & if is_low { 0x0040_0000 } else { 0x0080_0000 }) != 0;
     let freeze_peer = (flags & if is_low { 0x0080_0000 } else { 0x0040_0000 }) != 0;
+    let deep_freeze = (flags & if is_low { 0x0200_0000 } else { 0x0400_0000 }) != 0;
+    let deep_freeze_peer = (flags & if is_low { 0x0400_0000 } else { 0x0200_0000 }) != 0;
     let mut entry = json!({
         "account": peer.to_base58(),
         "balance": balance_str,
@@ -781,6 +818,12 @@ fn fast_format_ripple_state(
         "quality_in": qin,
         "quality_out": qout,
     });
+    if authorized {
+        entry["authorized"] = json!(true);
+    }
+    if peer_authorized {
+        entry["peer_authorized"] = json!(true);
+    }
     if no_ripple {
         entry["no_ripple"] = json!(true);
     }
@@ -792,6 +835,12 @@ fn fast_format_ripple_state(
     }
     if freeze_peer {
         entry["freeze_peer"] = json!(true);
+    }
+    if deep_freeze {
+        entry["deep_freeze"] = json!(true);
+    }
+    if deep_freeze_peer {
+        entry["deep_freeze_peer"] = json!(true);
     }
     Some(Some(entry))
 }
@@ -1103,41 +1152,127 @@ fn ledger_entry_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, R
     Ok(result)
 }
 
+fn is_deletion_blocker_type(lt: u16) -> bool {
+    matches!(
+        lt,
+        x if x == LedgerEntryType::Check.as_u16()
+            || x == LedgerEntryType::Escrow.as_u16()
+            || x == LedgerEntryType::NFTokenPage.as_u16()
+            || x == LedgerEntryType::PayChannel.as_u16()
+            || x == LedgerEntryType::RippleState.as_u16()
+            || x == LedgerEntryType::MPTokenIssuance.as_u16()
+            || x == LedgerEntryType::MPToken.as_u16()
+            || x == LedgerEntryType::PermissionedDomain.as_u16()
+            || x == LedgerEntryType::Vault.as_u16()
+    )
+}
+
 fn account_objects_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, ReadErr> {
     let account = parse_account(params.get("account"), "account")?;
     if state.get_raw(&Keylet::account(&account).key.0)?.is_none() {
         return Err(RpcError::act_not_found("Account not found.").into());
     }
     let filter = parse_type_filter(params)?;
-    let lim = limit(params, 200)?.clamp(1, 400);
-    let root_key = Keylet::owner_dir(&account).key;
-    let (start_dir_key, resume_obj, validate_owner) = match parse_dir_node_marker(params)? {
-        Some((dir_key, obj_key)) => (dir_key, Some(obj_key), true),
-        None => (root_key, None, false),
+    let deletion_blockers_only = flag(params, "deletion_blockers_only")?;
+    let lim = match params.get("limit") {
+        None => 200usize,
+        Some(_) => limit(params, 400)?.clamp(1, 400),
     };
-    let max_scan = lim.clamp(200, 400);
-    let (objects, next_cursor) = walk_owner_directory_paged(
-        state,
-        account,
-        DirWalkStart {
-            dir_key: start_dir_key,
-            page_idx: 0,
-            resume_obj,
-            validate_owner,
-        },
-        lim,
-        max_scan,
-        |key, sle| {
-            if let Some(expected_type) = filter {
-                if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(expected_type.as_u16()) {
-                    return Ok(None);
+    let root_key = Keylet::owner_dir(&account).key;
+    let parsed_marker = parse_dir_node_marker(params)?;
+    let nft_resume_key: Option<Hash256> = match parsed_marker {
+        Some((dir_key, obj_key)) if dir_key == Hash256::ZERO => Some(obj_key),
+        _ => None,
+    };
+
+    // NFTokenPages live outside OwnerDirectory in [nftoken_page_min, nftoken_page_max].
+    let mut objects = Vec::new();
+    let mut nft_next_marker: Option<(Hash256, Hash256)> = None;
+    let wants_nft_pages = (parsed_marker.is_none() || nft_resume_key.is_some())
+        && (filter.is_none() || filter == Some(LedgerEntryType::NFTokenPage));
+    if wants_nft_pages {
+        let min_key = Keylet::nftoken_page_min(&account).key;
+        let max_key = Keylet::nftoken_page_max(&account).key;
+        let mut cur = nft_resume_key.unwrap_or(min_key);
+        let mut first = true;
+        let mut pages_seen = 0usize;
+        loop {
+            let next = if first {
+                first = false;
+                if state.get_raw(&cur.0)?.is_some() {
+                    Some(cur.0)
+                } else {
+                    state.succ(&cur.0, None)?
+                }
+            } else {
+                state.succ(&cur.0, None)?
+            };
+            let Some(k_bytes) = next else { break };
+            let k = Hash256::from_bytes(k_bytes);
+            if k > max_key {
+                break;
+            }
+            if objects.len() >= lim || pages_seen >= 64 {
+                nft_next_marker = Some((Hash256::ZERO, k));
+                break;
+            }
+            cur = k;
+            pages_seen += 1;
+            if let Some(sle) = state.get_sle(&k_bytes)? {
+                if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::NFTokenPage.as_u16())
+                {
+                    let mut obj = stobject_to_json(&sle).map_err(syntax)?;
+                    obj["index"] = json!(hex::encode_upper(k.as_bytes()));
+                    objects.push(obj);
                 }
             }
-            let mut obj = stobject_to_json(&sle).map_err(syntax)?;
-            obj["index"] = json!(hex::encode_upper(key.as_bytes()));
-            Ok(Some(obj))
-        },
-    )?;
+        }
+    }
+
+    let (start_dir_key, resume_obj, validate_owner) = match parsed_marker {
+        Some((dir_key, obj_key)) if dir_key != Hash256::ZERO => (dir_key, Some(obj_key), true),
+        _ => (root_key, None, false),
+    };
+    let remaining = lim.saturating_sub(objects.len());
+    let next_cursor: Option<(Hash256, Hash256)> = if nft_next_marker.is_some() {
+        nft_next_marker
+    } else if remaining == 0 && filter != Some(LedgerEntryType::NFTokenPage) {
+        // Limit filled by NFTokenPages; traverse past any empty root pages to find the first OwnerDirectory entry.
+        peek_next_dir_entry(state, root_key, 0, &mut HashSet::new())?
+            .map(|c| (c.dir_key, c.obj_key))
+    } else if remaining > 0 && filter != Some(LedgerEntryType::NFTokenPage) {
+        let max_scan = remaining.clamp(200, 400);
+        let (dir_objs, cursor) = walk_owner_directory_paged(
+            state,
+            account,
+            DirWalkStart {
+                dir_key: start_dir_key,
+                page_idx: 0,
+                resume_obj,
+                validate_owner,
+            },
+            remaining,
+            max_scan,
+            |key, sle| {
+                let lt = sle.get_u16(&sf::LEDGER_ENTRY_TYPE).unwrap_or(0);
+                if let Some(expected_type) = filter {
+                    if lt != expected_type.as_u16() {
+                        return Ok(None);
+                    }
+                }
+                if deletion_blockers_only && !is_deletion_blocker_type(lt) {
+                    return Ok(None);
+                }
+                let mut obj = stobject_to_json(&sle).map_err(syntax)?;
+                obj["index"] = json!(hex::encode_upper(key.as_bytes()));
+                Ok(Some(obj))
+            },
+        )?;
+        objects.extend(dir_objs);
+        cursor.map(|c| (c.dir_key, c.obj_key))
+    } else {
+        None
+    };
     let header = state.header();
     let mut res = json!({
         "status": "success",
@@ -1148,11 +1283,11 @@ fn account_objects_read<S: StateRead>(state: &S, params: &Value) -> Result<Value
         "limit": lim,
         "validated": state.validated(),
     });
-    if let Some(cursor) = next_cursor {
+    if let Some((dir_key, obj_key)) = next_cursor {
         res["marker"] = json!(format!(
             "{},{}",
-            hex::encode_upper(cursor.dir_key.as_bytes()),
-            hex::encode_upper(cursor.obj_key.as_bytes()),
+            hex::encode_upper(dir_key.as_bytes()),
+            hex::encode_upper(obj_key.as_bytes()),
         ));
     }
     Ok(res)
@@ -1167,7 +1302,10 @@ fn account_lines_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, 
         .get("peer")
         .map(|v| parse_account(Some(v), "peer"))
         .transpose()?;
-    let lim = limit(params, 400)?.clamp(1, 400);
+    let lim = match params.get("limit") {
+        None => 200usize,
+        Some(_) => limit(params, 400)?.clamp(1, 400),
+    };
     let root_key = Keylet::owner_dir(&account).key;
     let (start_dir_key, start_page_idx, resume_obj) = match parse_dir_page_marker(params)? {
         Some((obj_key, page_idx)) => {
@@ -1214,41 +1352,299 @@ fn account_lines_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, 
     Ok(res)
 }
 
+fn book_owner_funds<S: StateRead>(
+    state: &S,
+    owner: AccountId,
+    issue: &Issue,
+) -> Result<STAmount, ReadErr> {
+    match issue {
+        Issue::Xrp => {
+            let Some(acct) = state.get_sle(&Keylet::account(&owner).key.0)? else {
+                return Ok(STAmount::zero_xrp());
+            };
+            let bal_drops = match acct.get_amount(&sf::BALANCE) {
+                Some(STAmount::Xrp {
+                    drops,
+                    negative: false,
+                }) => drops,
+                _ => 0,
+            };
+            let owner_count = u64::from(acct.get_u32(&sf::OWNER_COUNT).unwrap_or(0));
+            // Standard mainnet/default reserve (1 XRP base + 0.2 XRP per owner object)
+            // unless overridden by FeeSettings SLE.
+            let (base_res, inc_res) = if let Some(fee_sle) = state.get_sle(&Keylet::fees().key.0)? {
+                let b = fee_sle
+                    .get_amount(&sf::RESERVE_BASE_DROPS)
+                    .and_then(|a| match a {
+                        STAmount::Xrp {
+                            drops,
+                            negative: false,
+                        } => Some(drops),
+                        _ => None,
+                    })
+                    .or_else(|| fee_sle.get_u32(&sf::RESERVE_BASE).map(u64::from))
+                    .unwrap_or(1_000_000);
+                let i = fee_sle
+                    .get_amount(&sf::RESERVE_INCREMENT_DROPS)
+                    .and_then(|a| match a {
+                        STAmount::Xrp {
+                            drops,
+                            negative: false,
+                        } => Some(drops),
+                        _ => None,
+                    })
+                    .or_else(|| fee_sle.get_u32(&sf::RESERVE_INCREMENT).map(u64::from))
+                    .unwrap_or(200_000);
+                (b, i)
+            } else {
+                (1_000_000u64, 200_000u64)
+            };
+            let reserve = base_res.saturating_add(owner_count.saturating_mul(inc_res));
+            let avail = bal_drops.saturating_sub(reserve);
+            Ok(STAmount::xrp(avail).unwrap_or_else(|_| STAmount::zero_xrp()))
+        }
+        Issue::Iou { currency, issuer } => {
+            if owner == *issuer {
+                return Ok(STAmount::iou_from_u64(
+                    9_999_999_999_999_999,
+                    80,
+                    false,
+                    *currency,
+                    *issuer,
+                )
+                .unwrap_or_else(|_| STAmount::zero_for_issue(*issue)));
+            }
+            if let Some(iss_sle) = state.get_sle(&Keylet::account(issuer).key.0)? {
+                if (iss_sle.get_u32(&sf::FLAGS).unwrap_or(0) & 0x0040_0000) != 0 {
+                    return Ok(STAmount::zero_for_issue(*issue));
+                }
+            }
+            let Some(line) = state.get_sle(&Keylet::ripple_state(&owner, issuer, currency).key.0)?
+            else {
+                return Ok(STAmount::zero_for_issue(*issue));
+            };
+            let flags = line.get_u32(&sf::FLAGS).unwrap_or(0);
+            let Some(low_lim) = line.get_amount(&sf::LOW_LIMIT) else {
+                return Ok(STAmount::zero_for_issue(*issue));
+            };
+            let Issue::Iou {
+                issuer: low_acct, ..
+            } = low_lim.issue()
+            else {
+                return Ok(STAmount::zero_for_issue(*issue));
+            };
+            let owner_is_low = low_acct == owner;
+            // Frozen by issuer or owner -> zero funds.
+            if (flags & (0x0040_0000 | 0x0080_0000)) != 0 {
+                return Ok(STAmount::zero_for_issue(*issue));
+            }
+            let Some(bal) = line.get_amount(&sf::BALANCE) else {
+                return Ok(STAmount::zero_for_issue(*issue));
+            };
+            let signed = if owner_is_low { bal } else { bal.neg() };
+            if signed.is_negative() || signed.is_zero() {
+                Ok(STAmount::zero_for_issue(*issue))
+            } else {
+                Ok(match signed {
+                    STAmount::Iou {
+                        value,
+                        currency: c,
+                        ..
+                    } => STAmount::Iou {
+                        value,
+                        currency: c,
+                        issuer: *issuer,
+                    },
+                    other => other,
+                })
+            }
+        }
+        Issue::Mpt { .. } => Ok(STAmount::zero_for_issue(*issue)),
+    }
+}
+
 fn book_offers_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, ReadErr> {
-    let (book_base, book_end, lim) = parse_book_offers_params(params)?;
+    let (book_base, book_end, taker_gets_issue, taker_pays_issue, taker, lim) =
+        parse_book_offers_params(params)?;
+    let transfer_rate: u32 = match &taker_gets_issue {
+        Issue::Iou { issuer, .. } => state
+            .get_sle(&Keylet::account(issuer).key.0)?
+            .and_then(|s| s.get_u32(&sf::TRANSFER_RATE))
+            .filter(|&r| r >= 1_000_000_000)
+            .unwrap_or(1_000_000_000),
+        _ => 1_000_000_000,
+    };
+    let pays_globally_frozen = match &taker_pays_issue {
+        Issue::Iou { issuer, .. } => state
+            .get_sle(&Keylet::account(issuer).key.0)?
+            .is_some_and(|s| (s.get_u32(&sf::FLAGS).unwrap_or(0) & 0x0040_0000) != 0),
+        _ => false,
+    };
+
     let mut offers = Vec::new();
+    let mut owner_balances: HashMap<AccountId, STAmount> = HashMap::new();
     let mut next_key = if state.get_raw(&book_base.key.0)?.is_some() {
         Some(book_base.key.0)
     } else {
         state.succ(&book_base.key.0, Some(&book_end.key.0))?
     };
     let mut dirs_scanned = 0usize;
-    while let Some(dir_key) = next_key {
-        if dir_key >= book_end.key.0 || offers.len() >= lim || dirs_scanned >= MAX_BOOK_DIRS {
+    while let Some(root_dir_key) = next_key {
+        if root_dir_key >= book_end.key.0 || offers.len() >= lim || dirs_scanned >= MAX_BOOK_DIRS {
             break;
         }
         dirs_scanned += 1;
-        if let Some(dir) = state.get_sle(&dir_key)? {
-            if dir.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::DirectoryNode.as_u16())
+
+        // Follow INDEX_NEXT overflow pages within this quality tier so offers 33+ are never dropped.
+        let mut cur_dir_key = root_dir_key;
+        let mut visited_pages: HashSet<u64> = HashSet::new();
+        visited_pages.insert(0);
+        for _ in 0..64 {
+            if offers.len() >= lim {
+                break;
+            }
+            let Some(dir) = state.get_sle(&cur_dir_key)? else {
+                break;
+            };
+            if dir.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::DirectoryNode.as_u16())
             {
-                if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
-                    for offer_key in indexes {
-                        if offers.len() >= lim {
-                            break;
+                break;
+            }
+            if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
+                for offer_key in indexes {
+                    if offers.len() >= lim {
+                        break;
+                    }
+                    if let Some(offer) = state.get_sle(&offer_key.0)? {
+                        let mut obj = stobject_to_json(&offer).map_err(syntax)?;
+                        obj["index"] = json!(hex::encode_upper(offer_key.as_bytes()));
+                        let tg_opt = offer.get_amount(&sf::TAKER_GETS);
+                        let tp_opt = offer.get_amount(&sf::TAKER_PAYS);
+                        if let (Some(tp), Some(tg)) = (tp_opt.as_ref(), tg_opt.as_ref()) {
+                            if !tg.is_zero() {
+                                let no_issue = Issue::Iou {
+                                    currency: Currency::NO_CURRENCY,
+                                    issuer: AccountId::ZERO,
+                                };
+                                if let Ok(q) = tp.div(tg, Some(no_issue)) {
+                                    obj["quality"] = json!(q.value_text());
+                                }
+                            }
+                            if let Some(owner) = offer.get_account(&sf::ACCOUNT) {
+                                let owner_is_gets_issuer = matches!(
+                                    taker_gets_issue,
+                                    Issue::Iou { issuer, .. } if owner == issuer
+                                );
+                                let first_for_owner = !owner_balances.contains_key(&owner);
+                                let avail = if pays_globally_frozen {
+                                    owner_balances
+                                        .entry(owner)
+                                        .or_insert_with(|| STAmount::zero_for_issue(tg.issue()));
+                                    STAmount::zero_for_issue(tg.issue())
+                                } else if owner_is_gets_issuer {
+                                    // Issuer can self-issue TakerGets directly (rippled emits TakerGets as owner_funds).
+                                    owner_balances.entry(owner).or_insert(*tg);
+                                    *tg
+                                } else if let Some(b) = owner_balances.get(&owner) {
+                                    *b
+                                } else {
+                                    let f = book_owner_funds(state, owner, &taker_gets_issue)?;
+                                    owner_balances.insert(owner, f);
+                                    f
+                                };
+                                if first_for_owner {
+                                    obj["owner_funds"] = json!(avail.value_text());
+                                }
+                                let is_issuer_exempt = matches!(
+                                    taker_gets_issue,
+                                    Issue::Iou { issuer, .. } if owner == issuer || taker == Some(issuer)
+                                );
+                                let needed_from_owner = if transfer_rate > 1_000_000_000
+                                    && !is_issuer_exempt
+                                    && !tg.is_native()
+                                {
+                                    let rate_amt = STAmount::iou_from_u64(
+                                        u64::from(transfer_rate),
+                                        -9,
+                                        false,
+                                        Currency::NO_CURRENCY,
+                                        AccountId::ZERO,
+                                    )
+                                    .ok();
+                                    rate_amt
+                                        .and_then(|r| tg.mul(&r, Some(tg.issue())).ok())
+                                        .unwrap_or(*tg)
+                                } else {
+                                    *tg
+                                };
+                                let fully_funded = avail
+                                    .partial_cmp(&needed_from_owner)
+                                    .is_some_and(|o| o != std::cmp::Ordering::Less);
+                                if fully_funded {
+                                    let rem = avail
+                                        .sub(&needed_from_owner)
+                                        .unwrap_or_else(|_| STAmount::zero_for_issue(tg.issue()));
+                                    owner_balances.insert(owner, rem);
+                                } else {
+                                    let funded_gets = if avail.is_zero() || avail.is_negative() {
+                                        STAmount::zero_for_issue(tg.issue())
+                                    } else if transfer_rate > 1_000_000_000
+                                        && !is_issuer_exempt
+                                        && !tg.is_native()
+                                    {
+                                        let rate_amt = STAmount::iou_from_u64(
+                                            u64::from(transfer_rate),
+                                            -9,
+                                            false,
+                                            Currency::NO_CURRENCY,
+                                            AccountId::ZERO,
+                                        )
+                                        .ok();
+                                        rate_amt
+                                            .and_then(|r| avail.div(&r, Some(tg.issue())).ok())
+                                            .unwrap_or(avail)
+                                    } else {
+                                        avail
+                                    };
+                                    let funded_pays = if funded_gets.is_zero() || tg.is_zero() {
+                                        STAmount::zero_for_issue(tp.issue())
+                                    } else {
+                                        let no_issue = Issue::Iou {
+                                            currency: Currency::NO_CURRENCY,
+                                            issuer: AccountId::ZERO,
+                                        };
+                                        // Since 0 < funded_gets < tg, ratio = funded_gets / tg is in (0, 1)
+                                        // and tp * ratio <= tp, preventing both XRP drop and IOU exponent overflow.
+                                        funded_gets
+                                            .div(tg, Some(no_issue))
+                                            .and_then(|ratio| tp.mul(&ratio, Some(tp.issue())))
+                                            .unwrap_or_else(|_| STAmount::zero_for_issue(tp.issue()))
+                                    };
+                                    obj["taker_gets_funded"] =
+                                        xrpl_codec::amount_to_json(&funded_gets);
+                                    obj["taker_pays_funded"] =
+                                        xrpl_codec::amount_to_json(&funded_pays);
+                                    owner_balances
+                                        .insert(owner, STAmount::zero_for_issue(tg.issue()));
+                                }
+                            }
                         }
-                        if let Some(offer) = state.get_sle(&offer_key.0)? {
-                            let mut obj = stobject_to_json(&offer).map_err(syntax)?;
-                            obj["index"] = json!(hex::encode_upper(offer_key.as_bytes()));
-                            offers.push(obj);
-                        }
+                        offers.push(obj);
                     }
                 }
+            }
+            match dir.get_u64(&sf::INDEX_NEXT) {
+                Some(next_pg) if next_pg != 0 && visited_pages.insert(next_pg) => {
+                    cur_dir_key =
+                        Keylet::page(Hash256::from_bytes(root_dir_key), next_pg).key.0;
+                }
+                _ => break,
             }
         }
         if offers.len() >= lim {
             break;
         }
-        next_key = state.succ(&dir_key, Some(&book_end.key.0))?;
+        next_key = state.succ(&root_dir_key, Some(&book_end.key.0))?;
     }
     let header = state.header();
     Ok(json!({
@@ -1368,7 +1764,10 @@ pub(crate) fn account_lines_from_snapshot(
         .get("peer")
         .map(|v| parse_account(Some(v), "peer"))
         .transpose()?;
-    let lim = limit(params, 400)?.clamp(1, 400);
+    let lim = match params.get("limit") {
+        None => 200usize,
+        Some(_) => limit(params, 400)?.clamp(1, 400),
+    };
     // For small limits, use the serial path so we stop immediately on the first `lim` matches
     // without over-reading 200 candidates.
     if lim < 32 {
@@ -1929,7 +2328,7 @@ pub(crate) fn try_book_offers_raw_cached(
     params: &Value,
     out: &mut Vec<u8>,
 ) -> Option<Result<(), RpcError>> {
-    let (book_base, book_end, _lim) = match parse_book_offers_params(params) {
+    let (book_base, book_end, _, _, _, _lim) = match parse_book_offers_params(params) {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };

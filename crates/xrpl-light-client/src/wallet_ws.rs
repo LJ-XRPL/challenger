@@ -112,6 +112,8 @@ const LSF_LOW_NO_RIPPLE: u32 = 0x0010_0000;
 const LSF_HIGH_NO_RIPPLE: u32 = 0x0020_0000;
 const LSF_LOW_FREEZE: u32 = 0x0040_0000;
 const LSF_HIGH_FREEZE: u32 = 0x0080_0000;
+const LSF_LOW_DEEP_FREEZE: u32 = 0x0200_0000;
+const LSF_HIGH_DEEP_FREEZE: u32 = 0x0400_0000;
 
 /// Cached SHAMap-verified `FeeSettings` values.
 #[derive(Clone, Debug)]
@@ -1473,6 +1475,8 @@ pub(crate) fn ripple_state_to_account_line(node: &Value, queried_account: &str) 
         no_ripple_peer,
         freeze,
         freeze_peer,
+        deep_freeze,
+        deep_freeze_peer,
         authorized,
         peer_authorized,
     ) = if is_low {
@@ -1497,6 +1501,8 @@ pub(crate) fn ripple_state_to_account_line(node: &Value, queried_account: &str) 
             (flags & LSF_HIGH_NO_RIPPLE) != 0,
             (flags & LSF_LOW_FREEZE) != 0,
             (flags & LSF_HIGH_FREEZE) != 0,
+            (flags & LSF_LOW_DEEP_FREEZE) != 0,
+            (flags & LSF_HIGH_DEEP_FREEZE) != 0,
             (flags & LSF_LOW_AUTH) != 0,
             (flags & LSF_HIGH_AUTH) != 0,
         )
@@ -1522,6 +1528,8 @@ pub(crate) fn ripple_state_to_account_line(node: &Value, queried_account: &str) 
             (flags & LSF_LOW_NO_RIPPLE) != 0,
             (flags & LSF_HIGH_FREEZE) != 0,
             (flags & LSF_LOW_FREEZE) != 0,
+            (flags & LSF_HIGH_DEEP_FREEZE) != 0,
+            (flags & LSF_LOW_DEEP_FREEZE) != 0,
             (flags & LSF_HIGH_AUTH) != 0,
             (flags & LSF_LOW_AUTH) != 0,
         )
@@ -1548,6 +1556,12 @@ pub(crate) fn ripple_state_to_account_line(node: &Value, queried_account: &str) 
     }
     if freeze_peer {
         obj.insert("freeze_peer".to_owned(), json!(true));
+    }
+    if deep_freeze {
+        obj.insert("deep_freeze".to_owned(), json!(true));
+    }
+    if deep_freeze_peer {
+        obj.insert("deep_freeze_peer".to_owned(), json!(true));
     }
     if authorized {
         obj.insert("authorized".to_owned(), json!(true));
