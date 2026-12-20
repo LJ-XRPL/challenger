@@ -3454,9 +3454,15 @@ async fn handle_ws_client(
                                                 return;
                                             }
                                             let t0 = Instant::now();
-                                            if let Some((raw_reply, backend)) =
-                                                try_fast_ws_rpc_cache(&st, &cmd_owned, &val).await
-                                            {
+                                            let fast_res = tokio::select! {
+                                                biased;
+                                                _ = closed_rx.changed() => return,
+                                                out = try_fast_ws_rpc_cache(&st, &cmd_owned, &val) => out,
+                                            };
+                                            if let Some((raw_reply, backend)) = fast_res {
+                                                if reply_tx.is_closed() {
+                                                    return;
+                                                }
                                                 st.rpc_telemetry.record_with_backend(
                                                     &cmd_owned,
                                                     backend,

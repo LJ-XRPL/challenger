@@ -1323,72 +1323,79 @@ fn gateway_balances_cache() -> &'static GatewayCache {
 ///
 /// Extracts `(index_next, indexes_raw_bytes)` without allocating an `STObject`.
 /// Returns `None` to signal the caller to fall back to full `xrpl_codec::deserialize`.
-fn fast_parse_directory_node(raw: &[u8]) -> Option<(Option<u64>, &[u8])> {
+pub(crate) fn fast_parse_directory_node(raw: &[u8]) -> Option<(Option<u64>, &[u8])> {
     if raw.len() < 3 || raw[0] != 0x11 {
         return None;
     }
     if u16::from_be_bytes([raw[1], raw[2]]) != LedgerEntryType::DirectoryNode as u16 {
         return None;
     }
-    let mut pos = 3usize;
+    let mut rest = &raw[3..];
+    let mut prev_key: (u16, u16) = (1, 1); // LedgerEntryType (type=1, field=1)
     let mut index_next: Option<u64> = None;
     let mut indexes_raw: &[u8] = &[];
 
-    while pos < raw.len() {
-        let b0 = raw[pos];
-        pos += 1;
-        let mut type_code = (b0 >> 4) as u16;
-        let mut field_code = (b0 & 0x0F) as u16;
-        if type_code == 0 {
-            if pos >= raw.len() {
-                return None;
-            }
-            type_code = u16::from(raw[pos]);
-            pos += 1;
+    while !rest.is_empty() {
+        let (type_code, field_code) = xrpl_codec::decode_header(&mut rest).ok()?;
+        let cur_key = (type_code, field_code);
+        if cur_key <= prev_key {
+            return None;
         }
-        if field_code == 0 {
-            if pos >= raw.len() {
-                return None;
-            }
-            field_code = u16::from(raw[pos]);
-            pos += 1;
-        }
+        prev_key = cur_key;
         match type_code {
-            1 => pos = pos.checked_add(2)?,
-            2 => pos = pos.checked_add(4)?,
+            1 => {
+                if rest.len() < 2 {
+                    return None;
+                }
+                rest = &rest[2..];
+            }
+            2 => {
+                if rest.len() < 4 {
+                    return None;
+                }
+                rest = &rest[4..];
+            }
             3 => {
-                let end = pos.checked_add(8)?;
-                if end > raw.len() {
+                if rest.len() < 8 {
                     return None;
                 }
                 if field_code == sf::INDEX_NEXT.field_code {
                     let v = u64::from_be_bytes([
-                        raw[pos],
-                        raw[pos + 1],
-                        raw[pos + 2],
-                        raw[pos + 3],
-                        raw[pos + 4],
-                        raw[pos + 5],
-                        raw[pos + 6],
-                        raw[pos + 7],
+                        rest[0], rest[1], rest[2], rest[3], rest[4], rest[5], rest[6], rest[7],
                     ]);
                     index_next = Some(v);
                 }
-                pos = end;
+                rest = &rest[8..];
             }
-            4 => pos = pos.checked_add(16)?,
-            5 => pos = pos.checked_add(32)?,
+            4 => {
+                if rest.len() < 16 {
+                    return None;
+                }
+                rest = &rest[16..];
+            }
+            5 => {
+                if rest.len() < 32 {
+                    return None;
+                }
+                rest = &rest[32..];
+            }
             7 | 8 => {
-                let mut slice = &raw[pos..];
-                let _vl = read_vl(&mut slice).ok()?;
-                pos = raw.len() - slice.len();
+                let _vl = read_vl(&mut rest).ok()?;
             }
-            16 => pos = pos.checked_add(1)?,
-            17 => pos = pos.checked_add(20)?,
+            16 => {
+                if rest.is_empty() {
+                    return None;
+                }
+                rest = &rest[1..];
+            }
+            17 => {
+                if rest.len() < 20 {
+                    return None;
+                }
+                rest = &rest[20..];
+            }
             19 => {
-                let mut slice = &raw[pos..];
-                let vl = read_vl(&mut slice).ok()?;
-                pos = raw.len() - slice.len();
+                let vl = read_vl(&mut rest).ok()?;
                 if field_code == sf::INDEXES.field_code {
                     if vl.len() % 32 != 0 {
                         return None;
@@ -1397,9 +1404,6 @@ fn fast_parse_directory_node(raw: &[u8]) -> Option<(Option<u64>, &[u8])> {
                 }
             }
             _ => return None,
-        }
-        if pos > raw.len() {
-            return None;
         }
     }
     Some((index_next, indexes_raw))

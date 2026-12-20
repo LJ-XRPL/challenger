@@ -8,8 +8,8 @@ use rayon::prelude::*;
 use serde_json::{json, Value};
 use xrpl_bonneville::StateSnapshot;
 use xrpl_codec::{
-    deserialize, read_vl, sf, stobject_to_json, Currency, Issue, LedgerEntryType, STAmount,
-    STObject, STValue,
+    decode_header, decode_vl_len, deserialize, read_vl, sf, stobject_to_json, Currency, Issue,
+    LedgerEntryType, STAmount, STObject, STValue,
 };
 use xrpl_crypto::{AccountId, Hash256};
 use xrpl_nodestore::{load_ledger_header_and_tx_map, LedgerSnapshot, NodeStore};
@@ -626,6 +626,187 @@ fn format_ripple_state(
     Some(entry)
 }
 
+/// Zero-allocation binary fast-scanner for `RippleState` entries in `account_lines`.
+///
+/// Returns:
+/// - `Some(Some(val))` when a matching `RippleState` was decoded and formatted.
+/// - `Some(None)` when the entry is definitely not a matching `RippleState` (different type or
+///   filtered out by `peer_filter`).
+/// - `None` when the binary layout is non-standard and the caller should fall back to full
+///   `xrpl_codec::deserialize` + `format_ripple_state`.
+fn fast_format_ripple_state(
+    raw: &[u8],
+    account: AccountId,
+    peer_filter: Option<AccountId>,
+) -> Option<Option<Value>> {
+    if raw.len() < 3 || raw[0] != 0x11 {
+        return None;
+    }
+    if u16::from_be_bytes([raw[1], raw[2]]) != LedgerEntryType::RippleState as u16 {
+        return Some(None);
+    }
+    let mut rest = &raw[3..];
+    let mut prev_key: (u16, u16) = (1, 1); // LedgerEntryType (type=1, field=1)
+    let mut flags = 0u32;
+    let mut low_qin = 0u32;
+    let mut low_qout = 0u32;
+    let mut high_qin = 0u32;
+    let mut high_qout = 0u32;
+    let mut balance: Option<STAmount> = None;
+    let mut low_limit: Option<STAmount> = None;
+    let mut high_limit: Option<STAmount> = None;
+
+    while !rest.is_empty() {
+        let (type_code, field_code) = decode_header(&mut rest).ok()?;
+        let cur_key = (type_code, field_code);
+        // Enforce strict canonical ascending order (rejects duplicates and out-of-order fields).
+        if cur_key <= prev_key {
+            return None;
+        }
+        prev_key = cur_key;
+        match type_code {
+            1 => {
+                if rest.len() < 2 {
+                    return None;
+                }
+                rest = &rest[2..];
+            }
+            2 => {
+                if rest.len() < 4 {
+                    return None;
+                }
+                let v = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
+                rest = &rest[4..];
+                match field_code {
+                    c if c == sf::FLAGS.field_code => flags = v,
+                    c if c == sf::LOW_QUALITY_IN.field_code => low_qin = v,
+                    c if c == sf::LOW_QUALITY_OUT.field_code => low_qout = v,
+                    c if c == sf::HIGH_QUALITY_IN.field_code => high_qin = v,
+                    c if c == sf::HIGH_QUALITY_OUT.field_code => high_qout = v,
+                    _ => {}
+                }
+            }
+            3 => {
+                if rest.len() < 8 {
+                    return None;
+                }
+                rest = &rest[8..];
+            }
+            4 => {
+                if rest.len() < 16 {
+                    return None;
+                }
+                rest = &rest[16..];
+            }
+            5 => {
+                if rest.len() < 32 {
+                    return None;
+                }
+                rest = &rest[32..];
+            }
+            6 => {
+                if rest.is_empty() || (rest[0] & 0x80) == 0 || rest.len() < 48 {
+                    // Non-IOU amount or truncated: fall back to full codec.
+                    return None;
+                }
+                let mut slice = &rest[..48];
+                rest = &rest[48..];
+                match field_code {
+                    c if c == sf::BALANCE.field_code => {
+                        balance = Some(STAmount::decode(&mut slice).ok()?);
+                    }
+                    c if c == sf::LOW_LIMIT.field_code => {
+                        low_limit = Some(STAmount::decode(&mut slice).ok()?);
+                    }
+                    c if c == sf::HIGH_LIMIT.field_code => {
+                        high_limit = Some(STAmount::decode(&mut slice).ok()?);
+                    }
+                    _ => {}
+                }
+            }
+            7 | 8 => {
+                let vl_len = decode_vl_len(&mut rest).ok()?;
+                if rest.len() < vl_len {
+                    return None;
+                }
+                rest = &rest[vl_len..];
+            }
+            _ => return None,
+        }
+    }
+
+    let low_lim = low_limit?;
+    let high_lim = high_limit?;
+    let STAmount::Iou {
+        issuer: low_acct,
+        currency,
+        ..
+    } = low_lim
+    else {
+        return Some(None);
+    };
+    let STAmount::Iou {
+        issuer: high_acct, ..
+    } = high_lim
+    else {
+        return Some(None);
+    };
+    let is_low = low_acct == account;
+    let peer = if is_low { high_acct } else { low_acct };
+    if peer_filter.is_some_and(|p| p != peer) {
+        return Some(None);
+    }
+    let balance_str = match balance {
+        Some(amt) => {
+            let raw_str = amt.to_string();
+            if is_low || raw_str == "0" {
+                raw_str
+            } else if let Some(stripped) = raw_str.strip_prefix('-') {
+                stripped.to_owned()
+            } else {
+                format!("-{raw_str}")
+            }
+        }
+        None => "0".to_owned(),
+    };
+    let (limit_str, limit_peer_str, qin, qout) = if is_low {
+        (low_lim.to_string(), high_lim.to_string(), low_qin, low_qout)
+    } else {
+        (
+            high_lim.to_string(),
+            low_lim.to_string(),
+            high_qin,
+            high_qout,
+        )
+    };
+    let no_ripple = (flags & if is_low { 0x0010_0000 } else { 0x0020_0000 }) != 0;
+    let no_ripple_peer = (flags & if is_low { 0x0020_0000 } else { 0x0010_0000 }) != 0;
+    let freeze = (flags & if is_low { 0x0040_0000 } else { 0x0080_0000 }) != 0;
+    let freeze_peer = (flags & if is_low { 0x0080_0000 } else { 0x0040_0000 }) != 0;
+    let mut entry = json!({
+        "account": peer.to_base58(),
+        "balance": balance_str,
+        "currency": format_currency(&currency),
+        "limit": limit_str,
+        "limit_peer": limit_peer_str,
+        "quality_in": qin,
+        "quality_out": qout,
+    });
+    if no_ripple {
+        entry["no_ripple"] = json!(true);
+    }
+    if no_ripple_peer {
+        entry["no_ripple_peer"] = json!(true);
+    }
+    if freeze {
+        entry["freeze"] = json!(true);
+    }
+    if freeze_peer {
+        entry["freeze_peer"] = json!(true);
+    }
+    Some(Some(entry))
+}
+
 // ---------------------------------------------------------------------------
 // Generic StateRead RPC implementations
 // ---------------------------------------------------------------------------
@@ -1174,7 +1355,8 @@ pub(crate) fn account_objects_from_snapshot(
 }
 
 /// Lock-free `account_lines` served directly from an immutable Bonneville [`StateSnapshot`]
-/// with `Loc`-sorted parallel batch `pread`s for fast cold pagination.
+/// with speculative parallel `DirectoryNode` prefetching, `Loc`-sorted coalesced 256 KiB
+/// sequential `pread` windows, and zero-alloc `RippleState` binary scanning.
 pub(crate) fn account_lines_from_snapshot(
     header: &LedgerHeader,
     snap: &StateSnapshot,
@@ -1208,12 +1390,18 @@ pub(crate) fn account_lines_from_snapshot(
         None => (0u64, None),
     };
     let max_scan = lim.clamp(200, 400);
+    let pool = crate::niche_rpc::gateway_scan_pool()?;
 
-    // Phase 1: Collect up to `max_scan` candidate keys from owner-directory pages.
+    // Phase 1: Collect up to `max_scan` candidate keys from owner-directory pages using
+    // speculative 16-page parallel Loc-sorted prefetch + zero-alloc DirectoryNode scanning.
+    // Strictly follows `INDEX_NEXT` so sparse/fragmented directories remain 100% exact.
+    const DIR_PREFETCH_BATCH: u64 = 16;
     let mut visited = HashSet::new();
     let mut candidates: Vec<(usize, Hash256, u64)> = Vec::with_capacity(max_scan);
     let mut overflow_cursor: Option<(Hash256, u64)> = None;
     let mut first_page = true;
+    type PrefetchedDirMap = HashMap<u64, Result<Option<Arc<[u8]>>, RpcError>>;
+    let mut prefetched: PrefetchedDirMap = HashMap::new();
 
     for _ in 0..256 {
         let dir_key = if cur_page_idx == 0 {
@@ -1224,31 +1412,88 @@ pub(crate) fn account_lines_from_snapshot(
         if !visited.insert(dir_key) {
             break;
         }
-        let Some(raw_dir) = snap.get(&dir_key.0).map_err(syntax)? else {
-            if first_page && resume_obj.is_some() {
-                return Err(RpcError::invalid_params("Invalid marker."));
+        let raw_dir = if let Some(hit) = prefetched.remove(&cur_page_idx) {
+            match hit? {
+                Some(raw) => raw,
+                None => {
+                    if first_page && resume_obj.is_some() {
+                        return Err(RpcError::invalid_params("Invalid marker."));
+                    }
+                    break;
+                }
             }
-            break;
+        } else {
+            prefetched.clear();
+            // Validate an explicit marker's first page before issuing speculative parallel reads
+            // so forged/nonexistent markers cannot amplify disk I/O (L-1).
+            let batch_limit = if first_page && resume_obj.is_some() {
+                1u64
+            } else {
+                DIR_PREFETCH_BATCH
+            };
+            let mut batch: Vec<(u64, Hash256, u64)> = Vec::with_capacity(batch_limit as usize);
+            for offset in 0..batch_limit {
+                let Some(p) = cur_page_idx.checked_add(offset) else {
+                    break;
+                };
+                let dk = if p == 0 {
+                    root_key
+                } else {
+                    Keylet::page(root_key, p).key
+                };
+                if offset > 0 && visited.contains(&dk) {
+                    continue;
+                }
+                if let Some(loc) = snap.find_loc(&dk.0) {
+                    batch.push((p, dk, loc));
+                } else if offset == 0 {
+                    break;
+                }
+            }
+            if batch.is_empty() {
+                if first_page && resume_obj.is_some() {
+                    return Err(RpcError::invalid_params("Invalid marker."));
+                }
+                break;
+            }
+            batch.sort_unstable_by_key(|&(_, _, loc)| loc);
+            type PrefetchedPage = (u64, Result<Option<Arc<[u8]>>, RpcError>);
+            let fetched: Vec<PrefetchedPage> = pool.install(|| {
+                batch
+                    .par_iter()
+                    .map(|&(p, dk, loc)| (p, snap.get_arc_by_loc(&dk.0, loc).map_err(syntax)))
+                    .collect()
+            });
+            for (p, res) in fetched {
+                prefetched.insert(p, res);
+            }
+            match prefetched.remove(&cur_page_idx) {
+                Some(Ok(Some(raw))) => raw,
+                Some(Ok(None)) | None => {
+                    if first_page && resume_obj.is_some() {
+                        return Err(RpcError::invalid_params("Invalid marker."));
+                    }
+                    break;
+                }
+                Some(Err(e)) => return Err(e),
+            }
         };
-        let dir = deserialize(&raw_dir).map_err(syntax)?;
-        if dir.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::DirectoryNode.as_u16()) {
-            if first_page && resume_obj.is_some() {
-                return Err(RpcError::invalid_params("Invalid marker."));
-            }
-            break;
-        }
-        first_page = false;
 
-        if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
+        let next_page: Option<u64>;
+        if let Some((next_opt, indexes_raw)) = crate::niche_rpc::fast_parse_directory_node(&raw_dir)
+        {
+            first_page = false;
+            let chunks = indexes_raw.as_chunks::<32>().0;
             let start_idx = match resume_obj.take() {
-                Some(target) => indexes
+                Some(target) => chunks
                     .iter()
-                    .position(|k| *k == target)
+                    .position(|k| *k == target.0)
                     .ok_or_else(|| RpcError::invalid_params("Invalid marker."))?,
                 None => 0,
             };
             let mut hit_cap = false;
-            for &key in &indexes[start_idx..] {
+            for &key_bytes in &chunks[start_idx..] {
+                let key = Hash256::from_bytes(key_bytes);
                 if candidates.len() >= max_scan {
                     overflow_cursor = Some((key, cur_page_idx));
                     hit_cap = true;
@@ -1260,18 +1505,74 @@ pub(crate) fn account_lines_from_snapshot(
             if hit_cap {
                 break;
             }
-        } else if resume_obj.is_some() {
-            return Err(RpcError::invalid_params("Invalid marker."));
+            next_page = next_opt;
+        } else {
+            let dir = deserialize(&raw_dir).map_err(syntax)?;
+            if dir.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::DirectoryNode.as_u16())
+            {
+                if first_page && resume_obj.is_some() {
+                    return Err(RpcError::invalid_params("Invalid marker."));
+                }
+                break;
+            }
+            first_page = false;
+
+            if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
+                let start_idx = match resume_obj.take() {
+                    Some(target) => indexes
+                        .iter()
+                        .position(|k| *k == target)
+                        .ok_or_else(|| RpcError::invalid_params("Invalid marker."))?,
+                    None => 0,
+                };
+                let mut hit_cap = false;
+                for &key in &indexes[start_idx..] {
+                    if candidates.len() >= max_scan {
+                        overflow_cursor = Some((key, cur_page_idx));
+                        hit_cap = true;
+                        break;
+                    }
+                    let idx = candidates.len();
+                    candidates.push((idx, key, cur_page_idx));
+                }
+                if hit_cap {
+                    break;
+                }
+            } else if resume_obj.is_some() {
+                return Err(RpcError::invalid_params("Invalid marker."));
+            }
+            next_page = dir.get_u64(&sf::INDEX_NEXT);
         }
 
-        match dir.get_u64(&sf::INDEX_NEXT) {
+        match next_page {
             Some(next) if next != 0 => {
                 if candidates.len() >= max_scan {
-                    let view = SnapshotView(header, snap, validated);
-                    if let Some(cur) =
-                        unwrap_no_miss(peek_next_dir_entry(&view, root_key, next, &mut visited))?
-                    {
-                        overflow_cursor = Some((cur.obj_key, cur.page_idx));
+                    let mut peeked_from_prefetch = false;
+                    let next_dir_key = Keylet::page(root_key, next).key;
+                    if !visited.contains(&next_dir_key) {
+                        if let Some(Ok(Some(next_raw))) = prefetched.remove(&next) {
+                            if let Some((_, next_indexes)) =
+                                crate::niche_rpc::fast_parse_directory_node(&next_raw)
+                            {
+                                if let Some(&first_bytes) = next_indexes.as_chunks::<32>().0.first()
+                                {
+                                    overflow_cursor =
+                                        Some((Hash256::from_bytes(first_bytes), next));
+                                    peeked_from_prefetch = true;
+                                }
+                            }
+                        }
+                    }
+                    if !peeked_from_prefetch {
+                        let view = SnapshotView(header, snap, validated);
+                        if let Some(cur) = unwrap_no_miss(peek_next_dir_entry(
+                            &view,
+                            root_key,
+                            next,
+                            &mut visited,
+                        ))? {
+                            overflow_cursor = Some((cur.obj_key, cur.page_idx));
+                        }
                     }
                     break;
                 }
@@ -1281,38 +1582,54 @@ pub(crate) fn account_lines_from_snapshot(
         }
     }
 
-    // Phase 2: Resolve Locs in RAM, sort by physical disk offset, and parallel-read at QD=32.
-    let mut located: Vec<(usize, Hash256, u64)> = Vec::with_capacity(candidates.len());
+    // Phase 2: Resolve Locs in RAM, sort by physical disk offset, and issue coalesced
+    // 256 KiB sequential `pread` windows in parallel with zero-alloc RippleState parsing.
+    let mut located: Vec<(usize, [u8; 32], u64)> = Vec::with_capacity(candidates.len());
     for &(orig_idx, key, _) in &candidates {
         if let Some(loc) = snap.find_loc(&key.0) {
-            located.push((orig_idx, key, loc));
+            located.push((orig_idx, key.0, loc));
         }
     }
     located.sort_unstable_by_key(|&(_, _, loc)| loc);
 
-    let ripple_state_type = LedgerEntryType::RippleState as u16;
-    let pool = crate::niche_rpc::gateway_scan_pool()?;
-    let decoded: Result<Vec<(usize, Option<Value>)>, RpcError> = pool.install(|| {
+    let chunk_results: Result<Vec<Vec<(usize, Value)>>, RpcError> = pool.install(|| {
         located
-            .par_iter()
-            .map(|&(orig_idx, key, loc)| {
-                let Some(raw) = snap.get_arc_by_loc(&key.0, loc).map_err(syntax)? else {
-                    return Ok((orig_idx, None));
-                };
-                if raw.len() >= 3
-                    && raw[0] == 0x11
-                    && u16::from_be_bytes([raw[1], raw[2]]) != ripple_state_type
-                {
-                    return Ok((orig_idx, None));
+            .par_chunks(64)
+            .map(|chunk| {
+                let mut local = Vec::with_capacity(chunk.len());
+                let mut decode_err: Option<RpcError> = None;
+                snap.visit_sorted_locs(chunk, |orig_idx, _key_bytes, raw| {
+                    if decode_err.is_some() {
+                        return Ok(());
+                    }
+                    let formatted = match fast_format_ripple_state(raw, account, peer_filter) {
+                        Some(opt) => opt,
+                        None => match deserialize(raw) {
+                            Ok(sle) => format_ripple_state(&sle, account, peer_filter),
+                            Err(e) => {
+                                decode_err = Some(syntax(e));
+                                return Ok(());
+                            }
+                        },
+                    };
+                    if let Some(val) = formatted {
+                        local.push((orig_idx, val));
+                    }
+                    Ok(())
+                })
+                .map_err(syntax)?;
+                if let Some(err) = decode_err {
+                    return Err(err);
                 }
-                let sle = deserialize(&raw).map_err(syntax)?;
-                Ok((orig_idx, format_ripple_state(&sle, account, peer_filter)))
+                Ok(local)
             })
             .collect()
     });
     let mut formatted_by_idx: Vec<Option<Value>> = vec![None; candidates.len()];
-    for (orig_idx, opt_val) in decoded? {
-        formatted_by_idx[orig_idx] = opt_val;
+    for chunk in chunk_results? {
+        for (orig_idx, val) in chunk {
+            formatted_by_idx[orig_idx] = Some(val);
+        }
     }
 
     let mut lines = Vec::with_capacity(lim.min(candidates.len()));
@@ -4430,5 +4747,82 @@ mod tests {
         .unwrap();
         assert_eq!(info_v2["signer_lists"].as_array().unwrap().len(), 1);
         assert!(info_v2["account_data"].get("signer_lists").is_none());
+    }
+
+    #[test]
+    fn fast_format_ripple_state_matches_full_codec() {
+        let low = AccountId([0x11; 20]);
+        let high = AccountId([0x22; 20]);
+        let other = AccountId([0x33; 20]);
+        let usd = Currency::from_iso("USD").unwrap();
+
+        let mut rs = STObject::new();
+        rs.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+            .unwrap();
+        rs.set_u32(
+            sf::FLAGS,
+            0x0010_0000 | 0x0080_0000, // low no_ripple + high freeze
+        )
+        .unwrap();
+        rs.set_u32(sf::LOW_QUALITY_IN, 100).unwrap();
+        rs.set_u32(sf::LOW_QUALITY_OUT, 200).unwrap();
+        rs.set_u32(sf::HIGH_QUALITY_IN, 300).unwrap();
+        rs.set_u32(sf::HIGH_QUALITY_OUT, 400).unwrap();
+        rs.set_amount(
+            sf::LOW_LIMIT,
+            STAmount::iou_from_u64(5000, 0, false, usd, low).unwrap(),
+        )
+        .unwrap();
+        rs.set_amount(
+            sf::HIGH_LIMIT,
+            STAmount::iou_from_u64(2500, 0, false, usd, high).unwrap(),
+        )
+        .unwrap();
+        let mut acct_one = [0u8; 20];
+        acct_one[19] = 1;
+        rs.set_amount(
+            sf::BALANCE,
+            STAmount::iou_from_u64(12345, -2, false, usd, AccountId(acct_one)).unwrap(),
+        )
+        .unwrap();
+
+        let raw = serialize(&rs).unwrap();
+        let decoded = deserialize(&raw).unwrap();
+
+        assert_eq!(
+            fast_format_ripple_state(&raw, low, None),
+            Some(format_ripple_state(&decoded, low, None))
+        );
+        assert_eq!(
+            fast_format_ripple_state(&raw, high, None),
+            Some(format_ripple_state(&decoded, high, None))
+        );
+        assert_eq!(
+            fast_format_ripple_state(&raw, low, Some(high)),
+            Some(format_ripple_state(&decoded, low, Some(high)))
+        );
+        assert_eq!(fast_format_ripple_state(&raw, low, Some(other)), Some(None));
+
+        // Non-RippleState entry must return Some(None) without fallback.
+        let mut acct_root = STObject::new();
+        acct_root
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        let raw_acct = serialize(&acct_root).unwrap();
+        assert_eq!(fast_format_ripple_state(&raw_acct, low, None), Some(None));
+
+        // Malformed / truncated / trailing garbage must return None (triggering full codec).
+        let mut truncated = raw.clone();
+        truncated.pop();
+        assert_eq!(fast_format_ripple_state(&truncated, low, None), None);
+
+        let mut trailing = raw.clone();
+        trailing.extend_from_slice(&[0x71, 0x05, 0xAA]); // truncated VL field
+        assert_eq!(fast_format_ripple_state(&trailing, low, None), None);
+
+        // Duplicate / out-of-order field must return None (triggering full codec rejection).
+        let mut dup = raw.clone();
+        dup.extend_from_slice(&[0x22, 0x00, 0x00, 0x00, 0x00]); // duplicate FLAGS (type 2, field 2)
+        assert_eq!(fast_format_ripple_state(&dup, low, None), None);
     }
 }

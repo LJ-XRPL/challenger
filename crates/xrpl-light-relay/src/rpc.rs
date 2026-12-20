@@ -601,11 +601,8 @@ fn sanitize_forwarded_rpc_params(
     param_obj
 }
 
-/// Reads an upstream JSON-RPC HTTP response with a hard byte ceiling to prevent OOM amplification.
-async fn read_bounded_rpc_json(
-    mut resp: reqwest::Response,
-    max_bytes: usize,
-) -> Option<serde_json::Value> {
+/// Reads an upstream HTTP response body with a hard byte ceiling to prevent OOM amplification.
+async fn read_bounded_rpc_bytes(mut resp: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
     if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
         return None;
     }
@@ -614,12 +611,21 @@ async fn read_bounded_rpc_json(
             .map(|n| (n as usize).min(64 * 1024))
             .unwrap_or(4096),
     );
-    while let Ok(Some(chunk)) = resp.chunk().await {
+    while let Some(chunk) = resp.chunk().await.ok()? {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
             return None;
         }
         buf.extend_from_slice(&chunk);
     }
+    Some(buf)
+}
+
+/// Reads an upstream JSON-RPC HTTP response with a hard byte ceiling to prevent OOM amplification.
+async fn read_bounded_rpc_json(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Option<serde_json::Value> {
+    let buf = read_bounded_rpc_bytes(resp, max_bytes).await?;
     serde_json::from_slice(&buf).ok()
 }
 
@@ -951,6 +957,247 @@ fn record_hot_hub_rpc(
     }
 }
 
+#[derive(serde::Deserialize)]
+struct RawHubEnvelope<'a> {
+    #[serde(borrow)]
+    result: &'a serde_json::value::RawValue,
+}
+
+#[derive(serde::Deserialize)]
+struct RawHubResultMeta<'a> {
+    #[serde(default)]
+    status: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    error: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    error_message: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    account: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    validated: Option<bool>,
+    #[serde(default)]
+    ledger_index: Option<u32>,
+    #[serde(default)]
+    lines: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    marker: Option<std::borrow::Cow<'a, str>>,
+}
+
+enum RawAccountLinesOutcome {
+    Hit(Arc<String>, RpcBackend),
+    UpstreamError {
+        error: String,
+        error_message: String,
+        raw_result: String,
+    },
+    Overload,
+    Miss,
+}
+
+fn is_valid_account_lines_marker(marker: &str) -> bool {
+    let Some((obj_hex, page_str)) = marker.split_once(',') else {
+        return false;
+    };
+    obj_hex.len() == 64
+        && obj_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        && !page_str.is_empty()
+        && page_str.len() <= 20
+        && page_str.bytes().all(|b| b.is_ascii_digit())
+        && page_str.parse::<u64>().is_ok()
+}
+
+fn extract_account_lines_marker_raw(raw_result: &str) -> Option<String> {
+    let meta = serde_json::from_str::<RawHubResultMeta<'_>>(raw_result).ok()?;
+    let marker = meta.marker?;
+    is_valid_account_lines_marker(marker.as_ref()).then(|| marker.into_owned())
+}
+
+fn splice_ws_error_reply(
+    id: &serde_json::Value,
+    error: &str,
+    error_message: &str,
+    raw_result: &str,
+) -> String {
+    let id_json = serde_json::to_string(id).unwrap_or_else(|_| "null".to_owned());
+    let err_json = serde_json::to_string(error).unwrap_or_else(|_| "\"unknown\"".to_owned());
+    let msg_json = serde_json::to_string(error_message)
+        .unwrap_or_else(|_| "\"upstream RPC error\"".to_owned());
+    let mut out = String::with_capacity(
+        80 + id_json.len() + err_json.len() + msg_json.len() + raw_result.len(),
+    );
+    out.push_str("{\"id\":");
+    out.push_str(&id_json);
+    out.push_str(",\"status\":\"error\",\"error\":");
+    out.push_str(&err_json);
+    out.push_str(",\"error_message\":");
+    out.push_str(&msg_json);
+    out.push_str(",\"result\":");
+    out.push_str(raw_result);
+    out.push('}');
+    out
+}
+
+fn account_lines_prefetch_sem() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4)))
+}
+
+/// Fires a bounded, non-blocking 1-page background prefetch for the next `account_lines`
+/// cursor page on the validated tip so client pagination hits relay RAM in <1 ms.
+fn maybe_prefetch_next_account_lines_page(
+    state: &Arc<AppState>,
+    ws_req: &serde_json::Value,
+    marker: &str,
+    tip_seq: u32,
+) {
+    if tip_seq == 0
+        || state.config.rpc_fallbacks.is_empty()
+        || !is_valid_account_lines_marker(marker)
+    {
+        return;
+    }
+    let Some(req_map) = ws_req.as_object() else {
+        return;
+    };
+    let mut next_map = req_map.clone();
+    next_map.insert(
+        "marker".to_owned(),
+        serde_json::Value::String(marker.to_owned()),
+    );
+    next_map.insert("id".to_owned(), serde_json::Value::Null);
+    let next_req = serde_json::Value::Object(next_map);
+    let next_param_obj = sanitize_forwarded_rpc_params(&next_req);
+    let Some(next_key) = hub_read_cache_key("account_lines", &next_param_obj, tip_seq) else {
+        return;
+    };
+    if next_key.starts_with("hist:") {
+        return;
+    }
+    let already_inflight = state
+        .hub_read_inflight
+        .lock()
+        .ok()
+        .is_some_and(|m| m.contains_key(&next_key));
+    if already_inflight {
+        return;
+    }
+    let Ok(permit) = Arc::clone(account_lines_prefetch_sem()).try_acquire_owned() else {
+        return;
+    };
+    let st = Arc::clone(state);
+    tokio::spawn(async move {
+        let _prefetch_permit = permit;
+        let already_cached = {
+            let cache = st.hub_read_cache.read().await;
+            cache
+                .get(&next_key)
+                .is_some_and(|(s, ts, _, _)| is_hub_read_cache_fresh(&next_key, *s, *ts, tip_seq))
+        };
+        if already_cached {
+            return;
+        }
+        let _ = fetch_account_lines_raw_to_cache(&st, &next_param_obj, &next_key, tip_seq).await;
+    });
+}
+
+/// Zero-DOM-allocation hub fetch for validated-tip `account_lines`: reads the bounded HTTP
+/// response while holding the hub concurrency permit, validates response metadata against
+/// the request and tip window, slices out `"result"` via `serde_json::value::RawValue`,
+/// stores the raw JSON directly into `hub_read_cache`, and wakes singleflight waiters.
+async fn fetch_account_lines_raw_to_cache(
+    state: &Arc<AppState>,
+    param_obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    tip_seq: u32,
+) -> RawAccountLinesOutcome {
+    let mut _hub_inflight_guard: Option<HubInflightGuard<'_>> = None;
+    let waiter_rx = {
+        let mut inflight = state
+            .hub_read_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, waiters)) = inflight.get_mut(key) {
+            let (tx, rx) = oneshot::channel();
+            waiters.push(tx);
+            Some(rx)
+        } else {
+            let generation = state.hub_inflight_gen.fetch_add(1, Ordering::Relaxed);
+            inflight.insert(key.to_owned(), (generation, Vec::new()));
+            _hub_inflight_guard = Some(HubInflightGuard {
+                state,
+                key: key.to_owned(),
+                generation,
+            });
+            None
+        }
+    };
+    if let Some(rx) = waiter_rx {
+        if let Ok(Ok((backend, raw))) = tokio::time::timeout(Duration::from_secs(15), rx).await {
+            return RawAccountLinesOutcome::Hit(raw, backend);
+        }
+        return RawAccountLinesOutcome::Miss;
+    }
+
+    let expected_account = param_obj.get("account").and_then(|v| v.as_str());
+    let http_body = serde_json::json!({
+        "method": "account_lines",
+        "params": [serde_json::Value::Object(param_obj.clone())],
+    });
+    for url in &state.config.rpc_fallbacks {
+        let Ok(_hub_permit) = state.hub_rpc_sem.try_acquire() else {
+            state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
+            return RawAccountLinesOutcome::Overload;
+        };
+        let Ok(resp) = state.rpc_http.post(url).json(&http_body).send().await else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Some(buf) = read_bounded_rpc_bytes(resp, MAX_UPSTREAM_RPC_BODY_BYTES).await else {
+            continue;
+        };
+        let Ok(env) = serde_json::from_slice::<RawHubEnvelope<'_>>(&buf) else {
+            continue;
+        };
+        let raw_str = env.result.get().trim();
+        if !raw_str.starts_with('{') {
+            continue;
+        }
+        let Ok(meta) = serde_json::from_str::<RawHubResultMeta<'_>>(raw_str) else {
+            continue;
+        };
+        if meta.status.as_deref() == Some("error") || meta.error.is_some() {
+            return RawAccountLinesOutcome::UpstreamError {
+                error: meta
+                    .error
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|| "unknown".to_owned()),
+                error_message: meta
+                    .error_message
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|| "upstream RPC error".to_owned()),
+                raw_result: raw_str.to_owned(),
+            };
+        }
+        // Validate metadata before inserting into the shared validated-tip cache (M-2).
+        let valid_meta = meta.status.as_deref() == Some("success")
+            && meta.validated == Some(true)
+            && meta.lines.is_some()
+            && expected_account.is_some_and(|acct| meta.account.as_deref() == Some(acct))
+            && meta.ledger_index.is_some_and(|seq| {
+                seq <= tip_seq.saturating_add(1) && seq >= tip_seq.saturating_sub(2)
+            });
+        if !valid_meta {
+            continue;
+        }
+        let raw = Arc::new(raw_str.to_owned());
+        store_hub_read_cache_raw(state, key, tip_seq, RpcBackend::Hub, Arc::clone(&raw)).await;
+        return RawAccountLinesOutcome::Hit(raw, RpcBackend::Hub);
+    }
+    RawAccountLinesOutcome::Miss
+}
+
 pub(super) async fn try_fast_ws_rpc_cache(
     state: &Arc<AppState>,
     cmd: &str,
@@ -993,6 +1240,11 @@ pub(super) async fn try_fast_ws_rpc_cache(
         })
     } {
         record_hot_hub_rpc(state, cmd, &param_obj, ws_req);
+        if cmd == "account_lines" && !key.starts_with("hist:") {
+            if let Some(marker) = extract_account_lines_marker_raw(&raw_result) {
+                maybe_prefetch_next_account_lines_page(state, ws_req, &marker, tip_seq);
+            }
+        }
         let id = ws_req.get("id").unwrap_or(&serde_json::Value::Null);
         return Some((splice_ws_cached_reply(id, &raw_result), backend));
     }
@@ -1038,6 +1290,69 @@ pub(super) async fn try_fast_ws_rpc_cache(
             }
         }
     }
+    // Zero-parse singleflight join: if another request or background prefetch is already
+    // fetching this exact key, await its raw JSON result directly without DOM parsing.
+    let inflight_rx = {
+        let mut inflight = state
+            .hub_read_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        inflight.get_mut(&key).map(|(_, waiters)| {
+            let (tx, rx) = oneshot::channel();
+            waiters.push(tx);
+            rx
+        })
+    };
+    if let Some(rx) = inflight_rx {
+        if let Ok(Ok((backend, raw_result))) =
+            tokio::time::timeout(Duration::from_secs(15), rx).await
+        {
+            record_hot_hub_rpc(state, cmd, &param_obj, ws_req);
+            if cmd == "account_lines" && !key.starts_with("hist:") {
+                if let Some(marker) = extract_account_lines_marker_raw(&raw_result) {
+                    maybe_prefetch_next_account_lines_page(state, ws_req, &marker, tip_seq);
+                }
+            }
+            let id = ws_req.get("id").unwrap_or(&serde_json::Value::Null);
+            return Some((splice_ws_cached_reply(id, &raw_result), backend));
+        }
+    }
+    // Zero-parse hub fast path for validated-tip `account_lines`: bypasses full DOM parse +
+    // double re-serialization and immediately prefetches page N+1 if a marker is returned.
+    if cmd == "account_lines" && !key.starts_with("hist:") && !state.config.rpc_fallbacks.is_empty()
+    {
+        let id = ws_req.get("id").unwrap_or(&serde_json::Value::Null);
+        match fetch_account_lines_raw_to_cache(state, &param_obj, &key, tip_seq).await {
+            RawAccountLinesOutcome::Hit(raw_result, backend) => {
+                record_hot_hub_rpc(state, cmd, &param_obj, ws_req);
+                if let Some(marker) = extract_account_lines_marker_raw(&raw_result) {
+                    maybe_prefetch_next_account_lines_page(state, ws_req, &marker, tip_seq);
+                }
+                return Some((splice_ws_cached_reply(id, &raw_result), backend));
+            }
+            RawAccountLinesOutcome::UpstreamError {
+                error,
+                error_message,
+                raw_result,
+            } => {
+                return Some((
+                    splice_ws_error_reply(id, &error, &error_message, &raw_result),
+                    RpcBackend::Hub,
+                ));
+            }
+            RawAccountLinesOutcome::Overload => {
+                let err_json = serde_json::json!({
+                    "id": id,
+                    "status": "error",
+                    "error": "slowDown",
+                    "error_message": "relay busy; try again shortly",
+                })
+                .to_string();
+                return Some((err_json, RpcBackend::Relay));
+            }
+            RawAccountLinesOutcome::Miss => {}
+        }
+    }
     None
 }
 
@@ -1052,6 +1367,16 @@ async fn store_hub_read_cache(
         Ok(s) => Arc::new(s),
         Err(_) => return,
     };
+    store_hub_read_cache_raw(state, key, tip_seq, backend, raw).await;
+}
+
+async fn store_hub_read_cache_raw(
+    state: &AppState,
+    key: &str,
+    tip_seq: u32,
+    backend: RpcBackend,
+    raw: Arc<String>,
+) {
     // Cap individual cached entries at 512 KiB so giant `ledger_data` pages cannot bloat RAM,
     // while still waking any in-flight singleflight waiters with the serialized result.
     if raw.len() <= 512 * 1024 {
