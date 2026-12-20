@@ -6,9 +6,9 @@
 //! All state-backed methods run directly against an immutable Bonneville [`StateSnapshot`]
 //! (or resolved [`OpenView`]) with zero consensus event-loop hop.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use rayon::prelude::*;
 use serde_json::{json, Value};
@@ -64,7 +64,7 @@ pub(crate) fn run_niche_from_snapshot(
     params: &Value,
 ) -> Result<Value, RpcError> {
     if method == "gateway_balances" {
-        let mut res = gateway_balances_from_snapshot(&snap, params)?;
+        let mut res = gateway_balances_from_snapshot(header, &snap, validated, params)?;
         attach_ledger_meta(&mut res, header, false, validated);
         return Ok(res);
     }
@@ -1203,7 +1203,7 @@ fn gateway_scan_pool() -> Result<&'static rayon::ThreadPool, RpcError> {
     static POOL: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
     match POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
-            .num_threads(16)
+            .num_threads(32)
             .thread_name(|i| format!("gw-bal-{i}"))
             .build()
             .map_err(|e| format!("failed to initialize gateway_balances thread pool: {e}"))
@@ -1215,6 +1215,209 @@ fn gateway_scan_pool() -> Result<&'static rayon::ThreadPool, RpcError> {
 
 const MAX_CONCURRENT_GATEWAY_SCANS: usize = 4;
 const MAX_AGGREGATE_DIR_PAGES: usize = 262_144;
+const GATEWAY_BALANCES_CACHE_CAP: usize = 16;
+const MAX_CACHED_HOTWALLETS: usize = 64;
+const MAX_CACHED_GATEWAY_JSON_BYTES: usize = 262_144;
+
+type GatewayCacheKey = ([u8; 32], AccountId, Vec<AccountId>);
+type GatewayCache = RwLock<VecDeque<(GatewayCacheKey, Arc<Value>)>>;
+
+fn gateway_balances_cache() -> &'static GatewayCache {
+    static CACHE: OnceLock<GatewayCache> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(VecDeque::with_capacity(GATEWAY_BALANCES_CACHE_CAP)))
+}
+
+/// Converts a canonical XRPL IOU `(mantissa, exp, is_positive)` to `f64` using exact
+/// IEEE-754 decimal parsing on a stack buffer so results match `amount_to_f64` bit-for-bit.
+#[inline]
+fn iou_parts_to_f64_exact(mantissa: u64, exp: i32, is_positive: bool) -> Option<f64> {
+    if mantissa == 0 {
+        return Some(0.0);
+    }
+    use std::io::Write;
+    let mut stack = [0u8; 40];
+    let mut cursor = std::io::Cursor::new(&mut stack[..]);
+    if !is_positive {
+        cursor.write_all(b"-").ok()?;
+    }
+    write!(cursor, "{mantissa}e{exp}").ok()?;
+    let len = cursor.position() as usize;
+    let s = std::str::from_utf8(&stack[..len]).ok()?;
+    s.parse::<f64>().ok()
+}
+
+/// Decodes a canonical 48-byte XRPL IOU amount slice into `(value_f64, currency, issuer)`,
+/// enforcing the same canonical mantissa/exponent/zero-encoding invariants as `STAmount::decode`.
+#[inline]
+fn decode_iou_amount_48(buf: &[u8]) -> Option<(f64, Currency, AccountId)> {
+    if buf.len() != 48 {
+        return None;
+    }
+    let bits = u64::from_be_bytes([
+        buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+    ]);
+    // Bit 63 must be 1 for IOU (0 is XRP/MPT).
+    if (bits & (1u64 << 63)) == 0 {
+        return None;
+    }
+    let is_positive = (bits & (1u64 << 62)) != 0;
+    let mantissa = bits & 0x003F_FFFF_FFFF_FFFF;
+    let val = if mantissa == 0 {
+        // Canonical zero IOU has exact header 0x8000_0000_0000_0000.
+        if bits != 0x8000_0000_0000_0000 {
+            return None;
+        }
+        0.0
+    } else {
+        if !(1_000_000_000_000_000..10_000_000_000_000_000).contains(&mantissa) {
+            return None;
+        }
+        let exp = (((bits >> 54) & 0xFF) as i32) - 97;
+        if !(-96..=80).contains(&exp) {
+            return None;
+        }
+        iou_parts_to_f64_exact(mantissa, exp, is_positive)?
+    };
+    let mut cur_bytes = [0u8; 20];
+    cur_bytes.copy_from_slice(&buf[8..28]);
+    let cur = Currency(cur_bytes);
+    if cur == Currency::XRP {
+        return None;
+    }
+    let mut iss_bytes = [0u8; 20];
+    iss_bytes.copy_from_slice(&buf[28..48]);
+    Some((val, cur, AccountId(iss_bytes)))
+}
+
+/// Zero-allocation canonical binary fast-scanner for `RippleState` entries.
+///
+/// Returns `Some(Ok(Some(contrib)))` when a non-zero `RippleState` balance is extracted,
+/// `Some(Ok(None))` when the entry is definitely not a `RippleState` or has zero balance,
+/// or `None` to signal the caller to fall back to full `xrpl_codec::deserialize`.
+fn fast_extract_gateway_line_contribution(
+    raw: &[u8],
+    account: AccountId,
+) -> Option<Option<GatewayLineContribution>> {
+    // Canonical XRPL SLEs start with LedgerEntryType: UInt16 (type=1, field=1) => 0x11, hi, lo.
+    if raw.len() < 3 || raw[0] != 0x11 {
+        return None;
+    }
+    if u16::from_be_bytes([raw[1], raw[2]]) != LedgerEntryType::RippleState as u16 {
+        return Some(None);
+    }
+    let mut pos = 3usize;
+    let mut balance: Option<(f64, Currency)> = None;
+    let mut low_issuer: Option<AccountId> = None;
+    let mut high_issuer: Option<AccountId> = None;
+
+    while pos < raw.len() {
+        let b0 = raw[pos];
+        pos += 1;
+        let mut type_code = (b0 >> 4) as u16;
+        let mut field_code = (b0 & 0x0F) as u16;
+        if type_code == 0 {
+            if pos >= raw.len() {
+                return None;
+            }
+            type_code = u16::from(raw[pos]);
+            pos += 1;
+        }
+        if field_code == 0 {
+            if pos >= raw.len() {
+                return None;
+            }
+            field_code = u16::from(raw[pos]);
+            pos += 1;
+        }
+        // Canonical order: once we pass STType::Amount (6), we have seen all Amount fields.
+        if type_code > 6 {
+            break;
+        }
+        match type_code {
+            1 => {
+                // UInt16: 2 bytes
+                pos = pos.checked_add(2)?;
+            }
+            2 => {
+                // UInt32: 4 bytes
+                pos = pos.checked_add(4)?;
+            }
+            3 => {
+                // UInt64: 8 bytes
+                pos = pos.checked_add(8)?;
+            }
+            4 => {
+                // Hash128: 16 bytes
+                pos = pos.checked_add(16)?;
+            }
+            5 => {
+                // Hash256: 32 bytes
+                pos = pos.checked_add(32)?;
+            }
+            6 => {
+                // Amount: 8 bytes if XRP (bit 63 == 0), 48 bytes if IOU (bit 63 == 1),
+                // 33 bytes if MPT (0x60..). Fall back to full deserialize on MPT.
+                if pos >= raw.len() {
+                    return None;
+                }
+                let first = raw[pos];
+                let is_iou = (first & 0x80) != 0;
+                if is_iou {
+                    let end = pos.checked_add(48)?;
+                    if end > raw.len() {
+                        return None;
+                    }
+                    let slice = &raw[pos..end];
+                    pos = end;
+                    match field_code {
+                        c if c == sf::BALANCE.field_code => {
+                            let (val, cur, _) = decode_iou_amount_48(slice)?;
+                            balance = Some((val, cur));
+                        }
+                        c if c == sf::LOW_LIMIT.field_code => {
+                            let (_, _, iss) = decode_iou_amount_48(slice)?;
+                            low_issuer = Some(iss);
+                        }
+                        c if c == sf::HIGH_LIMIT.field_code => {
+                            let (_, _, iss) = decode_iou_amount_48(slice)?;
+                            high_issuer = Some(iss);
+                        }
+                        _ => {}
+                    }
+                    if balance.is_some() && low_issuer.is_some() && high_issuer.is_some() {
+                        break;
+                    }
+                } else {
+                    // Non-IOU amount (XRP or MPT): fall back to full codec for exact decoding.
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        if pos > raw.len() {
+            return None;
+        }
+    }
+
+    let (bal_val, cur) = balance?;
+    let low_acct = low_issuer?;
+    let high_acct = high_issuer?;
+    let (peer, acct_bal_val) = if low_acct == account {
+        (high_acct, bal_val)
+    } else if high_acct == account {
+        (low_acct, -bal_val)
+    } else {
+        return Some(None);
+    };
+    if acct_bal_val == 0.0 {
+        return Some(None);
+    }
+    Some(Some(GatewayLineContribution {
+        peer,
+        currency: cur.to_string(),
+        acct_bal_val,
+    }))
+}
 
 struct GatewayScanPermit(&'static AtomicUsize);
 
@@ -1241,10 +1444,42 @@ fn try_acquire_gateway_scan_permit() -> Result<GatewayScanPermit, RpcError> {
 }
 
 /// High-throughput parallel `gateway_balances` directly over a lock-free Bonneville
-/// [`StateSnapshot`], raising NVMe queue depth from 1 to 16 across an isolated thread pool
-/// while accumulating balances in exact serial directory order.
-fn gateway_balances_from_snapshot(snap: &StateSnapshot, params: &Value) -> Result<Value, RpcError> {
+/// [`StateSnapshot`]:
+/// 1. Serves repeat validated-ledger queries in <1 ms from a 16-entry per-ledger cache.
+/// 2. Sorts all owner-directory keys by physical Bonneville `Loc` (file offset) before
+///    issuing parallel QD=32 `pread`s across an isolated thread pool.
+/// 3. Extracts `RippleState` balances with a zero-allocation binary fast-scanner (falling
+///    back to full codec on any non-standard layout) and accumulates in exact serial
+///    directory order for bit-for-bit parity.
+fn gateway_balances_from_snapshot(
+    header: &LedgerHeader,
+    snap: &StateSnapshot,
+    validated: bool,
+    params: &Value,
+) -> Result<Value, RpcError> {
     let account = parse_account_field(params, "account")?;
+    let hotwallets = parse_hotwallets(params);
+    let mut sorted_hw: Vec<AccountId> = hotwallets.iter().copied().collect();
+    sorted_hw.sort_unstable();
+    let cache_key: Option<GatewayCacheKey> =
+        if validated && sorted_hw.len() <= MAX_CACHED_HOTWALLETS {
+            Some((header.hash, account, sorted_hw))
+        } else {
+            None
+        };
+
+    if let Some(ref ck) = cache_key {
+        let hit = gateway_balances_cache().read().ok().and_then(|guard| {
+            guard
+                .iter()
+                .find(|(k, _)| k == ck)
+                .map(|(_, v)| Arc::clone(v))
+        });
+        if let Some(cached) = hit {
+            return Ok((*cached).clone());
+        }
+    }
+
     if snap
         .get(&Keylet::account(&account).key.0)
         .map_err(|e| RpcError::internal(format!("account lookup failed: {e}")))?
@@ -1252,7 +1487,6 @@ fn gateway_balances_from_snapshot(snap: &StateSnapshot, params: &Value) -> Resul
     {
         return Err(RpcError::act_not_found("Account not found."));
     }
-    let hotwallets = parse_hotwallets(params);
     let _permit = try_acquire_gateway_scan_permit()?;
     let pool = gateway_scan_pool()?;
 
@@ -1303,46 +1537,76 @@ fn gateway_balances_from_snapshot(snap: &StateSnapshot, params: &Value) -> Resul
         ));
     }
 
-    // Phase 2: Parallel fetch + RippleState pre-filter + field extraction.
-    // Individual contributions are returned in original directory order and summed
-    // sequentially below so floating-point results match serial execution bit-for-bit.
-    let ripple_state_type = LedgerEntryType::RippleState as u16;
-    let chunk_results: Result<Vec<Vec<GatewayLineContribution>>, RpcError> = pool.install(|| {
-        keys.par_chunks(128)
-            .map(|chunk| {
-                let mut local = Vec::new();
-                for key in chunk {
-                    let Some(raw) = snap
-                        .get(&key.0)
-                        .map_err(|e| RpcError::internal(format!("state read failed: {e}")))?
-                    else {
-                        continue;
-                    };
-                    // Canonical XRPL binary always starts with LedgerEntryType (0x11, hi, lo).
-                    if raw.len() >= 3
-                        && raw[0] == 0x11
-                        && u16::from_be_bytes([raw[1], raw[2]]) != ripple_state_type
-                    {
-                        continue;
-                    }
-                    let sle = deserialize(&raw)
-                        .map_err(|e| RpcError::internal(format!("state decode failed: {e}")))?;
-                    if let Some(c) = extract_gateway_line_contribution(&sle, account) {
-                        local.push(c);
-                    }
-                }
-                Ok(local)
-            })
-            .collect()
-    });
-
-    let mut total = GatewayBalancesAcc::default();
-    for chunk in chunk_results? {
-        for c in chunk {
-            apply_gateway_contribution(c, &hotwallets, &mut total);
+    // Phase 2: Pure-RAM Loc resolution + sort by physical disk offset (Loc) for
+    // sequential NVMe/page-cache reads, then parallel QD=32 zero-copy fetch & scan.
+    let mut located: Vec<(usize, Hash256, u64)> = Vec::with_capacity(keys.len());
+    for (orig_idx, key) in keys.into_iter().enumerate() {
+        if let Some(loc) = snap.find_loc(&key.0) {
+            located.push((orig_idx, key, loc));
         }
     }
-    Ok(finish_gateway_balances(account, total))
+    located.sort_unstable_by_key(|&(_, _, loc)| loc);
+
+    let chunk_results: Result<Vec<Vec<(usize, GatewayLineContribution)>>, RpcError> =
+        pool.install(|| {
+            located
+                .par_chunks(128)
+                .map(|chunk| {
+                    let mut local = Vec::new();
+                    for &(orig_idx, key, loc) in chunk {
+                        let Some(raw) = snap
+                            .get_arc_by_loc(&key.0, loc)
+                            .map_err(|e| RpcError::internal(format!("state read failed: {e}")))?
+                        else {
+                            continue;
+                        };
+                        let contrib = match fast_extract_gateway_line_contribution(&raw, account) {
+                            Some(opt) => opt,
+                            None => {
+                                let sle = deserialize(&raw).map_err(|e| {
+                                    RpcError::internal(format!("state decode failed: {e}"))
+                                })?;
+                                extract_gateway_line_contribution(&sle, account)
+                            }
+                        };
+                        if let Some(c) = contrib {
+                            local.push((orig_idx, c));
+                        }
+                    }
+                    Ok(local)
+                })
+                .collect()
+        });
+
+    // Re-order extracted contributions back to original directory index order before
+    // sequential f64 accumulation so financial totals match serial execution bit-for-bit.
+    let mut ordered: Vec<(usize, GatewayLineContribution)> = Vec::new();
+    for mut chunk in chunk_results? {
+        ordered.append(&mut chunk);
+    }
+    ordered.sort_unstable_by_key(|(orig_idx, _)| *orig_idx);
+
+    let mut total = GatewayBalancesAcc::default();
+    for (_, c) in ordered {
+        apply_gateway_contribution(c, &hotwallets, &mut total);
+    }
+    let result = finish_gateway_balances(account, total);
+
+    if let Some(ck) = cache_key {
+        let approx_bytes = serde_json::to_vec(&result).map_or(usize::MAX, |v| v.len());
+        if approx_bytes <= MAX_CACHED_GATEWAY_JSON_BYTES {
+            let arc_res = Arc::new(result.clone());
+            if let Ok(mut guard) = gateway_balances_cache().write() {
+                if !guard.iter().any(|(k, _)| k == &ck) {
+                    if guard.len() >= GATEWAY_BALANCES_CACHE_CAP {
+                        guard.pop_front();
+                    }
+                    guard.push_back((ck, arc_res));
+                }
+            }
+        }
+    }
+    Ok(result)
 }
 
 fn gateway_balances(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
@@ -2353,5 +2617,61 @@ mod tests {
         assert_eq!(p2["offers"].as_array().unwrap().len(), 1);
         assert_eq!(p2["offers"][0]["seq"], 42);
         assert!(p2.get("marker").is_none());
+    }
+
+    #[test]
+    fn fast_ripple_state_scanner_matches_full_codec_exactly() {
+        let issuer = AccountId::from_bytes([0x11; 20]);
+        let holder = AccountId::from_bytes([0x22; 20]);
+        let usd = Currency::from_iso("USD").unwrap();
+
+        for (mantissa, exp, neg) in [
+            (123_456u64, -3i32, false),
+            (500_000u64, -2i32, true),
+            (1_000_000_000_000_000u64, -10i32, false),
+            (1_000_000_000_000_001u64, -1i32, false),
+            (1_000_000_000_000_001u64, -1i32, true),
+        ] {
+            let mut rs = STObject::new();
+            rs.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+                .unwrap();
+            rs.set_u32(sf::FLAGS, 0x0010_0000).unwrap();
+            rs.set_u64(sf::LOW_NODE, 7).unwrap();
+            rs.set_h256(sf::PREVIOUS_TXN_ID, Hash256::from_bytes([0xAA; 32]))
+                .unwrap();
+            rs.set_amount(
+                sf::BALANCE,
+                STAmount::iou_from_u64(mantissa, exp, neg, usd, issuer).unwrap(),
+            )
+            .unwrap();
+            rs.set_amount(
+                sf::LOW_LIMIT,
+                STAmount::iou_from_u64(1000, 0, false, usd, issuer).unwrap(),
+            )
+            .unwrap();
+            rs.set_amount(sf::HIGH_LIMIT, STAmount::zero_iou(usd, holder).unwrap())
+                .unwrap();
+
+            let raw = serialize(&rs).unwrap();
+            let fast = fast_extract_gateway_line_contribution(&raw, issuer)
+                .expect("fast scanner should handle standard RippleState")
+                .expect("non-zero balance should produce contribution");
+            let slow = extract_gateway_line_contribution(&rs, issuer)
+                .expect("slow extractor should produce contribution");
+            assert_eq!(fast.peer, slow.peer);
+            assert_eq!(fast.currency, slow.currency);
+            assert_eq!(fast.acct_bal_val.to_bits(), slow.acct_bal_val.to_bits());
+        }
+
+        // Non-RippleState (Offer) is skipped cleanly by fast scanner with Some(None).
+        let mut offer = STObject::new();
+        offer
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Offer.as_u16())
+            .unwrap();
+        offer.set_account(sf::ACCOUNT, issuer).unwrap();
+        let raw_offer = serialize(&offer).unwrap();
+        assert!(fast_extract_gateway_line_contribution(&raw_offer, issuer)
+            .expect("Offer should return Some(None)")
+            .is_none());
     }
 }

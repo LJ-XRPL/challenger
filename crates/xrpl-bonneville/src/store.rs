@@ -107,6 +107,30 @@ impl StateSnapshot {
         &self.header
     }
 
+    /// Pure-RAM index lookup returning the immutable disk location token (`u64`) for `key`,
+    /// or `None` if no leaf exists at `key`'s path. Callers can sort batch lookups by this
+    /// token before calling [`StateSnapshot::get_arc_by_loc`] to turn random NVMe reads into
+    /// monotonic sequential reads.
+    #[must_use]
+    pub fn find_loc(&self, key: &Key) -> Option<u64> {
+        self.arena
+            .find_leaf(self.root, key)
+            .map(|leaf| self.arena.leaf_loc(leaf).0)
+    }
+
+    /// Reads the immutable record at `loc` (previously obtained from [`StateSnapshot::find_loc`]
+    /// on this snapshot), verifies `rec.key == *key`, and returns a zero-copy `Arc<[u8]>`.
+    pub fn get_arc_by_loc(&self, key: &Key, loc: u64) -> Result<Option<Arc<[u8]>>, FlatStateError> {
+        let rec = self.segments.read_cached_or_disk(Loc(loc))?;
+        if rec.key != *key {
+            return Ok(None);
+        }
+        if rec.is_tombstone() {
+            return Err(FlatStateError::corrupt("tree leaf points at a tombstone"));
+        }
+        Ok(Some(Arc::clone(&rec.blob)))
+    }
+
     /// Lock-free point lookup of `key` in this immutable snapshot (served from the
     /// sharded hot-record cache on hit, or `pread` + CRC32C on miss).
     pub fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, FlatStateError> {
