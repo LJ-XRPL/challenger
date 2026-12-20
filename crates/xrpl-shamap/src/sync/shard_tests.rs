@@ -243,7 +243,7 @@ fn known_root_child_that_is_unloaded_names_itself_as_missing() {
 }
 
 #[test]
-fn hash_mismatch_stops_and_is_not_patched() {
+fn hash_mismatch_rejects_bad_peer_without_poisoning_shard() {
     let full = tree(&[key(3, 1), key(3, 2), key(7, 3)]);
     let other = tree(&[key(3, 9), key(3, 10), key(7, 3)]);
     let nodes = wire_nodes(&full);
@@ -254,13 +254,14 @@ fn hash_mismatch_stops_and_is_not_patched() {
     let id = SHAMapNodeID::root().child(3).unwrap();
     let err = three.apply(vec![(id, wrong[&id].clone())], NodeEncoding::Wire);
     assert!(matches!(err, Err(SHAMapError::HashMismatch { .. })));
-    assert!(three.has_failed());
+    assert!(!three.has_failed());
     assert!(!three.is_complete());
 
-    // The right node afterwards does not revive the shard.
-    let again = three.apply(vec![(id, nodes[&id].clone())], NodeEncoding::Wire);
-    assert!(again.is_err());
-    assert!(matches!(three.seal(), Err(SealError::Corrupt(_))));
+    // An honest peer supplying the valid node afterwards completes and seals the shard.
+    let again = three.apply(of_branch(&nodes, 3), NodeEncoding::Wire);
+    assert!(again.is_ok());
+    assert!(three.is_complete());
+    assert!(three.seal().is_ok());
 }
 
 #[test]

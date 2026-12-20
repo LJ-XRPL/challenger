@@ -148,7 +148,8 @@ impl SyncShard {
         self.external_base = external_base;
     }
 
-    /// `true` once this shard has refused a node whose hash did not match.
+    /// `true` once this shard has observed a structurally corrupt node (prefix/kind mismatch
+    /// against a hash-matched parent commitment). Peer `HashMismatch` replies do not latch this.
     #[must_use]
     pub const fn has_failed(&self) -> bool {
         self.failed
@@ -244,7 +245,9 @@ impl SyncShard {
                 if existing == actual {
                     return Ok(Step::Duplicate);
                 }
-                self.failed = true;
+                // Peer supplied a node whose hash does not match the parent's commitment;
+                // the shard itself is untouched, so reject the bad peer without poisoning
+                // retries against honest peers.
                 return Err(SHAMapError::HashMismatch {
                     expected: existing,
                     actual,
@@ -254,7 +257,6 @@ impl SyncShard {
             Located::ParentMissing | Located::NoSuchPosition => unreachable!("returned above"),
         };
         if actual != expected {
-            self.failed = true;
             return Err(SHAMapError::HashMismatch { expected, actual });
         }
         let linked = if id.depth() == 1 {

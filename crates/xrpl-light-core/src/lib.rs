@@ -702,6 +702,9 @@ impl LightVerifier {
 
     /// Cryptographically verifies a live `TMManifest` (`MNF\0`) blob from raw bytes.
     pub fn ingest_manifest_bytes(&mut self, bytes: &[u8]) -> bool {
+        if self.publisher_revoked {
+            return false;
+        }
         let Some(m) = Manifest::decode(bytes) else {
             return false;
         };
@@ -709,7 +712,7 @@ impl LightVerifier {
             self.revoke_publisher();
             return true;
         }
-        if self.publisher_revoked || !self.unl_validators.contains(&m.master) {
+        if !self.unl_validators.contains(&m.master) {
             return false;
         }
         self.record_manifest(m)

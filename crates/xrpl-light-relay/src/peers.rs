@@ -212,6 +212,10 @@ pub(super) async fn run_overlay_loop(
     let mut requested_headers: HashMap<Hash256, Instant> = HashMap::new();
     let mut received_headers: VecDeque<Hash256> = VecDeque::with_capacity(256);
     let mut received_header_set: HashSet<Hash256> = HashSet::with_capacity(256);
+    // Dedicated replay-suppression set for already-broadcast quorum-validated headers so
+    // unvalidated/pre-quorum header traffic can never evict validated replay history.
+    let mut quorum_broadcast_headers: VecDeque<Hash256> = VecDeque::with_capacity(512);
+    let mut quorum_broadcast_set: HashSet<Hash256> = HashSet::with_capacity(512);
     let mut quorum_retried_headers: VecDeque<Hash256> = VecDeque::with_capacity(256);
     let mut quorum_retried_set: HashSet<Hash256> = HashSet::with_capacity(256);
     let mut unvalidated_header_frames: HashMap<Hash256, (u32, Arc<Vec<u8>>)> = HashMap::new();
@@ -220,10 +224,14 @@ pub(super) async fn run_overlay_loop(
     let mut endpoints_budget: HashMap<PeerId, (Instant, usize)> = HashMap::new();
     let mut status_header_per_peer: HashMap<PeerId, (Instant, usize)> = HashMap::new();
     let mut status_header_global: (Instant, usize) = (Instant::now(), 0);
+    let mut local_hub_peers: HashSet<PeerId> = HashSet::new();
 
     while let Some(event) = event_rx.recv().await {
         match event {
             OverlayEvent::PeerConnected(info) => {
+                if is_local_peer_ip(info.addr.ip()) {
+                    local_hub_peers.insert(info.id);
+                }
                 info!(peer_id = %info.id, addr = %info.addr, ua = ?info.user_agent, "peer active");
                 broadcast_peer_list(&state).await;
                 if let Some(hash) = info.closed_ledger {
@@ -237,6 +245,7 @@ pub(super) async fn run_overlay_loop(
             } => {
                 endpoints_budget.remove(&peer_id);
                 status_header_per_peer.remove(&peer_id);
+                local_hub_peers.remove(&peer_id);
                 if let Ok(mut pm) = state.peer_model.lock() {
                     pm.remove_peer(peer_id);
                 }
@@ -367,6 +376,14 @@ pub(super) async fn run_overlay_loop(
                                 let _ = state
                                     .broadcast_tx
                                     .send(BroadcastItem::HeaderOrManifest(Arc::clone(&hdr_frame)));
+                                if quorum_broadcast_set.insert(lh) {
+                                    if quorum_broadcast_headers.len() >= 512 {
+                                        if let Some(old) = quorum_broadcast_headers.pop_front() {
+                                            quorum_broadcast_set.remove(&old);
+                                        }
+                                    }
+                                    quorum_broadcast_headers.push_back(lh);
+                                }
                                 state.record_quorum_header(lh, seq, hdr_frame).await;
                             } else if let Some(seq) = verified_hdr_seq {
                                 state
@@ -375,7 +392,8 @@ pub(super) async fn run_overlay_loop(
                             }
                         }
 
-                        if !received_header_set.contains(&lh) {
+                        if !quorum_broadcast_set.contains(&lh) && !received_header_set.contains(&lh)
+                        {
                             if quorum_met && quorum_retried_set.insert(lh) {
                                 if quorum_retried_headers.len() >= 256 {
                                     if let Some(old) = quorum_retried_headers.pop_front() {
@@ -440,9 +458,8 @@ pub(super) async fn run_overlay_loop(
                     let mut rejected_count = 0u64;
                     {
                         let mut ev = state.edge_verifier.write().await;
-                        let has_unl = ev.unl_count() > 0;
                         for m in manifests.list.into_iter().take(32) {
-                            if has_unl && ev.ingest_manifest_bytes(&m.stobject) {
+                            if ev.ingest_manifest_bytes(&m.stobject) {
                                 accepted_frames
                                     .push(pack_binary_frame(BIN_TAG_MANIFEST, &m.stobject));
                             } else {
@@ -492,7 +509,9 @@ pub(super) async fn run_overlay_loop(
                                 // Drop duplicate or unsolicited LiBase headers so peers cannot
                                 // replay quorum-validated headers onto broadcast_tx or evict
                                 // legitimate pre-quorum headers.
-                                if received_header_set.contains(&hash) {
+                                if quorum_broadcast_set.contains(&hash)
+                                    || received_header_set.contains(&hash)
+                                {
                                     requested_headers.remove(&hash);
                                     continue;
                                 }
@@ -520,12 +539,21 @@ pub(super) async fn run_overlay_loop(
                                 let frame = pack_binary_frame(BIN_TAG_LEDGER_HEADER, raw_118);
                                 if hr.quorum_validated {
                                     unvalidated_header_frames.remove(&hash);
-                                    let _ = state
-                                        .broadcast_tx
-                                        .send(BroadcastItem::HeaderOrManifest(Arc::clone(&frame)));
-                                    state
-                                        .record_quorum_header(hash, header.ledger_seq, frame)
-                                        .await;
+                                    if quorum_broadcast_set.insert(hash) {
+                                        if quorum_broadcast_headers.len() >= 512 {
+                                            if let Some(old) = quorum_broadcast_headers.pop_front()
+                                            {
+                                                quorum_broadcast_set.remove(&old);
+                                            }
+                                        }
+                                        quorum_broadcast_headers.push_back(hash);
+                                        let _ = state.broadcast_tx.send(
+                                            BroadcastItem::HeaderOrManifest(Arc::clone(&frame)),
+                                        );
+                                        state
+                                            .record_quorum_header(hash, header.ledger_seq, frame)
+                                            .await;
+                                    }
                                 } else {
                                     if unvalidated_header_order.len() >= 128 {
                                         unvalidated_header_order
@@ -658,34 +686,40 @@ pub(super) async fn run_overlay_loop(
                     }
                 }
                 PeerMessage::StatusChange(st) => {
-                    if let Some(lh) = st.ledger_hash {
-                        const STATUS_WINDOW: Duration = Duration::from_secs(4);
-                        const MAX_PER_PEER_PER_WINDOW: usize = 4;
-                        const MAX_GLOBAL_PER_WINDOW: usize = 16;
-                        if !received_header_set.contains(&lh) {
-                            let now = Instant::now();
-                            if now.duration_since(status_header_global.0) >= STATUS_WINDOW {
-                                status_header_global = (now, 0);
-                            }
-                            let peer_entry =
-                                status_header_per_peer.entry(peer_id).or_insert((now, 0));
-                            if now.duration_since(peer_entry.0) >= STATUS_WINDOW {
-                                *peer_entry = (now, 0);
-                            }
-                            if peer_entry.1 < MAX_PER_PEER_PER_WINDOW
-                                && status_header_global.1 < MAX_GLOBAL_PER_WINDOW
-                                && should_request_header(&mut requested_headers, lh)
+                    // Only allow unauthenticated StatusChange to pre-fetch LiBase headers from
+                    // local trusted hubs (O(1) HashSet lookup, zero locks/allocations).
+                    if local_hub_peers.contains(&peer_id) {
+                        if let Some(lh) = st.ledger_hash {
+                            const STATUS_WINDOW: Duration = Duration::from_secs(4);
+                            const MAX_PER_PEER_PER_WINDOW: usize = 4;
+                            const MAX_GLOBAL_PER_WINDOW: usize = 16;
+                            if !quorum_broadcast_set.contains(&lh)
+                                && !received_header_set.contains(&lh)
                             {
-                                peer_entry.1 += 1;
-                                status_header_global.1 += 1;
-                                request_ledger_header_fanout(
-                                    &state,
-                                    peer_id,
-                                    lh,
-                                    &mut header_peer_cursor,
-                                    4,
-                                )
-                                .await;
+                                let now = Instant::now();
+                                if now.duration_since(status_header_global.0) >= STATUS_WINDOW {
+                                    status_header_global = (now, 0);
+                                }
+                                let peer_entry =
+                                    status_header_per_peer.entry(peer_id).or_insert((now, 0));
+                                if now.duration_since(peer_entry.0) >= STATUS_WINDOW {
+                                    *peer_entry = (now, 0);
+                                }
+                                if peer_entry.1 < MAX_PER_PEER_PER_WINDOW
+                                    && status_header_global.1 < MAX_GLOBAL_PER_WINDOW
+                                    && should_request_header(&mut requested_headers, lh)
+                                {
+                                    peer_entry.1 += 1;
+                                    status_header_global.1 += 1;
+                                    request_ledger_header_fanout(
+                                        &state,
+                                        peer_id,
+                                        lh,
+                                        &mut header_peer_cursor,
+                                        4,
+                                    )
+                                    .await;
+                                }
                             }
                         }
                     }
