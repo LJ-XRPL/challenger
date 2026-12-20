@@ -72,16 +72,21 @@ async fn handle_rippled_rpc_inner(
                 .and_then(|s| s.as_array())
                 .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("ledger")));
             if sub_ledger {
-                if let Some((h, seq, _)) = latest_quorum_ledger_info(state).await {
+                if let Some((h, seq, raw_hdr)) = latest_quorum_ledger_info(state).await {
                     let fees = state
                         .verified_fee_cache
                         .lock()
                         .ok()
                         .and_then(|g| g.map(|(_, f)| f))
                         .unwrap_or_default();
+                    let ledger_time = xrpl_light_core::decode_header_bytes(&raw_hdr)
+                        .ok()
+                        .map(|hdr| hdr.close_time)
+                        .unwrap_or(0);
                     return ok(serde_json::json!({
                         "ledger_index": seq,
                         "ledger_hash": hex::encode_upper(h.as_bytes()),
+                        "ledger_time": ledger_time,
                         "fee_base": fees.fee_base,
                         "fee_ref": fees.fee_ref,
                         "reserve_base": fees.reserve_base,
@@ -1528,14 +1533,25 @@ async fn proxy_rippled_rpc_inner(
             }
         } else if cmd == "account_tx" {
             let p = parse_account_tx_params(ws_req);
-            let route_to_lakehouse = p.forward
-                || p.ledger_max
+            // Archived Lakehouse packs end at `open_pack_base - 1` (`max_archived_base + 999`);
+            // the un-archived tail `[open_pack_base, tip_seq]` lives on the live hub.
+            let open_pack_base = (tip_seq / 1000) * 1000;
+            let effective_lo = p
+                .marker
+                .map(|(l, _)| l)
+                .unwrap_or(0)
+                .max(p.ledger_min.unwrap_or(32_570));
+            let route_to_lakehouse = if p.forward {
+                effective_lo < open_pack_base
+            } else {
+                p.ledger_max
                     .is_some_and(|m| m < tip_seq.saturating_sub(1000))
-                || p.marker
-                    .is_some_and(|(l, _)| l < tip_seq.saturating_sub(200));
+                    || p.marker
+                        .is_some_and(|(l, _)| l < tip_seq.saturating_sub(200))
+            };
             if route_to_lakehouse {
                 if let Some(acct) = ws_req.get("account").and_then(|v| v.as_str()) {
-                    if let Ok(Some(res)) = lh
+                    if let Ok(Some(mut res)) = lh
                         .handle_account_tx_rpc(lakehouse::AccountTxQuery {
                             account: acct,
                             ledger_min: p.ledger_min,
@@ -1549,6 +1565,171 @@ async fn proxy_rippled_rpc_inner(
                         })
                         .await
                     {
+                        // When `forward: true` exhausts archived Lakehouse packs without hitting
+                        // `limit` or returning a marker, stitch the un-archived tail
+                        // `[open_pack_base, effective_hi]` from the live hub so recent txs are
+                        // never silently dropped.
+                        if p.forward {
+                            let effective_hi = p.ledger_max.unwrap_or(tip_seq).min(tip_seq);
+                            let lh_len = res
+                                .get("transactions")
+                                .and_then(|t| t.as_array())
+                                .map_or(0, Vec::len);
+                            let lh_marker_none = res.get("marker").is_none();
+                            if lh_marker_none
+                                && lh_len < p.limit
+                                && effective_hi >= open_pack_base
+                                && !state.config.rpc_fallbacks.is_empty()
+                            {
+                                let mut tail_params = sanitize_forwarded_rpc_params(ws_req);
+                                tail_params.remove("marker");
+                                tail_params.insert(
+                                    "ledger_index_min".to_owned(),
+                                    serde_json::json!(open_pack_base.max(effective_lo)),
+                                );
+                                tail_params.insert(
+                                    "ledger_index_max".to_owned(),
+                                    serde_json::json!(effective_hi),
+                                );
+                                tail_params.insert(
+                                    "limit".to_owned(),
+                                    serde_json::json!(p.limit.saturating_sub(lh_len).max(1)),
+                                );
+                                tail_params.insert("forward".to_owned(), serde_json::json!(true));
+                                let tail_body = serde_json::json!({
+                                    "method": "account_tx",
+                                    "params": [serde_json::Value::Object(tail_params)],
+                                });
+                                let hub_permit = if already_holds_hub_permit {
+                                    Some(None)
+                                } else {
+                                    state.hub_rpc_sem.try_acquire().ok().map(Some)
+                                };
+                                let mut tail_stitched = false;
+                                if let Some(_permit) = hub_permit {
+                                    for url in &state.config.rpc_fallbacks {
+                                        if let Ok(resp) =
+                                            state.rpc_http.post(url).json(&tail_body).send().await
+                                        {
+                                            if resp.status().is_success() {
+                                                if let Some(v) = read_bounded_rpc_json(
+                                                    resp,
+                                                    MAX_UPSTREAM_RPC_BODY_BYTES,
+                                                )
+                                                .await
+                                                {
+                                                    if let Some(hub_res) = v.get("result") {
+                                                        let status = hub_res
+                                                            .get("status")
+                                                            .and_then(|s| s.as_str())
+                                                            .unwrap_or("success");
+                                                        if status != "error" {
+                                                            let Some(src) = hub_res
+                                                                .get("transactions")
+                                                                .and_then(|t| t.as_array())
+                                                            else {
+                                                                continue;
+                                                            };
+                                                            if let Some(obj) = res.as_object_mut() {
+                                                                let mut seen: HashSet<String> =
+                                                                    HashSet::new();
+                                                                if let Some(arr) = obj
+                                                                    .get("transactions")
+                                                                    .and_then(|t| t.as_array())
+                                                                {
+                                                                    for entry in arr {
+                                                                        if let Some(h) =
+                                                                            extract_account_tx_hash(
+                                                                                entry,
+                                                                            )
+                                                                        {
+                                                                            seen.insert(
+                                                                                h.to_ascii_uppercase(
+                                                                                ),
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                }
+                                                                if let Some(dst) = obj
+                                                                    .get_mut("transactions")
+                                                                    .and_then(|t| t.as_array_mut())
+                                                                {
+                                                                    for entry in src {
+                                                                        let is_dup =
+                                                                            extract_account_tx_hash(
+                                                                                entry,
+                                                                            )
+                                                                            .is_some_and(|h| {
+                                                                                !seen.insert(
+                                                                                    h.to_ascii_uppercase(),
+                                                                                )
+                                                                            });
+                                                                        if !is_dup {
+                                                                            dst.push(entry.clone());
+                                                                        }
+                                                                    }
+                                                                }
+                                                                if let Some(hub_max) =
+                                                                    hub_res.get("ledger_index_max")
+                                                                {
+                                                                    obj.insert(
+                                                                        "ledger_index_max"
+                                                                            .to_owned(),
+                                                                        hub_max.clone(),
+                                                                    );
+                                                                }
+                                                                if let Some(hub_marker) =
+                                                                    hub_res.get("marker")
+                                                                {
+                                                                    obj.insert(
+                                                                        "marker".to_owned(),
+                                                                        hub_marker.clone(),
+                                                                    );
+                                                                }
+                                                                obj.insert(
+                                                                    "stitched_lakehouse".to_owned(),
+                                                                    serde_json::json!(true),
+                                                                );
+                                                                tail_stitched = true;
+                                                            }
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if !tail_stitched {
+                                    if let Some(obj) = res.as_object_mut() {
+                                        obj.insert(
+                                            "ledger_index_max".to_owned(),
+                                            serde_json::json!(open_pack_base.saturating_sub(1)),
+                                        );
+                                        obj.insert(
+                                            "marker".to_owned(),
+                                            serde_json::json!({
+                                                "ledger": open_pack_base,
+                                                "seq": 0,
+                                            }),
+                                        );
+                                    }
+                                }
+                            } else if res.get("marker").is_none()
+                                && lh_len >= p.limit
+                                && effective_hi >= open_pack_base
+                            {
+                                if let Some(obj) = res.as_object_mut() {
+                                    obj.insert(
+                                        "marker".to_owned(),
+                                        serde_json::json!({
+                                            "ledger": open_pack_base,
+                                            "seq": 0,
+                                        }),
+                                    );
+                                }
+                            }
+                        }
                         let param_obj = sanitize_forwarded_rpc_params(ws_req);
                         if let Some(key) = hub_read_cache_key(cmd, &param_obj, tip_seq) {
                             store_hub_read_cache(state, &key, tip_seq, RpcBackend::Lakehouse, &res)
@@ -1661,89 +1842,102 @@ async fn proxy_rippled_rpc_inner(
                 }
             }
         } else if cmd == "account_objects" {
-            if let (Some(acct), Some(seq)) = (
-                ws_req.get("account").and_then(|v| v.as_str()),
-                ws_req
-                    .get("ledger_index")
-                    .and_then(|v| {
-                        v.as_u64()
-                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                    })
-                    .and_then(|n| u32::try_from(n).ok()),
-            ) {
-                if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
-                    let limit =
-                        ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
-                    let obj_type = ws_req.get("type").and_then(|v| v.as_str());
-                    if let Ok(Some(res)) = lh
-                        .handle_account_objects_rpc(acct, seq, obj_type, limit, tip_seq)
-                        .await
-                    {
-                        return (
-                            serde_json::json!({
-                                "id": id,
-                                "status": "success",
-                                "type": "response",
-                                "result": res,
-                            }),
-                            RpcBackend::Lakehouse,
-                        );
+            let unsupported_lakehouse_param = ws_req
+                .get("deletion_blockers_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || ws_req.get("marker").is_some();
+            if !unsupported_lakehouse_param {
+                if let (Some(acct), Some(seq)) = (
+                    ws_req.get("account").and_then(|v| v.as_str()),
+                    ws_req
+                        .get("ledger_index")
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        })
+                        .and_then(|n| u32::try_from(n).ok()),
+                ) {
+                    if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
+                        let limit =
+                            ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+                        let obj_type = ws_req.get("type").and_then(|v| v.as_str());
+                        if let Ok(Some(res)) = lh
+                            .handle_account_objects_rpc(acct, seq, obj_type, limit, tip_seq)
+                            .await
+                        {
+                            return (
+                                serde_json::json!({
+                                    "id": id,
+                                    "status": "success",
+                                    "type": "response",
+                                    "result": res,
+                                }),
+                                RpcBackend::Lakehouse,
+                            );
+                        }
                     }
                 }
             }
         } else if cmd == "account_offers" {
-            if let (Some(acct), Some(seq)) = (
-                ws_req.get("account").and_then(|v| v.as_str()),
-                ws_req
-                    .get("ledger_index")
-                    .and_then(|v| {
-                        v.as_u64()
-                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                    })
-                    .and_then(|n| u32::try_from(n).ok()),
-            ) {
-                if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
-                    let limit =
-                        ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
-                    if let Ok(Some(res)) = lh
-                        .handle_account_offers_rpc(acct, seq, limit, tip_seq)
-                        .await
-                    {
-                        return (
-                            serde_json::json!({
-                                "id": id,
-                                "status": "success",
-                                "type": "response",
-                                "result": res,
-                            }),
-                            RpcBackend::Lakehouse,
-                        );
+            let unsupported_lakehouse_param = ws_req.get("marker").is_some();
+            if !unsupported_lakehouse_param {
+                if let (Some(acct), Some(seq)) = (
+                    ws_req.get("account").and_then(|v| v.as_str()),
+                    ws_req
+                        .get("ledger_index")
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        })
+                        .and_then(|n| u32::try_from(n).ok()),
+                ) {
+                    if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
+                        let limit =
+                            ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+                        if let Ok(Some(res)) = lh
+                            .handle_account_offers_rpc(acct, seq, limit, tip_seq)
+                            .await
+                        {
+                            return (
+                                serde_json::json!({
+                                    "id": id,
+                                    "status": "success",
+                                    "type": "response",
+                                    "result": res,
+                                }),
+                                RpcBackend::Lakehouse,
+                            );
+                        }
                     }
                 }
             }
         } else if cmd == "amm_info" {
-            if let (Some(a1), Some(a2), Some(seq)) = (
-                ws_req.get("asset"),
-                ws_req.get("asset2"),
-                ws_req
-                    .get("ledger_index")
-                    .and_then(|v| {
-                        v.as_u64()
-                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                    })
-                    .and_then(|n| u32::try_from(n).ok()),
-            ) {
-                if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
-                    if let Ok(Some(res)) = lh.handle_amm_info_rpc(a1, a2, seq, tip_seq).await {
-                        return (
-                            serde_json::json!({
-                                "id": id,
-                                "status": "success",
-                                "type": "response",
-                                "result": res,
-                            }),
-                            RpcBackend::Lakehouse,
-                        );
+            let unsupported_lakehouse_param = ws_req.get("account").is_some();
+            if !unsupported_lakehouse_param {
+                if let (Some(a1), Some(a2), Some(seq)) = (
+                    ws_req.get("asset"),
+                    ws_req.get("asset2"),
+                    ws_req
+                        .get("ledger_index")
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        })
+                        .and_then(|n| u32::try_from(n).ok()),
+                ) {
+                    if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
+                        if let Ok(Some(res)) = lh.handle_amm_info_rpc(a1, a2, seq, tip_seq).await {
+                            return (
+                                serde_json::json!({
+                                    "id": id,
+                                    "status": "success",
+                                    "type": "response",
+                                    "result": res,
+                                }),
+                                RpcBackend::Lakehouse,
+                            );
+                        }
                     }
                 }
             }
@@ -1780,33 +1974,36 @@ async fn proxy_rippled_rpc_inner(
                 }
             }
         } else if cmd == "account_channels" {
-            if let (Some(acct), Some(seq)) = (
-                ws_req.get("account").and_then(|v| v.as_str()),
-                ws_req
-                    .get("ledger_index")
-                    .and_then(|v| {
-                        v.as_u64()
-                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                    })
-                    .and_then(|n| u32::try_from(n).ok()),
-            ) {
-                if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
-                    let dest = ws_req.get("destination_account").and_then(|v| v.as_str());
-                    let limit =
-                        ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
-                    if let Ok(Some(res)) = lh
-                        .handle_account_channels_rpc(acct, dest, seq, limit, tip_seq)
-                        .await
-                    {
-                        return (
-                            serde_json::json!({
-                                "id": id,
-                                "status": "success",
-                                "type": "response",
-                                "result": res,
-                            }),
-                            RpcBackend::Lakehouse,
-                        );
+            let unsupported_lakehouse_param = ws_req.get("marker").is_some();
+            if !unsupported_lakehouse_param {
+                if let (Some(acct), Some(seq)) = (
+                    ws_req.get("account").and_then(|v| v.as_str()),
+                    ws_req
+                        .get("ledger_index")
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        })
+                        .and_then(|n| u32::try_from(n).ok()),
+                ) {
+                    if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
+                        let dest = ws_req.get("destination_account").and_then(|v| v.as_str());
+                        let limit =
+                            ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+                        if let Ok(Some(res)) = lh
+                            .handle_account_channels_rpc(acct, dest, seq, limit, tip_seq)
+                            .await
+                        {
+                            return (
+                                serde_json::json!({
+                                    "id": id,
+                                    "status": "success",
+                                    "type": "response",
+                                    "result": res,
+                                }),
+                                RpcBackend::Lakehouse,
+                            );
+                        }
                     }
                 }
             }
@@ -1838,31 +2035,34 @@ async fn proxy_rippled_rpc_inner(
                 }
             }
         } else if cmd == "account_nfts" {
-            if let (Some(acct), Some(seq)) = (
-                ws_req.get("account").and_then(|v| v.as_str()),
-                ws_req
-                    .get("ledger_index")
-                    .and_then(|v| {
-                        v.as_u64()
-                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                    })
-                    .and_then(|n| u32::try_from(n).ok()),
-            ) {
-                if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
-                    let limit =
-                        ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
-                    if let Ok(Some(res)) =
-                        lh.handle_account_nfts_rpc(acct, seq, limit, tip_seq).await
-                    {
-                        return (
-                            serde_json::json!({
-                                "id": id,
-                                "status": "success",
-                                "type": "response",
-                                "result": res,
-                            }),
-                            RpcBackend::Lakehouse,
-                        );
+            let unsupported_lakehouse_param = ws_req.get("marker").is_some();
+            if !unsupported_lakehouse_param {
+                if let (Some(acct), Some(seq)) = (
+                    ws_req.get("account").and_then(|v| v.as_str()),
+                    ws_req
+                        .get("ledger_index")
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        })
+                        .and_then(|n| u32::try_from(n).ok()),
+                ) {
+                    if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
+                        let limit =
+                            ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+                        if let Ok(Some(res)) =
+                            lh.handle_account_nfts_rpc(acct, seq, limit, tip_seq).await
+                        {
+                            return (
+                                serde_json::json!({
+                                    "id": id,
+                                    "status": "success",
+                                    "type": "response",
+                                    "result": res,
+                                }),
+                                RpcBackend::Lakehouse,
+                            );
+                        }
                     }
                 }
             }
@@ -1905,31 +2105,35 @@ async fn proxy_rippled_rpc_inner(
                 }
             }
         } else if cmd == "book_offers" {
-            if let (Some(tg), Some(tp), Some(seq)) = (
-                ws_req.get("taker_gets"),
-                ws_req.get("taker_pays"),
-                ws_req
-                    .get("ledger_index")
-                    .and_then(|v| {
-                        v.as_u64()
-                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                    })
-                    .and_then(|n| u32::try_from(n).ok()),
-            ) {
-                if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
-                    let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(60) as usize;
-                    if let Ok(Some(res)) =
-                        lh.handle_book_offers_rpc(tg, tp, seq, limit, tip_seq).await
-                    {
-                        return (
-                            serde_json::json!({
-                                "id": id,
-                                "status": "success",
-                                "type": "response",
-                                "result": res,
-                            }),
-                            RpcBackend::Lakehouse,
-                        );
+            let unsupported_lakehouse_param = ws_req.get("taker").is_some();
+            if !unsupported_lakehouse_param {
+                if let (Some(tg), Some(tp), Some(seq)) = (
+                    ws_req.get("taker_gets"),
+                    ws_req.get("taker_pays"),
+                    ws_req
+                        .get("ledger_index")
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        })
+                        .and_then(|n| u32::try_from(n).ok()),
+                ) {
+                    if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
+                        let limit =
+                            ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(60) as usize;
+                        if let Ok(Some(res)) =
+                            lh.handle_book_offers_rpc(tg, tp, seq, limit, tip_seq).await
+                        {
+                            return (
+                                serde_json::json!({
+                                    "id": id,
+                                    "status": "success",
+                                    "type": "response",
+                                    "result": res,
+                                }),
+                                RpcBackend::Lakehouse,
+                            );
+                        }
                     }
                 }
             }
@@ -2501,54 +2705,69 @@ async fn proxy_rippled_rpc_inner(
                 }
             }
             "account_info" => {
-                if let (Some(acct), Some(seq)) = (
-                    ws_req.get("account").and_then(|v| v.as_str()),
-                    ws_req
-                        .get("ledger_index")
-                        .and_then(|v| {
-                            v.as_u64()
-                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                        })
-                        .and_then(|n| u32::try_from(n).ok()),
-                ) {
-                    if let Ok(Some(res)) = lh.handle_account_info_rpc(acct, seq, tip_seq).await {
-                        return (
-                            serde_json::json!({
-                                "id": id,
-                                "status": "success",
-                                "type": "response",
-                                "result": res,
-                            }),
-                            RpcBackend::Lakehouse,
-                        );
+                let unsupported_lakehouse_flag = ws_req
+                    .get("signer_lists")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    || ws_req
+                        .get("queue")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                if !unsupported_lakehouse_flag {
+                    if let (Some(acct), Some(seq)) = (
+                        ws_req.get("account").and_then(|v| v.as_str()),
+                        ws_req
+                            .get("ledger_index")
+                            .and_then(|v| {
+                                v.as_u64()
+                                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                            })
+                            .and_then(|n| u32::try_from(n).ok()),
+                    ) {
+                        if let Ok(Some(res)) = lh.handle_account_info_rpc(acct, seq, tip_seq).await
+                        {
+                            return (
+                                serde_json::json!({
+                                    "id": id,
+                                    "status": "success",
+                                    "type": "response",
+                                    "result": res,
+                                }),
+                                RpcBackend::Lakehouse,
+                            );
+                        }
                     }
                 }
             }
             "account_lines" => {
-                if let (Some(acct), Some(seq)) = (
-                    ws_req.get("account").and_then(|v| v.as_str()),
-                    ws_req
-                        .get("ledger_index")
-                        .and_then(|v| {
-                            v.as_u64()
-                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                        })
-                        .and_then(|n| u32::try_from(n).ok()),
-                ) {
-                    let limit =
-                        ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
-                    if let Ok(Some(res)) =
-                        lh.handle_account_lines_rpc(acct, seq, limit, tip_seq).await
-                    {
-                        return (
-                            serde_json::json!({
-                                "id": id,
-                                "status": "success",
-                                "type": "response",
-                                "result": res,
-                            }),
-                            RpcBackend::Lakehouse,
-                        );
+                let unsupported_lakehouse_param =
+                    ws_req.get("marker").is_some() || ws_req.get("peer").is_some();
+                if !unsupported_lakehouse_param {
+                    if let (Some(acct), Some(seq)) = (
+                        ws_req.get("account").and_then(|v| v.as_str()),
+                        ws_req
+                            .get("ledger_index")
+                            .and_then(|v| {
+                                v.as_u64()
+                                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                            })
+                            .and_then(|n| u32::try_from(n).ok()),
+                    ) {
+                        let limit =
+                            ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+                        if let Ok(Some(res)) =
+                            lh.handle_account_lines_rpc(acct, seq, limit, tip_seq).await
+                        {
+                            return (
+                                serde_json::json!({
+                                    "id": id,
+                                    "status": "success",
+                                    "type": "response",
+                                    "result": res,
+                                }),
+                                RpcBackend::Lakehouse,
+                            );
+                        }
                     }
                 }
             }

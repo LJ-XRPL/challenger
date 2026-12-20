@@ -815,6 +815,29 @@ fn parse_fee_settings_sle(sle: &xrpl_codec::STObject) -> VerifiedFeeSettings {
 }
 
 #[derive(Clone)]
+struct ValidatedTxBroadcastItem {
+    /// Canonical transaction JSON (without embedded `metaData`/`meta`), with `date` set.
+    tx_v1: serde_json::Value,
+    /// API v2 `tx_json` (without top-level `hash`), with `date` set.
+    tx_v2: serde_json::Value,
+    tx_hash: Option<String>,
+    /// Normalized `meta` object with `delivered_amount` injected per rippled rules.
+    meta: serde_json::Value,
+    engine_result: String,
+    engine_result_code: i32,
+    /// All XRPL classic r-addresses affected by this transaction (tx fields + AffectedNodes).
+    affected_accounts: HashSet<String>,
+}
+
+#[derive(Clone)]
+struct ValidatedLedgerTxs {
+    ledger_index: u32,
+    ledger_hash: String,
+    close_time_iso: String,
+    txs: Vec<ValidatedTxBroadcastItem>,
+}
+
+#[derive(Clone)]
 enum BroadcastItem {
     Text {
         text: Arc<String>,
@@ -822,12 +845,289 @@ enum BroadcastItem {
     },
     HeaderOrManifest(Arc<Vec<u8>>),
     /// Emitted only after a ledger header has cryptographically reached 80% UNL quorum.
-    QuorumLedgerClosed(Arc<Vec<u8>>),
+    QuorumLedgerClosed {
+        frame: Arc<Vec<u8>>,
+        txn_count: u64,
+    },
+    /// Validated transactions from a newly closed quorum ledger for WS `transactions` / `accounts` streams.
+    ValidatedLedgerTxs(Arc<ValidatedLedgerTxs>),
     Validation {
         bytes: Arc<Vec<u8>>,
         surplus: bool,
     },
     Proposal(Arc<Vec<u8>>),
+}
+
+fn ripple_epoch_to_iso(ripple_secs: u32) -> String {
+    const RIPPLE_EPOCH_OFFSET: u64 = 946_684_800;
+    let secs = u64::from(ripple_secs) + RIPPLE_EPOCH_OFFSET;
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+fn collect_affected_accounts_from_json(
+    val: &serde_json::Value,
+    skip_memos: bool,
+    out: &mut HashSet<String>,
+) {
+    match val {
+        serde_json::Value::String(s) => {
+            if s.starts_with('r')
+                && (25..=35).contains(&s.len())
+                && xrpl_crypto::AccountId::from_base58(s).is_ok()
+            {
+                out.insert(s.clone());
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for elem in arr {
+                collect_affected_accounts_from_json(elem, skip_memos, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if skip_memos && k == "Memos" {
+                    continue;
+                }
+                collect_affected_accounts_from_json(v, skip_memos, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Synthesizes `meta.delivered_amount` on succeeded `Payment`/`CheckCash`/`AccountDelete`
+/// transactions matching `rippled`'s `DeliveredAmount.cpp` rules.
+fn inject_ws_delivered_amount(
+    tx_j: &serde_json::Value,
+    meta_j: &mut serde_json::Value,
+    ledger_seq: u32,
+    close_time: u32,
+) {
+    if meta_j.get("delivered_amount").is_some() {
+        return;
+    }
+    let tx_type = tx_j.get("TransactionType").and_then(|v| v.as_str());
+    if !matches!(tx_type, Some("Payment" | "CheckCash" | "AccountDelete")) {
+        return;
+    }
+    if meta_j.get("TransactionResult").and_then(|v| v.as_str()) != Some("tesSUCCESS") {
+        return;
+    }
+    let delivered = if let Some(da) = meta_j.get("DeliveredAmount").cloned() {
+        da
+    } else {
+        let amt = tx_j
+            .get("Amount")
+            .or_else(|| tx_j.get("DeliverMax"))
+            .cloned();
+        if let Some(a) = amt.filter(|_| ledger_seq >= 4_594_095 || close_time > 446_000_000) {
+            a
+        } else {
+            serde_json::Value::String("unavailable".to_owned())
+        }
+    };
+    if let Some(m) = meta_j.as_object_mut() {
+        m.insert("delivered_amount".to_owned(), delivered);
+    }
+}
+
+fn parse_validated_ledger_txs(
+    ledger_index: u32,
+    ledger_hash: String,
+    close_time: u32,
+    raw_txs: &[serde_json::Value],
+) -> ValidatedLedgerTxs {
+    let mut txs = Vec::with_capacity(raw_txs.len());
+    for raw in raw_txs {
+        let Some(raw_obj) = raw.as_object() else {
+            continue;
+        };
+        let (mut tx_obj, mut meta_val) = if let Some(inner_tx) = raw_obj
+            .get("tx")
+            .or_else(|| raw_obj.get("tx_json"))
+            .and_then(|v| v.as_object())
+        {
+            let mut m = inner_tx.clone();
+            if !m.contains_key("hash") {
+                if let Some(h) = raw_obj.get("hash").cloned() {
+                    m.insert("hash".to_owned(), h);
+                }
+            }
+            let meta = raw_obj
+                .get("meta")
+                .or_else(|| raw_obj.get("metaData"))
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            (m, meta)
+        } else {
+            let mut m = raw_obj.clone();
+            let meta = m
+                .remove("metaData")
+                .or_else(|| m.remove("meta"))
+                .unwrap_or_else(|| serde_json::json!({}));
+            (m, meta)
+        };
+
+        if !tx_obj.contains_key("date") && close_time > 0 {
+            tx_obj.insert("date".to_owned(), serde_json::json!(close_time));
+        }
+
+        let Some(engine_result) = meta_val
+            .get("TransactionResult")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let Some(code_u8) = xrpl_codec::ter_name_to_code(&engine_result) else {
+            continue;
+        };
+        let engine_result_code = i32::from(code_u8);
+
+        let tx_v1 = serde_json::Value::Object(tx_obj.clone());
+        inject_ws_delivered_amount(&tx_v1, &mut meta_val, ledger_index, close_time);
+
+        let tx_hash = tx_obj
+            .remove("hash")
+            .and_then(|v| v.as_str().map(str::to_owned));
+        let tx_v2 = serde_json::Value::Object(tx_obj);
+
+        let mut affected_accounts = HashSet::new();
+        collect_affected_accounts_from_json(&tx_v1, true, &mut affected_accounts);
+        collect_affected_accounts_from_json(&meta_val, false, &mut affected_accounts);
+
+        txs.push(ValidatedTxBroadcastItem {
+            tx_v1,
+            tx_v2,
+            tx_hash,
+            meta: meta_val,
+            engine_result,
+            engine_result_code,
+            affected_accounts,
+        });
+    }
+    ValidatedLedgerTxs {
+        ledger_index,
+        ledger_hash,
+        close_time_iso: ripple_epoch_to_iso(close_time),
+        txs,
+    }
+}
+
+async fn fetch_closed_ledger_txs(
+    state: &AppState,
+    seq: u32,
+    ledger_hash: &str,
+    close_time: u32,
+) -> Option<ValidatedLedgerTxs> {
+    if state.config.rpc_fallbacks.is_empty() {
+        return None;
+    }
+    let body = serde_json::json!({
+        "method": "ledger",
+        "params": [{
+            "ledger_index": seq,
+            "transactions": true,
+            "expand": true
+        }]
+    });
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        for url in &state.config.rpc_fallbacks {
+            let Ok(Ok(resp)) = tokio::time::timeout(
+                Duration::from_millis(1200),
+                state.rpc_http.post(url).json(&body).send(),
+            )
+            .await
+            else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(Ok(val)) =
+                tokio::time::timeout(Duration::from_millis(1200), resp.json::<serde_json::Value>())
+                    .await
+            else {
+                continue;
+            };
+            let Some(result) = val.get("result") else {
+                continue;
+            };
+            if result.get("status").and_then(|s| s.as_str()) == Some("error") {
+                continue;
+            }
+            let Some(ledger) = result.get("ledger") else {
+                continue;
+            };
+            let raw_txs = ledger
+                .get("transactions")
+                .and_then(|t| t.as_array())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            return Some(parse_validated_ledger_txs(
+                seq,
+                ledger_hash.to_owned(),
+                close_time,
+                raw_txs,
+            ));
+        }
+    }
+    None
+}
+
+fn build_tx_stream_event(
+    batch: &ValidatedLedgerTxs,
+    item: &ValidatedTxBroadcastItem,
+    api_version: u32,
+) -> serde_json::Value {
+    if api_version >= 2 {
+        let mut ev = serde_json::json!({
+            "type": "transaction",
+            "close_time_iso": batch.close_time_iso,
+            "engine_result": item.engine_result,
+            "engine_result_code": item.engine_result_code,
+            "ledger_hash": batch.ledger_hash,
+            "ledger_index": batch.ledger_index,
+            "meta": item.meta,
+            "status": "closed",
+            "tx_json": item.tx_v2,
+            "validated": true,
+        });
+        if let (Some(obj), Some(h)) = (ev.as_object_mut(), &item.tx_hash) {
+            obj.insert("hash".to_owned(), serde_json::Value::String(h.clone()));
+        }
+        ev
+    } else {
+        serde_json::json!({
+            "type": "transaction",
+            "engine_result": item.engine_result,
+            "engine_result_code": item.engine_result_code,
+            "ledger_hash": batch.ledger_hash,
+            "ledger_index": batch.ledger_index,
+            "meta": item.meta,
+            "status": "closed",
+            "transaction": item.tx_v1,
+            "validated": true,
+        })
+    }
 }
 
 fn pack_binary_frame(tag: u8, payload: &[u8]) -> Arc<Vec<u8>> {
@@ -1362,6 +1662,7 @@ struct AppState {
     active_clients: AtomicUsize,
     compact_clients: AtomicUsize,
     mesh_clients: AtomicUsize,
+    rpc_stream_subscribers: AtomicUsize,
     mesh_connections_total: AtomicU64,
     rpc_telemetry: RpcTelemetry,
     active_per_ip: std::sync::Mutex<HashMap<IpAddr, usize>>,
@@ -1729,9 +2030,47 @@ impl AppState {
             }
         };
         if is_new {
-            let _ = self
-                .broadcast_tx
-                .send(BroadcastItem::QuorumLedgerClosed(Arc::clone(&frame)));
+            let decoded_hdr = frame
+                .get(1..119)
+                .and_then(|raw| xrpl_light_core::decode_header_bytes(raw).ok());
+            let empty_tx_tree = decoded_hdr
+                .as_ref()
+                .is_some_and(|hdr| hdr.tx_hash == [0u8; 32]);
+            let has_stream_subs = self.rpc_stream_subscribers.load(Ordering::Relaxed) > 0;
+            if !has_stream_subs || empty_tx_tree || self.config.rpc_fallbacks.is_empty() {
+                let _ = self.broadcast_tx.send(BroadcastItem::QuorumLedgerClosed {
+                    frame: Arc::clone(&frame),
+                    txn_count: 0,
+                });
+            } else {
+                let st_stream = Arc::clone(self);
+                let frame_stream = Arc::clone(&frame);
+                let ledger_hash_upper = hex::encode_upper(hash.as_bytes());
+                let close_time = decoded_hdr.map(|hdr| hdr.close_time).unwrap_or(0);
+                tokio::spawn(async move {
+                    let fetched = fetch_closed_ledger_txs(
+                        &st_stream,
+                        seq,
+                        &ledger_hash_upper,
+                        close_time,
+                    )
+                    .await;
+                    let txn_count = fetched.as_ref().map_or(0, |v| v.txs.len() as u64);
+                    let _ = st_stream
+                        .broadcast_tx
+                        .send(BroadcastItem::QuorumLedgerClosed {
+                            frame: frame_stream,
+                            txn_count,
+                        });
+                    if let Some(vlt) = fetched {
+                        if !vlt.txs.is_empty() {
+                            let _ = st_stream
+                                .broadcast_tx
+                                .send(BroadcastItem::ValidatedLedgerTxs(Arc::new(vlt)));
+                        }
+                    }
+                });
+            }
         }
         // Proactively pre-warm FeeSettings + top-16 hot recently-queried accounts once per new
         // validated ledger close so active wallets get <1 ms cache hits even on relay-only regions.
@@ -2079,6 +2418,7 @@ async fn main() {
         active_clients: AtomicUsize::new(0),
         compact_clients: AtomicUsize::new(0),
         mesh_clients: AtomicUsize::new(0),
+        rpc_stream_subscribers: AtomicUsize::new(0),
         mesh_connections_total: AtomicU64::new(0),
         rpc_telemetry: RpcTelemetry::new(),
         active_per_ip: std::sync::Mutex::new(HashMap::new()),
@@ -3020,6 +3360,36 @@ async fn handle_ws_client(
     mut slot: ClientSlotGuard,
     start_in_rpc_mode: bool,
 ) {
+    struct StreamSubGuard {
+        state: Arc<AppState>,
+        registered: bool,
+    }
+    impl StreamSubGuard {
+        fn set_active(&mut self, active: bool) {
+            if active != self.registered {
+                self.registered = active;
+                if active {
+                    self.state
+                        .rpc_stream_subscribers
+                        .fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.state
+                        .rpc_stream_subscribers
+                        .fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    impl Drop for StreamSubGuard {
+        fn drop(&mut self) {
+            if self.registered {
+                self.state
+                    .rpc_stream_subscribers
+                    .fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     let active = slot.active;
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut rx = state.broadcast_tx.subscribe();
@@ -3027,7 +3397,14 @@ async fn handle_ws_client(
     let mut rpc_sub_ledger = false;
     let mut rpc_sub_ledger_seen = false;
     let mut rpc_sub_transactions = false;
+    let mut rpc_sub_transactions_proposed = false;
     let mut rpc_sub_accounts: HashSet<String> = HashSet::new();
+    let mut rpc_sub_accounts_proposed: HashSet<String> = HashSet::new();
+    let mut rpc_api_version: u32 = 1;
+    let mut stream_sub_guard = StreamSubGuard {
+        state: Arc::clone(&state),
+        registered: false,
+    };
     let mut last_rpc_seq: u32 = 0;
     let mut seen_ledger_hashes: VecDeque<[u8; 32]> = VecDeque::with_capacity(32);
 
@@ -3175,7 +3552,10 @@ async fn handle_ws_client(
                             break;
                         }
                     }
-                    Ok(BroadcastItem::QuorumLedgerClosed(bytes)) => {
+                    Ok(BroadcastItem::QuorumLedgerClosed {
+                        frame: bytes,
+                        txn_count,
+                    }) => {
                         if !rpc_mode || !rpc_sub_ledger {
                             continue;
                         }
@@ -3206,6 +3586,7 @@ async fn handle_ws_client(
                                         "fee_ref": fees.fee_ref,
                                         "reserve_base": fees.reserve_base,
                                         "reserve_inc": fees.reserve_inc,
+                                        "txn_count": txn_count,
                                         "validated_ledgers": rpc::format_complete_ledgers(&state, hdr.ledger_seq),
                                     });
                                     if !ws_send_timeout(&state, &mut ws_tx, Message::Text(ev.to_string())).await {
@@ -3213,6 +3594,35 @@ async fn handle_ws_client(
                                     }
                                 }
                             }
+                        }
+                    }
+                    Ok(BroadcastItem::ValidatedLedgerTxs(batch)) => {
+                        if !rpc_mode
+                            || (!rpc_sub_transactions
+                                && !rpc_sub_transactions_proposed
+                                && rpc_sub_accounts.is_empty()
+                                && rpc_sub_accounts_proposed.is_empty())
+                        {
+                            continue;
+                        }
+                        let sub_all_tx = rpc_sub_transactions || rpc_sub_transactions_proposed;
+                        let mut out_batch = Vec::new();
+                        for item in &batch.txs {
+                            let matched = sub_all_tx
+                                || item.affected_accounts.iter().any(|a| {
+                                    rpc_sub_accounts.contains(a)
+                                        || rpc_sub_accounts_proposed.contains(a)
+                                });
+                            if !matched {
+                                continue;
+                            }
+                            let ev = build_tx_stream_event(&batch, item, rpc_api_version);
+                            out_batch.push(ev.to_string());
+                        }
+                        if !out_batch.is_empty()
+                            && !ws_send_batch_timeout(&state, &mut ws_tx, out_batch).await
+                        {
+                            break;
                         }
                     }
                     Ok(BroadcastItem::Validation { bytes, surplus }) => {
@@ -3406,13 +3816,19 @@ async fn handle_ws_client(
                                         rpc_mode = true;
                                         let cmd = val.get("command").and_then(|c| c.as_str()).unwrap_or("");
                                         if cmd == "subscribe" {
+                                            if val.get("api_version").is_some() {
+                                                rpc_api_version = rpc::parse_api_version(&val);
+                                            }
                                             if let Some(arr) = val.get("streams").and_then(|s| s.as_array()) {
                                                 for stream in arr.iter().filter_map(|x| x.as_str()) {
                                                     match stream {
                                                         "ledger" => rpc_sub_ledger = true,
                                                         "ledger_seen" => rpc_sub_ledger_seen = true,
-                                                        "transactions" | "transactions_proposed" => {
+                                                        "transactions" => {
                                                             rpc_sub_transactions = true;
+                                                        }
+                                                        "transactions_proposed" => {
+                                                            rpc_sub_transactions_proposed = true;
                                                         }
                                                         _ => {}
                                                     }
@@ -3434,11 +3850,37 @@ async fn handle_ws_client(
                                                     rpc_sub_accounts.insert(acct.to_owned());
                                                 }
                                             }
+                                            if let Some(arr) = val.get("accounts_proposed").and_then(|a| a.as_array()) {
+                                                for acct in arr
+                                                    .iter()
+                                                    .filter_map(|x| x.as_str())
+                                                    .filter(|s| {
+                                                        s.len() <= 40
+                                                            && xrpl_crypto::AccountId::from_base58(s)
+                                                                .is_ok()
+                                                    })
+                                                {
+                                                    if rpc_sub_accounts_proposed.len() >= MAX_WS_SUB_ACCOUNTS {
+                                                        break;
+                                                    }
+                                                    rpc_sub_accounts_proposed.insert(acct.to_owned());
+                                                }
+                                            }
+                                            stream_sub_guard.set_active(
+                                                rpc_sub_ledger
+                                                    || rpc_sub_transactions
+                                                    || rpc_sub_transactions_proposed
+                                                    || !rpc_sub_accounts.is_empty()
+                                                    || !rpc_sub_accounts_proposed.is_empty(),
+                                            );
                                             debug!(
                                                 %ip,
                                                 ledger = rpc_sub_ledger,
                                                 transactions = rpc_sub_transactions,
+                                                transactions_proposed = rpc_sub_transactions_proposed,
                                                 accounts = rpc_sub_accounts.len(),
+                                                accounts_proposed = rpc_sub_accounts_proposed.len(),
+                                                api_version = rpc_api_version,
                                                 "updated WS RPC subscribe state"
                                             );
                                         } else if cmd == "unsubscribe" {
@@ -3447,8 +3889,11 @@ async fn handle_ws_client(
                                                     match stream {
                                                         "ledger" => rpc_sub_ledger = false,
                                                         "ledger_seen" => rpc_sub_ledger_seen = false,
-                                                        "transactions" | "transactions_proposed" => {
+                                                        "transactions" => {
                                                             rpc_sub_transactions = false;
+                                                        }
+                                                        "transactions_proposed" => {
+                                                            rpc_sub_transactions_proposed = false;
                                                         }
                                                         _ => {}
                                                     }
@@ -3459,11 +3904,25 @@ async fn handle_ws_client(
                                                     rpc_sub_accounts.remove(acct);
                                                 }
                                             }
+                                            if let Some(arr) = val.get("accounts_proposed").and_then(|a| a.as_array()) {
+                                                for acct in arr.iter().filter_map(|x| x.as_str()) {
+                                                    rpc_sub_accounts_proposed.remove(acct);
+                                                }
+                                            }
+                                            stream_sub_guard.set_active(
+                                                rpc_sub_ledger
+                                                    || rpc_sub_transactions
+                                                    || rpc_sub_transactions_proposed
+                                                    || !rpc_sub_accounts.is_empty()
+                                                    || !rpc_sub_accounts_proposed.is_empty(),
+                                            );
                                             debug!(
                                                 %ip,
                                                 ledger = rpc_sub_ledger,
                                                 transactions = rpc_sub_transactions,
+                                                transactions_proposed = rpc_sub_transactions_proposed,
                                                 accounts = rpc_sub_accounts.len(),
+                                                accounts_proposed = rpc_sub_accounts_proposed.len(),
                                                 "updated WS RPC unsubscribe state"
                                             );
                                         }
@@ -4087,6 +4546,7 @@ mod tests {
             active_clients: AtomicUsize::new(0),
             compact_clients: AtomicUsize::new(0),
             mesh_clients: AtomicUsize::new(0),
+            rpc_stream_subscribers: AtomicUsize::new(0),
             mesh_connections_total: AtomicU64::new(0),
             rpc_telemetry: RpcTelemetry::new(),
             active_per_ip: std::sync::Mutex::new(HashMap::new()),
@@ -4337,6 +4797,7 @@ mod tests {
             active_clients: AtomicUsize::new(0),
             compact_clients: AtomicUsize::new(0),
             mesh_clients: AtomicUsize::new(0),
+            rpc_stream_subscribers: AtomicUsize::new(0),
             mesh_connections_total: AtomicU64::new(0),
             rpc_telemetry: RpcTelemetry::new(),
             active_per_ip: std::sync::Mutex::new(HashMap::new()),
@@ -4461,6 +4922,7 @@ mod tests {
             active_clients: AtomicUsize::new(0),
             compact_clients: AtomicUsize::new(0),
             mesh_clients: AtomicUsize::new(0),
+            rpc_stream_subscribers: AtomicUsize::new(0),
             mesh_connections_total: AtomicU64::new(0),
             rpc_telemetry: RpcTelemetry::new(),
             active_per_ip: std::sync::Mutex::new(HashMap::new()),

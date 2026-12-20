@@ -7,12 +7,14 @@ pub(super) const LSF_HIGH_FREEZE: u32 = 0x0080_0000;
 
 #[derive(Default)]
 pub(super) struct GatewayBalancesAcc {
-    obligations: BTreeMap<String, f64>,
+    obligations: BTreeMap<Currency, STAmount>,
     balances: BTreeMap<String, Vec<Value>>,
     assets: BTreeMap<String, Vec<Value>>,
     frozen_balances: BTreeMap<String, Vec<Value>>,
+    locked: BTreeMap<Currency, STAmount>,
 }
 
+#[cfg(test)]
 pub(super) struct GatewayLineContribution {
     pub(super) peer: AccountId,
     pub(super) currency: String,
@@ -20,10 +22,81 @@ pub(super) struct GatewayLineContribution {
     pub(super) frozen: bool,
 }
 
-pub(super) fn extract_gateway_line_contribution(
+#[derive(Clone, Copy, Debug)]
+struct ExactGatewayLineContribution {
+    peer: AccountId,
+    currency: Currency,
+    acct_bal: STAmount,
+    frozen: bool,
+}
+
+#[cfg(test)]
+impl ExactGatewayLineContribution {
+    fn to_compat(self) -> GatewayLineContribution {
+        GatewayLineContribution {
+            peer: self.peer,
+            currency: self.currency.to_string(),
+            acct_bal_val: amount_to_f64(&self.acct_bal),
+            frozen: self.frozen,
+        }
+    }
+}
+
+#[cfg(test)]
+impl GatewayLineContribution {
+    fn to_exact(&self) -> Option<ExactGatewayLineContribution> {
+        let currency = self.currency.parse::<Currency>().ok()?;
+        let val_str = format!("{}", self.acct_bal_val);
+        let acct_bal = STAmount::parse_iou_str(&val_str, currency, AccountId::ZERO).ok()?;
+        Some(ExactGatewayLineContribution {
+            peer: self.peer,
+            currency,
+            acct_bal,
+            frozen: self.frozen,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CachedGatewayItem {
+    Line(ExactGatewayLineContribution),
+    Locked { currency: Currency, amount: STAmount },
+}
+
+fn add_clamped_iou(map: &mut BTreeMap<Currency, STAmount>, currency: Currency, delta: STAmount) {
+    use std::collections::btree_map::Entry;
+    match map.entry(currency) {
+        Entry::Vacant(v) => {
+            v.insert(delta);
+        }
+        Entry::Occupied(mut o) => {
+            let cur = *o.get();
+            match cur.add(&delta) {
+                Ok(sum) => *o.get_mut() = sum,
+                Err(_) => {
+                    let issuer = match cur.issue() {
+                        Issue::Iou { issuer, .. } => issuer,
+                        _ => AccountId::ZERO,
+                    };
+                    if let Ok(clamped) = STAmount::iou_from_u64(
+                        xrpl_codec::MAX_IOU_MANTISSA,
+                        i32::from(xrpl_codec::MAX_IOU_EXP),
+                        false,
+                        currency,
+                        issuer,
+                    ) {
+                        *o.get_mut() = clamped;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn extract_exact_gateway_line_contribution(
     sle: &STObject,
     account: AccountId,
-) -> Option<GatewayLineContribution> {
+) -> Option<ExactGatewayLineContribution> {
     if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::RippleState as u16) {
         return None;
     }
@@ -45,30 +118,35 @@ pub(super) fn extract_gateway_line_contribution(
         return None;
     };
     let flags = sle.get_u32(&sf::FLAGS).unwrap_or(0);
-    let (peer, acct_bal_val, frozen) = if low_acct == account {
-        (high_acct, amount_to_f64(&bal), (flags & LSF_LOW_FREEZE) != 0)
+    let (peer, acct_bal, frozen) = if low_acct == account {
+        (high_acct, bal, (flags & LSF_LOW_FREEZE) != 0)
     } else if high_acct == account {
-        (
-            low_acct,
-            -amount_to_f64(&bal),
-            (flags & LSF_HIGH_FREEZE) != 0,
-        )
+        (low_acct, bal.neg(), (flags & LSF_HIGH_FREEZE) != 0)
     } else {
         return None;
     };
-    if acct_bal_val == 0.0 {
+    if acct_bal.is_zero() {
         return None;
     }
-    Some(GatewayLineContribution {
+    Some(ExactGatewayLineContribution {
         peer,
-        currency: cur.to_string(),
-        acct_bal_val,
+        currency: cur,
+        acct_bal,
         frozen,
     })
 }
 
-pub(super) fn apply_gateway_contribution(
-    c: GatewayLineContribution,
+#[cfg(test)]
+pub(super) fn extract_gateway_line_contribution(
+    sle: &STObject,
+    account: AccountId,
+) -> Option<GatewayLineContribution> {
+    extract_exact_gateway_line_contribution(sle, account)
+        .map(ExactGatewayLineContribution::to_compat)
+}
+
+fn apply_exact_gateway_contribution(
+    c: ExactGatewayLineContribution,
     hotwallets: &HashSet<AccountId>,
     acc: &mut GatewayBalancesAcc,
 ) {
@@ -77,48 +155,101 @@ pub(super) fn apply_gateway_contribution(
             .entry(c.peer.to_base58())
             .or_default()
             .push(json!({
-                "currency": c.currency,
-                "value": format!("{}", -c.acct_bal_val),
+                "currency": c.currency.to_string(),
+                "value": c.acct_bal.neg().value_text(),
             }));
-    } else if c.acct_bal_val > 0.0 {
+    } else if !c.acct_bal.is_negative() && !c.acct_bal.is_zero() {
         acc.assets
             .entry(c.peer.to_base58())
             .or_default()
             .push(json!({
-                "currency": c.currency,
-                "value": format!("{}", c.acct_bal_val),
+                "currency": c.currency.to_string(),
+                "value": c.acct_bal.value_text(),
             }));
     } else if c.frozen {
         acc.frozen_balances
             .entry(c.peer.to_base58())
             .or_default()
             .push(json!({
-                "currency": c.currency,
-                "value": format!("{}", -c.acct_bal_val),
+                "currency": c.currency.to_string(),
+                "value": c.acct_bal.neg().value_text(),
             }));
-    } else if c.acct_bal_val < 0.0 {
-        *acc.obligations.entry(c.currency).or_insert(0.0) += -c.acct_bal_val;
+    } else if c.acct_bal.is_negative() {
+        add_clamped_iou(&mut acc.obligations, c.currency, c.acct_bal.neg());
     }
 }
 
-fn parse_hotwallets(params: &Value) -> HashSet<AccountId> {
-    let mut hotwallets: HashSet<AccountId> = HashSet::new();
-    if let Some(hw) = params.get("hotwallet") {
-        if let Some(s) = hw.as_str() {
-            if let Ok(a) = AccountId::from_base58(s) {
-                hotwallets.insert(a);
-            }
-        } else if let Some(arr) = hw.as_array() {
-            for item in arr {
-                if let Some(s) = item.as_str() {
-                    if let Ok(a) = AccountId::from_base58(s) {
-                        hotwallets.insert(a);
-                    }
-                }
-            }
+fn apply_gateway_item(
+    item: CachedGatewayItem,
+    hotwallets: &HashSet<AccountId>,
+    acc: &mut GatewayBalancesAcc,
+) {
+    match item {
+        CachedGatewayItem::Line(c) => apply_exact_gateway_contribution(c, hotwallets, acc),
+        CachedGatewayItem::Locked { currency, amount } => {
+            add_clamped_iou(&mut acc.locked, currency, amount);
         }
     }
-    hotwallets
+}
+
+#[cfg(test)]
+pub(super) fn apply_gateway_contribution(
+    c: GatewayLineContribution,
+    hotwallets: &HashSet<AccountId>,
+    acc: &mut GatewayBalancesAcc,
+) {
+    if let Some(exact) = c.to_exact() {
+        apply_exact_gateway_contribution(exact, hotwallets, acc);
+    }
+}
+
+fn parse_hotwallets(params: &Value) -> Result<HashSet<AccountId>, RpcError> {
+    let mut hotwallets: HashSet<AccountId> = HashSet::new();
+    if let Some(hw) = params.get("hotwallet") {
+        if hw.is_null() {
+            return Ok(hotwallets);
+        }
+        if let Some(s) = hw.as_str() {
+            let a = AccountId::from_base58(s)
+                .map_err(|_| RpcError::invalid_params("Malformed 'hotwallet' account."))?;
+            hotwallets.insert(a);
+        } else if let Some(arr) = hw.as_array() {
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| RpcError::invalid_params("Malformed 'hotwallet' entry."))?;
+                let a = AccountId::from_base58(s)
+                    .map_err(|_| RpcError::invalid_params("Malformed 'hotwallet' account."))?;
+                hotwallets.insert(a);
+            }
+        } else {
+            return Err(RpcError::invalid_params(
+                "Field 'hotwallet' must be an account string or array of strings.",
+            ));
+        }
+    }
+    Ok(hotwallets)
+}
+
+fn extract_gateway_escrow_locked(sle: &STObject) -> Option<(Currency, STAmount)> {
+    if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::Escrow as u16) {
+        return None;
+    }
+    let amt = sle.get_amount(&sf::AMOUNT)?;
+    let Issue::Iou { currency, .. } = amt.issue() else {
+        return None;
+    };
+    if amt.is_zero() || amt.is_negative() {
+        return None;
+    }
+    Some((currency, amt))
+}
+
+fn extract_gateway_snapshot_item(sle: &STObject, account: AccountId) -> Option<CachedGatewayItem> {
+    if let Some((currency, amount)) = extract_gateway_escrow_locked(sle) {
+        return Some(CachedGatewayItem::Locked { currency, amount });
+    }
+    extract_exact_gateway_line_contribution(sle, account).map(CachedGatewayItem::Line)
 }
 
 fn accumulate_gateway_ripple_state(
@@ -127,8 +258,8 @@ fn accumulate_gateway_ripple_state(
     hotwallets: &HashSet<AccountId>,
     acc: &mut GatewayBalancesAcc,
 ) {
-    if let Some(c) = extract_gateway_line_contribution(sle, account) {
-        apply_gateway_contribution(c, hotwallets, acc);
+    if let Some(item) = extract_gateway_snapshot_item(sle, account) {
+        apply_gateway_item(item, hotwallets, acc);
     }
 }
 
@@ -138,7 +269,7 @@ pub(super) fn finish_gateway_balances(account: AccountId, acc: GatewayBalancesAc
     if !acc.obligations.is_empty() {
         let mut obs = serde_json::Map::new();
         for (k, v) in acc.obligations {
-            obs.insert(k, Value::String(format!("{v}")));
+            obs.insert(k.to_string(), Value::String(v.value_text()));
         }
         res.insert("obligations".to_owned(), Value::Object(obs));
     }
@@ -150,6 +281,13 @@ pub(super) fn finish_gateway_balances(account: AccountId, acc: GatewayBalancesAc
     }
     if !acc.frozen_balances.is_empty() {
         res.insert("frozen_balances".to_owned(), json!(acc.frozen_balances));
+    }
+    if !acc.locked.is_empty() {
+        let mut lck = serde_json::Map::new();
+        for (k, v) in acc.locked {
+            lck.insert(k.to_string(), Value::String(v.value_text()));
+        }
+        res.insert("locked".to_owned(), Value::Object(lck));
     }
     Value::Object(res)
 }
@@ -181,61 +319,83 @@ const MAX_INCREMENTAL_TOTAL_LINES: usize = 400_000;
 
 type GatewayCacheKey = ([u8; 32], AccountId, Vec<AccountId>);
 type GatewayCache = RwLock<VecDeque<(GatewayCacheKey, Arc<Value>)>>;
-type DeltaChangeList = Arc<Vec<(Hash256, Option<ParsedRippleLine>)>>;
+type DeltaChangeList = Arc<Vec<(Hash256, Option<ParsedDeltaEntry>)>>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct ParsedRippleLine {
     low_issuer: AccountId,
     high_issuer: AccountId,
-    currency: String,
-    balance_val: f64,
+    currency: Currency,
+    balance: STAmount,
     flags: u32,
 }
 
 impl ParsedRippleLine {
-    fn contribution_for(&self, account: AccountId) -> Option<GatewayLineContribution> {
-        let (peer, acct_bal_val, frozen) = if self.low_issuer == account {
+    fn exact_contribution_for(&self, account: AccountId) -> Option<ExactGatewayLineContribution> {
+        let (peer, acct_bal, frozen) = if self.low_issuer == account {
             (
                 self.high_issuer,
-                self.balance_val,
+                self.balance,
                 (self.flags & LSF_LOW_FREEZE) != 0,
             )
         } else if self.high_issuer == account {
             (
                 self.low_issuer,
-                -self.balance_val,
+                self.balance.neg(),
                 (self.flags & LSF_HIGH_FREEZE) != 0,
             )
         } else {
             return None;
         };
-        if acct_bal_val == 0.0 {
+        if acct_bal.is_zero() {
             return None;
         }
-        Some(GatewayLineContribution {
+        Some(ExactGatewayLineContribution {
             peer,
-            currency: self.currency.clone(),
-            acct_bal_val,
+            currency: self.currency,
+            acct_bal,
             frozen,
         })
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ParsedEscrowLock {
+    account: AccountId,
+    destination: AccountId,
+    issuer: AccountId,
+    currency: Currency,
+    amount: STAmount,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ParsedDeltaEntry {
+    RippleLine(ParsedRippleLine),
+    EscrowLock(ParsedEscrowLock),
+}
+
 struct GatewayLedgerDelta {
     parent_hash: [u8; 32],
     ledger_hash: [u8; 32],
-    /// `Some(line)` for created/modified RippleState entries; `None` for deleted state keys.
+    /// `Some(entry)` for created/modified RippleState or IOU Escrow entries; `None` for deleted state keys.
     changes: DeltaChangeList,
 }
 
+#[cfg(test)]
 pub(super) struct IncrementalGatewayEntry {
     pub(super) account: AccountId,
     pub(super) ledger_hash: [u8; 32],
     pub(super) lines: BTreeMap<Hash256, GatewayLineContribution>,
 }
 
+struct CachedGatewayState {
+    account: AccountId,
+    ledger_hash: [u8; 32],
+    items: BTreeMap<Hash256, CachedGatewayItem>,
+}
+
 pub(super) struct IncrementalGatewayCache {
-    entries: VecDeque<IncrementalGatewayEntry>,
+    entries: VecDeque<CachedGatewayState>,
     total_lines: usize,
 }
 
@@ -247,25 +407,44 @@ impl IncrementalGatewayCache {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn upsert(&mut self, entry: IncrementalGatewayEntry) {
-        if entry.lines.len() > MAX_INCREMENTAL_TOTAL_LINES {
+        let items: BTreeMap<Hash256, CachedGatewayItem> = entry
+            .lines
+            .into_iter()
+            .filter_map(|(k, c)| c.to_exact().map(|ex| (k, CachedGatewayItem::Line(ex))))
+            .collect();
+        self.upsert_exact(entry.account, entry.ledger_hash, items);
+    }
+
+    fn upsert_exact(
+        &mut self,
+        account: AccountId,
+        ledger_hash: [u8; 32],
+        items: BTreeMap<Hash256, CachedGatewayItem>,
+    ) {
+        if items.len() > MAX_INCREMENTAL_TOTAL_LINES {
             return;
         }
-        if let Some(pos) = self.entries.iter().position(|e| e.account == entry.account) {
+        if let Some(pos) = self.entries.iter().position(|e| e.account == account) {
             if let Some(old) = self.entries.remove(pos) {
-                self.total_lines = self.total_lines.saturating_sub(old.lines.len());
+                self.total_lines = self.total_lines.saturating_sub(old.items.len());
             }
         }
         while self.entries.len() >= MAX_INCREMENTAL_GATEWAYS
-            || self.total_lines.saturating_add(entry.lines.len()) > MAX_INCREMENTAL_TOTAL_LINES
+            || self.total_lines.saturating_add(items.len()) > MAX_INCREMENTAL_TOTAL_LINES
         {
             let Some(evicted) = self.entries.pop_front() else {
                 break;
             };
-            self.total_lines = self.total_lines.saturating_sub(evicted.lines.len());
+            self.total_lines = self.total_lines.saturating_sub(evicted.items.len());
         }
-        self.total_lines += entry.lines.len();
-        self.entries.push_back(entry);
+        self.total_lines += items.len();
+        self.entries.push_back(CachedGatewayState {
+            account,
+            ledger_hash,
+            items,
+        });
     }
 }
 
@@ -374,56 +553,84 @@ pub(crate) fn fast_parse_directory_node(raw: &[u8]) -> Option<(Option<u64>, &[u8
     Some((index_next, indexes_raw))
 }
 
-/// Strictly decodes a `RippleState` SLE via full `xrpl_codec::deserialize` for delta
-/// recording, returning `Ok(None)` for non-`RippleState` entries and `Err` if a recognized
-/// `RippleState` blob is malformed or missing required IOU fields (fails closed).
-fn parse_ripple_line_raw_strict(raw: &[u8]) -> Result<Option<ParsedRippleLine>, RpcError> {
-    if raw.len() >= 3
-        && raw[0] == 0x11
-        && u16::from_be_bytes([raw[1], raw[2]]) != LedgerEntryType::RippleState as u16
-    {
-        return Ok(None);
+/// Strictly decodes a `RippleState` or IOU `Escrow` SLE via full `xrpl_codec::deserialize` for
+/// delta recording, returning `Ok(None)` for unrelated entries and `Err` if a recognized
+/// `RippleState` or `Escrow` blob is malformed or missing required fields (fails closed).
+fn parse_delta_entry_strict(raw: &[u8]) -> Result<Option<ParsedDeltaEntry>, RpcError> {
+    if raw.len() >= 3 && raw[0] == 0x11 {
+        let ty = u16::from_be_bytes([raw[1], raw[2]]);
+        if ty != LedgerEntryType::RippleState as u16 && ty != LedgerEntryType::Escrow as u16 {
+            return Ok(None);
+        }
     }
     let sle =
         deserialize(raw).map_err(|e| RpcError::internal(format!("state decode failed: {e}")))?;
-    if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::RippleState as u16) {
-        return Ok(None);
+    match sle.get_u16(&sf::LEDGER_ENTRY_TYPE) {
+        Some(ty) if ty == LedgerEntryType::RippleState as u16 => {
+            let (Some(low_lim), Some(high_lim), Some(bal)) = (
+                sle.get_amount(&sf::LOW_LIMIT),
+                sle.get_amount(&sf::HIGH_LIMIT),
+                sle.get_amount(&sf::BALANCE),
+            ) else {
+                return Err(RpcError::internal(
+                    "RippleState missing required amount fields",
+                ));
+            };
+            let (
+                Issue::Iou {
+                    issuer: low_issuer, ..
+                },
+                Issue::Iou {
+                    issuer: high_issuer,
+                    ..
+                },
+                Some(cur),
+            ) = (low_lim.issue(), high_lim.issue(), bal.currency())
+            else {
+                return Err(RpcError::internal("RippleState contains non-IOU amount"));
+            };
+            Ok(Some(ParsedDeltaEntry::RippleLine(ParsedRippleLine {
+                low_issuer,
+                high_issuer,
+                currency: cur,
+                balance: bal,
+                flags: sle.get_u32(&sf::FLAGS).unwrap_or(0),
+            })))
+        }
+        Some(ty) if ty == LedgerEntryType::Escrow as u16 => {
+            let Some(amt) = sle.get_amount(&sf::AMOUNT) else {
+                return Err(RpcError::internal("Escrow missing sfAmount"));
+            };
+            let Issue::Iou { currency, issuer } = amt.issue() else {
+                return Ok(None);
+            };
+            if amt.is_zero() || amt.is_negative() {
+                return Ok(None);
+            }
+            let (Some(account), Some(destination)) = (
+                sle.get_account(&sf::ACCOUNT),
+                sle.get_account(&sf::DESTINATION),
+            ) else {
+                return Err(RpcError::internal(
+                    "Escrow missing sfAccount or sfDestination",
+                ));
+            };
+            Ok(Some(ParsedDeltaEntry::EscrowLock(ParsedEscrowLock {
+                account,
+                destination,
+                issuer,
+                currency,
+                amount: amt,
+            })))
+        }
+        _ => Ok(None),
     }
-    let (Some(low_lim), Some(high_lim), Some(bal)) = (
-        sle.get_amount(&sf::LOW_LIMIT),
-        sle.get_amount(&sf::HIGH_LIMIT),
-        sle.get_amount(&sf::BALANCE),
-    ) else {
-        return Err(RpcError::internal(
-            "RippleState missing required amount fields",
-        ));
-    };
-    let (
-        Issue::Iou {
-            issuer: low_issuer, ..
-        },
-        Issue::Iou {
-            issuer: high_issuer,
-            ..
-        },
-        Some(cur),
-    ) = (low_lim.issue(), high_lim.issue(), bal.currency())
-    else {
-        return Err(RpcError::internal("RippleState contains non-IOU amount"));
-    };
-    Ok(Some(ParsedRippleLine {
-        low_issuer,
-        high_issuer,
-        currency: cur.to_string(),
-        balance_val: amount_to_f64(&bal),
-        flags: sle.get_u32(&sf::FLAGS).unwrap_or(0),
-    }))
 }
 
-/// Records a committed ledger's `RippleState` & deletion delta into the 32-ledger ring buffer
+/// Records a committed ledger's `RippleState`, IOU `Escrow`, & deletion delta into the ring buffer
 /// using a non-blocking `try_write()` so consensus is never stalled. Fails closed (skips
-/// recording) if the delta exceeds `MAX_CHANGES_PER_DELTA`, any `RippleState` fails strict
-/// decoding, or the ring lock is contended.
+/// recording) if the delta exceeds `MAX_CHANGES_PER_DELTA`, any entry fails strict decoding,
+/// or the ring lock is contended.
 pub(crate) fn record_gateway_ledger_delta(
     parent_hash: [u8; 32],
     ledger_hash: [u8; 32],
@@ -437,8 +644,8 @@ pub(crate) fn record_gateway_ledger_delta(
         let key = Hash256::from_bytes(*key_bytes);
         match val_opt {
             None => parsed_changes.push((key, None)),
-            Some(raw) => match parse_ripple_line_raw_strict(raw) {
-                Ok(Some(line)) => parsed_changes.push((key, Some(line))),
+            Some(raw) => match parse_delta_entry_strict(raw) {
+                Ok(Some(entry)) => parsed_changes.push((key, Some(entry))),
                 Ok(None) => {}
                 Err(_) => return,
             },
@@ -519,17 +726,8 @@ pub(super) fn try_incremental_gateway_balances(
         if entry.ledger_hash != target_hash {
             return None;
         }
-        for c in entry.lines.values() {
-            apply_gateway_contribution(
-                GatewayLineContribution {
-                    peer: c.peer,
-                    currency: c.currency.clone(),
-                    acct_bal_val: c.acct_bal_val,
-                    frozen: c.frozen,
-                },
-                hotwallets,
-                &mut acc,
-            );
+        for &item in entry.items.values() {
+            apply_gateway_item(item, hotwallets, &mut acc);
         }
     } else {
         let mut guard = gateway_incremental_cache().write().ok()?;
@@ -537,43 +735,60 @@ pub(super) fn try_incremental_gateway_balances(
         if guard.entries[pos].ledger_hash != cached_hash {
             return None;
         }
-        let old_len = guard.entries[pos].lines.len();
+        let old_len = guard.entries[pos].items.len();
         let new_len = {
             let entry = &mut guard.entries[pos];
             for delta_changes in &pending_deltas {
-                for (key, line_opt) in delta_changes.iter() {
-                    match line_opt {
+                for (key, delta_opt) in delta_changes.iter() {
+                    match delta_opt {
                         None => {
-                            entry.lines.remove(key);
+                            entry.items.remove(key);
                         }
-                        Some(line) => {
+                        Some(ParsedDeltaEntry::RippleLine(line)) => {
                             if line.low_issuer == account || line.high_issuer == account {
-                                match line.contribution_for(account) {
+                                match line.exact_contribution_for(account) {
                                     Some(c) => {
-                                        entry.lines.insert(*key, c);
-                                        if entry.lines.len() > MAX_INCREMENTAL_TOTAL_LINES {
+                                        entry.items.insert(*key, CachedGatewayItem::Line(c));
+                                        if entry.items.len() > MAX_INCREMENTAL_TOTAL_LINES {
                                             break;
                                         }
                                     }
                                     None => {
-                                        entry.lines.remove(key);
+                                        entry.items.remove(key);
                                     }
+                                }
+                            }
+                        }
+                        Some(ParsedDeltaEntry::EscrowLock(esc)) => {
+                            if esc.issuer == account
+                                || esc.account == account
+                                || esc.destination == account
+                            {
+                                entry.items.insert(
+                                    *key,
+                                    CachedGatewayItem::Locked {
+                                        currency: esc.currency,
+                                        amount: esc.amount,
+                                    },
+                                );
+                                if entry.items.len() > MAX_INCREMENTAL_TOTAL_LINES {
+                                    break;
                                 }
                             }
                         }
                     }
                 }
-                if entry.lines.len() > MAX_INCREMENTAL_TOTAL_LINES {
+                if entry.items.len() > MAX_INCREMENTAL_TOTAL_LINES {
                     break;
                 }
             }
             entry.ledger_hash = target_hash;
-            entry.lines.len()
+            entry.items.len()
         };
         guard.total_lines = guard.total_lines.saturating_sub(old_len) + new_len;
         if new_len > MAX_INCREMENTAL_TOTAL_LINES {
             if let Some(evicted) = guard.entries.remove(pos) {
-                guard.total_lines = guard.total_lines.saturating_sub(evicted.lines.len());
+                guard.total_lines = guard.total_lines.saturating_sub(evicted.items.len());
             }
             return None;
         }
@@ -582,52 +797,25 @@ pub(super) fn try_incremental_gateway_balances(
         }
         while guard.total_lines > MAX_INCREMENTAL_TOTAL_LINES && guard.entries.len() > 1 {
             if let Some(evicted) = guard.entries.pop_front() {
-                guard.total_lines = guard.total_lines.saturating_sub(evicted.lines.len());
+                guard.total_lines = guard.total_lines.saturating_sub(evicted.items.len());
             } else {
                 break;
             }
         }
         let entry = guard.entries.back()?;
-        for c in entry.lines.values() {
-            apply_gateway_contribution(
-                GatewayLineContribution {
-                    peer: c.peer,
-                    currency: c.currency.clone(),
-                    acct_bal_val: c.acct_bal_val,
-                    frozen: c.frozen,
-                },
-                hotwallets,
-                &mut acc,
-            );
+        for &item in entry.items.values() {
+            apply_gateway_item(item, hotwallets, &mut acc);
         }
     }
 
     Some(finish_gateway_balances(account, acc))
 }
 
-/// Converts a canonical XRPL IOU `(mantissa, exp, is_positive)` to `f64` using exact
-/// IEEE-754 decimal parsing on a stack buffer so results match `amount_to_f64` bit-for-bit.
+/// Decodes a canonical 48-byte XRPL IOU amount slice directly into exact `(STAmount, Currency, AccountId)`,
+/// enforcing the same canonical mantissa/exponent/zero-encoding invariants as `STAmount::decode`
+/// with zero heap allocation or decimal string parsing.
 #[inline]
-fn iou_parts_to_f64_exact(mantissa: u64, exp: i32, is_positive: bool) -> Option<f64> {
-    if mantissa == 0 {
-        return Some(0.0);
-    }
-    use std::io::Write;
-    let mut stack = [0u8; 40];
-    let mut cursor = std::io::Cursor::new(&mut stack[..]);
-    if !is_positive {
-        cursor.write_all(b"-").ok()?;
-    }
-    write!(cursor, "{mantissa}e{exp}").ok()?;
-    let len = cursor.position() as usize;
-    let s = std::str::from_utf8(&stack[..len]).ok()?;
-    s.parse::<f64>().ok()
-}
-
-/// Decodes a canonical 48-byte XRPL IOU amount slice into `(value_f64, currency, issuer)`,
-/// enforcing the same canonical mantissa/exponent/zero-encoding invariants as `STAmount::decode`.
-#[inline]
-fn decode_iou_amount_48(buf: &[u8]) -> Option<(f64, Currency, AccountId)> {
+fn decode_iou_amount_48(buf: &[u8]) -> Option<(STAmount, Currency, AccountId)> {
     if buf.len() != 48 {
         return None;
     }
@@ -638,14 +826,24 @@ fn decode_iou_amount_48(buf: &[u8]) -> Option<(f64, Currency, AccountId)> {
     if (bits & (1u64 << 63)) == 0 {
         return None;
     }
+    let mut cur_bytes = [0u8; 20];
+    cur_bytes.copy_from_slice(&buf[8..28]);
+    let cur = Currency(cur_bytes);
+    if cur == Currency::XRP || cur.is_bad_currency() {
+        return None;
+    }
+    let mut iss_bytes = [0u8; 20];
+    iss_bytes.copy_from_slice(&buf[28..48]);
+    let iss = AccountId(iss_bytes);
+
     let is_positive = (bits & (1u64 << 62)) != 0;
     let mantissa = bits & 0x003F_FFFF_FFFF_FFFF;
-    let val = if mantissa == 0 {
+    let amt = if mantissa == 0 {
         // Canonical zero IOU has exact header 0x8000_0000_0000_0000.
         if bits != 0x8000_0000_0000_0000 {
             return None;
         }
-        0.0
+        STAmount::zero_iou(cur, iss).ok()?
     } else {
         if !(1_000_000_000_000_000..10_000_000_000_000_000).contains(&mantissa) {
             return None;
@@ -654,17 +852,9 @@ fn decode_iou_amount_48(buf: &[u8]) -> Option<(f64, Currency, AccountId)> {
         if !(-96..=80).contains(&exp) {
             return None;
         }
-        iou_parts_to_f64_exact(mantissa, exp, is_positive)?
+        STAmount::iou_from_u64(mantissa, exp, !is_positive, cur, iss).ok()?
     };
-    let mut cur_bytes = [0u8; 20];
-    cur_bytes.copy_from_slice(&buf[8..28]);
-    let cur = Currency(cur_bytes);
-    if cur == Currency::XRP {
-        return None;
-    }
-    let mut iss_bytes = [0u8; 20];
-    iss_bytes.copy_from_slice(&buf[28..48]);
-    Some((val, cur, AccountId(iss_bytes)))
+    Some((amt, cur, iss))
 }
 
 /// Zero-allocation canonical binary fast-scanner for `RippleState` entries.
@@ -681,7 +871,7 @@ fn fast_parse_ripple_line(raw: &[u8]) -> Option<Option<ParsedRippleLine>> {
     }
     let mut pos = 3usize;
     let mut flags: u32 = 0;
-    let mut balance: Option<(f64, Currency)> = None;
+    let mut balance: Option<(STAmount, Currency)> = None;
     let mut low_issuer: Option<AccountId> = None;
     let mut high_issuer: Option<AccountId> = None;
 
@@ -771,26 +961,54 @@ fn fast_parse_ripple_line(raw: &[u8]) -> Option<Option<ParsedRippleLine>> {
         }
     }
 
-    let (balance_val, cur) = balance?;
+    let (balance, cur) = balance?;
     let low_issuer = low_issuer?;
     let high_issuer = high_issuer?;
     Some(Some(ParsedRippleLine {
         low_issuer,
         high_issuer,
-        currency: cur.to_string(),
-        balance_val,
+        currency: cur,
+        balance,
         flags,
     }))
 }
 
+#[cfg(test)]
 pub(super) fn fast_extract_gateway_line_contribution(
     raw: &[u8],
     account: AccountId,
 ) -> Option<Option<GatewayLineContribution>> {
     match fast_parse_ripple_line(raw)? {
-        Some(line) => Some(line.contribution_for(account)),
+        Some(line) => Some(
+            line.exact_contribution_for(account)
+                .map(ExactGatewayLineContribution::to_compat),
+        ),
         None => Some(None),
     }
+}
+
+/// Fast-path snapshot item extractor for `gateway_balances_from_snapshot`:
+/// - `RippleState` -> zero-allocation exact `STAmount` binary scanner.
+/// - `Escrow` -> returns `None` to fall back to full `xrpl_codec::deserialize` (rare, exact).
+/// - All other ledger entry types -> O(1) 3-byte skip returning `Some(None)`.
+fn fast_extract_gateway_snapshot_item(
+    raw: &[u8],
+    account: AccountId,
+) -> Option<Option<CachedGatewayItem>> {
+    if raw.len() < 3 || raw[0] != 0x11 {
+        return None;
+    }
+    let ty = u16::from_be_bytes([raw[1], raw[2]]);
+    if ty == LedgerEntryType::RippleState as u16 {
+        return fast_parse_ripple_line(raw).map(|opt| {
+            opt.and_then(|line| line.exact_contribution_for(account))
+                .map(CachedGatewayItem::Line)
+        });
+    }
+    if ty == LedgerEntryType::Escrow as u16 {
+        return None;
+    }
+    Some(None)
 }
 
 struct GatewayScanPermit(&'static AtomicUsize);
@@ -832,7 +1050,7 @@ pub(super) fn gateway_balances_from_snapshot(
     params: &Value,
 ) -> Result<Value, RpcError> {
     let account = parse_account_field(params, "account")?;
-    let hotwallets = parse_hotwallets(params);
+    let hotwallets = parse_hotwallets(params)?;
     let mut sorted_hw: Vec<AccountId> = hotwallets.iter().copied().collect();
     sorted_hw.sort_unstable();
     let cache_key: Option<GatewayCacheKey> =
@@ -1012,8 +1230,8 @@ pub(super) fn gateway_balances_from_snapshot(
     }
     located.sort_unstable_by_key(|&(_, _, loc)| loc);
 
-    type IndexedContribution = (usize, Hash256, GatewayLineContribution);
-    let chunk_results: Result<Vec<Vec<IndexedContribution>>, RpcError> = pool.install(|| {
+    type IndexedItem = (usize, Hash256, CachedGatewayItem);
+    let chunk_results: Result<Vec<Vec<IndexedItem>>, RpcError> = pool.install(|| {
         located
             .par_chunks(256)
             .map(|chunk| {
@@ -1023,10 +1241,10 @@ pub(super) fn gateway_balances_from_snapshot(
                     if decode_err.is_some() {
                         return Ok(());
                     }
-                    let contrib = match fast_extract_gateway_line_contribution(raw, account) {
+                    let item = match fast_extract_gateway_snapshot_item(raw, account) {
                         Some(opt) => opt,
                         None => match deserialize(raw) {
-                            Ok(sle) => extract_gateway_line_contribution(&sle, account),
+                            Ok(sle) => extract_gateway_snapshot_item(&sle, account),
                             Err(e) => {
                                 decode_err =
                                     Some(RpcError::internal(format!("state decode failed: {e}")));
@@ -1034,8 +1252,8 @@ pub(super) fn gateway_balances_from_snapshot(
                             }
                         },
                     };
-                    if let Some(c) = contrib {
-                        local.push((orig_idx, Hash256::from_bytes(key_bytes), c));
+                    if let Some(it) = item {
+                        local.push((orig_idx, Hash256::from_bytes(key_bytes), it));
                     }
                     Ok(())
                 })
@@ -1049,41 +1267,29 @@ pub(super) fn gateway_balances_from_snapshot(
     });
 
     // Sort by canonical Hash256 key order so cold scans and incremental BTreeMap folds
-    // accumulate floating-point sums and per-peer arrays in identical deterministic order.
-    let mut ordered: Vec<(usize, Hash256, GatewayLineContribution)> = Vec::new();
+    // accumulate exact STAmount sums and per-peer arrays in identical deterministic order.
+    let mut ordered: Vec<(usize, Hash256, CachedGatewayItem)> = Vec::new();
     for mut chunk in chunk_results? {
         ordered.append(&mut chunk);
     }
     ordered.sort_unstable_by_key(|(_, key, _)| *key);
 
     let mut total = GatewayBalancesAcc::default();
-    let mut cached_lines: Option<BTreeMap<Hash256, GatewayLineContribution>> =
+    let mut cached_items: Option<BTreeMap<Hash256, CachedGatewayItem>> =
         if validated && ordered.len() <= MAX_INCREMENTAL_TOTAL_LINES {
             Some(BTreeMap::new())
         } else {
             None
         };
-    for (_, key, c) in ordered {
-        if let Some(ref mut map) = cached_lines {
-            map.insert(
-                key,
-                GatewayLineContribution {
-                    peer: c.peer,
-                    currency: c.currency.clone(),
-                    acct_bal_val: c.acct_bal_val,
-                    frozen: c.frozen,
-                },
-            );
+    for (_, key, item) in ordered {
+        if let Some(ref mut map) = cached_items {
+            map.insert(key, item);
         }
-        apply_gateway_contribution(c, &hotwallets, &mut total);
+        apply_gateway_item(item, &hotwallets, &mut total);
     }
-    if let Some(lines) = cached_lines {
+    if let Some(items) = cached_items {
         if let Ok(mut guard) = gateway_incremental_cache().write() {
-            guard.upsert(IncrementalGatewayEntry {
-                account,
-                ledger_hash: header.hash,
-                lines,
-            });
+            guard.upsert_exact(account, header.hash, items);
         }
     }
     let result = finish_gateway_balances(account, total);
@@ -1116,7 +1322,7 @@ pub(super) fn gateway_balances(view: &OpenView, params: &Value) -> Result<Value,
         return Err(RpcError::act_not_found("Account not found."));
     }
 
-    let hotwallets = parse_hotwallets(params);
+    let hotwallets = parse_hotwallets(params)?;
     let mut acc = GatewayBalancesAcc::default();
     let mut scanned = 0usize;
 
@@ -1133,11 +1339,158 @@ pub(super) fn gateway_balances(view: &OpenView, params: &Value) -> Result<Value,
     Ok(finish_gateway_balances(account, acc))
 }
 
+#[cfg(test)]
 fn amount_to_f64(amt: &STAmount) -> f64 {
     let j = amount_to_json(amt);
     j.get("value")
         .and_then(Value::as_str)
         .and_then(|s| s.parse::<f64>().ok())
         .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xrpl_codec::serialize;
+
+    fn make_iou_escrow(
+        sender: AccountId,
+        dest: AccountId,
+        currency: Currency,
+        issuer: AccountId,
+        val: &str,
+    ) -> STObject {
+        let mut esc = STObject::new();
+        esc.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Escrow.as_u16())
+            .unwrap();
+        esc.set_account(sf::ACCOUNT, sender).unwrap();
+        esc.set_account(sf::DESTINATION, dest).unwrap();
+        esc.set_amount(
+            sf::AMOUNT,
+            STAmount::parse_iou_str(val, currency, issuer).unwrap(),
+        )
+        .unwrap();
+        esc
+    }
+
+    #[test]
+    fn exact_stamount_summation_eliminates_f64_rounding_drift_and_clamps_overflow() {
+        let issuer = AccountId::from_bytes([0x71; 20]);
+        let holder1 = AccountId::from_bytes([0x72; 20]);
+        let holder2 = AccountId::from_bytes([0x73; 20]);
+        let rlusd = Currency::from_hex("524C555344000000000000000000000000000000").unwrap();
+        let usd = Currency::from_iso("USD").unwrap();
+
+        // 0.1 + 0.2 in f64 is 0.30000000000000004; in exact STAmount it is "0.3".
+        // Sum 300 lines of 0.1 RLUSD + 1 line of 123456789.0123456 RLUSD.
+        let mut acc = GatewayBalancesAcc::default();
+        let hw = HashSet::new();
+        for i in 0..300u16 {
+            let mut b = [0u8; 20];
+            b[0] = (i & 0xFF) as u8;
+            b[1] = (i >> 8) as u8;
+            b[19] = 1;
+            let peer = AccountId::from_bytes(b);
+            let bal = STAmount::parse_iou_str("-0.1", rlusd, AccountId::ZERO).unwrap();
+            apply_exact_gateway_contribution(
+                ExactGatewayLineContribution {
+                    peer,
+                    currency: rlusd,
+                    acct_bal: bal,
+                    frozen: false,
+                },
+                &hw,
+                &mut acc,
+            );
+        }
+        let big = STAmount::parse_iou_str("-123456789.0123456", rlusd, AccountId::ZERO).unwrap();
+        apply_exact_gateway_contribution(
+            ExactGatewayLineContribution {
+                peer: holder1,
+                currency: rlusd,
+                acct_bal: big,
+                frozen: false,
+            },
+            &hw,
+            &mut acc,
+        );
+
+        // Overflow clamping: MAX_IOU_MANTISSA e80 + MAX_IOU_MANTISSA e80 clamps to 9999999999999999e80.
+        let max_neg = STAmount::iou_from_u64(
+            xrpl_codec::MAX_IOU_MANTISSA,
+            i32::from(xrpl_codec::MAX_IOU_EXP),
+            true,
+            usd,
+            AccountId::ZERO,
+        )
+        .unwrap();
+        for peer in [holder1, holder2] {
+            apply_exact_gateway_contribution(
+                ExactGatewayLineContribution {
+                    peer,
+                    currency: usd,
+                    acct_bal: max_neg,
+                    frozen: false,
+                },
+                &hw,
+                &mut acc,
+            );
+        }
+
+        let res = finish_gateway_balances(issuer, acc);
+        assert_eq!(
+            res["obligations"]["524C555344000000000000000000000000000000"],
+            "123456819.0123456"
+        );
+        assert_eq!(res["obligations"]["USD"], "9999999999999999e80");
+    }
+
+    #[test]
+    fn locked_iou_escrows_in_snapshot_scanner_and_incremental_cache() {
+        let issuer = AccountId::from_bytes([0x81; 20]);
+        let sender = AccountId::from_bytes([0x82; 20]);
+        let dest = AccountId::from_bytes([0x83; 20]);
+        let usd = Currency::from_iso("USD").unwrap();
+
+        let esc1 = make_iou_escrow(sender, dest, usd, issuer, "12.345");
+        let esc2 = make_iou_escrow(sender, dest, usd, issuer, "0.655");
+        let raw1 = serialize(&esc1).unwrap();
+        let raw2 = serialize(&esc2).unwrap();
+
+        // Snapshot fast-path returns None for ltESCROW so the cold scanner falls back to full
+        // deserialization and extracts CachedGatewayItem::Locked.
+        assert!(fast_extract_gateway_snapshot_item(&raw1, issuer).is_none());
+        let item1 = extract_gateway_snapshot_item(&esc1, issuer).unwrap();
+        let item2 = extract_gateway_snapshot_item(&esc2, issuer).unwrap();
+        let mut acc = GatewayBalancesAcc::default();
+        let hw = HashSet::new();
+        apply_gateway_item(item1, &hw, &mut acc);
+        apply_gateway_item(item2, &hw, &mut acc);
+        let res = finish_gateway_balances(issuer, acc);
+        assert_eq!(res["locked"]["USD"], "13");
+
+        // Incremental cache: seed at h0 with esc1, add esc2 at h1, delete both at h2.
+        let h0 = [0x30; 32];
+        let h1 = [0x31; 32];
+        let h2 = [0x32; 32];
+        let k1 = Hash256::from_bytes([0xE1; 32]);
+        let k2 = Hash256::from_bytes([0xE2; 32]);
+        let mut initial = BTreeMap::new();
+        initial.insert(k1, item1);
+        gateway_incremental_cache()
+            .write()
+            .unwrap()
+            .upsert_exact(issuer, h0, initial);
+
+        record_gateway_ledger_delta(h0, h1, &[(*k2.as_bytes(), Some(raw2))]);
+        let res_h1 = try_incremental_gateway_balances(issuer, h1, &hw)
+            .expect("incremental cache should include new IOU escrow");
+        assert_eq!(res_h1["locked"]["USD"], "13");
+
+        record_gateway_ledger_delta(h1, h2, &[(*k1.as_bytes(), None), (*k2.as_bytes(), None)]);
+        let res_h2 = try_incremental_gateway_balances(issuer, h2, &hw)
+            .expect("incremental cache should remove finished/cancelled escrows");
+        assert!(res_h2.get("locked").is_none());
+    }
 }
 

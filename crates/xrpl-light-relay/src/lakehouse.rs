@@ -10,7 +10,7 @@ use hmac::{Hmac, Mac};
 use roaring::RoaringBitmap;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256, Sha512};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -1824,8 +1824,9 @@ impl LakehouseReader {
         let Some(keylet) = resolve_ledger_entry_keylet(req) else {
             return Ok(None);
         };
+        let binary = req.get("binary").and_then(Value::as_bool).unwrap_or(false);
         let idx_hex = hex::encode_upper(keylet);
-        self.handle_ledger_entry_rpc(&idx_hex, target_seq, tip_seq)
+        self.handle_ledger_entry_rpc(&idx_hex, target_seq, tip_seq, binary)
             .await
     }
 
@@ -1835,6 +1836,7 @@ impl LakehouseReader {
         index_hex: &str,
         target_seq: u32,
         tip_seq: u32,
+        binary: bool,
     ) -> Result<Option<Value>, String> {
         let kb = hex::decode(index_hex.trim()).map_err(|_| "malformedRequest".to_owned())?;
         let keylet: [u8; 32] = kb.try_into().map_err(|_| "malformedRequest".to_owned())?;
@@ -1845,23 +1847,39 @@ impl LakehouseReader {
         let Some(sle_bytes) = self.get_checkpoint_entry(cp_seq, keylet).await? else {
             return Ok(None);
         };
-        let sle_obj = decode_stobject(&sle_bytes).map_err(|e| format!("decode SLE: {e}"))?;
-        let mut node_json = stobject_to_json(&sle_obj).map_err(|e| format!("SLE json: {e}"))?;
-        if let Some(obj) = node_json.as_object_mut() {
-            obj.insert(
-                "index".to_owned(),
-                json!(index_hex.trim().to_ascii_uppercase()),
-            );
+        let idx_upper = index_hex.trim().to_ascii_uppercase();
+        let ledger_hash = self
+            .get_ledger(hi)
+            .await
+            .ok()
+            .flatten()
+            .filter(|bl| bl.header.len() == 118)
+            .map(|bl| hex::encode_upper(sha512_half_prefixed(b"LWR\0", &bl.header)));
+
+        let mut resp = serde_json::Map::new();
+        resp.insert("status".to_owned(), json!("success"));
+        resp.insert("index".to_owned(), Value::String(idx_upper.clone()));
+        resp.insert("ledger_index".to_owned(), json!(hi));
+        resp.insert("checkpoint_ledger".to_owned(), json!(cp_seq));
+        if let Some(lh) = ledger_hash {
+            resp.insert("ledger_hash".to_owned(), Value::String(lh));
         }
-        Ok(Some(json!({
-            "status": "success",
-            "index": index_hex.trim().to_ascii_uppercase(),
-            "ledger_index": hi,
-            "checkpoint_ledger": cp_seq,
-            "node": node_json,
-            "validated": true,
-            "lakehouse": true,
-        })))
+        if binary {
+            resp.insert(
+                "node_binary".to_owned(),
+                Value::String(hex::encode_upper(&sle_bytes)),
+            );
+        } else {
+            let sle_obj = decode_stobject(&sle_bytes).map_err(|e| format!("decode SLE: {e}"))?;
+            let mut node_json = stobject_to_json(&sle_obj).map_err(|e| format!("SLE json: {e}"))?;
+            if let Some(obj) = node_json.as_object_mut() {
+                obj.insert("index".to_owned(), Value::String(idx_upper));
+            }
+            resp.insert("node".to_owned(), node_json);
+        }
+        resp.insert("validated".to_owned(), json!(true));
+        resp.insert("lakehouse".to_owned(), json!(true));
+        Ok(Some(Value::Object(resp)))
     }
 
     /// Serves a historical XRPL `account_info` RPC request at `target_seq`:
@@ -2045,9 +2063,13 @@ impl LakehouseReader {
         let mut item_keylets: Vec<[u8; 32]> = Vec::new();
         let mut page_num: u64 = 0;
         let mut reverse_walk = false;
-        const MAX_DIR_PAGES: usize = 8;
+        let mut visited_pages: HashSet<u64> = HashSet::new();
+        const MAX_DIR_PAGES: usize = 256;
 
         for step in 0..MAX_DIR_PAGES {
+            if !visited_pages.insert(page_num) {
+                break;
+            }
             let dir_keylet = if page_num == 0 {
                 root_keylet
             } else {
@@ -2248,13 +2270,37 @@ impl LakehouseReader {
                 if v.get("LedgerEntryType").and_then(|x| x.as_str()) != Some("Offer") {
                     return None;
                 }
-                Some(json!({
-                    "flags": v.get("Flags").cloned().unwrap_or(json!(0)),
-                    "seq": v.get("Sequence").cloned().unwrap_or(json!(0)),
-                    "taker_gets": v.get("TakerGets").cloned().unwrap_or(Value::Null),
-                    "taker_pays": v.get("TakerPays").cloned().unwrap_or(Value::Null),
-                    "expiration": v.get("Expiration").cloned(),
-                }))
+                let mut o = serde_json::Map::new();
+                o.insert(
+                    "flags".to_owned(),
+                    v.get("Flags").cloned().unwrap_or(json!(0)),
+                );
+                o.insert(
+                    "seq".to_owned(),
+                    v.get("Sequence").cloned().unwrap_or(json!(0)),
+                );
+                let tg_v = v.get("TakerGets").cloned().unwrap_or(Value::Null);
+                let tp_v = v.get("TakerPays").cloned().unwrap_or(Value::Null);
+                o.insert("taker_gets".to_owned(), tg_v.clone());
+                o.insert("taker_pays".to_owned(), tp_v.clone());
+                if let (Ok(tp), Ok(tg)) = (
+                    xrpl_codec::amount_from_json(&tp_v),
+                    xrpl_codec::amount_from_json(&tg_v),
+                ) {
+                    if !tg.is_zero() {
+                        let no_issue = xrpl_codec::Issue::Iou {
+                            currency: xrpl_codec::Currency::NO_CURRENCY,
+                            issuer: AccountId::ZERO,
+                        };
+                        if let Ok(q) = tp.div(&tg, Some(no_issue)) {
+                            o.insert("quality".to_owned(), Value::String(q.value_text()));
+                        }
+                    }
+                }
+                if let Some(exp) = v.get("Expiration").filter(|x| !x.is_null()) {
+                    o.insert("expiration".to_owned(), exp.clone());
+                }
+                Some(Value::Object(o))
             })
             .take(cap)
             .collect();
@@ -2270,8 +2316,86 @@ impl LakehouseReader {
         })))
     }
 
+    /// Fetches an AMM pool's balance for one asset from the checkpoint `AccountRoot` (XRP)
+    /// or `RippleState` (IOU), matching rippled's `amm_info` balance perspective.
+    async fn fetch_amm_pool_balance(
+        &self,
+        cp_seq: u32,
+        amm_acct: AccountId,
+        asset: &Value,
+    ) -> Value {
+        let cur_str = asset
+            .get("currency")
+            .and_then(Value::as_str)
+            .unwrap_or("XRP");
+        if cur_str.eq_ignore_ascii_case("XRP") && asset.get("issuer").is_none() {
+            let mut buf = [0u8; 22];
+            buf[0] = 0x00;
+            buf[1] = b'a';
+            buf[2..22].copy_from_slice(amm_acct.as_bytes());
+            let h = Sha512::digest(buf);
+            let mut keylet = [0u8; 32];
+            keylet.copy_from_slice(&h[..32]);
+            if let Ok(Some(bytes)) = self.get_checkpoint_entry(cp_seq, keylet).await {
+                if let Ok(sle) = decode_stobject(&bytes) {
+                    if let Some(bal) = sle.get_amount(&xrpl_codec::sf::BALANCE) {
+                        return xrpl_codec::amount_to_json(&bal);
+                    }
+                }
+            }
+            return Value::String("0".to_owned());
+        }
+
+        let Some((iss_b, cur_b)) = encode_issue_parts(asset) else {
+            return Value::Null;
+        };
+        let Ok(issuer) = AccountId::from_slice(&iss_b) else {
+            return Value::Null;
+        };
+        let (lo, hi) = if amm_acct.as_bytes() < issuer.as_bytes() {
+            (amm_acct.as_bytes(), issuer.as_bytes())
+        } else {
+            (issuer.as_bytes(), amm_acct.as_bytes())
+        };
+        let mut buf = [0u8; 62];
+        buf[0] = 0x00;
+        buf[1] = b'r';
+        buf[2..22].copy_from_slice(lo);
+        buf[22..42].copy_from_slice(hi);
+        buf[42..62].copy_from_slice(&cur_b);
+        let h = Sha512::digest(buf);
+        let mut rs_keylet = [0u8; 32];
+        rs_keylet.copy_from_slice(&h[..32]);
+        if let Ok(Some(bytes)) = self.get_checkpoint_entry(cp_seq, rs_keylet).await {
+            if let Ok(line) = decode_stobject(&bytes) {
+                if let (Some(low_lim), Some(bal)) = (
+                    line.get_amount(&xrpl_codec::sf::LOW_LIMIT),
+                    line.get_amount(&xrpl_codec::sf::BALANCE),
+                ) {
+                    if let xrpl_codec::Issue::Iou {
+                        issuer: low_acct, ..
+                    } = low_lim.issue()
+                    {
+                        let signed = if low_acct == amm_acct { bal } else { bal.neg() };
+                        let mut j = xrpl_codec::amount_to_json(&signed);
+                        if let Some(m) = j.as_object_mut() {
+                            m.insert("issuer".to_owned(), Value::String(issuer.to_base58()));
+                        }
+                        return j;
+                    }
+                }
+            }
+        }
+        json!({
+            "currency": cur_str,
+            "issuer": issuer.to_base58(),
+            "value": "0",
+        })
+    }
+
     /// Serves a historical XRPL `amm_info` RPC request at `target_seq` via a single
-    /// deterministic AMM keylet lookup in `CHALSTATE v1`.
+    /// deterministic AMM keylet lookup in `CHALSTATE v1`, normalized to rippled's
+    /// snake_case `amm_info` schema.
     pub async fn handle_amm_info_rpc(
         &self,
         asset1: &Value,
@@ -2303,11 +2427,54 @@ impl LakehouseReader {
             return Ok(None);
         };
         let sle_obj = decode_stobject(&sle_bytes).map_err(|e| format!("decode AMM: {e}"))?;
+        let Some(amm_acct) = sle_obj.get_account(&xrpl_codec::sf::ACCOUNT) else {
+            return Ok(None);
+        };
         let amm_json = stobject_to_json(&sle_obj).map_err(|e| format!("AMM json: {e}"))?;
+
+        let (bal1, bal2) = tokio::join!(
+            self.fetch_amm_pool_balance(cp_seq, amm_acct, asset1),
+            self.fetch_amm_pool_balance(cp_seq, amm_acct, asset2),
+        );
+        let lp_token = sle_obj
+            .get_amount(&xrpl_codec::sf::LP_TOKEN_BALANCE)
+            .map(|a| xrpl_codec::amount_to_json(&a))
+            .unwrap_or(Value::Null);
+        let trading_fee = sle_obj.get_u16(&xrpl_codec::sf::TRADING_FEE).unwrap_or(0);
+
+        let mut amm_out = serde_json::Map::new();
+        amm_out.insert("account".to_owned(), Value::String(amm_acct.to_base58()));
+        amm_out.insert("amount".to_owned(), bal1);
+        amm_out.insert("amount2".to_owned(), bal2);
+        amm_out.insert("lp_token".to_owned(), lp_token);
+        amm_out.insert("trading_fee".to_owned(), json!(trading_fee));
+
+        if let Some(slot) = amm_json.get("AuctionSlot") {
+            if slot.get("Account").or_else(|| slot.get("account")).is_some() {
+                let ref_time = self
+                    .get_ledger(cp_seq)
+                    .await
+                    .ok()
+                    .flatten()
+                    .filter(|bl| bl.header.len() == 118)
+                    .map(|bl| u32::from_be_bytes(bl.header[112..116].try_into().unwrap()))
+                    .unwrap_or(0);
+                amm_out.insert(
+                    "auction_slot".to_owned(),
+                    lh_format_amm_auction_slot(slot, ref_time),
+                );
+            }
+        }
+        if let Some(votes) = amm_json.get("VoteSlots") {
+            let formatted = lh_format_amm_vote_slots(votes);
+            if formatted.as_array().is_some_and(|a| !a.is_empty()) {
+                amm_out.insert("vote_slots".to_owned(), formatted);
+            }
+        }
 
         Ok(Some(json!({
             "status": "success",
-            "amm": amm_json,
+            "amm": Value::Object(amm_out),
             "ledger_index": hi,
             "checkpoint_ledger": cp_seq,
             "validated": true,
@@ -2406,15 +2573,51 @@ impl LakehouseReader {
                     continue;
                 }
             }
-            channels.push(json!({
-                "channel_id": idx_hex,
-                "account": account_str,
-                "destination_account": dst,
-                "amount": obj.get("Amount").cloned().unwrap_or(json!("0")),
-                "balance": obj.get("Balance").cloned().unwrap_or(json!("0")),
-                "settle_delay": obj.get("SettleDelay").cloned().unwrap_or(json!(0)),
-                "public_key_hex": obj.get("PublicKey").cloned().unwrap_or(json!("")),
-            }));
+            let mut ch = serde_json::Map::new();
+            ch.insert("channel_id".to_owned(), json!(idx_hex));
+            ch.insert("account".to_owned(), json!(account_str));
+            ch.insert("destination_account".to_owned(), json!(dst));
+            ch.insert(
+                "amount".to_owned(),
+                obj.get("Amount").cloned().unwrap_or(json!("0")),
+            );
+            ch.insert(
+                "balance".to_owned(),
+                obj.get("Balance").cloned().unwrap_or(json!("0")),
+            );
+            ch.insert(
+                "settle_delay".to_owned(),
+                obj.get("SettleDelay").cloned().unwrap_or(json!(0)),
+            );
+            if let Some(pk_hex) = obj.get("PublicKey").and_then(Value::as_str) {
+                if let Ok(pk_bytes) = hex::decode(pk_hex) {
+                    if let Ok(pub_key) = xrpl_crypto::PublicKey::from_slice(&pk_bytes) {
+                        ch.insert(
+                            "public_key".to_owned(),
+                            Value::String(
+                                xrpl_crypto::AccountPublicKey::from_public_key(pub_key).to_base58(),
+                            ),
+                        );
+                    }
+                }
+                ch.insert(
+                    "public_key_hex".to_owned(),
+                    Value::String(pk_hex.to_ascii_uppercase()),
+                );
+            }
+            if let Some(exp) = obj.get("Expiration").filter(|x| !x.is_null()) {
+                ch.insert("expiration".to_owned(), exp.clone());
+            }
+            if let Some(ca) = obj.get("CancelAfter").filter(|x| !x.is_null()) {
+                ch.insert("cancel_after".to_owned(), ca.clone());
+            }
+            if let Some(st) = obj.get("SourceTag").filter(|x| !x.is_null()) {
+                ch.insert("source_tag".to_owned(), st.clone());
+            }
+            if let Some(dt) = obj.get("DestinationTag").filter(|x| !x.is_null()) {
+                ch.insert("destination_tag".to_owned(), dt.clone());
+            }
+            channels.push(Value::Object(ch));
             if channels.len() >= cap {
                 break;
             }
@@ -2443,7 +2646,7 @@ impl LakehouseReader {
             return Ok(None);
         };
         let all = self
-            .fetch_owner_directory_objects(cp_seq, *acct.as_bytes(), 256)
+            .fetch_owner_directory_objects(cp_seq, *acct.as_bytes(), 8_192)
             .await;
         let mut send_set: BTreeSet<String> = BTreeSet::new();
         let mut recv_set: BTreeSet<String> = BTreeSet::new();
@@ -2527,16 +2730,38 @@ impl LakehouseReader {
             let Ok(obj) = decode_stobject(&raw) else {
                 continue;
             };
-            let Ok(j) = stobject_to_json(&obj) else {
-                continue;
-            };
-            if j.get("LedgerEntryType").and_then(|v| v.as_str()) != Some("NFTokenPage") {
+            if obj.get_u16(&xrpl_codec::sf::LEDGER_ENTRY_TYPE)
+                != Some(xrpl_codec::LedgerEntryType::NFTokenPage as u16)
+            {
                 continue;
             }
-            if let Some(arr) = j.get("NFTokens").and_then(|v| v.as_array()) {
-                for item in arr {
-                    if let Some(tok) = item.get("NFToken") {
-                        nfts.push(tok.clone());
+            if let Some(arr) = obj.get_array(&xrpl_codec::sf::NFTOKENS) {
+                for (_f, tok) in arr.iter() {
+                    if let Some(id) = tok.get_h256(&xrpl_codec::sf::NFTOKEN_ID) {
+                        let b = id.as_bytes();
+                        let flags = u16::from_be_bytes([b[0], b[1]]);
+                        let transfer_fee = u16::from_be_bytes([b[2], b[3]]);
+                        let issuer = AccountId::from_slice(&b[4..24]).ok();
+                        let scrambled_taxon = u32::from_be_bytes([b[24], b[25], b[26], b[27]]);
+                        let serial = u32::from_be_bytes([b[28], b[29], b[30], b[31]]);
+                        let taxon = scrambled_taxon
+                            ^ ((384160001u32.wrapping_mul(serial)).wrapping_add(2459));
+                        let mut entry = serde_json::Map::new();
+                        entry.insert("Flags".to_owned(), json!(flags));
+                        if let Some(iss) = issuer {
+                            entry.insert("Issuer".to_owned(), Value::String(iss.to_base58()));
+                        }
+                        entry.insert(
+                            "NFTokenID".to_owned(),
+                            Value::String(hex::encode_upper(b)),
+                        );
+                        entry.insert("NFTokenTaxon".to_owned(), json!(taxon));
+                        entry.insert("TransferFee".to_owned(), json!(transfer_fee));
+                        entry.insert("nft_serial".to_owned(), json!(serial));
+                        if let Some(uri) = tok.get_vl(&xrpl_codec::sf::URI) {
+                            entry.insert("URI".to_owned(), Value::String(hex::encode_upper(uri)));
+                        }
+                        nfts.push(Value::Object(entry));
                         if nfts.len() >= cap {
                             break;
                         }
@@ -2576,7 +2801,7 @@ impl LakehouseReader {
             return Ok(None);
         };
         let all = self
-            .fetch_owner_directory_objects(cp_seq, *acct.as_bytes(), 256)
+            .fetch_owner_directory_objects(cp_seq, *acct.as_bytes(), 8_192)
             .await;
         let mut obligations: HashMap<String, f64> = HashMap::new();
         let mut balances: HashMap<String, Vec<Value>> = HashMap::new();
@@ -3348,15 +3573,15 @@ fn parse_header_fields(header: &[u8]) -> Result<Value, String> {
     }))
 }
 
-fn lh_ripple_epoch_to_iso(ripple_secs: u32) -> String {
-    let unix_secs = 946_684_800i64 + i64::from(ripple_secs);
+fn lh_ripple_epoch_parts(ripple_secs: u64) -> (i64, u64, u64, i64, i64, i64) {
+    let unix_secs = 946_684_800i64 + ripple_secs as i64;
     let days = unix_secs.div_euclid(86_400);
     let secs_of_day = unix_secs.rem_euclid(86_400);
     let hour = secs_of_day / 3_600;
     let minute = (secs_of_day % 3_600) / 60;
     let second = secs_of_day % 60;
     let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let era = z.div_euclid(146_097);
     let doe = (z - era * 146_097) as u64;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let y = (yoe as i64) + era * 400;
@@ -3365,7 +3590,111 @@ fn lh_ripple_epoch_to_iso(ripple_secs: u32) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(m <= 2);
+    (year, m, d, hour, minute, second)
+}
+
+fn lh_ripple_epoch_to_iso(ripple_secs: u32) -> String {
+    let (year, m, d, hour, minute, second) = lh_ripple_epoch_parts(u64::from(ripple_secs));
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn lh_ripple_epoch_to_human(ripple_secs: u32) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (year, m, d, hour, minute, second) = lh_ripple_epoch_parts(u64::from(ripple_secs));
+    let mon = MONTHS
+        .get(m.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or("Jan");
+    format!("{year:04}-{mon}-{d:02} {hour:02}:{minute:02}:{second:02}.000000000 UTC")
+}
+
+fn lh_ripple_epoch_to_amm_iso(ripple_secs: u64) -> String {
+    let (year, m, d, hour, minute, second) = lh_ripple_epoch_parts(ripple_secs);
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}+0000")
+}
+
+fn lh_format_amm_auction_slot(slot: &Value, ledger_close_time: u32) -> Value {
+    const TOTAL_SLOT_SECS: u64 = 86_400;
+    const INTERVAL_SECS: u64 = 4_320; // 86400 / 20 = 72 min
+
+    let mut out = serde_json::Map::new();
+    if let Some(acct) = slot.get("Account").or_else(|| slot.get("account")) {
+        out.insert("account".to_owned(), acct.clone());
+    }
+    if let Some(auth_arr) = slot.get("AuthAccounts").and_then(Value::as_array) {
+        let mut normalized = Vec::with_capacity(auth_arr.len());
+        for entry in auth_arr {
+            if let Some(acct) = entry
+                .get("AuthAccount")
+                .and_then(|a| a.get("Account"))
+                .or_else(|| entry.get("account"))
+            {
+                normalized.push(json!({ "account": acct }));
+            }
+        }
+        if !normalized.is_empty() {
+            out.insert("auth_accounts".to_owned(), Value::Array(normalized));
+        }
+    }
+    let discounted_fee = slot
+        .get("DiscountedFee")
+        .or_else(|| slot.get("discounted_fee"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    out.insert("discounted_fee".to_owned(), json!(discounted_fee));
+    if let Some(price) = slot.get("Price").or_else(|| slot.get("price")) {
+        out.insert("price".to_owned(), price.clone());
+    }
+    if let Some(exp) = slot
+        .get("Expiration")
+        .or_else(|| slot.get("expiration"))
+        .and_then(Value::as_u64)
+    {
+        out.insert(
+            "expiration".to_owned(),
+            Value::String(lh_ripple_epoch_to_amm_iso(exp)),
+        );
+        let now_ripple = u64::from(ledger_close_time);
+        let time_interval = if now_ripple >= exp {
+            20u64
+        } else {
+            let remaining = exp - now_ripple;
+            let elapsed = TOTAL_SLOT_SECS.saturating_sub(remaining);
+            (elapsed / INTERVAL_SECS).min(19)
+        };
+        out.insert("time_interval".to_owned(), json!(time_interval));
+    }
+    Value::Object(out)
+}
+
+fn lh_format_amm_vote_slots(votes: &Value) -> Value {
+    let Some(arr) = votes.as_array() else {
+        return votes.clone();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let inner = entry.get("VoteEntry").unwrap_or(entry);
+        let mut obj = serde_json::Map::new();
+        if let Some(acct) = inner.get("Account").or_else(|| inner.get("account")) {
+            obj.insert("account".to_owned(), acct.clone());
+        }
+        let fee = inner
+            .get("TradingFee")
+            .or_else(|| inner.get("trading_fee"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        obj.insert("trading_fee".to_owned(), json!(fee));
+        let weight = inner
+            .get("VoteWeight")
+            .or_else(|| inner.get("vote_weight"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        obj.insert("vote_weight".to_owned(), json!(weight));
+        out.push(Value::Object(obj));
+    }
+    Value::Array(out)
 }
 
 fn lh_format_ctid(ledger_seq: u32, tx_index: u32) -> Option<String> {
@@ -3426,6 +3755,7 @@ fn format_ledger_rpc_response(
     let ledger_hash = ledger_obj["ledger_hash"].as_str().unwrap_or("").to_owned();
     let close_time = ledger_obj["close_time"].as_u64().unwrap_or(0) as u32;
     ledger_obj["close_time_iso"] = Value::String(lh_ripple_epoch_to_iso(close_time));
+    ledger_obj["close_time_human"] = Value::String(lh_ripple_epoch_to_human(close_time));
     if api_version >= 2 {
         ledger_obj["ledger_index"] = json!(bl.seq);
     }
@@ -3463,10 +3793,11 @@ fn format_ledger_rpc_response(
                     .as_ref()
                     .and_then(|o| o.get_u32(&xrpl_codec::sf::TRANSACTION_INDEX))
                     .and_then(|idx| lh_format_ctid(bl.seq, idx));
-                let meta_j = meta_obj
+                let mut meta_j = meta_obj
                     .as_ref()
                     .and_then(|o| stobject_to_json(o).ok())
                     .unwrap_or_else(|| json!({}));
+                lh_inject_delivered_amount(&tx_j, &mut meta_j, bl.seq, close_time);
                 if api_version >= 2 {
                     lh_apply_v2_deliver_max(&mut tx_j);
                     let mut entry = json!({

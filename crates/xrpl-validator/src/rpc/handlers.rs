@@ -16,7 +16,7 @@ impl NodeRuntime {
     pub(crate) async fn handle_command(&mut self, cmd: NodeCommand) {
         match cmd {
             NodeCommand::ServerInfo(reply) => {
-                let _ = reply.send(Ok(self.build_server_info().await));
+                let _ = reply.send(Ok(self.build_server_info(false).await));
             }
             NodeCommand::ServerState(reply) => {
                 let _ = reply.send(Ok(self.build_server_state().await));
@@ -360,29 +360,12 @@ impl NodeRuntime {
         }
     }
 
-    async fn build_server_info(&mut self) -> Value {
+    async fn build_server_info(&mut self, is_admin: bool) -> Value {
         let peers = self.overlay.peer_count().await;
         let (val_seq, val_hash) = self.ledger_mgr.validated();
-        let val_header = self.ledger_mgr.get_header(&val_hash);
-        let close_time = val_header.as_ref().map_or(0, |h| h.close_time);
         let fees = self.ledger_mgr.fees();
         let cinfo = self.engine.consensus_info();
-
         let server_state = self.server_state_str(peers, val_seq);
-
-        let pubkey_validator = self
-            .cfg
-            .validator_keys
-            .as_ref()
-            .map(|vk| vk.public_key.to_base58())
-            .or_else(|| {
-                if self.cfg.standalone {
-                    Some(self.cfg.node_public_key.to_base58())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| "none".to_owned());
 
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -396,7 +379,19 @@ impl NodeRuntime {
             json!("none")
         };
 
-        let info = json!({
+        const LOAD_BASE: u64 = 256;
+        let fm = self.tx_queue.metrics(&self.open_view);
+        let ref_level = fm.reference_level.max(1);
+        let load_factor_server = LOAD_BASE;
+        let load_factor_fee_esc = u64::try_from(
+            fm.open_ledger_level
+                .saturating_mul(u128::from(LOAD_BASE))
+                / ref_level,
+        )
+        .unwrap_or(u64::MAX);
+        let load_factor = load_factor_server.max(load_factor_fee_esc);
+
+        let mut info = json!({
             "build_version": format!("challenger-{}", env!("CARGO_PKG_VERSION")),
             "complete_ledgers": self.ledger_mgr.complete_ledgers(),
             "hostid": "xrpl-validator",
@@ -406,29 +401,87 @@ impl NodeRuntime {
                 "converge_time_s": (cinfo.prev_round_ms as f64) / 1000.0,
                 "proposers": cinfo.prev_proposers,
             },
-            "load_factor": 1.0,
-            "load_factor_server": 1.0,
+            "load_factor": (load_factor as f64) / (LOAD_BASE as f64),
+            "load_factor_server": (load_factor_server as f64) / (LOAD_BASE as f64),
             "network_id": self.cfg.network_id.unwrap_or(0),
             "peer_disconnects": "0",
             "peer_disconnects_resources": "0",
             "peers": peers,
             "pubkey_node": self.cfg.node_public_key.to_base58(),
-            "pubkey_validator": pubkey_validator,
             "published_ledger": published_ledger,
             "server_state": server_state,
             "server_state_duration_us": state_dur_us,
             "time": time_iso,
             "uptime": uptime_s,
-            "validated_ledger": {
-                "age": self.now_s().saturating_sub(close_time),
-                "base_fee_xrp": (fees.base_drops as f64) / 1_000_000.0,
-                "hash": val_hash.to_string(),
-                "reserve_base_xrp": (fees.reserve_base_drops as f64) / 1_000_000.0,
-                "reserve_inc_xrp": (fees.reserve_increment_drops as f64) / 1_000_000.0,
-                "seq": val_seq,
-            },
             "validation_quorum": self.engine.validation_tracker().quorum(),
         });
+
+        if let Some(obj) = info.as_object_mut() {
+            if is_admin {
+                let pubkey_validator = self
+                    .cfg
+                    .validator_keys
+                    .as_ref()
+                    .map(|vk| vk.public_key.to_base58())
+                    .or_else(|| {
+                        if self.cfg.standalone {
+                            Some(self.cfg.node_public_key.to_base58())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| "none".to_owned());
+                obj.insert("pubkey_validator".to_owned(), Value::String(pubkey_validator));
+            }
+            if fm.open_ledger_level != fm.reference_level {
+                obj.insert(
+                    "load_factor_fee_escalation".to_owned(),
+                    json!((fm.open_ledger_level as f64) / (ref_level as f64)),
+                );
+            }
+            if fm.minimum_level != fm.reference_level {
+                obj.insert(
+                    "load_factor_fee_queue".to_owned(),
+                    json!((fm.minimum_level as f64) / (ref_level as f64)),
+                );
+            }
+            if val_seq > 0 {
+                let close_time = self
+                    .ledger_mgr
+                    .get_header(&val_hash)
+                    .map_or(0, |h| h.close_time);
+                obj.insert(
+                    "validated_ledger".to_owned(),
+                    json!({
+                        "age": self.now_s().saturating_sub(close_time),
+                        "base_fee_xrp": (fees.base_drops as f64) / 1_000_000.0,
+                        "hash": val_hash.to_string(),
+                        "reserve_base_xrp": (fees.reserve_base_drops as f64) / 1_000_000.0,
+                        "reserve_inc_xrp": (fees.reserve_increment_drops as f64) / 1_000_000.0,
+                        "seq": val_seq,
+                    }),
+                );
+            } else {
+                let (lcl_seq, lcl_hash) = self.ledger_mgr.lcl();
+                if lcl_seq > 0 {
+                    let close_time = self
+                        .ledger_mgr
+                        .get_header(&lcl_hash)
+                        .map_or(0, |h| h.close_time);
+                    obj.insert(
+                        "closed_ledger".to_owned(),
+                        json!({
+                            "age": self.now_s().saturating_sub(close_time),
+                            "base_fee_xrp": (fees.base_drops as f64) / 1_000_000.0,
+                            "hash": lcl_hash.to_string(),
+                            "reserve_base_xrp": (fees.reserve_base_drops as f64) / 1_000_000.0,
+                            "reserve_inc_xrp": (fees.reserve_increment_drops as f64) / 1_000_000.0,
+                            "seq": lcl_seq,
+                        }),
+                    );
+                }
+            }
+        }
 
         json!({
             "status": "success",
@@ -439,8 +492,6 @@ impl NodeRuntime {
     async fn build_server_state(&mut self) -> Value {
         let peers = self.overlay.peer_count().await;
         let (val_seq, val_hash) = self.ledger_mgr.validated();
-        let val_header = self.ledger_mgr.get_header(&val_hash);
-        let close_time = val_header.as_ref().map_or(0, |h| h.close_time);
         let fees = self.ledger_mgr.fees();
         let cinfo = self.engine.consensus_info();
         let server_state = self.server_state_str(peers, val_seq);
@@ -456,7 +507,22 @@ impl NodeRuntime {
             json!("none")
         };
 
-        let state = json!({
+        const LOAD_BASE: u64 = 256;
+        let fm = self.tx_queue.metrics(&self.open_view);
+        let ref_level = fm.reference_level.max(1);
+        let load_factor_server = LOAD_BASE;
+        let load_factor_fee_esc = u64::try_from(
+            fm.open_ledger_level
+                .saturating_mul(u128::from(LOAD_BASE))
+                / ref_level,
+        )
+        .unwrap_or(u64::MAX);
+        let load_factor = load_factor_server
+            .max(load_factor_fee_esc)
+            .min(u64::from(u32::MAX));
+        let clip_u32 = |v: u128| u64::try_from(v).unwrap_or(u64::from(u32::MAX)).min(u64::from(u32::MAX));
+
+        let mut state = json!({
             "build_version": format!("challenger-{}", env!("CARGO_PKG_VERSION")),
             "complete_ledgers": self.ledger_mgr.complete_ledgers(),
             "io_latency_ms": 0,
@@ -465,12 +531,12 @@ impl NodeRuntime {
                 "converge_time": cinfo.prev_round_ms,
                 "proposers": cinfo.prev_proposers,
             },
-            "load_base": 256,
-            "load_factor": 256,
-            "load_factor_fee_escalation": 256,
-            "load_factor_fee_queue": 256,
-            "load_factor_fee_reference": 256,
-            "load_factor_server": 256,
+            "load_base": LOAD_BASE,
+            "load_factor": load_factor,
+            "load_factor_fee_escalation": clip_u32(fm.open_ledger_level),
+            "load_factor_fee_queue": clip_u32(fm.minimum_level),
+            "load_factor_fee_reference": clip_u32(fm.reference_level),
+            "load_factor_server": load_factor_server,
             "network_id": self.cfg.network_id.unwrap_or(0),
             "peer_disconnects": "0",
             "peer_disconnects_resources": "0",
@@ -481,16 +547,48 @@ impl NodeRuntime {
             "server_state_duration_us": state_dur_us,
             "time": time_iso,
             "uptime": uptime_s,
-            "validated_ledger": {
-                "base_fee": fees.base_drops,
-                "close_time": close_time,
-                "hash": val_hash.to_string(),
-                "reserve_base": fees.reserve_base_drops,
-                "reserve_inc": fees.reserve_increment_drops,
-                "seq": val_seq,
-            },
             "validation_quorum": self.engine.validation_tracker().quorum(),
         });
+
+        if let Some(obj) = state.as_object_mut() {
+            if val_seq > 0 {
+                let close_time = self
+                    .ledger_mgr
+                    .get_header(&val_hash)
+                    .map_or(0, |h| h.close_time);
+                obj.insert(
+                    "validated_ledger".to_owned(),
+                    json!({
+                        "base_fee": fees.base_drops,
+                        "close_time": close_time,
+                        "hash": val_hash.to_string(),
+                        "reserve_base": fees.reserve_base_drops,
+                        "reserve_inc": fees.reserve_increment_drops,
+                        "seq": val_seq,
+                    }),
+                );
+            } else {
+                let (lcl_seq, lcl_hash) = self.ledger_mgr.lcl();
+                if lcl_seq > 0 {
+                    let close_time = self
+                        .ledger_mgr
+                        .get_header(&lcl_hash)
+                        .map_or(0, |h| h.close_time);
+                    obj.insert(
+                        "closed_ledger".to_owned(),
+                        json!({
+                            "base_fee": fees.base_drops,
+                            "close_time": close_time,
+                            "hash": lcl_hash.to_string(),
+                            "reserve_base": fees.reserve_base_drops,
+                            "reserve_inc": fees.reserve_increment_drops,
+                            "seq": lcl_seq,
+                        }),
+                    );
+                }
+            }
+        }
+
         json!({
             "status": "success",
             "state": state,
@@ -841,49 +939,59 @@ impl NodeRuntime {
         let hash_hex = hex::encode_upper(header.hash);
 
         let mut ledger_map = serde_json::Map::new();
-        ledger_map.insert("closed".to_owned(), Value::Bool(!is_open));
-        ledger_map.insert(
-            "ledger_index".to_owned(),
-            if api_version >= 2 {
-                json!(seq)
-            } else {
-                Value::String(seq.to_string())
-            },
-        );
-        ledger_map.insert(
-            "parent_hash".to_owned(),
-            Value::String(hex::encode_upper(header.parent_hash)),
-        );
-        // Match `rippled::LedgerToJson.cpp:82-94`: open ledgers without `full` omit
-        // `account_hash`/`ledger_hash`/`close_time` until closed.
-        if !is_open || full {
+        if binary {
+            ledger_map.insert("closed".to_owned(), Value::Bool(!is_open));
+            if !is_open {
+                ledger_map.insert(
+                    "ledger_data".to_owned(),
+                    Value::String(hex::encode_upper(header.encode_raw(false))),
+                );
+            }
+        } else {
+            ledger_map.insert("closed".to_owned(), Value::Bool(!is_open));
             ledger_map.insert(
-                "account_hash".to_owned(),
-                Value::String(hex::encode_upper(header.account_hash)),
-            );
-            ledger_map.insert("close_flags".to_owned(), json!(header.close_flags));
-            ledger_map.insert("close_time".to_owned(), json!(header.close_time));
-            ledger_map.insert(
-                "close_time_iso".to_owned(),
-                Value::String(crate::rpc::history::ripple_epoch_to_iso(header.close_time)),
+                "ledger_index".to_owned(),
+                if api_version >= 2 {
+                    json!(seq)
+                } else {
+                    Value::String(seq.to_string())
+                },
             );
             ledger_map.insert(
-                "close_time_resolution".to_owned(),
-                json!(header.close_time_resolution),
+                "parent_hash".to_owned(),
+                Value::String(hex::encode_upper(header.parent_hash)),
             );
-            ledger_map.insert("ledger_hash".to_owned(), Value::String(hash_hex.clone()));
-            ledger_map.insert(
-                "parent_close_time".to_owned(),
-                json!(header.parent_close_time),
-            );
-            ledger_map.insert(
-                "total_coins".to_owned(),
-                Value::String(header.drops.to_string()),
-            );
-            ledger_map.insert(
-                "transaction_hash".to_owned(),
-                Value::String(hex::encode_upper(header.tx_hash)),
-            );
+            // Match `rippled::LedgerToJson.cpp:82-94`: open ledgers without `full` omit
+            // `account_hash`/`ledger_hash`/`close_time` until closed.
+            if !is_open || full {
+                ledger_map.insert(
+                    "account_hash".to_owned(),
+                    Value::String(hex::encode_upper(header.account_hash)),
+                );
+                ledger_map.insert("close_flags".to_owned(), json!(header.close_flags));
+                ledger_map.insert("close_time".to_owned(), json!(header.close_time));
+                ledger_map.insert(
+                    "close_time_iso".to_owned(),
+                    Value::String(crate::rpc::history::ripple_epoch_to_iso(header.close_time)),
+                );
+                ledger_map.insert(
+                    "close_time_resolution".to_owned(),
+                    json!(header.close_time_resolution),
+                );
+                ledger_map.insert("ledger_hash".to_owned(), Value::String(hash_hex.clone()));
+                ledger_map.insert(
+                    "parent_close_time".to_owned(),
+                    json!(header.parent_close_time),
+                );
+                ledger_map.insert(
+                    "total_coins".to_owned(),
+                    Value::String(header.drops.to_string()),
+                );
+                ledger_map.insert(
+                    "transaction_hash".to_owned(),
+                    Value::String(hex::encode_upper(header.tx_hash)),
+                );
+            }
         }
 
         const MAX_LEDGER_INLINE_TXS: usize = 4096;

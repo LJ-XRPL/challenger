@@ -30,15 +30,17 @@ use xrpl_tx_engine::{
 use crate::error::RpcError;
 use crate::ledger_store::open_view_from_bonneville;
 
-/// Maximum entries allowed in `source_currencies` (matches `rippled` `MAX_SOURCE_CURRENCIES`).
+/// Maximum entries allowed in explicit `source_currencies` (matches `rippled` `kMaxSrcCur`).
 const MAX_SOURCE_CURRENCIES: usize = 18;
+/// Maximum auto-discovered source currencies (matches `rippled` `kMaxAutoSrcCur`).
+const MAX_AUTO_SOURCE_CURRENCIES: usize = 88;
 /// Maximum trustlines scanned per account in `LineCache` to bound CPU on large gateway accounts.
 const MAX_LINES_PER_ACCOUNT: usize = 256;
 /// Maximum total owner-directory entries inspected per account before stopping (prevents DoS on
 /// non-trustline-heavy accounts while still allowing 16x headroom over `MAX_LINES_PER_ACCOUNT`).
 const MAX_OWNER_DIR_SCAN: usize = 4096;
-/// Maximum alternatives returned in `ripple_path_find` (matches `rippled`).
-const MAX_ALTERNATIVES: usize = 4;
+/// Maximum paths per source-currency alternative (matches `rippled` `kMaxPaths`).
+const MAX_PATHS_PER_ALTERNATIVE: usize = 4;
 /// Maximum intermediate IOU bridge candidates tested per source currency.
 const MAX_MID_BRIDGES: usize = 6;
 
@@ -181,10 +183,19 @@ pub(crate) fn ripple_path_find_on_view(
     let (deliver, deliver_all) = parse_destination_amount(dst_amt_val)?;
 
     let explicit_send_max = match params.get("send_max") {
-        Some(v) if !v.is_null() => Some(
-            amount_from_json(v)
-                .map_err(|e| RpcError::invalid_params(format!("Invalid 'send_max': {e}")))?,
-        ),
+        Some(v) if !v.is_null() => {
+            if !deliver_all {
+                return Err(RpcError {
+                    error: "dstAmtMalformed",
+                    code: Some(51),
+                    message: "Destination amount/currency/issuer is malformed.".to_owned(),
+                });
+            }
+            Some(
+                amount_from_json(v)
+                    .map_err(|e| RpcError::invalid_params(format!("Invalid 'send_max': {e}")))?,
+            )
+        }
         _ => None,
     };
 
@@ -209,7 +220,7 @@ pub(crate) fn ripple_path_find_on_view(
 
     // Verify source account exists.
     if view.read(&Keylet::account(&src)).ok().flatten().is_none() {
-        return Err(RpcError::act_not_found("Source account not found."));
+        return Err(RpcError::src_act_not_found("Source account not found."));
     }
 
     let mut cache = LineCache::new();
@@ -227,7 +238,7 @@ pub(crate) fn ripple_path_find_on_view(
     // Build small set of intermediate bridge issues from both accounts' trustlines.
     let mid_bridges = collect_bridge_issues(&src_lines, &dst_lines, deliver.issue());
 
-    let mut alternatives: Vec<(STAmount, Vec<Path>)> = Vec::new();
+    let mut alternatives: Vec<(STAmount, STAmount, Vec<Path>)> = Vec::new();
 
     for src_issue in src_issues {
         // Skip impossible self-send of identical asset unless different issuer.
@@ -254,7 +265,7 @@ pub(crate) fn ripple_path_find_on_view(
             }
         };
 
-        if let Some((best_in, best_paths)) = evaluate_source_issue(
+        if let Some((best_in, best_out, best_paths)) = evaluate_source_issue(
             view,
             src,
             dst,
@@ -267,30 +278,42 @@ pub(crate) fn ripple_path_find_on_view(
             &dst_lines,
             &mid_bridges,
         ) {
-            alternatives.push((best_in, best_paths));
+            alternatives.push((best_in, best_out, best_paths));
         }
     }
 
-    // Sort alternatives deterministically (XRP first or lowest amount within same issue).
+    // Sort alternatives deterministically (XRP first; maximize output for deliver-all,
+    // or minimize input amount for fixed-delivery requests). Do not truncate across
+    // source currencies (rippled returns up to one alternative per source currency).
     alternatives.sort_by(|a, b| {
         a.0.is_native()
             .cmp(&b.0.is_native())
             .reverse()
-            .then_with(|| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| {
+                if deliver_all {
+                    b.1.partial_cmp(&a.1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+                } else {
+                    a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
+                }
+            })
     });
-    alternatives.truncate(MAX_ALTERNATIVES);
 
     let alts_json: Vec<Value> = alternatives
         .into_iter()
-        .map(|(src_amt, paths)| {
+        .map(|(src_amt, dst_amt, paths)| {
             let paths_json: Vec<Value> = paths
                 .iter()
                 .map(|p| Value::Array(p.iter().map(path_step_to_json).collect()))
                 .collect();
-            json!({
-                "paths_computed": paths_json,
-                "source_amount": amount_to_json(&src_amt),
-            })
+            let mut entry = serde_json::Map::new();
+            entry.insert("paths_computed".to_owned(), Value::Array(paths_json));
+            entry.insert("source_amount".to_owned(), amount_to_json(&src_amt));
+            if deliver_all {
+                entry.insert("destination_amount".to_owned(), amount_to_json(&dst_amt));
+            }
+            Value::Object(entry)
         })
         .collect();
 
@@ -322,7 +345,8 @@ pub(crate) fn ripple_path_find_on_view(
 }
 
 /// Evaluates candidate paths for a single `(src_issue -> deliver)` pair and returns
-/// the cheapest `(source_amount, paths_computed)` that satisfies `deliver`.
+/// the best `(source_amount, destination_amount, paths_computed)` that satisfies `deliver`
+/// (minimizing `source_amount`, or maximizing `destination_amount` when `deliver_all` is set).
 #[allow(clippy::too_many_arguments)]
 fn evaluate_source_issue(
     view: &OpenView,
@@ -336,9 +360,9 @@ fn evaluate_source_issue(
     src_lines: &[CachedLine],
     dst_lines: &[CachedLine],
     mid_bridges: &[Issue],
-) -> Option<(STAmount, Vec<Path>)> {
+) -> Option<(STAmount, STAmount, Vec<Path>)> {
     let dst_issue = deliver.issue();
-    let mut best: Option<(STAmount, Vec<Path>)> = None;
+    let mut best: Option<(STAmount, STAmount, Vec<Path>)> = None;
     let mut partial_paths: Vec<Path> = Vec::new();
 
     // 0) Direct XRP -> XRP transfer (`flow()` is only for IOU/cross-currency strands).
@@ -352,7 +376,7 @@ fn evaluate_source_issue(
         if !disallow_xrp {
             let amt = if deliver_all { send_max } else { deliver };
             if !amt.is_zero() && !amt.is_negative() && send_max >= amt {
-                return Some((amt, Vec::new()));
+                return Some((amt, amt, Vec::new()));
             }
         }
         return None;
@@ -371,7 +395,7 @@ fn evaluate_source_issue(
         domain,
     ) {
         if deliver_all || out_amt >= deliver {
-            update_best(&mut best, in_amt, Vec::new());
+            update_best(&mut best, in_amt, out_amt, Vec::new(), deliver_all);
         }
     }
 
@@ -440,14 +464,17 @@ fn evaluate_source_issue(
             domain,
         ) {
             if deliver_all || out_amt >= deliver {
-                update_best(&mut best, in_amt, vec![path]);
-            } else if !out_amt.is_zero() && !out_amt.is_negative() && partial_paths.len() < 4 {
+                update_best(&mut best, in_amt, out_amt, vec![path], deliver_all);
+            } else if !out_amt.is_zero()
+                && !out_amt.is_negative()
+                && partial_paths.len() < MAX_PATHS_PER_ALTERNATIVE
+            {
                 partial_paths.push(path);
             }
         }
     }
 
-    // 5) If no single path filled 100%, test combined multi-strand PathSet (up to 4 paths).
+    // 5) If no single path filled 100%, test combined multi-strand PathSet (up to kMaxPaths = 4).
     if best.is_none() && !partial_paths.is_empty() {
         let ps = PathSet(partial_paths.clone());
         if let Some((in_amt, out_amt)) = price_candidate(
@@ -462,7 +489,7 @@ fn evaluate_source_issue(
             domain,
         ) {
             if deliver_all || out_amt >= deliver {
-                update_best(&mut best, in_amt, partial_paths);
+                update_best(&mut best, in_amt, out_amt, partial_paths, deliver_all);
             }
         }
     }
@@ -512,11 +539,25 @@ fn price_candidate(
     }
 }
 
-fn update_best(best: &mut Option<(STAmount, Vec<Path>)>, in_amt: STAmount, paths: Vec<Path>) {
+fn update_best(
+    best: &mut Option<(STAmount, STAmount, Vec<Path>)>,
+    in_amt: STAmount,
+    out_amt: STAmount,
+    paths: Vec<Path>,
+    deliver_all: bool,
+) {
     match best {
-        None => *best = Some((in_amt, paths)),
-        Some((cur_in, _)) if in_amt < *cur_in => *best = Some((in_amt, paths)),
-        _ => {}
+        None => *best = Some((in_amt, out_amt, paths)),
+        Some((cur_in, cur_out, _)) => {
+            let is_better = if deliver_all {
+                out_amt > *cur_out || (out_amt == *cur_out && in_amt < *cur_in)
+            } else {
+                in_amt < *cur_in
+            };
+            if is_better {
+                *best = Some((in_amt, out_amt, paths));
+            }
+        }
     }
 }
 
@@ -630,7 +671,7 @@ fn resolve_source_issues(
             if let Ok(issue) = Issue::iou(line.currency, line.peer) {
                 if seen.insert(issue) {
                     out.push(issue);
-                    if out.len() >= MAX_SOURCE_CURRENCIES {
+                    if out.len() >= MAX_AUTO_SOURCE_CURRENCIES {
                         break;
                     }
                 }
@@ -907,5 +948,169 @@ mod tests {
         let paths = alts[0]["paths_computed"].as_array().unwrap();
         assert_eq!(paths.len(), 1);
         assert_eq!(paths[0][0]["currency"], "XRP");
+    }
+
+    #[test]
+    fn pathfind_missing_source_account_returns_src_act_not_found() {
+        let (view, header, _, bob, _, _) = setup_dex_view();
+        let missing = AccountId::from_bytes([0xFE; 20]);
+        let params = json!({
+            "source_account": missing.to_base58(),
+            "destination_account": bob.to_base58(),
+            "destination_amount": "1000000"
+        });
+        let err = ripple_path_find_on_view(&view, &header, false, true, &params).unwrap_err();
+        assert_eq!(err.error, "srcActNotFound");
+        assert_eq!(err.code, Some(67));
+    }
+
+    #[test]
+    fn pathfind_rejects_send_max_unless_deliver_all() {
+        let (view, header, alice, bob, _, _) = setup_dex_view();
+        let params = json!({
+            "source_account": alice.to_base58(),
+            "destination_account": bob.to_base58(),
+            "destination_amount": "1000000",
+            "send_max": "2000000"
+        });
+        let err = ripple_path_find_on_view(&view, &header, false, true, &params).unwrap_err();
+        assert_eq!(err.error, "dstAmtMalformed");
+        assert_eq!(err.code, Some(51));
+    }
+
+    #[test]
+    fn pathfind_deliver_all_emits_destination_amount_and_maximizes_output() {
+        let (view, header, alice, bob, gw, _) = setup_dex_view();
+        let params = json!({
+            "source_account": alice.to_base58(),
+            "destination_account": bob.to_base58(),
+            "destination_amount": {
+                "currency": "EUR",
+                "issuer": gw.to_base58(),
+                "value": "-1"
+            },
+            "send_max": "20000000"
+        });
+        let res = ripple_path_find_on_view(&view, &header, false, true, &params).unwrap();
+        let alts = res["alternatives"].as_array().unwrap();
+        assert_eq!(alts.len(), 1);
+        assert_eq!(alts[0]["source_amount"], "20000000");
+        assert_eq!(alts[0]["destination_amount"]["currency"], "EUR");
+        assert_eq!(alts[0]["destination_amount"]["value"], "20");
+
+        // Verify update_best maximizes out_amt when deliver_all = true.
+        let mut best = None;
+        update_best(
+            &mut best,
+            STAmount::xrp(10_000_000).unwrap(),
+            iou(eur(), gw, "5"),
+            Vec::new(),
+            true,
+        );
+        update_best(
+            &mut best,
+            STAmount::xrp(20_000_000).unwrap(),
+            iou(eur(), gw, "15"),
+            vec![vec![PathStep::currency_issuer(Currency::XRP, None)]],
+            true,
+        );
+        let (best_in, best_out, best_paths) = best.unwrap();
+        assert_eq!(best_in, STAmount::xrp(20_000_000).unwrap());
+        assert_eq!(best_out, iou(eur(), gw, "15"));
+        assert_eq!(best_paths.len(), 1);
+    }
+
+    #[test]
+    fn pathfind_does_not_truncate_alternatives_beyond_four_source_currencies() {
+        use xrpl_crypto::{KeyType, Seed};
+
+        let (mut view, header, alice, bob, gw, mm) = setup_dex_view();
+        let make_pk = |b: u8| {
+            Seed::from_bytes([b; 16])
+                .derive_node_keypair(KeyType::Ed25519)
+                .unwrap()
+                .0
+                 .0
+                .as_bytes()
+                .to_vec()
+        };
+        let alice_pk = make_pk(0x11);
+        let gw_pk = make_pk(0x33);
+        let mm_pk = make_pk(0x44);
+
+        let mut apply_setup = |tx: STObject| {
+            let r = apply_transaction(&mut view, tx, ApplyFlags::PREVERIFIED_SIG).unwrap();
+            assert!(r.ter.is_tes_success(), "setup tx failed: {:?}", r.ter);
+        };
+
+        // Add 4 more currencies (GBP, JPY, CAD, AUD) so alice has 5 IOU currencies + XRP = 6 total.
+        let mut alice_seq = 2u32;
+        let mut mm_seq = 5u32;
+        for (gw_seq, code) in (4u32..).zip(["GBP", "JPY", "CAD", "AUD"]) {
+            let cur = Currency::from_iso(code).unwrap();
+            for (acct, pk, seq) in [
+                (alice, &alice_pk, &mut alice_seq),
+                (mm, &mm_pk, &mut mm_seq),
+            ] {
+                let mut ts = STObject::new();
+                ts.set_u16(sf::TRANSACTION_TYPE, TransactionType::TrustSet as u16)
+                    .unwrap();
+                ts.set_account(sf::ACCOUNT, acct).unwrap();
+                ts.set_u32(sf::SEQUENCE, *seq).unwrap();
+                *seq += 1;
+                ts.set_amount(sf::FEE, STAmount::xrp(12).unwrap()).unwrap();
+                ts.set_vl(sf::SIGNING_PUB_KEY, pk.clone()).unwrap();
+                ts.set_amount(sf::LIMIT_AMOUNT, iou(cur, gw, "10000"))
+                    .unwrap();
+                apply_setup(ts);
+            }
+            let mut pay = STObject::new();
+            pay.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+                .unwrap();
+            pay.set_account(sf::ACCOUNT, gw).unwrap();
+            pay.set_account(sf::DESTINATION, alice).unwrap();
+            pay.set_u32(sf::SEQUENCE, gw_seq).unwrap();
+            pay.set_amount(sf::FEE, STAmount::xrp(12).unwrap()).unwrap();
+            pay.set_vl(sf::SIGNING_PUB_KEY, gw_pk.clone()).unwrap();
+            pay.set_amount(sf::AMOUNT, iou(cur, gw, "100")).unwrap();
+            apply_setup(pay);
+
+            // Market maker buys `cur` for XRP so `cur -> XRP -> EUR` succeeds.
+            let mut offer = STObject::new();
+            offer
+                .set_u16(sf::TRANSACTION_TYPE, TransactionType::OfferCreate as u16)
+                .unwrap();
+            offer.set_account(sf::ACCOUNT, mm).unwrap();
+            offer.set_u32(sf::SEQUENCE, mm_seq).unwrap();
+            mm_seq += 1;
+            offer
+                .set_amount(sf::FEE, STAmount::xrp(12).unwrap())
+                .unwrap();
+            offer.set_vl(sf::SIGNING_PUB_KEY, mm_pk.clone()).unwrap();
+            offer
+                .set_amount(sf::TAKER_GETS, STAmount::xrp(50_000_000).unwrap())
+                .unwrap();
+            offer
+                .set_amount(sf::TAKER_PAYS, iou(cur, gw, "50"))
+                .unwrap();
+            apply_setup(offer);
+        }
+
+        let params = json!({
+            "source_account": alice.to_base58(),
+            "destination_account": bob.to_base58(),
+            "destination_amount": {
+                "currency": "EUR",
+                "issuer": gw.to_base58(),
+                "value": "5"
+            }
+        });
+        let res = ripple_path_find_on_view(&view, &header, false, true, &params).unwrap();
+        let alts = res["alternatives"].as_array().unwrap();
+        assert_eq!(
+            alts.len(),
+            6,
+            "expected all 6 source currencies (XRP + 5 IOUs) without 4-alt truncation: {res}"
+        );
     }
 }

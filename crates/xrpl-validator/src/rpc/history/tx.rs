@@ -565,15 +565,178 @@ const DELIVERED_AMOUNT_LEDGER_SEQ_CUTOFF: u32 = 4_594_095;
 /// `rippled` `DeliveredAmount.cpp` close time cutoff (`446_000_000` Ripple epoch seconds).
 const DELIVERED_AMOUNT_CLOSE_TIME_CUTOFF: u32 = 446_000_000;
 
-/// Synthesizes `delivered_amount` on `meta_json` and `tx_json` following `rippled`'s
-/// `DeliveredAmount.cpp` (`insertDeliveredAmount`) rules:
-/// 1. Only populated when `TransactionResult == tesSUCCESS` (`0`) and
-///    `TransactionType` is `Payment`, `CheckCash`, or `AccountDelete`.
-/// 2. If `meta.DeliveredAmount` is present, return it.
-/// 3. Else if `tx.Amount` (or `DeliverMax`) is present and
-///    `(ledger_seq >= 4_594_095 || close_time > 446_000_000 || (flags & TF_PARTIAL_PAYMENT) == 0)`,
-///    return `tx.Amount`.
-/// 4. Else return `"unavailable"`.
+fn get_nftoken_id_from_page(meta: &STObject) -> Option<Hash256> {
+    let mut prev_ids: Vec<Hash256> = Vec::new();
+    let mut final_ids: Vec<Hash256> = Vec::new();
+    let nodes = meta.get_array(&sf::AFFECTED_NODES)?;
+    for (kind, node) in nodes.iter() {
+        if node.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::NFTokenPage.as_u16()) {
+            continue;
+        }
+        if *kind == sf::CREATED_NODE {
+            if let Some(nf) = node.get_object(&sf::NEW_FIELDS) {
+                if let Some(arr) = nf.get_array(&sf::NFTOKENS) {
+                    for (_, nft) in arr.iter() {
+                        if let Some(id) = nft.get_h256(&sf::NFTOKEN_ID) {
+                            final_ids.push(id);
+                        }
+                    }
+                }
+            }
+        } else if *kind == sf::MODIFIED_NODE {
+            let Some(pf) = node.get_object(&sf::PREVIOUS_FIELDS) else {
+                continue;
+            };
+            let Some(prev_arr) = pf.get_array(&sf::NFTOKENS) else {
+                continue;
+            };
+            for (_, nft) in prev_arr.iter() {
+                if let Some(id) = nft.get_h256(&sf::NFTOKEN_ID) {
+                    prev_ids.push(id);
+                }
+            }
+            if let Some(ff) = node.get_object(&sf::FINAL_FIELDS) {
+                if let Some(final_arr) = ff.get_array(&sf::NFTOKENS) {
+                    for (_, nft) in final_arr.iter() {
+                        if let Some(id) = nft.get_h256(&sf::NFTOKEN_ID) {
+                            final_ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if final_ids.len() != prev_ids.len() + 1 {
+        return None;
+    }
+    final_ids
+        .iter()
+        .enumerate()
+        .find(|&(i, id)| prev_ids.get(i) != Some(id))
+        .map(|(_, id)| *id)
+}
+
+fn get_nftoken_ids_from_deleted_offers(meta: &STObject) -> Vec<Hash256> {
+    let mut ids: Vec<Hash256> = Vec::new();
+    let Some(nodes) = meta.get_array(&sf::AFFECTED_NODES) else {
+        return ids;
+    };
+    for (kind, node) in nodes.iter() {
+        if *kind != sf::DELETED_NODE
+            || node.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::NFTokenOffer.as_u16())
+        {
+            continue;
+        }
+        if let Some(ff) = node.get_object(&sf::FINAL_FIELDS) {
+            if let Some(id) = ff.get_h256(&sf::NFTOKEN_ID) {
+                ids.push(id);
+            }
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn get_offer_id_from_created_offer(meta: &STObject) -> Option<Hash256> {
+    let nodes = meta.get_array(&sf::AFFECTED_NODES)?;
+    for (kind, node) in nodes.iter() {
+        if *kind == sf::CREATED_NODE
+            && node.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::NFTokenOffer.as_u16())
+        {
+            return node.get_h256(&sf::LEDGER_INDEX);
+        }
+    }
+    None
+}
+
+fn get_mpt_issuance_id_from_created(meta: &STObject) -> Option<[u8; 24]> {
+    let nodes = meta.get_array(&sf::AFFECTED_NODES)?;
+    for (kind, node) in nodes.iter() {
+        if *kind == sf::CREATED_NODE
+            && node.get_u16(&sf::LEDGER_ENTRY_TYPE)
+                == Some(LedgerEntryType::MPTokenIssuance.as_u16())
+        {
+            let nf = node.get_object(&sf::NEW_FIELDS)?;
+            let seq = nf.get_u32(&sf::SEQUENCE)?;
+            let issuer = nf.get_account(&sf::ISSUER)?;
+            return Some(Keylet::make_mpt_id(seq, &issuer));
+        }
+    }
+    None
+}
+
+/// Injects `rippled` `SyntheticFields.cpp` metadata fields (`nftoken_id`, `nftoken_ids`,
+/// `offer_id`, `mpt_issuance_id`) when `TransactionResult == tesSUCCESS`.
+fn inject_synthetic_meta_fields(
+    tx_obj: &STObject,
+    meta_obj: &STObject,
+    tx_json: &Value,
+    meta_json: &mut Value,
+) {
+    let Some(m) = meta_json.as_object_mut() else {
+        return;
+    };
+    let tx_type = tx_json.get("TransactionType").and_then(Value::as_str);
+    match tx_type {
+        Some("NFTokenMint") => {
+            if let Some(nft_id) = get_nftoken_id_from_page(meta_obj) {
+                m.insert(
+                    "nftoken_id".to_owned(),
+                    Value::String(hex::encode_upper(nft_id.as_bytes())),
+                );
+            }
+            if tx_obj.get_amount(&sf::AMOUNT).is_some() {
+                if let Some(offer_id) = get_offer_id_from_created_offer(meta_obj) {
+                    m.insert(
+                        "offer_id".to_owned(),
+                        Value::String(hex::encode_upper(offer_id.as_bytes())),
+                    );
+                }
+            }
+        }
+        Some("NFTokenAcceptOffer") => {
+            let ids = get_nftoken_ids_from_deleted_offers(meta_obj);
+            if let Some(first) = ids.first() {
+                m.insert(
+                    "nftoken_id".to_owned(),
+                    Value::String(hex::encode_upper(first.as_bytes())),
+                );
+            }
+        }
+        Some("NFTokenCancelOffer") => {
+            let ids = get_nftoken_ids_from_deleted_offers(meta_obj);
+            m.insert(
+                "nftoken_ids".to_owned(),
+                Value::Array(
+                    ids.into_iter()
+                        .map(|id| Value::String(hex::encode_upper(id.as_bytes())))
+                        .collect(),
+                ),
+            );
+        }
+        Some("NFTokenCreateOffer") => {
+            if let Some(offer_id) = get_offer_id_from_created_offer(meta_obj) {
+                m.insert(
+                    "offer_id".to_owned(),
+                    Value::String(hex::encode_upper(offer_id.as_bytes())),
+                );
+            }
+        }
+        Some("MPTokenIssuanceCreate") => {
+            if let Some(mpt_id) = get_mpt_issuance_id_from_created(meta_obj) {
+                m.insert(
+                    "mpt_issuance_id".to_owned(),
+                    Value::String(hex::encode_upper(mpt_id)),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Synthesizes `delivered_amount` and `rippled` `SyntheticFields.cpp` metadata fields
+/// (`nftoken_id`, `nftoken_ids`, `offer_id`, `mpt_issuance_id`) on `meta_json` / `tx_json`.
 pub(crate) fn inject_delivered_amount(
     tx_obj: &STObject,
     meta_obj: &STObject,
@@ -582,10 +745,11 @@ pub(crate) fn inject_delivered_amount(
     ledger_seq: u32,
     close_time: u32,
 ) {
-    // 1. Require tesSUCCESS (0) and Payment | CheckCash | AccountDelete.
+    // 1. Require tesSUCCESS (0) for all synthetic fields.
     if meta_obj.get_u8(&sf::TRANSACTION_RESULT) != Some(0) {
         return;
     }
+    inject_synthetic_meta_fields(tx_obj, meta_obj, tx_json, meta_json);
     let tx_type = tx_json.get("TransactionType").and_then(Value::as_str);
     if !matches!(tx_type, Some("Payment" | "CheckCash" | "AccountDelete")) {
         return;
@@ -738,7 +902,7 @@ pub(super) fn format_tx_entry_versioned(
             }
             return Ok(out);
         }
-        return Ok(json!({
+        let mut out = json!({
             "status": "success",
             "hash": hash_str,
             "ledger_index": seq,
@@ -746,7 +910,11 @@ pub(super) fn format_tx_entry_versioned(
             "tx": hex::encode_upper(raw_tx),
             "meta": hex::encode_upper(raw_meta),
             "validated": true,
-        }));
+        });
+        if let Some(c) = ctid {
+            out["ctid"] = Value::String(c);
+        }
+        return Ok(out);
     }
     let tx_obj = deserialize(raw_tx).map_err(syntax)?;
     let meta_obj = match meta_obj_for_idx {
@@ -785,34 +953,141 @@ pub(super) fn format_tx_entry_versioned(
         }
         return Ok(out);
     }
+    if tx_json.get("TransactionType").and_then(Value::as_str) == Some("Payment")
+        && tx_json.get("Amount").is_some()
+    {
+        tx_json["DeliverMax"] = tx_json["Amount"].clone();
+    }
     tx_json["status"] = json!("success");
     tx_json["hash"] = json!(hash_str);
+    tx_json["inLedger"] = json!(seq);
     tx_json["ledger_index"] = json!(seq);
     tx_json["date"] = json!(header.close_time);
     tx_json["meta"] = meta_json;
     tx_json["validated"] = json!(true);
+    if let Some(c) = ctid {
+        tx_json["ctid"] = Value::String(c);
+    }
     Ok(tx_json)
 }
 
-/// Implements `tx` lookup by transaction hash across local validated ledger snapshots.
-pub(crate) fn tx_lookup(manager: &mut LedgerManager, params: &Value) -> Result<Value, RpcError> {
-    let api_version = parse_api_version(params)?;
-    let (tx_hash, binary) = parse_tx_lookup_params(params)?;
-    let (oldest, latest) = manager.validated_seq_bounds();
-    if oldest == 0 {
-        return Err(RpcError::txn_not_found("Transaction not found."));
-    }
-    let scan_min = oldest.max(latest.saturating_sub(1023));
-    for seq in (scan_min..=latest).rev() {
-        let Some((header, tx_map)) = manager.get_header_and_tx_map_by_seq(seq).map_err(syntax)?
-        else {
-            continue;
-        };
-        if let Some(bytes) = tx_map.get(&tx_hash.0) {
-            return format_tx_entry_versioned(&header, &tx_hash, bytes, binary, api_version, 0);
+fn find_tx_by_index_in_map(
+    tx_map: &SHAMap,
+    target_index: u16,
+) -> Result<Option<(Hash256, &[u8])>, RpcError> {
+    let target = u32::from(target_index);
+    for (key, payload) in tx_map.iter() {
+        let mut cursor = payload;
+        let _raw_tx = read_vl(&mut cursor).map_err(syntax)?;
+        let raw_meta = read_vl(&mut cursor).map_err(syntax)?;
+        let meta = deserialize(raw_meta).map_err(syntax)?;
+        if meta.get_u32(&sf::TRANSACTION_INDEX) == Some(target) {
+            return Ok(Some((Hash256(*key), payload)));
         }
     }
-    Err(RpcError::txn_not_found("Transaction not found."))
+    Ok(None)
+}
+
+fn txn_not_found_with_searched_all(searched_all: bool) -> Value {
+    json!({
+        "status": "error",
+        "error": "txnNotFound",
+        "error_code": 29,
+        "error_message": "Transaction not found.",
+        "searched_all": searched_all,
+    })
+}
+
+/// Implements `tx` lookup by transaction hash or CTID across local validated ledger snapshots.
+pub(crate) fn tx_lookup(manager: &mut LedgerManager, params: &Value) -> Result<Value, RpcError> {
+    let api_version = parse_api_version(params)?;
+    let parsed = parse_tx_lookup_params(params)?;
+    let node_net_id = manager.network_id().unwrap_or(0);
+
+    match parsed.query {
+        TxQuery::Ctid {
+            ledger_seq,
+            tx_index,
+            network_id,
+        } => {
+            if u32::from(network_id) != node_net_id {
+                return Err(RpcError {
+                    error: "wrongNetwork",
+                    code: Some(4),
+                    message: format!(
+                        "Wrong network. You should submit this request to a node running on NetworkID: {network_id}"
+                    ),
+                });
+            }
+            if let Some((header, tx_map)) = manager
+                .get_header_and_tx_map_by_seq(ledger_seq)
+                .map_err(syntax)?
+            {
+                if let Some((tx_hash, bytes)) = find_tx_by_index_in_map(&tx_map, tx_index)? {
+                    return format_tx_entry_versioned(
+                        &header,
+                        &tx_hash,
+                        bytes,
+                        parsed.binary,
+                        api_version,
+                        node_net_id,
+                    );
+                }
+            }
+            if let Some((min_l, max_l)) = parsed.ledger_range {
+                let searched_all = (min_l..=max_l).all(|seq| manager.is_seq_validated(seq));
+                return Ok(txn_not_found_with_searched_all(searched_all));
+            }
+            Err(RpcError::txn_not_found("Transaction not found."))
+        }
+        TxQuery::Hash(tx_hash) => {
+            if let Some((min_l, max_l)) = parsed.ledger_range {
+                let mut searched_all = true;
+                for seq in (min_l..=max_l).rev() {
+                    let Some((header, tx_map)) =
+                        manager.get_header_and_tx_map_by_seq(seq).map_err(syntax)?
+                    else {
+                        searched_all = false;
+                        continue;
+                    };
+                    if let Some(bytes) = tx_map.get(&tx_hash.0) {
+                        return format_tx_entry_versioned(
+                            &header,
+                            &tx_hash,
+                            bytes,
+                            parsed.binary,
+                            api_version,
+                            node_net_id,
+                        );
+                    }
+                }
+                return Ok(txn_not_found_with_searched_all(searched_all));
+            }
+            let (oldest, latest) = manager.validated_seq_bounds();
+            if oldest == 0 {
+                return Err(RpcError::txn_not_found("Transaction not found."));
+            }
+            let scan_min = oldest.max(latest.saturating_sub(1023));
+            for seq in (scan_min..=latest).rev() {
+                let Some((header, tx_map)) =
+                    manager.get_header_and_tx_map_by_seq(seq).map_err(syntax)?
+                else {
+                    continue;
+                };
+                if let Some(bytes) = tx_map.get(&tx_hash.0) {
+                    return format_tx_entry_versioned(
+                        &header,
+                        &tx_hash,
+                        bytes,
+                        parsed.binary,
+                        api_version,
+                        node_net_id,
+                    );
+                }
+            }
+            Err(RpcError::txn_not_found("Transaction not found."))
+        }
+    }
 }
 
 /// Lock-free header-only `ledger` response served directly from a published tip header.
@@ -839,20 +1114,28 @@ pub(crate) fn try_ledger_header_from_tip(
     if want_txs || want_expand || want_accounts || want_full {
         return None;
     }
+    let binary = params
+        .get("binary")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let api_version = match parse_api_version(params) {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
     let hash_hex = hex::encode_upper(header.hash);
-    let close_iso = ripple_epoch_to_iso(header.close_time);
-    let ledger_index_val = if api_version >= 2 {
-        json!(header.ledger_seq)
+    let ledger = if binary {
+        json!({
+            "closed": true,
+            "ledger_data": hex::encode_upper(header.encode_raw(false)),
+        })
     } else {
-        Value::String(header.ledger_seq.to_string())
-    };
-    Some(Ok(json!({
-        "status": "success",
-        "ledger": {
+        let close_iso = ripple_epoch_to_iso(header.close_time);
+        let ledger_index_val = if api_version >= 2 {
+            json!(header.ledger_seq)
+        } else {
+            Value::String(header.ledger_seq.to_string())
+        };
+        json!({
             "accepted": header.accepted,
             "account_hash": hex::encode_upper(header.account_hash),
             "close_flags": header.close_flags,
@@ -869,7 +1152,11 @@ pub(crate) fn try_ledger_header_from_tip(
             "totalCoins": header.drops.to_string(),
             "total_coins": header.drops.to_string(),
             "transaction_hash": hex::encode_upper(header.tx_hash),
-        },
+        })
+    };
+    Some(Ok(json!({
+        "status": "success",
+        "ledger": ledger,
         "ledger_hash": hash_hex,
         "ledger_index": header.ledger_seq,
         "validated": validated,
@@ -1039,12 +1326,18 @@ pub(crate) fn try_tx_lookup_cached(
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
-    let (tx_hash, binary) = match parse_tx_lookup_params(params) {
+    let parsed = match parse_tx_lookup_params(params) {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
+    if parsed.ledger_range.is_some() {
+        return None;
+    }
+    let TxQuery::Hash(tx_hash) = parsed.query else {
+        return None;
+    };
     let cached = cache.get_ledger_for_tx(&tx_hash.0)?;
-    match format_tx_from_cached(&cached, &tx_hash, binary, api_version) {
+    match format_tx_from_cached(&cached, &tx_hash, parsed.binary, api_version) {
         Ok(Some(v)) => Some(Ok(v)),
         Ok(None) => None,
         Err(e) => Some(Err(e)),
@@ -1060,41 +1353,129 @@ pub(crate) fn tx_lookup_from_store(
     params: &Value,
 ) -> Result<Value, RpcError> {
     let api_version = parse_api_version(params)?;
-    let (tx_hash, binary) = parse_tx_lookup_params(params)?;
-    if let Some(cached) = cache.get_ledger_for_tx(&tx_hash.0) {
-        if let Some(val) = format_tx_from_cached(&cached, &tx_hash, binary, api_version)? {
-            return Ok(val);
+    let parsed = parse_tx_lookup_params(params)?;
+    match parsed.query {
+        TxQuery::Ctid {
+            ledger_seq,
+            tx_index,
+            network_id,
+        } => {
+            if let Some(&(_, ledger_hash)) =
+                recent_validated.iter().find(|&&(seq, _)| seq == ledger_seq)
+            {
+                let cached = if let Some(entry) = cache.get_ledger(&ledger_hash) {
+                    Some(entry)
+                } else {
+                    load_ledger_header_and_tx_map(store, &ledger_hash.0)
+                        .map_err(syntax)?
+                        .map(|(header, tx_map)| cache.insert(ledger_hash, header, tx_map))
+                };
+                if let Some(entry) = cached {
+                    if let Some((tx_hash, bytes)) =
+                        find_tx_by_index_in_map(&entry.tx_map, tx_index)?
+                    {
+                        return format_tx_entry_versioned(
+                            &entry.header,
+                            &tx_hash,
+                            bytes,
+                            parsed.binary,
+                            api_version,
+                            u32::from(network_id),
+                        );
+                    }
+                }
+            }
+            if let Some((min_l, max_l)) = parsed.ledger_range {
+                let seqs: HashSet<u32> = recent_validated.iter().map(|&(s, _)| s).collect();
+                let searched_all = (min_l..=max_l).all(|s| seqs.contains(&s));
+                return Ok(txn_not_found_with_searched_all(searched_all));
+            }
+            Err(RpcError::txn_not_found("Transaction not found."))
+        }
+        TxQuery::Hash(tx_hash) => {
+            if let Some((min_l, max_l)) = parsed.ledger_range {
+                let seq_to_hash: HashMap<u32, Hash256> =
+                    recent_validated.iter().copied().collect();
+                let mut searched_all = true;
+                for seq in (min_l..=max_l).rev() {
+                    let Some(&ledger_hash) = seq_to_hash.get(&seq) else {
+                        searched_all = false;
+                        continue;
+                    };
+                    if let Some(entry) = cache.get_ledger(&ledger_hash) {
+                        if let Some(val) = format_tx_from_cached(
+                            &entry,
+                            &tx_hash,
+                            parsed.binary,
+                            api_version,
+                        )? {
+                            return Ok(val);
+                        }
+                        continue;
+                    }
+                    let Some((header, tx_map)) =
+                        load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
+                    else {
+                        searched_all = false;
+                        continue;
+                    };
+                    let tmp = CachedTxLedger {
+                        header,
+                        tx_map,
+                        tx_hashes: Vec::new(),
+                    };
+                    if let Some(val) =
+                        format_tx_from_cached(&tmp, &tx_hash, parsed.binary, api_version)?
+                    {
+                        return Ok(val);
+                    }
+                }
+                return Ok(txn_not_found_with_searched_all(searched_all));
+            }
+            if let Some(cached) = cache.get_ledger_for_tx(&tx_hash.0) {
+                if let Some(val) =
+                    format_tx_from_cached(&cached, &tx_hash, parsed.binary, api_version)?
+                {
+                    return Ok(val);
+                }
+            }
+            for (offset, &(_seq, ledger_hash)) in recent_validated.iter().rev().enumerate() {
+                if let Some(entry) = cache.get_ledger(&ledger_hash) {
+                    if let Some(val) =
+                        format_tx_from_cached(&entry, &tx_hash, parsed.binary, api_version)?
+                    {
+                        return Ok(val);
+                    }
+                    continue;
+                }
+                let Some((header, tx_map)) =
+                    load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
+                else {
+                    continue;
+                };
+                if offset < RECENT_TX_CACHE_CAP {
+                    let cached = cache.insert(ledger_hash, header, tx_map);
+                    if let Some(val) =
+                        format_tx_from_cached(&cached, &tx_hash, parsed.binary, api_version)?
+                    {
+                        return Ok(val);
+                    }
+                } else {
+                    let tmp = CachedTxLedger {
+                        header,
+                        tx_map,
+                        tx_hashes: Vec::new(),
+                    };
+                    if let Some(val) =
+                        format_tx_from_cached(&tmp, &tx_hash, parsed.binary, api_version)?
+                    {
+                        return Ok(val);
+                    }
+                }
+            }
+            Err(RpcError::txn_not_found("Transaction not found."))
         }
     }
-    for (offset, &(_seq, ledger_hash)) in recent_validated.iter().rev().enumerate() {
-        if let Some(entry) = cache.get_ledger(&ledger_hash) {
-            if let Some(val) = format_tx_from_cached(&entry, &tx_hash, binary, api_version)? {
-                return Ok(val);
-            }
-            continue;
-        }
-        let Some((header, tx_map)) =
-            load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
-        else {
-            continue;
-        };
-        if offset < RECENT_TX_CACHE_CAP {
-            let cached = cache.insert(ledger_hash, header, tx_map);
-            if let Some(val) = format_tx_from_cached(&cached, &tx_hash, binary, api_version)? {
-                return Ok(val);
-            }
-        } else {
-            let tmp = CachedTxLedger {
-                header,
-                tx_map,
-                tx_hashes: Vec::new(),
-            };
-            if let Some(val) = format_tx_from_cached(&tmp, &tx_hash, binary, api_version)? {
-                return Ok(val);
-            }
-        }
-    }
-    Err(RpcError::txn_not_found("Transaction not found."))
 }
 
 /// Formats a single transaction entry for `ledger(transactions: true)` using `rippled`'s
@@ -1245,46 +1626,54 @@ fn format_ledger_with_txs(
     let seq = header.ledger_seq;
     let hash_hex = hex::encode_upper(header.hash);
     let mut ledger_map = serde_json::Map::new();
-    ledger_map.insert(
-        "account_hash".to_owned(),
-        Value::String(hex::encode_upper(header.account_hash)),
-    );
-    ledger_map.insert("close_flags".to_owned(), json!(header.close_flags));
-    ledger_map.insert("close_time".to_owned(), json!(header.close_time));
-    ledger_map.insert(
-        "close_time_iso".to_owned(),
-        Value::String(ripple_epoch_to_iso(header.close_time)),
-    );
-    ledger_map.insert(
-        "close_time_resolution".to_owned(),
-        json!(header.close_time_resolution),
-    );
-    ledger_map.insert("closed".to_owned(), Value::Bool(true));
-    ledger_map.insert("ledger_hash".to_owned(), Value::String(hash_hex.clone()));
-    ledger_map.insert(
-        "ledger_index".to_owned(),
-        if api_version >= 2 {
-            json!(seq)
-        } else {
-            Value::String(seq.to_string())
-        },
-    );
-    ledger_map.insert(
-        "parent_close_time".to_owned(),
-        json!(header.parent_close_time),
-    );
-    ledger_map.insert(
-        "parent_hash".to_owned(),
-        Value::String(hex::encode_upper(header.parent_hash)),
-    );
-    ledger_map.insert(
-        "total_coins".to_owned(),
-        Value::String(header.drops.to_string()),
-    );
-    ledger_map.insert(
-        "transaction_hash".to_owned(),
-        Value::String(hex::encode_upper(header.tx_hash)),
-    );
+    if binary {
+        ledger_map.insert("closed".to_owned(), Value::Bool(true));
+        ledger_map.insert(
+            "ledger_data".to_owned(),
+            Value::String(hex::encode_upper(header.encode_raw(false))),
+        );
+    } else {
+        ledger_map.insert(
+            "account_hash".to_owned(),
+            Value::String(hex::encode_upper(header.account_hash)),
+        );
+        ledger_map.insert("close_flags".to_owned(), json!(header.close_flags));
+        ledger_map.insert("close_time".to_owned(), json!(header.close_time));
+        ledger_map.insert(
+            "close_time_iso".to_owned(),
+            Value::String(ripple_epoch_to_iso(header.close_time)),
+        );
+        ledger_map.insert(
+            "close_time_resolution".to_owned(),
+            json!(header.close_time_resolution),
+        );
+        ledger_map.insert("closed".to_owned(), Value::Bool(true));
+        ledger_map.insert("ledger_hash".to_owned(), Value::String(hash_hex.clone()));
+        ledger_map.insert(
+            "ledger_index".to_owned(),
+            if api_version >= 2 {
+                json!(seq)
+            } else {
+                Value::String(seq.to_string())
+            },
+        );
+        ledger_map.insert(
+            "parent_close_time".to_owned(),
+            json!(header.parent_close_time),
+        );
+        ledger_map.insert(
+            "parent_hash".to_owned(),
+            Value::String(hex::encode_upper(header.parent_hash)),
+        );
+        ledger_map.insert(
+            "total_coins".to_owned(),
+            Value::String(header.drops.to_string()),
+        );
+        ledger_map.insert(
+            "transaction_hash".to_owned(),
+            Value::String(hex::encode_upper(header.tx_hash)),
+        );
+    }
 
     if transactions {
         let mut txs_json = Vec::new();

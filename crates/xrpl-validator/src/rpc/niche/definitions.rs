@@ -14,7 +14,8 @@ pub(crate) fn channel_verify(params: &Value) -> Result<Value, RpcError> {
     let sig_hex = params
         .get("signature")
         .and_then(Value::as_str)
-        .ok_or_else(|| RpcError::invalid_params("Missing field 'signature'."))?;
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| RpcError::invalid_params("Missing or empty field 'signature'."))?;
     let sig = hex::decode(sig_hex)
         .map_err(|_| RpcError::invalid_params("Invalid hex in 'signature'."))?;
     let pk_str = params
@@ -74,7 +75,7 @@ fn st_type_definition_name(ty: STType) -> &'static str {
         STType::Hash160 => "Hash160",
         STType::PathSet => "PathSet",
         STType::Vector256 => "Vector256",
-        STType::UInt192 => "UInt192",
+        STType::UInt192 => "Hash192",
         STType::Issue => "Issue",
         STType::Currency => "Currency",
     }
@@ -103,6 +104,7 @@ fn cached_server_definitions() -> &'static CachedServerDefinitions {
         }
 
         let mut ledger_entry_types = serde_json::Map::new();
+        ledger_entry_types.insert("Invalid".to_owned(), json!(-1));
         for code in 0u16..=0x0100 {
             if let Some(le) = LedgerEntryType::from_u16(code) {
                 ledger_entry_types.insert(le.name().to_owned(), json!(code));
@@ -114,6 +116,7 @@ fn cached_server_definitions() -> &'static CachedServerDefinitions {
         );
 
         let mut tx_types = serde_json::Map::new();
+        tx_types.insert("Invalid".to_owned(), json!(-1));
         for code in 0u16..=256 {
             if let Some(tt) = TransactionType::from_u16(code) {
                 tx_types.insert(tt.name().to_owned(), json!(code));
@@ -121,13 +124,14 @@ fn cached_server_definitions() -> &'static CachedServerDefinitions {
         }
 
         let mut tx_results = serde_json::Map::new();
-        for code in 0u8..=255 {
-            if let Some(name) = ter_code_to_name(code) {
-                tx_results.insert(name.to_owned(), json!(code));
-            }
+        for &ter in xrpl_tx_engine::ter::TER::ALL {
+            tx_results.insert(ter.token().to_owned(), json!(ter as i32));
         }
 
         let types: serde_json::Map<String, Value> = [
+            ("Done", -1),
+            ("Unknown", -2),
+            ("NotPresent", 0),
             ("UInt16", 1),
             ("UInt32", 2),
             ("UInt64", 3),
@@ -145,9 +149,9 @@ fn cached_server_definitions() -> &'static CachedServerDefinitions {
             ("PathSet", 18),
             ("Vector256", 19),
             ("UInt96", 20),
-            ("UInt192", 21),
-            ("UInt384", 22),
-            ("UInt512", 23),
+            ("Hash192", 21),
+            ("Hash384", 22),
+            ("Hash512", 23),
             ("Issue", 24),
             ("XChainBridge", 25),
             ("Currency", 26),

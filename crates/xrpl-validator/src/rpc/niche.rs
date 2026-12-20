@@ -14,7 +14,7 @@ use rayon::prelude::*;
 use serde_json::{json, Value};
 use xrpl_bonneville::StateSnapshot;
 use xrpl_codec::{
-    amount_to_json, deserialize, read_vl, sf, stobject_to_json, ter_code_to_name, Currency, Issue,
+    amount_to_json, deserialize, read_vl, sf, stobject_to_json, Currency, Issue,
     LedgerEntryType, STAmount, STObject, STType, TransactionType, ALL_FIELDS,
 };
 use xrpl_crypto::{sha512_half, AccountId, AccountPublicKey, Hash256, HashPrefix, PublicKey};

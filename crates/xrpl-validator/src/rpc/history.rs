@@ -336,14 +336,58 @@ fn parse_domain(params: &Value) -> Result<Option<Hash256>, RpcError> {
     }
 }
 
-fn parse_ledger_data_params(params: &Value) -> Result<(bool, usize, Option<Hash256>), RpcError> {
-    if params.get("type").is_some() {
-        return Err(RpcError::invalid_params(
-            "ledger_data type filters are not supported",
-        ));
+fn ledger_data_type_filter(type_str: &str) -> Result<LedgerEntryType, RpcError> {
+    match type_str {
+        "account" | "account_root" => Ok(LedgerEntryType::AccountRoot),
+        "amendments" => Ok(LedgerEntryType::Amendments),
+        "amm" => Ok(LedgerEntryType::Amm),
+        "bridge" => Ok(LedgerEntryType::Bridge),
+        "check" => Ok(LedgerEntryType::Check),
+        "credential" => Ok(LedgerEntryType::Credential),
+        "delegate" => Ok(LedgerEntryType::Delegate),
+        "deposit_preauth" => Ok(LedgerEntryType::DepositPreauth),
+        "did" => Ok(LedgerEntryType::DID),
+        "directory" => Ok(LedgerEntryType::DirectoryNode),
+        "escrow" => Ok(LedgerEntryType::Escrow),
+        "fee" | "fee_settings" => Ok(LedgerEntryType::FeeSettings),
+        "hashes" | "ledger_hashes" => Ok(LedgerEntryType::LedgerHashes),
+        "mpt_issuance" => Ok(LedgerEntryType::MPTokenIssuance),
+        "mptoken" => Ok(LedgerEntryType::MPToken),
+        "negative_unl" => Ok(LedgerEntryType::NegativeUnl),
+        "nft_offer" => Ok(LedgerEntryType::NFTokenOffer),
+        "nft_page" => Ok(LedgerEntryType::NFTokenPage),
+        "offer" => Ok(LedgerEntryType::Offer),
+        "oracle" => Ok(LedgerEntryType::Oracle),
+        "payment_channel" => Ok(LedgerEntryType::PayChannel),
+        "permissioned_domain" => Ok(LedgerEntryType::PermissionedDomain),
+        "ripple_state" | "state" => Ok(LedgerEntryType::RippleState),
+        "signer_list" => Ok(LedgerEntryType::SignerList),
+        "ticket" => Ok(LedgerEntryType::Ticket),
+        "vault" => Ok(LedgerEntryType::Vault),
+        "xchain_owned_claim_id" => Ok(LedgerEntryType::XChainOwnedClaimId),
+        "xchain_owned_create_account_claim_id" => {
+            Ok(LedgerEntryType::XChainOwnedCreateAccountClaimId)
+        }
+        other => Err(RpcError::invalid_params(format!(
+            "unsupported ledger_data type filter `{other}`"
+        ))),
     }
+}
+
+fn parse_ledger_data_params(
+    params: &Value,
+) -> Result<(bool, usize, Option<Hash256>, Option<LedgerEntryType>), RpcError> {
+    let type_filter = match params.get("type") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| RpcError::invalid_params("`type` must be a string"))?;
+            Some(ledger_data_type_filter(s)?)
+        }
+    };
     let binary = flag(params, "binary")?;
-    let lim = limit(params, if binary { 256 } else { 128 })?;
+    let lim = limit(params, if binary { 2048 } else { 256 })?;
     let marker = params
         .get("marker")
         .map(|v| {
@@ -352,7 +396,7 @@ fn parse_ledger_data_params(params: &Value) -> Result<(bool, usize, Option<Hash2
                 .ok_or_else(|| RpcError::invalid_params("marker must be a 256-bit hex key"))
         })
         .transpose()?;
-    Ok((binary, lim, marker))
+    Ok((binary, lim, marker, type_filter))
 }
 
 type BookOffersQuery = (Keylet, Keylet, Issue, Issue, Option<AccountId>, usize);
@@ -388,16 +432,164 @@ fn parse_book_offers_params(params: &Value) -> Result<BookOffersQuery, RpcError>
     Ok((book_base, book_end, taker_gets, taker_pays, taker, lim))
 }
 
-fn parse_tx_lookup_params(params: &Value) -> Result<(Hash256, bool), RpcError> {
-    let tx_hex = params
-        .get("transaction")
-        .and_then(Value::as_str)
-        .ok_or_else(|| RpcError::invalid_params("Missing `transaction` hash"))?;
-    let tx_hash = tx_hex
-        .parse::<Hash256>()
-        .map_err(|_| RpcError::invalid_params("Malformed `transaction` hash"))?;
+enum TxQuery {
+    Hash(Hash256),
+    Ctid {
+        ledger_seq: u32,
+        tx_index: u16,
+        network_id: u16,
+    },
+}
+
+struct TxLookupParams {
+    query: TxQuery,
+    binary: bool,
+    ledger_range: Option<(u32, u32)>,
+}
+
+fn decode_ctid(s: &str) -> Option<(u32, u16, u16)> {
+    if s.len() != 16 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let val = u64::from_str_radix(s, 16).ok()?;
+    if (val >> 60) != 0xC {
+        return None;
+    }
+    let ledger_seq = ((val >> 32) & 0x0FFF_FFFF) as u32;
+    let tx_index = ((val >> 16) & 0xFFFF) as u16;
+    let network_id = (val & 0xFFFF) as u16;
+    Some((ledger_seq, tx_index, network_id))
+}
+
+fn parse_tx_lookup_params(params: &Value) -> Result<TxLookupParams, RpcError> {
+    let has_tx = params.get("transaction").is_some_and(|v| !v.is_null());
+    let has_ctid = params.get("ctid").is_some_and(|v| !v.is_null());
+    if has_tx && has_ctid {
+        return Err(RpcError::invalid_params(
+            "Cannot specify both `transaction` and `ctid`.",
+        ));
+    }
+    let query = if has_tx {
+        let tx_hex = params
+            .get("transaction")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::invalid_params("Malformed `transaction` hash"))?;
+        let tx_hash = tx_hex
+            .parse::<Hash256>()
+            .map_err(|_| RpcError::invalid_params("Malformed `transaction` hash"))?;
+        TxQuery::Hash(tx_hash)
+    } else if has_ctid {
+        let ctid_hex = params
+            .get("ctid")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::invalid_params("Malformed `ctid`"))?;
+        let (ledger_seq, tx_index, network_id) =
+            decode_ctid(ctid_hex).ok_or_else(|| RpcError::invalid_params("Malformed `ctid`"))?;
+        TxQuery::Ctid {
+            ledger_seq,
+            tx_index,
+            network_id,
+        }
+    } else {
+        return Err(RpcError::invalid_params(
+            "Missing `transaction` hash or `ctid`",
+        ));
+    };
     let binary = flag(params, "binary")?;
-    Ok((tx_hash, binary))
+    let ledger_range = match (
+        params.get("min_ledger").filter(|v| !v.is_null()),
+        params.get("max_ledger").filter(|v| !v.is_null()),
+    ) {
+        (Some(min_v), Some(max_v)) => {
+            let min_l = min_v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| RpcError {
+                    error: "invalidLgrRange",
+                    code: Some(79),
+                    message: "Invalid ledger range.".to_owned(),
+                })?;
+            let max_l = max_v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| RpcError {
+                    error: "invalidLgrRange",
+                    code: Some(79),
+                    message: "Invalid ledger range.".to_owned(),
+                })?;
+            if max_l < min_l {
+                return Err(RpcError {
+                    error: "invalidLgrRange",
+                    code: Some(79),
+                    message: "Invalid ledger range.".to_owned(),
+                });
+            }
+            if max_l - min_l > 1000 {
+                return Err(RpcError {
+                    error: "excessiveLgrRange",
+                    code: Some(78),
+                    message: "Excessive ledger range.".to_owned(),
+                });
+            }
+            Some((min_l, max_l))
+        }
+        _ => None,
+    };
+    Ok(TxLookupParams {
+        query,
+        binary,
+        ledger_range,
+    })
+}
+
+fn parse_hash256_str(val: &Value, name: &str) -> Result<Hash256, RpcError> {
+    val.as_str()
+        .and_then(|s| s.parse::<Hash256>().ok())
+        .ok_or_else(|| RpcError::invalid_params(format!("{name} must be a 256-bit hex hash")))
+}
+
+fn parse_mpt_id_str(val: &Value, name: &str) -> Result<[u8; 24], RpcError> {
+    let s = val
+        .as_str()
+        .ok_or_else(|| RpcError::invalid_params(format!("{name} must be a 192-bit hex string")))?;
+    let bytes = hex::decode(s)
+        .map_err(|_| RpcError::invalid_params(format!("{name} must be a 192-bit hex string")))?;
+    let arr: [u8; 24] = bytes
+        .try_into()
+        .map_err(|_| RpcError::invalid_params(format!("{name} must be a 192-bit hex string")))?;
+    Ok(arr)
+}
+
+fn parse_fixed_shortcut(val: &Value, name: &str, keylet: Keylet) -> Result<Hash256, RpcError> {
+    if let Some(b) = val.as_bool() {
+        if b {
+            return Ok(keylet.key);
+        }
+        return Err(RpcError::invalid_params(format!("{name} must be true")));
+    }
+    parse_hash256_str(val, name)
+}
+
+fn parse_ripple_state_shortcut(rs: &Value, name: &str) -> Result<Hash256, RpcError> {
+    if rs.is_string() {
+        return parse_hash256_str(rs, name);
+    }
+    let accts = rs
+        .get("accounts")
+        .and_then(Value::as_array)
+        .filter(|a| a.len() == 2)
+        .ok_or_else(|| RpcError::invalid_params(format!("{name}.accounts must be a 2-element array")))?;
+    let a = parse_account(accts.first(), &format!("{name}.accounts[0]"))?;
+    let b = parse_account(accts.get(1), &format!("{name}.accounts[1]"))?;
+    if a == b {
+        return Err(RpcError::invalid_params("Cannot have a trustline to self."));
+    }
+    let cur_str = rs
+        .get("currency")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::invalid_params(format!("{name}.currency is required")))?;
+    let cur = parse_currency(cur_str)?;
+    Ok(Keylet::ripple_state(&a, &b, &cur).key)
 }
 
 fn parse_hash_or_acct_seq(
@@ -421,47 +613,90 @@ fn parse_hash_or_acct_seq(
     Ok(keylet(&acct, seq).key)
 }
 
-fn resolve_ledger_entry_key(params: &Value) -> Result<Hash256, RpcError> {
-    if let Some(idx) = params.get("index").and_then(Value::as_str) {
-        return idx
-            .parse::<Hash256>()
-            .map_err(|_| RpcError::invalid_params("index must be a 256-bit hex hash"));
+const LEDGER_ENTRY_SHORTCUTS: &[&str] = &[
+    "index",
+    "account_root",
+    "account",
+    "offer",
+    "ripple_state",
+    "state",
+    "ticket",
+    "escrow",
+    "amm",
+    "check",
+    "payment_channel",
+    "deposit_preauth",
+    "directory",
+    "nft_page",
+    "nft_offer",
+    "did",
+    "oracle",
+    "credential",
+    "mpt_issuance",
+    "mptoken",
+    "amendments",
+    "fee_settings",
+    "ledger_hashes",
+    "negative_unl",
+    "signer_list",
+];
+
+fn resolve_ledger_entry_key(params: &Value) -> Result<(Hash256, Option<LedgerEntryType>), RpcError> {
+    let present_count = LEDGER_ENTRY_SHORTCUTS
+        .iter()
+        .filter(|&&field| params.get(field).is_some())
+        .count();
+    if present_count > 1 {
+        return Err(RpcError::invalid_params("Too many fields provided."));
+    }
+    if present_count == 0 {
+        return Err(RpcError::invalid_params("No ledger_entry params provided."));
+    }
+
+    if let Some(idx) = params.get("index") {
+        return Ok((parse_hash256_str(idx, "index")?, None));
     }
     if let Some(acct_val) = params.get("account_root") {
         let acct = parse_account(Some(acct_val), "account_root")?;
-        return Ok(Keylet::account(&acct).key);
+        return Ok((Keylet::account(&acct).key, Some(LedgerEntryType::AccountRoot)));
+    }
+    if let Some(acct_val) = params.get("account") {
+        let acct = parse_account(Some(acct_val), "account")?;
+        return Ok((Keylet::account(&acct).key, Some(LedgerEntryType::AccountRoot)));
     }
     if let Some(offer) = params.get("offer") {
-        return parse_hash_or_acct_seq(offer, "offer", "account", "seq", Keylet::offer);
+        return Ok((
+            parse_hash_or_acct_seq(offer, "offer", "account", "seq", Keylet::offer)?,
+            Some(LedgerEntryType::Offer),
+        ));
     }
     if let Some(rs) = params.get("ripple_state") {
-        let accts = rs
-            .get("accounts")
-            .and_then(Value::as_array)
-            .filter(|a| a.len() == 2)
-            .ok_or_else(|| {
-                RpcError::invalid_params("ripple_state.accounts must be a 2-element array")
-            })?;
-        let a = parse_account(accts.first(), "ripple_state.accounts[0]")?;
-        let b = parse_account(accts.get(1), "ripple_state.accounts[1]")?;
-        let cur_str = rs
-            .get("currency")
-            .and_then(Value::as_str)
-            .ok_or_else(|| RpcError::invalid_params("ripple_state.currency is required"))?;
-        let cur = parse_currency(cur_str)?;
-        return Ok(Keylet::ripple_state(&a, &b, &cur).key);
+        return Ok((
+            parse_ripple_state_shortcut(rs, "ripple_state")?,
+            Some(LedgerEntryType::RippleState),
+        ));
+    }
+    if let Some(rs) = params.get("state") {
+        return Ok((
+            parse_ripple_state_shortcut(rs, "state")?,
+            Some(LedgerEntryType::RippleState),
+        ));
     }
     if let Some(ticket) = params.get("ticket") {
-        return parse_hash_or_acct_seq(ticket, "ticket", "account", "ticket_seq", Keylet::ticket);
+        return Ok((
+            parse_hash_or_acct_seq(ticket, "ticket", "account", "ticket_seq", Keylet::ticket)?,
+            Some(LedgerEntryType::Ticket),
+        ));
     }
     if let Some(escrow) = params.get("escrow") {
-        return parse_hash_or_acct_seq(escrow, "escrow", "owner", "seq", Keylet::escrow);
+        return Ok((
+            parse_hash_or_acct_seq(escrow, "escrow", "owner", "seq", Keylet::escrow)?,
+            Some(LedgerEntryType::Escrow),
+        ));
     }
     if let Some(amm) = params.get("amm") {
-        if let Some(s) = amm.as_str() {
-            return s
-                .parse::<Hash256>()
-                .map_err(|_| RpcError::invalid_params("amm must be a 256-bit hex hash"));
+        if amm.is_string() {
+            return Ok((parse_hash256_str(amm, "amm")?, Some(LedgerEntryType::Amm)));
         }
         let asset = parse_issue(
             amm.get("asset")
@@ -473,11 +708,252 @@ fn resolve_ledger_entry_key(params: &Value) -> Result<Hash256, RpcError> {
                 .ok_or_else(|| RpcError::invalid_params("amm.asset2 is required"))?,
             "amm.asset2",
         )?;
-        return Ok(Keylet::amm(&asset, &asset2).key);
+        return Ok((Keylet::amm(&asset, &asset2).key, Some(LedgerEntryType::Amm)));
     }
-    Err(RpcError::invalid_params(
-        "ledger_entry requires one of: index, account_root, offer, ripple_state, ticket, escrow, amm",
-    ))
+    if let Some(check) = params.get("check") {
+        return Ok((
+            parse_hash_or_acct_seq(check, "check", "account", "seq", Keylet::check_entry)?,
+            Some(LedgerEntryType::Check),
+        ));
+    }
+    if let Some(pc) = params.get("payment_channel") {
+        if pc.is_string() {
+            return Ok((
+                parse_hash256_str(pc, "payment_channel")?,
+                Some(LedgerEntryType::PayChannel),
+            ));
+        }
+        let acct = parse_account(pc.get("account"), "payment_channel.account")?;
+        let dst = parse_account(pc.get("destination"), "payment_channel.destination")?;
+        let seq = pc
+            .get("seq")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| RpcError::invalid_params("payment_channel.seq must be a u32"))?;
+        return Ok((
+            Keylet::paychan(&acct, &dst, seq).key,
+            Some(LedgerEntryType::PayChannel),
+        ));
+    }
+    if let Some(dp) = params.get("deposit_preauth") {
+        if dp.is_string() {
+            return Ok((
+                parse_hash256_str(dp, "deposit_preauth")?,
+                Some(LedgerEntryType::DepositPreauth),
+            ));
+        }
+        let has_auth = dp.get("authorized").is_some();
+        let has_creds = dp.get("authorized_credentials").is_some();
+        if has_auth == has_creds {
+            return Err(RpcError::invalid_params(
+                "deposit_preauth requires exactly one of `authorized` or `authorized_credentials`",
+            ));
+        }
+        let owner = parse_account(dp.get("owner"), "deposit_preauth.owner")?;
+        if has_auth {
+            let authorized = parse_account(dp.get("authorized"), "deposit_preauth.authorized")?;
+            return Ok((
+                Keylet::deposit_preauth(&owner, &authorized).key,
+                Some(LedgerEntryType::DepositPreauth),
+            ));
+        }
+        let arr = dp
+            .get("authorized_credentials")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty() && a.len() <= 8)
+            .ok_or_else(|| {
+                RpcError::invalid_params(
+                    "deposit_preauth.authorized_credentials must be a non-empty array (max 8)",
+                )
+            })?;
+        let mut pairs: Vec<(AccountId, Vec<u8>)> = Vec::with_capacity(arr.len());
+        for item in arr {
+            let issuer = parse_account(item.get("issuer"), "authorized_credentials.issuer")?;
+            let ct_hex = item
+                .get("credential_type")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    RpcError::invalid_params("authorized_credentials.credential_type is required")
+                })?;
+            let ct_bytes = hex::decode(ct_hex).map_err(|_| {
+                RpcError::invalid_params("authorized_credentials.credential_type must be hex")
+            })?;
+            if ct_bytes.is_empty() || ct_bytes.len() > 64 {
+                return Err(RpcError::invalid_params(
+                    "authorized_credentials.credential_type length out of range",
+                ));
+            }
+            pairs.push((issuer, ct_bytes));
+        }
+        pairs.sort();
+        pairs.dedup();
+        let hashes: Vec<Hash256> = pairs
+            .iter()
+            .map(|(iss, ct)| {
+                Hash256(xrpl_crypto::sha512_half_chunks(&[
+                    iss.as_bytes(),
+                    ct.as_slice(),
+                ]))
+            })
+            .collect();
+        return Ok((
+            Keylet::deposit_preauth_creds(&owner, &hashes).key,
+            Some(LedgerEntryType::DepositPreauth),
+        ));
+    }
+    if let Some(dir) = params.get("directory") {
+        if dir.is_string() {
+            return Ok((
+                parse_hash256_str(dir, "directory")?,
+                Some(LedgerEntryType::DirectoryNode),
+            ));
+        }
+        let has_owner = dir.get("owner").is_some();
+        let has_root = dir.get("dir_root").is_some();
+        if has_owner == has_root {
+            return Err(RpcError::invalid_params(
+                "directory requires exactly one of `owner` or `dir_root`",
+            ));
+        }
+        let sub_index = match dir.get("sub_index") {
+            None => 0u64,
+            Some(v) => v
+                .as_u64()
+                .ok_or_else(|| RpcError::invalid_params("directory.sub_index must be a u64"))?,
+        };
+        let root_key = if let Some(root_v) = dir.get("dir_root") {
+            parse_hash256_str(root_v, "directory.dir_root")?
+        } else {
+            let owner = parse_account(dir.get("owner"), "directory.owner")?;
+            Keylet::owner_dir(&owner).key
+        };
+        return Ok((
+            Keylet::page(root_key, sub_index).key,
+            Some(LedgerEntryType::DirectoryNode),
+        ));
+    }
+    if let Some(nft_page) = params.get("nft_page") {
+        return Ok((
+            parse_hash256_str(nft_page, "nft_page")?,
+            Some(LedgerEntryType::NFTokenPage),
+        ));
+    }
+    if let Some(nft_offer) = params.get("nft_offer") {
+        return Ok((
+            parse_hash_or_acct_seq(nft_offer, "nft_offer", "owner", "seq", Keylet::nftoken_offer)?,
+            Some(LedgerEntryType::NFTokenOffer),
+        ));
+    }
+    if let Some(did) = params.get("did") {
+        let acct = parse_account(Some(did), "did")?;
+        return Ok((Keylet::did(&acct).key, Some(LedgerEntryType::DID)));
+    }
+    if let Some(oracle) = params.get("oracle") {
+        return Ok((
+            parse_hash_or_acct_seq(
+                oracle,
+                "oracle",
+                "account",
+                "oracle_document_id",
+                Keylet::oracle,
+            )?,
+            Some(LedgerEntryType::Oracle),
+        ));
+    }
+    if let Some(cred) = params.get("credential") {
+        if cred.is_string() {
+            return Ok((
+                parse_hash256_str(cred, "credential")?,
+                Some(LedgerEntryType::Credential),
+            ));
+        }
+        let subject = parse_account(cred.get("subject"), "credential.subject")?;
+        let issuer = parse_account(cred.get("issuer"), "credential.issuer")?;
+        let ct_hex = cred
+            .get("credential_type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::invalid_params("credential.credential_type is required"))?;
+        let ct_bytes = hex::decode(ct_hex)
+            .map_err(|_| RpcError::invalid_params("credential.credential_type must be hex"))?;
+        if ct_bytes.is_empty() || ct_bytes.len() > 64 {
+            return Err(RpcError::invalid_params(
+                "credential.credential_type length out of range",
+            ));
+        }
+        return Ok((
+            Keylet::credential(&subject, &issuer, &ct_bytes).key,
+            Some(LedgerEntryType::Credential),
+        ));
+    }
+    if let Some(mpt_iss) = params.get("mpt_issuance") {
+        let mpt_id = parse_mpt_id_str(mpt_iss, "mpt_issuance")?;
+        return Ok((
+            Keylet::mptoken_issuance(&mpt_id).key,
+            Some(LedgerEntryType::MPTokenIssuance),
+        ));
+    }
+    if let Some(mpt) = params.get("mptoken") {
+        if mpt.is_string() {
+            return Ok((
+                parse_hash256_str(mpt, "mptoken")?,
+                Some(LedgerEntryType::MPToken),
+            ));
+        }
+        let mpt_id = parse_mpt_id_str(
+            mpt.get("mpt_issuance_id")
+                .ok_or_else(|| RpcError::invalid_params("mptoken.mpt_issuance_id is required"))?,
+            "mptoken.mpt_issuance_id",
+        )?;
+        let acct = parse_account(mpt.get("account"), "mptoken.account")?;
+        let issuance_key = Keylet::mptoken_issuance(&mpt_id).key;
+        return Ok((
+            Keylet::mptoken(&issuance_key, &acct).key,
+            Some(LedgerEntryType::MPToken),
+        ));
+    }
+    if let Some(v) = params.get("amendments") {
+        return Ok((
+            parse_fixed_shortcut(v, "amendments", Keylet::amendments())?,
+            Some(LedgerEntryType::Amendments),
+        ));
+    }
+    if let Some(v) = params.get("fee_settings") {
+        return Ok((
+            parse_fixed_shortcut(v, "fee_settings", Keylet::fees())?,
+            Some(LedgerEntryType::FeeSettings),
+        ));
+    }
+    if let Some(v) = params.get("ledger_hashes") {
+        let key = if let Some(n) = v.as_u64() {
+            let seq = u32::try_from(n)
+                .map_err(|_| RpcError::invalid_params("ledger_hashes must be a u32"))?;
+            Keylet::skip(seq).key
+        } else {
+            parse_fixed_shortcut(v, "ledger_hashes", Keylet::skip_list())?
+        };
+        return Ok((key, Some(LedgerEntryType::LedgerHashes)));
+    }
+    if let Some(v) = params.get("negative_unl") {
+        return Ok((
+            parse_fixed_shortcut(v, "negative_unl", Keylet::negative_unl())?,
+            Some(LedgerEntryType::NegativeUnl),
+        ));
+    }
+    if let Some(sl) = params.get("signer_list") {
+        if sl.is_string() {
+            return Ok((
+                parse_hash256_str(sl, "signer_list")?,
+                Some(LedgerEntryType::SignerList),
+            ));
+        }
+        let acct = parse_account(sl.get("account"), "signer_list.account")?;
+        return Ok((
+            Keylet::signers(&acct).key,
+            Some(LedgerEntryType::SignerList),
+        ));
+    }
+
+    Err(RpcError::invalid_params("No ledger_entry params provided."))
 }
 
 fn entry_type_filter(type_str: &str) -> Result<LedgerEntryType, RpcError> {
@@ -1079,13 +1555,27 @@ fn account_info_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, R
     Ok(res)
 }
 
+fn sle_raw_entry_type(raw: &[u8]) -> Result<Option<u16>, RpcError> {
+    if raw.len() >= 3 && raw[0] == 0x11 {
+        return Ok(Some(u16::from_be_bytes([raw[1], raw[2]])));
+    }
+    let sle = deserialize(raw).map_err(syntax)?;
+    Ok(sle.get_u16(&sf::LEDGER_ENTRY_TYPE))
+}
+
 fn ledger_data_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, ReadErr> {
-    let (binary, lim, marker) = parse_ledger_data_params(params)?;
+    let (binary, lim, marker, type_filter) = parse_ledger_data_params(params)?;
     let (items, has_more) = state.iter_leaves_after(marker.as_ref().map(|m| &m.0), lim)?;
     let mut result_state = Vec::with_capacity(items.len());
     let mut last = None;
     for (key, raw) in items {
         let index = hex::encode_upper(key);
+        last = Some(index.clone());
+        if let Some(expected_type) = type_filter {
+            if sle_raw_entry_type(&raw)? != Some(expected_type.as_u16()) {
+                continue;
+            }
+        }
         let entry = if binary {
             json!({"index": index, "data": hex::encode_upper(&raw)})
         } else {
@@ -1094,7 +1584,6 @@ fn ledger_data_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, Re
             entry["index"] = json!(index);
             entry
         };
-        last = Some(index);
         result_state.push(entry);
     }
     let header = state.header();
@@ -1107,7 +1596,10 @@ fn ledger_data_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, Re
     });
     if marker.is_none() {
         result["ledger"] = if binary {
-            json!({"ledger_data": hex::encode_upper(header.encode_raw(false))})
+            json!({
+                "closed": true,
+                "ledger_data": hex::encode_upper(header.encode_raw(false)),
+            })
         } else {
             json!({
                 "ledger_hash": header.hash256().to_string(),
@@ -1127,11 +1619,21 @@ fn ledger_data_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, Re
 }
 
 fn ledger_entry_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, ReadErr> {
-    let key = resolve_ledger_entry_key(params)?;
+    let (key, expected_type) = resolve_ledger_entry_key(params)?;
     let binary = flag(params, "binary")?;
     let raw = state
         .get_raw(&key.0)?
         .ok_or_else(|| RpcError::entry_not_found("Entry not found."))?;
+    if let Some(expected) = expected_type {
+        if sle_raw_entry_type(&raw)? != Some(expected.as_u16()) {
+            return Err(RpcError {
+                error: "unexpectedLedgerType",
+                code: Some(99),
+                message: "Unexpected ledger type.".to_owned(),
+            }
+            .into());
+        }
+    }
     let index_hex = hex::encode_upper(key.as_bytes());
     let header = state.header();
     let mut result = json!({
@@ -2276,11 +2778,11 @@ pub(crate) fn try_ledger_data_raw_cached(
     params: &Value,
     out: &mut Vec<u8>,
 ) -> Option<Result<(), RpcError>> {
-    let (binary, lim, marker) = match parse_ledger_data_params(params) {
+    let (binary, lim, marker, type_filter) = match parse_ledger_data_params(params) {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
-    if !binary {
+    if !binary || type_filter.is_some() {
         return None;
     }
     let (items, has_more) =
@@ -2305,7 +2807,7 @@ pub(crate) fn try_ledger_data_raw_cached(
     }
     out.push(b']');
     if marker.is_none() {
-        out.extend_from_slice(b",\"ledger\":{\"ledger_data\":\"");
+        out.extend_from_slice(b",\"ledger\":{\"closed\":true,\"ledger_data\":\"");
         out.extend_from_slice(header_raw_hex.as_bytes());
         out.extend_from_slice(b"\"}");
     }
@@ -2374,3 +2876,292 @@ use tx::{
     affected_accounts, format_ctid, format_ledger_tx_entry, format_tx_entry,
     format_tx_entry_versioned,
 };
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+    use xrpl_codec::{serialize, STArray, TransactionType};
+
+    #[test]
+    fn ctid_decode_and_mutual_exclusion_and_ledger_range() {
+        let ctid = format_ctid(12345, 7, 42).unwrap();
+        assert_eq!(decode_ctid(&ctid), Some((12345, 7, 42)));
+        assert_eq!(decode_ctid("B000000100000000"), None);
+        assert_eq!(decode_ctid("C000"), None);
+
+        let err = parse_tx_lookup_params(&json!({
+            "transaction": Hash256::ZERO.to_string(),
+            "ctid": ctid,
+        }))
+        .err()
+        .unwrap();
+        assert_eq!(err.error, "invalidParams");
+
+        let err = parse_tx_lookup_params(&json!({
+            "transaction": Hash256::ZERO.to_string(),
+            "min_ledger": 100,
+            "max_ledger": 50,
+        }))
+        .err()
+        .unwrap();
+        assert_eq!(err.error, "invalidLgrRange");
+
+        let err = parse_tx_lookup_params(&json!({
+            "transaction": Hash256::ZERO.to_string(),
+            "min_ledger": 1,
+            "max_ledger": 2000,
+        }))
+        .err()
+        .unwrap();
+        assert_eq!(err.error, "excessiveLgrRange");
+    }
+
+    #[test]
+    fn ledger_entry_shortcuts_mutual_exclusion_and_type_check() {
+        let acct = AccountId([7u8; 20]);
+        let acct2 = AccountId([8u8; 20]);
+        let addr = acct.to_base58();
+        let addr2 = acct2.to_base58();
+
+        // Mutual exclusion
+        let err = resolve_ledger_entry_key(&json!({
+            "account": addr,
+            "amendments": true,
+        }))
+        .unwrap_err();
+        assert_eq!(err.error, "invalidParams");
+
+        // All shortcuts resolve to expected Keylet & LedgerEntryType
+        assert_eq!(
+            resolve_ledger_entry_key(&json!({ "account": addr })).unwrap(),
+            (Keylet::account(&acct).key, Some(LedgerEntryType::AccountRoot))
+        );
+        assert_eq!(
+            resolve_ledger_entry_key(&json!({ "state": { "accounts": [addr, addr2], "currency": "USD" } })).unwrap(),
+            (Keylet::ripple_state(&acct, &acct2, &parse_currency("USD").unwrap()).key, Some(LedgerEntryType::RippleState))
+        );
+        assert_eq!(
+            resolve_ledger_entry_key(&json!({ "check": { "account": addr, "seq": 5 } })).unwrap(),
+            (Keylet::check_entry(&acct, 5).key, Some(LedgerEntryType::Check))
+        );
+        assert_eq!(
+            resolve_ledger_entry_key(&json!({ "payment_channel": { "account": addr, "destination": addr2, "seq": 9 } })).unwrap(),
+            (Keylet::paychan(&acct, &acct2, 9).key, Some(LedgerEntryType::PayChannel))
+        );
+        assert_eq!(
+            resolve_ledger_entry_key(&json!({ "deposit_preauth": { "owner": addr, "authorized": addr2 } })).unwrap(),
+            (Keylet::deposit_preauth(&acct, &acct2).key, Some(LedgerEntryType::DepositPreauth))
+        );
+        assert_eq!(
+            resolve_ledger_entry_key(&json!({ "directory": { "owner": addr, "sub_index": 2 } })).unwrap(),
+            (Keylet::page(Keylet::owner_dir(&acct).key, 2).key, Some(LedgerEntryType::DirectoryNode))
+        );
+        assert_eq!(
+            resolve_ledger_entry_key(&json!({ "nft_offer": { "owner": addr, "seq": 3 } })).unwrap(),
+            (Keylet::nftoken_offer(&acct, 3).key, Some(LedgerEntryType::NFTokenOffer))
+        );
+        assert_eq!(
+            resolve_ledger_entry_key(&json!({ "did": addr })).unwrap(),
+            (Keylet::did(&acct).key, Some(LedgerEntryType::DID))
+        );
+        assert_eq!(
+            resolve_ledger_entry_key(&json!({ "oracle": { "account": addr, "oracle_document_id": 11 } })).unwrap(),
+            (Keylet::oracle(&acct, 11).key, Some(LedgerEntryType::Oracle))
+        );
+        assert_eq!(
+            resolve_ledger_entry_key(&json!({ "credential": { "subject": addr, "issuer": addr2, "credential_type": "4B5943" } })).unwrap(),
+            (Keylet::credential(&acct, &acct2, b"KYC").key, Some(LedgerEntryType::Credential))
+        );
+        let mpt_id = Keylet::make_mpt_id(42, &acct);
+        let mpt_hex = hex::encode_upper(mpt_id);
+        assert_eq!(
+            resolve_ledger_entry_key(&json!({ "mpt_issuance": mpt_hex })).unwrap(),
+            (Keylet::mptoken_issuance(&mpt_id).key, Some(LedgerEntryType::MPTokenIssuance))
+        );
+        assert_eq!(
+            resolve_ledger_entry_key(&json!({ "mptoken": { "mpt_issuance_id": mpt_hex, "account": addr2 } })).unwrap(),
+            (Keylet::mptoken(&Keylet::mptoken_issuance(&mpt_id).key, &acct2).key, Some(LedgerEntryType::MPToken))
+        );
+        assert_eq!(
+            resolve_ledger_entry_key(&json!({ "amendments": true })).unwrap(),
+            (Keylet::amendments().key, Some(LedgerEntryType::Amendments))
+        );
+        assert_eq!(
+            resolve_ledger_entry_key(&json!({ "fee_settings": true })).unwrap(),
+            (Keylet::fees().key, Some(LedgerEntryType::FeeSettings))
+        );
+        assert_eq!(
+            resolve_ledger_entry_key(&json!({ "ledger_hashes": true })).unwrap(),
+            (Keylet::skip_list().key, Some(LedgerEntryType::LedgerHashes))
+        );
+        assert_eq!(
+            resolve_ledger_entry_key(&json!({ "ledger_hashes": 65536 })).unwrap(),
+            (Keylet::skip(65536).key, Some(LedgerEntryType::LedgerHashes))
+        );
+        assert_eq!(
+            resolve_ledger_entry_key(&json!({ "negative_unl": true })).unwrap(),
+            (Keylet::negative_unl().key, Some(LedgerEntryType::NegativeUnl))
+        );
+        assert_eq!(
+            resolve_ledger_entry_key(&json!({ "signer_list": { "account": addr } })).unwrap(),
+            (Keylet::signers(&acct).key, Some(LedgerEntryType::SignerList))
+        );
+
+        // unexpectedLedgerType check when fetched SLE mismatches requested shortcut
+        let mut acct_sle = STObject::new();
+        acct_sle
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        acct_sle.set_account(sf::ACCOUNT, acct).unwrap();
+        let raw = serialize(&acct_sle).unwrap();
+        let mut state_map = SHAMap::new(SHAMapKind::State);
+        state_map.put(Keylet::account(&acct).key.0, raw).unwrap();
+        let snap = LedgerSnapshot {
+            header: LedgerHeader::default(),
+            state_map,
+            tx_map: SHAMap::new(SHAMapKind::TransactionWithMeta),
+        };
+        let err = ledger_entry(
+            &snap,
+            &json!({ "offer": Keylet::account(&acct).key.to_string() }),
+        )
+        .unwrap_err();
+        assert_eq!(err.error, "unexpectedLedgerType");
+        assert_eq!(err.code, Some(99));
+    }
+
+    #[test]
+    fn ledger_data_limits_type_filter_and_binary_header() {
+        let acct = AccountId([1u8; 20]);
+        let mut acct_sle = STObject::new();
+        acct_sle
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        acct_sle.set_account(sf::ACCOUNT, acct).unwrap();
+
+        let mut fee_sle = STObject::new();
+        fee_sle
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::FeeSettings.as_u16())
+            .unwrap();
+
+        let mut state_map = SHAMap::new(SHAMapKind::State);
+        state_map
+            .put(Keylet::account(&acct).key.0, serialize(&acct_sle).unwrap())
+            .unwrap();
+        state_map
+            .put(Keylet::fees().key.0, serialize(&fee_sle).unwrap())
+            .unwrap();
+        let snap = LedgerSnapshot {
+            header: LedgerHeader {
+                ledger_seq: 10,
+                validated: true,
+                ..LedgerHeader::default()
+            },
+            state_map,
+            tx_map: SHAMap::new(SHAMapKind::TransactionWithMeta),
+        };
+
+        // Limit clamps: 2048 binary, 256 JSON
+        assert_eq!(
+            parse_ledger_data_params(&json!({"binary": true, "limit": 5000})).unwrap().1,
+            2048
+        );
+        assert_eq!(
+            parse_ledger_data_params(&json!({"binary": false, "limit": 5000})).unwrap().1,
+            256
+        );
+
+        // Type filter + binary header
+        let res = ledger_data(&snap, &json!({"binary": true, "type": "fee_settings"})).unwrap();
+        assert_eq!(res["ledger"]["closed"], json!(true));
+        assert_eq!(res["ledger"]["ledger_data"].as_str().unwrap().len(), 118 * 2);
+        assert_eq!(res["state"].as_array().unwrap().len(), 1);
+        assert_eq!(res["state"][0]["index"], Keylet::fees().key.to_string());
+    }
+
+    #[test]
+    fn synthetic_meta_fields_nft_offer_and_mpt() {
+        // 1. NFTokenMint -> nftoken_id
+        let nft_id = Hash256([0xAB; 32]);
+        let mut nft_inner = STObject::new();
+        nft_inner.set_h256(sf::NFTOKEN_ID, nft_id).unwrap();
+        let mut nfts = STArray::new();
+        nfts.push(sf::NFTOKEN, nft_inner).unwrap();
+        let mut nf = STObject::new();
+        nf.set_array(sf::NFTOKENS, nfts).unwrap();
+        let mut created = STObject::new();
+        created
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::NFTokenPage.as_u16())
+            .unwrap();
+        created.set_object(sf::NEW_FIELDS, nf).unwrap();
+        let mut affected = STArray::new();
+        affected.push(sf::CREATED_NODE, created).unwrap();
+        let mut meta = STObject::new();
+        meta.set_u8(sf::TRANSACTION_RESULT, 0).unwrap();
+        meta.set_array(sf::AFFECTED_NODES, affected).unwrap();
+
+        let mut tx_obj = STObject::new();
+        tx_obj
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::NFTokenMint.as_u16())
+            .unwrap();
+        let mut tx_json = stobject_to_json(&tx_obj).unwrap();
+        let mut meta_json = stobject_to_json(&meta).unwrap();
+        tx::inject_delivered_amount(&tx_obj, &meta, &mut tx_json, &mut meta_json, 100, 100);
+        assert_eq!(meta_json["nftoken_id"], nft_id.to_string());
+
+        // 2. NFTokenCreateOffer -> offer_id
+        let offer_id = Hash256([0xCD; 32]);
+        let mut created_offer = STObject::new();
+        created_offer
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::NFTokenOffer.as_u16())
+            .unwrap();
+        created_offer.set_h256(sf::LEDGER_INDEX, offer_id).unwrap();
+        let mut aff2 = STArray::new();
+        aff2.push(sf::CREATED_NODE, created_offer).unwrap();
+        let mut meta2 = STObject::new();
+        meta2.set_u8(sf::TRANSACTION_RESULT, 0).unwrap();
+        meta2.set_array(sf::AFFECTED_NODES, aff2).unwrap();
+        let mut tx2 = STObject::new();
+        tx2.set_u16(
+            sf::TRANSACTION_TYPE,
+            TransactionType::NFTokenCreateOffer.as_u16(),
+        )
+        .unwrap();
+        let mut tx2_json = stobject_to_json(&tx2).unwrap();
+        let mut meta2_json = stobject_to_json(&meta2).unwrap();
+        tx::inject_delivered_amount(&tx2, &meta2, &mut tx2_json, &mut meta2_json, 100, 100);
+        assert_eq!(meta2_json["offer_id"], offer_id.to_string());
+
+        // 3. MPTokenIssuanceCreate -> mpt_issuance_id
+        let issuer = AccountId([0x33; 20]);
+        let mut mpt_nf = STObject::new();
+        mpt_nf.set_u32(sf::SEQUENCE, 77).unwrap();
+        mpt_nf.set_account(sf::ISSUER, issuer).unwrap();
+        let mut created_mpt = STObject::new();
+        created_mpt
+            .set_u16(
+                sf::LEDGER_ENTRY_TYPE,
+                LedgerEntryType::MPTokenIssuance.as_u16(),
+            )
+            .unwrap();
+        created_mpt.set_object(sf::NEW_FIELDS, mpt_nf).unwrap();
+        let mut aff3 = STArray::new();
+        aff3.push(sf::CREATED_NODE, created_mpt).unwrap();
+        let mut meta3 = STObject::new();
+        meta3.set_u8(sf::TRANSACTION_RESULT, 0).unwrap();
+        meta3.set_array(sf::AFFECTED_NODES, aff3).unwrap();
+        let mut tx3 = STObject::new();
+        tx3.set_u16(
+            sf::TRANSACTION_TYPE,
+            TransactionType::MPTokenIssuanceCreate.as_u16(),
+        )
+        .unwrap();
+        let mut tx3_json = stobject_to_json(&tx3).unwrap();
+        let mut meta3_json = stobject_to_json(&meta3).unwrap();
+        tx::inject_delivered_amount(&tx3, &meta3, &mut tx3_json, &mut meta3_json, 100, 100);
+        assert_eq!(
+            meta3_json["mpt_issuance_id"],
+            hex::encode_upper(Keylet::make_mpt_id(77, &issuer))
+        );
+    }
+}

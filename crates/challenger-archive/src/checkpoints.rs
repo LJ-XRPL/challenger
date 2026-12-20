@@ -20,7 +20,8 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 use xrpl_codec::{
-    deserialize as decode_stobject, serialize as encode_stobject, sf, STAmount, STObject, STValue,
+    deserialize as decode_stobject, serialize as encode_stobject, sf, LedgerEntryType, STAmount,
+    STObject, STValue,
 };
 use xrpl_crypto::Hash256;
 
@@ -606,14 +607,7 @@ fn encode_chalstate(
 }
 
 #[inline]
-fn owner_dir_page_keylet(acct: &[u8; 20], page: u64) -> [u8; 32] {
-    let mut rbuf = [0u8; 22];
-    rbuf[0] = 0x00;
-    rbuf[1] = b'O';
-    rbuf[2..22].copy_from_slice(acct);
-    let rh = Sha512::digest(rbuf);
-    let mut root = [0u8; 32];
-    root.copy_from_slice(&rh[..32]);
+fn dir_page_keylet(root: [u8; 32], page: u64) -> [u8; 32] {
     if page == 0 {
         return root;
     }
@@ -628,48 +622,92 @@ fn owner_dir_page_keylet(acct: &[u8; 20], page: u64) -> [u8; 32] {
     out
 }
 
+#[inline]
+fn owner_dir_page_keylet(acct: &[u8; 20], page: u64) -> [u8; 32] {
+    let mut rbuf = [0u8; 22];
+    rbuf[0] = 0x00;
+    rbuf[1] = b'O';
+    rbuf[2..22].copy_from_slice(acct);
+    let rh = Sha512::digest(rbuf);
+    let mut root = [0u8; 32];
+    root.copy_from_slice(&rh[..32]);
+    dir_page_keylet(root, page)
+}
+
 /// Reconstructs `DirectoryNode.Indexes` (which XRPL omits from tx metadata via `sMD_Never`)
-/// directly from the SLEs' `OwnerNode` / `LowNode` / `HighNode` / `DestinationNode` fields.
+/// directly from the SLEs' `OwnerNode` / `LowNode` / `HighNode` / `DestinationNode` and
+/// `Offer.BookDirectory`/`BookNode` fields, preserving existing `Indexes` on directory types
+/// not covered by the scanner.
 pub fn populate_directory_indexes(state: &mut HashMap<[u8; 32], Vec<u8>>) -> usize {
-    let pairs: Vec<([u8; 32], [u8; 32])> = state
+    enum DirScan {
+        Member([u8; 32], [u8; 32]),
+    }
+
+    let scanned: Vec<DirScan> = state
         .par_iter()
         .flat_map_iter(|(k, v)| {
             let mut out = Vec::new();
             let Ok(obj) = decode_stobject(v) else {
                 return out;
             };
+            if obj.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::DirectoryNode as u16) {
+                return out;
+            }
             // RippleState trust lines belong to both LowLimit.issuer (LowNode) and HighLimit.issuer (HighNode)
             if let Some(STValue::Amount(STAmount::Iou { issuer, .. })) = obj.get(&sf::LOW_LIMIT) {
                 let page = match obj.get(&sf::LOW_NODE) {
                     Some(STValue::UInt64(n)) => *n,
                     _ => 0,
                 };
-                out.push((owner_dir_page_keylet(issuer.as_bytes(), page), *k));
+                out.push(DirScan::Member(
+                    owner_dir_page_keylet(issuer.as_bytes(), page),
+                    *k,
+                ));
             }
             if let Some(STValue::Amount(STAmount::Iou { issuer, .. })) = obj.get(&sf::HIGH_LIMIT) {
                 let page = match obj.get(&sf::HIGH_NODE) {
                     Some(STValue::UInt64(n)) => *n,
                     _ => 0,
                 };
-                out.push((owner_dir_page_keylet(issuer.as_bytes(), page), *k));
+                out.push(DirScan::Member(
+                    owner_dir_page_keylet(issuer.as_bytes(), page),
+                    *k,
+                ));
             }
             // All other owned SLEs (Offer, Escrow, PayChannel, Check, SignerList, Ticket, NFTokenOffer, etc.)
             if let Some(STValue::UInt64(page)) = obj.get(&sf::OWNER_NODE) {
                 if let Some(STValue::Account(Some(acct))) = obj.get(&sf::ACCOUNT) {
-                    out.push((owner_dir_page_keylet(acct.as_bytes(), *page), *k));
+                    out.push(DirScan::Member(
+                        owner_dir_page_keylet(acct.as_bytes(), *page),
+                        *k,
+                    ));
                 }
             }
             if let Some(STValue::UInt64(page)) = obj.get(&sf::DESTINATION_NODE) {
                 if let Some(STValue::Account(Some(dest))) = obj.get(&sf::DESTINATION) {
-                    out.push((owner_dir_page_keylet(dest.as_bytes(), *page), *k));
+                    out.push(DirScan::Member(
+                        owner_dir_page_keylet(dest.as_bytes(), *page),
+                        *k,
+                    ));
                 }
+            }
+            // Offer SLEs also belong to a BookDirectory page via BookDirectory (root) + BookNode (page, default 0)
+            if let Some(STValue::Hash256(book_dir)) = obj.get(&sf::BOOK_DIRECTORY) {
+                let page = match obj.get(&sf::BOOK_NODE) {
+                    Some(STValue::UInt64(n)) => *n,
+                    _ => 0,
+                };
+                out.push(DirScan::Member(
+                    dir_page_keylet(*book_dir.as_bytes(), page),
+                    *k,
+                ));
             }
             out
         })
         .collect();
 
     let mut dir_map: HashMap<[u8; 32], Vec<[u8; 32]>> = HashMap::new();
-    for (dk, item_k) in pairs {
+    for DirScan::Member(dk, item_k) in scanned {
         dir_map.entry(dk).or_default().push(item_k);
     }
 
@@ -678,6 +716,9 @@ pub fn populate_directory_indexes(state: &mut HashMap<[u8; 32], Vec<u8>>) -> usi
         .filter_map(|(dk, mut items)| {
             let existing = state.get(&dk)?;
             let mut obj = decode_stobject(existing).ok()?;
+            if obj.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::DirectoryNode as u16) {
+                return None;
+            }
             items.sort_unstable();
             items.dedup();
             let hashes: Vec<Hash256> = items.into_iter().map(Hash256::from_bytes).collect();
