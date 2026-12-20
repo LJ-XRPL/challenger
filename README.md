@@ -247,7 +247,7 @@ The [Cargo workspace](Cargo.toml) has 18 members, version `0.1.0`, Rust edition 
 | [`xrpl-pitwall`](tools/xrpl-pitwall) | Differential execution, minimized reproducers, and offline verification |
 | [`xrpl-formal`](crates/xrpl-formal) · [fuzz targets](crates/xrpl-formal/fuzz) | Symbolic checks, theorem proofs, model checking, and memory safety tests |
 | [`storebench`](bench/storebench) · [native bindings](bench/storebench/native) | Bonneville storage comparisons with NuDB and RocksDB |
-| [`experimental/rattle`](experimental/rattle/README.md) · [`rattle-shamap`](experimental/rattle/rattle-shamap/README.md) | 9 Rattle + AnTT verified kernels and standalone `-O3` SHAMap benchmark outside the production build |
+| [`experimental/rattle`](experimental/rattle/README.md) | 9 Rattle + AnTT verified kernels and differential harnesses outside the production build |
 
 ## Component Breakdown
 
@@ -395,7 +395,7 @@ The `setup_relay` prompt guides an agent through relay setup without opening inb
 | TLA+ / TLC | Over 4.58 million generated model states across consensus safety, preferred branches, and Negative UNL quorum |
 | Miri | Undefined behavior and aliasing checks on exercised paths, including secret-key zeroization |
 
-**[Experimental Rattle and AnTT suite](experimental/rattle/README.md).** Everything under `experimental/rattle/` is isolated from the production Cargo workspace: 9 verified consensus, crypto, storage, and DeFi kernels (99+ tests, 4.06M+ differential cases, 0 mismatches) plus the standalone [`rattle-shamap`](experimental/rattle/rattle-shamap/README.md) `x86_64-linux` prototype proving SHAMap proof verification and FIPS 180-4 SHA-512Half down to emitted machine bytes (**4.96 µs/proof**, ~201,500 proofs/s on 1 core at `-O3`). Production SHAMap verification remains pure Rust on Linux, macOS, and Windows.
+**[Experimental Rattle and AnTT suite](experimental/rattle/README.md).** Everything under `experimental/rattle/` is isolated from the production Cargo workspace: 9 verified consensus, crypto, storage, and DeFi kernels (99+ tests, 4.06M+ differential cases, 0 mismatches). Production builds remain standard Cargo Rust crates on Linux, macOS, and Windows.
 
 ## Verify It Yourself
 
