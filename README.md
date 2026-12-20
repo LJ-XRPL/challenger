@@ -158,6 +158,8 @@ The [status report](docs/STATUS.md) distinguishes reproducible tests from live o
 
 ### Measured performance
 
+See the dedicated [benchmark hub (`bench/`)](bench/README.md) for the full dataset, storage vs. NuDB/RocksDB matrix ([`storebench`](bench/storebench/REPORT.md)), 6-stage whole-node baseline harness ([`bench/node`](bench/node/README.md)), and methodology caveats.
+
 **Local ledger close.** A release build on 8 AMD EPYC Genoa vCPUs processed 1,000 Ed25519 Payments. Ledger, state, and transaction hashes matched serial execution bit for bit.
 
 | Work included | Elapsed | Transactions/s |
@@ -246,7 +248,7 @@ The [Cargo workspace](Cargo.toml) has 18 members, version `0.1.0`, Rust edition 
 | [`xrpl-mcp`](crates/xrpl-mcp) | `challenger-mcp` server, OpenAPI, simulation, and sandbox sessions |
 | [`xrpl-pitwall`](tools/xrpl-pitwall) | Differential execution, minimized reproducers, and offline verification |
 | [`xrpl-formal`](crates/xrpl-formal) · [fuzz targets](crates/xrpl-formal/fuzz) | Symbolic checks, theorem proofs, model checking, and memory safety tests |
-| [`storebench`](bench/storebench) · [native bindings](bench/storebench/native) | Bonneville storage comparisons with NuDB and RocksDB |
+| [`bench/`](bench/README.md) · [`storebench`](bench/storebench) · [`node`](bench/node) | Reproducible benchmark hub: Bonneville vs. NuDB/RocksDB storage suite, 6-stage node baselines, RPC scaling, and Mesh load tests |
 | [`experimental/rattle`](experimental/rattle/README.md) | 9 Rattle + AnTT verified kernels and differential harnesses outside the production build |
 | [`zero-os`](zero-os/README.md) | Experimental 20 KB pure x86-64 assembly bare-metal XRPL Light Client OS |
 
@@ -429,6 +431,7 @@ The [E2E suite](docs/TESTING.md) runs **22 harness self-tests** and **114 local-
 | [Pitwall](tools/xrpl-pitwall/README.md) | Differential execution, lazy state slicing, and golden fixtures |
 | [Formal verification](crates/xrpl-formal/README.md) · [Proof ledger](crates/xrpl-formal/PROOFS.md) | Toolchains, proof scope, and results |
 | [Testing](docs/TESTING.md) · [E2E suite](e2e/README.md) · [Confidential MPT vectors](fixtures/confidential/README.md) | Test layers, opaque-box E2E harness, reference proof vectors, and adding tests |
+| [Benchmarks](bench/README.md) · [Storage report](bench/storebench/REPORT.md) · [Node baselines](bench/node/README.md) | Storage vs. NuDB/RocksDB, matched 8-vCPU RPC scaling, ledger close, Mesh load, and Lakehouse metrics |
 | [Status](docs/STATUS.md) | Implementation, live evidence, and known gaps |
 | [Alphanet archive](docs/ALPHANET.md) | Historical setup and observer guide for the paused network |
 | [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) | Change guidelines and vulnerability reporting |
