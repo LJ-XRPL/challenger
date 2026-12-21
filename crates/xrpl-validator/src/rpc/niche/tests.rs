@@ -433,6 +433,30 @@ fn server_definitions_includes_fields_hash_and_deduplicates_matching_hash() {
     assert!(full["TRANSACTION_TYPES"].as_object().unwrap().len() >= 50);
     assert_eq!(full["TRANSACTION_RESULTS"]["tesSUCCESS"], 0);
     assert_eq!(full["ACCOUNT_SET_FLAGS"]["asfDefaultRipple"], 8);
+    assert_eq!(
+        full["LEDGER_ENTRY_FLAGS"]["AccountRoot"]["lsfDefaultRipple"],
+        0x0080_0000
+    );
+    assert!(full["LEDGER_ENTRY_FORMATS"]["common"]
+        .as_array()
+        .unwrap()
+        .contains(&json!({"name": "LedgerEntryType", "optionality": "REQUIRED"})));
+    assert!(full["LEDGER_ENTRY_FORMATS"]["AccountRoot"]
+        .as_array()
+        .unwrap()
+        .contains(&json!({"name": "Balance", "optionality": "REQUIRED"})));
+    assert_eq!(
+        full["TRANSACTION_FLAGS"]["Payment"]["tfPartialPayment"],
+        0x0002_0000
+    );
+    assert!(full["TRANSACTION_FORMATS"]["common"]
+        .as_array()
+        .unwrap()
+        .contains(&json!({"name": "TransactionType", "optionality": "REQUIRED"})));
+    assert!(full["TRANSACTION_FORMATS"]["Payment"]
+        .as_array()
+        .unwrap()
+        .contains(&json!({"name": "Destination", "optionality": "REQUIRED"})));
 
     let unchanged = server_definitions_rpc(&json!({ "hash": hash }));
     assert_eq!(unchanged["status"], "success");
@@ -832,4 +856,275 @@ fn gateway_balances_separates_issuer_frozen_balances() {
         res_hw["balances"][holder_frozen_low.to_base58()][0]["value"],
         "12.5"
     );
+}
+
+#[test]
+fn random_rpc_returns_64_char_uppercase_hex() {
+    let r1 = random_rpc().unwrap();
+    let r2 = random_rpc().unwrap();
+    assert_eq!(r1["status"], "success");
+    let s1 = r1["random"].as_str().unwrap();
+    let s2 = r2["random"].as_str().unwrap();
+    assert_eq!(s1.len(), 64);
+    assert!(s1
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b)));
+    assert_ne!(s1, s2);
+}
+
+#[test]
+fn vault_info_missing_returns_entry_not_found_98() {
+    let state_map = SHAMap::new(SHAMapKind::State);
+    let header = LedgerHeader {
+        ledger_seq: 10,
+        ..LedgerHeader::default()
+    };
+    let view = OpenView::from_maps(
+        header.clone(),
+        state_map,
+        SHAMap::new(SHAMapKind::TransactionWithMeta),
+        Rules::default(),
+        FeeSettings::default(),
+        true,
+    );
+    let err = run_niche_on_view(
+        "vault_info",
+        &view,
+        &header,
+        false,
+        true,
+        &json!({ "vault_id": Hash256::from_bytes([0x01; 32]).to_string() }),
+    )
+    .unwrap_err();
+    assert_eq!(err.error, "entryNotFound");
+    assert_eq!(err.code, Some(98));
+}
+
+#[test]
+fn channel_verify_invalid_hex_signature_returns_false_and_non_hex_errors() {
+    let (pk, _) = Seed::from_bytes([0x77; 16])
+        .derive_account_keypair(KeyType::Secp256k1)
+        .unwrap();
+    let ch_id = Hash256::from_bytes([0xAB; 32]);
+    let pk_hex = hex::encode_upper(pk.0.as_bytes());
+
+    // Valid hex signature of wrong length ("00") -> Ok(signature_verified: false)
+    let short_sig = channel_verify(&json!({
+        "channel_id": ch_id.to_string(),
+        "amount": "1000",
+        "public_key": pk_hex,
+        "signature": "00",
+    }))
+    .unwrap();
+    assert_eq!(short_sig["status"], "success");
+    assert_eq!(short_sig["signature_verified"], false);
+
+    // Empty signature ("") -> invalidParams (code 31)
+    let empty_sig = channel_verify(&json!({
+        "channel_id": ch_id.to_string(),
+        "amount": "1000",
+        "public_key": pk_hex,
+        "signature": "",
+    }))
+    .unwrap_err();
+    assert_eq!(empty_sig.error, "invalidParams");
+    assert_eq!(empty_sig.code, Some(31));
+
+    // Malformed hex public_key (wrong length) -> publicMalformed (code 62)
+    let bad_hex_pk = channel_verify(&json!({
+        "channel_id": ch_id.to_string(),
+        "amount": "1000",
+        "public_key": "0200",
+        "signature": "00",
+    }))
+    .unwrap_err();
+    assert_eq!(bad_hex_pk.error, "publicMalformed");
+    assert_eq!(bad_hex_pk.code, Some(62));
+
+    // Malformed base58 public_key -> publicMalformed (code 62)
+    let bad_b58_pk = channel_verify(&json!({
+        "channel_id": ch_id.to_string(),
+        "amount": "1000",
+        "public_key": "not-a-valid-key",
+        "signature": "00",
+    }))
+    .unwrap_err();
+    assert_eq!(bad_b58_pk.error, "publicMalformed");
+    assert_eq!(bad_b58_pk.code, Some(62));
+
+    // Valid 33-byte prefix hex public key that is not on curve -> Ok(signature_verified: false)
+    let synthetic_pk = format!("02{}", "00".repeat(32));
+    let synth = channel_verify(&json!({
+        "channel_id": ch_id.to_string(),
+        "amount": "1000",
+        "public_key": synthetic_pk,
+        "signature": "00",
+    }))
+    .unwrap();
+    assert_eq!(synth["status"], "success");
+    assert_eq!(synth["signature_verified"], false);
+
+    // Non-hex signature -> invalidParams
+    let non_hex = channel_verify(&json!({
+        "channel_id": ch_id.to_string(),
+        "amount": "1000",
+        "public_key": pk_hex,
+        "signature": "ZZZZ",
+    }))
+    .unwrap_err();
+    assert_eq!(non_hex.error, "invalidParams");
+}
+
+#[test]
+fn account_channels_paginates_with_marker() {
+    let alice = AccountId::from_bytes([0x41; 20]);
+    let bob = AccountId::from_bytes([0x42; 20]);
+    let (pk, _) = Seed::from_bytes([0x12; 16])
+        .derive_account_keypair(KeyType::Secp256k1)
+        .unwrap();
+    let mut state_map = SHAMap::new(SHAMapKind::State);
+
+    let acct_sle = create_account_root(alice, 100_000_000, 1).unwrap();
+    state_map
+        .put(
+            *Keylet::account(&alice).key.as_bytes(),
+            serialize(&acct_sle).unwrap(),
+        )
+        .unwrap();
+
+    // Put 2 non-channel entries followed by 4 PayChannels in Alice's owner directory.
+    let mut dir_keys = Vec::new();
+    for i in 0u8..2 {
+        let mut ticket = STObject::new();
+        ticket
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Ticket.as_u16())
+            .unwrap();
+        ticket.set_account(sf::ACCOUNT, alice).unwrap();
+        let key = Hash256::from_bytes([0xA0 + i; 32]);
+        state_map
+            .put(*key.as_bytes(), serialize(&ticket).unwrap())
+            .unwrap();
+        dir_keys.push(key);
+    }
+    let mut expected_ids = Vec::new();
+    for i in 0u8..4 {
+        let mut ch = STObject::new();
+        ch.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::PayChannel.as_u16())
+            .unwrap();
+        ch.set_account(sf::ACCOUNT, alice).unwrap();
+        ch.set_account(sf::DESTINATION, bob).unwrap();
+        ch.set_amount(sf::AMOUNT, STAmount::xrp(1_000_000).unwrap())
+            .unwrap();
+        ch.set_amount(sf::BALANCE, STAmount::xrp(0).unwrap())
+            .unwrap();
+        ch.set_vl(sf::PUBLIC_KEY, pk.0.as_bytes().to_vec()).unwrap();
+        ch.set_u32(sf::SETTLE_DELAY, 3600).unwrap();
+        let key = Hash256::from_bytes([0xB0 + i; 32]);
+        state_map
+            .put(*key.as_bytes(), serialize(&ch).unwrap())
+            .unwrap();
+        dir_keys.push(key);
+        expected_ids.push(key.to_string());
+    }
+
+    let root_dir = Keylet::owner_dir(&alice).key;
+    // Split across 2 directory pages: page 0 holds [ticket0, ticket1, ch0, ch1] with IndexNext=1,
+    // page 1 holds [ch2, ch3] so pagination crosses a page boundary.
+    let mut dir_p0 = STObject::new();
+    dir_p0
+        .set_u16(
+            sf::LEDGER_ENTRY_TYPE,
+            LedgerEntryType::DirectoryNode.as_u16(),
+        )
+        .unwrap();
+    dir_p0.set_h256(sf::ROOT_INDEX, root_dir).unwrap();
+    dir_p0
+        .set_vector256(sf::INDEXES, dir_keys[..4].to_vec())
+        .unwrap();
+    dir_p0.set_u64(sf::INDEX_NEXT, 1).unwrap();
+    state_map
+        .put(*root_dir.as_bytes(), serialize(&dir_p0).unwrap())
+        .unwrap();
+
+    let page1_kl = Keylet::page(root_dir, 1).key;
+    let mut dir_p1 = STObject::new();
+    dir_p1
+        .set_u16(
+            sf::LEDGER_ENTRY_TYPE,
+            LedgerEntryType::DirectoryNode.as_u16(),
+        )
+        .unwrap();
+    dir_p1.set_h256(sf::ROOT_INDEX, root_dir).unwrap();
+    dir_p1
+        .set_vector256(sf::INDEXES, dir_keys[4..].to_vec())
+        .unwrap();
+    state_map
+        .put(*page1_kl.as_bytes(), serialize(&dir_p1).unwrap())
+        .unwrap();
+
+    let header = LedgerHeader {
+        ledger_seq: 55,
+        ..LedgerHeader::default()
+    };
+    let view = OpenView::from_maps(
+        header.clone(),
+        state_map,
+        SHAMap::new(SHAMapKind::TransactionWithMeta),
+        Rules::default(),
+        FeeSettings::default(),
+        true,
+    );
+
+    // Page 1: limit = 2 -> returns first 2 channels + marker
+    let p1 = run_niche_on_view(
+        "account_channels",
+        &view,
+        &header,
+        false,
+        true,
+        &json!({ "account": alice.to_base58(), "limit": 2 }),
+    )
+    .unwrap();
+    assert_eq!(p1["limit"], 2);
+    let c1 = p1["channels"].as_array().unwrap();
+    assert_eq!(c1.len(), 2);
+    let marker = p1["marker"].as_str().expect("page 1 must emit marker");
+
+    // Page 2: with marker, limit = 2 -> returns remaining 2 channels, no marker
+    let p2 = run_niche_on_view(
+        "account_channels",
+        &view,
+        &header,
+        false,
+        true,
+        &json!({ "account": alice.to_base58(), "limit": 2, "marker": marker }),
+    )
+    .unwrap();
+    let c2 = p2["channels"].as_array().unwrap();
+    assert_eq!(c2.len(), 2);
+    assert!(p2.get("marker").is_none());
+
+    let collected: Vec<String> = c1
+        .iter()
+        .chain(c2.iter())
+        .map(|c| c["channel_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(collected, expected_ids);
+    assert!(marker.ends_with(",1"), "marker should point to page 1: {marker}");
+
+    // Invalid marker is rejected with invalidParams
+    let bad_marker = run_niche_on_view(
+        "account_channels",
+        &view,
+        &header,
+        false,
+        true,
+        &json!({
+            "account": alice.to_base58(),
+            "limit": 2,
+            "marker": format!("{},0", Hash256::from_bytes([0xFF; 32])),
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(bad_marker.error, "invalidParams");
 }

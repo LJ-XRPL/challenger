@@ -859,7 +859,6 @@ pub(crate) fn book_changes_from_store(
 
     Ok(Some(json!({
         "status": "success",
-        "type": "bookChanges",
         "ledger_index": header.ledger_seq,
         "ledger_hash": hex::encode_upper(header.hash),
         "ledger_time": header.close_time,
@@ -2113,7 +2112,7 @@ pub(crate) fn format_transaction_entry(
     api_version: u32,
 ) -> Result<Value, RpcError> {
     let Some(bytes) = tx_map.try_get(tx_hash.as_bytes()).map_err(syntax)? else {
-        return Err(RpcError::txn_not_found("Transaction not found."));
+        return Err(RpcError::transaction_not_found("Transaction not found."));
     };
     let hash_str = hex::encode_upper(tx_hash.as_bytes());
     let (mut tx_json, meta_json) = if tx_map.kind() == SHAMapKind::TransactionWithMeta {

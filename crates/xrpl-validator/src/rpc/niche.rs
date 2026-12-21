@@ -149,7 +149,7 @@ mod nft_oracle;
 mod tests;
 
 pub(crate) use definitions::{
-    channel_authorize, channel_verify, server_definitions_rpc, version_rpc,
+    channel_authorize, channel_verify, random_rpc, server_definitions_rpc, version_rpc,
 };
 pub(crate) use gateway_balances::{
     fast_parse_directory_node, gateway_scan_pool, record_gateway_ledger_delta,

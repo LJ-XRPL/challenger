@@ -141,12 +141,12 @@ impl RpcError {
         }
     }
 
-    /// `rpcENTRY_NOT_FOUND` (`29`).
+    /// `rpcENTRY_NOT_FOUND` (`98`).
     #[must_use]
     pub fn entry_not_found(message: impl Into<String>) -> Self {
         Self {
             error: "entryNotFound",
-            code: Some(29),
+            code: Some(98),
             message: message.into(),
         }
     }
@@ -157,6 +157,16 @@ impl RpcError {
         Self {
             error: "txnNotFound",
             code: Some(29),
+            message: message.into(),
+        }
+    }
+
+    /// Unnumbered `"transactionNotFound"` error returned by `transaction_entry`.
+    #[must_use]
+    pub fn transaction_not_found(message: impl Into<String>) -> Self {
+        Self {
+            error: "transactionNotFound",
+            code: None,
             message: message.into(),
         }
     }
@@ -247,6 +257,16 @@ impl RpcError {
         Self {
             error: "lgrIdxMalformed",
             code: Some(58),
+            message: message.into(),
+        }
+    }
+
+    /// `rpcPUBLIC_MALFORMED` (`62`).
+    #[must_use]
+    pub fn public_malformed(message: impl Into<String>) -> Self {
+        Self {
+            error: "publicMalformed",
+            code: Some(62),
             message: message.into(),
         }
     }

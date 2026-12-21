@@ -508,6 +508,9 @@ impl ValidatorHandle {
         if method == "ping" {
             return Ok(json!({ "status": "success" }));
         }
+        if method == "random" {
+            return crate::rpc::niche::random_rpc();
+        }
         if method == "ledger_closed" {
             if self.cmd_tx.is_closed() {
                 return Err(RpcError::bad_syntax("validator node has shut down"));

@@ -4158,6 +4158,7 @@ async fn handle_ws_client(
                                                             "status": "error",
                                                             "type": "response",
                                                             "error": "invalidParams",
+                                                            "error_code": 31,
                                                             "error_message": "Missing field 'source_account'."
                                                         })
                                                         .to_string();
@@ -4172,6 +4173,7 @@ async fn handle_ws_client(
                                                             "status": "error",
                                                             "type": "response",
                                                             "error": "invalidParams",
+                                                            "error_code": 31,
                                                             "error_message": "Missing field 'destination_amount'."
                                                         })
                                                         .to_string();
@@ -4356,6 +4358,7 @@ async fn handle_ws_client(
                                                         "status": "error",
                                                         "type": "response",
                                                         "error": "invalidParams",
+                                                        "error_code": 31,
                                                         "error_message": format!("Invalid subcommand '{other}'.")
                                                     })
                                                     .to_string();
@@ -4370,6 +4373,7 @@ async fn handle_ws_client(
                                                         "status": "error",
                                                         "type": "response",
                                                         "error": "invalidParams",
+                                                        "error_code": 31,
                                                         "error_message": "Missing field 'subcommand'."
                                                     })
                                                     .to_string();

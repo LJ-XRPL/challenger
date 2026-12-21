@@ -1177,6 +1177,11 @@ impl LakehouseReader {
             .account_tx_lookups
             .fetch_add(1, Ordering::Relaxed);
         let acct = AccountId::from_base58(q.account).map_err(|_| "actMalformed".to_owned())?;
+        if let (Some(min), Some(max)) = (q.ledger_min, q.ledger_max) {
+            if min > 0 && max > 0 && min > max {
+                return Err("lgrIdxsInvalid".to_owned());
+            }
+        }
         let acct_bytes = *acct.as_bytes();
         let cap = q.limit.clamp(1, 200);
 
@@ -1404,6 +1409,12 @@ impl LakehouseReader {
                     next_marker = Some((resume_ledger, u32::MAX));
                 }
             }
+        }
+        // In forward mode, if we filled `limit` from archived packs and the requested range
+        // extends into the un-archived live tail `[open_pack_base, hi]`, emit a marker pointing
+        // to `open_pack_base` so subsequent calls seamlessly continue on the live hub.
+        if next_marker.is_none() && q.forward && txs_out.len() >= cap && hi >= open_pack_base {
+            next_marker = Some((open_pack_base, 0));
         }
 
         let mut resp = json!({
@@ -1898,7 +1909,7 @@ impl LakehouseReader {
             return Ok(None);
         }
         let Some(sle_bytes) = self.get_checkpoint_entry(cp_seq, keylet).await? else {
-            return Ok(None);
+            return Err("entryNotFound".to_owned());
         };
         let idx_upper = index_hex.trim().to_ascii_uppercase();
         let ledger_hash = self
@@ -1966,18 +1977,24 @@ impl LakehouseReader {
             if let Ok(Some(sle_bytes)) = self.get_checkpoint_entry(hi, acct_keylet).await {
                 if let Ok(sle_obj) = decode_stobject(&sle_bytes) {
                     if let Ok(mut acct_data) = stobject_to_json(&sle_obj) {
+                        let flags = sle_obj.get_u32(&xrpl_codec::sf::FLAGS).unwrap_or(0);
                         if let Some(obj) = acct_data.as_object_mut() {
                             obj.insert("index".to_owned(), json!(hex::encode_upper(acct_keylet)));
                         }
-                        return Ok(Some(json!({
+                        let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
+                        let mut resp = json!({
                             "status": "success",
                             "account_data": acct_data,
+                            "account_flags": format_account_flags(flags),
                             "ledger_index": hi,
-                            "as_of_ledger": hi,
                             "checkpoint_ledger": hi,
                             "validated": true,
                             "lakehouse": true,
-                        })));
+                        });
+                        if let (Some(obj), Some(lh)) = (resp.as_object_mut(), ledger_hash) {
+                            obj.insert("ledger_hash".to_owned(), Value::String(lh));
+                        }
+                        return Ok(Some(resp));
                     }
                 }
             }
@@ -2049,18 +2066,27 @@ impl LakehouseReader {
                     };
                     match extract_account_root_from_ledger(&bl, account_str) {
                         AccountRootHit::Found(mut acct_data) => {
+                            let flags = acct_data
+                                .get("Flags")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as u32;
                             if let Some(obj) = acct_data.as_object_mut() {
                                 obj.entry("LedgerEntryType".to_owned())
                                     .or_insert_with(|| json!("AccountRoot"));
                             }
-                            return Ok(Some(json!({
+                            let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
+                            let mut resp = json!({
                                 "status": "success",
                                 "account_data": acct_data,
+                                "account_flags": format_account_flags(flags),
                                 "ledger_index": hi,
-                                "as_of_ledger": seq,
                                 "validated": true,
                                 "lakehouse": true,
-                            })));
+                            });
+                            if let (Some(obj), Some(lh)) = (resp.as_object_mut(), ledger_hash) {
+                                obj.insert("ledger_hash".to_owned(), Value::String(lh));
+                            }
+                            return Ok(Some(resp));
                         }
                         AccountRootHit::Deleted => return Ok(None),
                         AccountRootHit::NotTouched => {}
@@ -2093,18 +2119,24 @@ impl LakehouseReader {
             if let Ok(Some(sle_bytes)) = self.get_checkpoint_entry(cp, acct_keylet).await {
                 if let Ok(sle_obj) = decode_stobject(&sle_bytes) {
                     if let Ok(mut acct_data) = stobject_to_json(&sle_obj) {
+                        let flags = sle_obj.get_u32(&xrpl_codec::sf::FLAGS).unwrap_or(0);
                         if let Some(obj) = acct_data.as_object_mut() {
                             obj.insert("index".to_owned(), json!(hex::encode_upper(acct_keylet)));
                         }
-                        return Ok(Some(json!({
+                        let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
+                        let mut resp = json!({
                             "status": "success",
                             "account_data": acct_data,
+                            "account_flags": format_account_flags(flags),
                             "ledger_index": hi,
-                            "as_of_ledger": cp,
                             "checkpoint_ledger": cp,
                             "validated": true,
                             "lakehouse": true,
-                        })));
+                        });
+                        if let (Some(obj), Some(lh)) = (resp.as_object_mut(), ledger_hash) {
+                            obj.insert("ledger_hash".to_owned(), Value::String(lh));
+                        }
+                        return Ok(Some(resp));
                     }
                 }
             }
@@ -2245,6 +2277,165 @@ impl LakehouseReader {
         out
     }
 
+    /// Walks an account's XRPL `OwnerDirectory` pages inside a `CHALSTATE v1` checkpoint
+    /// starting from an optional rippled-format `marker` (`(keylet, page_num)`), fetching
+    /// owned SLEs in parallel batches and returning up to `limit` items matching `predicate`
+    /// along with a resumable `marker` (`"<64-HEX-KEYLET>,<page_num>"`) if more items remain.
+    async fn fetch_owner_directory_page_filtered<F>(
+        &self,
+        cp_seq: u32,
+        acct_bytes: [u8; 20],
+        limit: usize,
+        start_marker: Option<([u8; 32], u64)>,
+        mut predicate: F,
+    ) -> Result<(Vec<(String, Value)>, Option<String>), String>
+    where
+        F: FnMut(&Value) -> bool,
+    {
+        let root_keylet = {
+            let mut buf = [0u8; 22];
+            buf[0] = 0x00;
+            buf[1] = b'O';
+            buf[2..22].copy_from_slice(&acct_bytes);
+            let h = Sha512::digest(buf);
+            let mut k = [0u8; 32];
+            k.copy_from_slice(&h[..32]);
+            k
+        };
+
+        let mut page_num: u64 = start_marker.map(|(_, p)| p).unwrap_or(0);
+        let mut pending_start_key: Option<[u8; 32]> = start_marker.map(|(k, _)| k);
+        let mut visited_pages: HashSet<u64> = HashSet::new();
+        const MAX_DIR_PAGES: usize = 256;
+        let mut matched: Vec<(String, Value)> = Vec::with_capacity(limit);
+        let mut more_page: Option<u64> = None;
+
+        for step in 0..MAX_DIR_PAGES {
+            if !visited_pages.insert(page_num) {
+                break;
+            }
+            let dir_keylet = if page_num == 0 {
+                root_keylet
+            } else {
+                let mut buf = [0u8; 42];
+                buf[0] = 0x00;
+                buf[1] = b'd';
+                buf[2..34].copy_from_slice(&root_keylet);
+                buf[34..42].copy_from_slice(&page_num.to_be_bytes());
+                let h = Sha512::digest(buf);
+                let mut k = [0u8; 32];
+                k.copy_from_slice(&h[..32]);
+                k
+            };
+
+            let dir_bytes = match self.get_checkpoint_entry(cp_seq, dir_keylet).await {
+                Ok(Some(bytes)) => bytes,
+                _ => {
+                    if step == 0 && start_marker.is_some() {
+                        return Err("invalidParams".to_owned());
+                    }
+                    break;
+                }
+            };
+            let Ok(dir_obj) = decode_stobject(&dir_bytes) else {
+                if step == 0 && start_marker.is_some() {
+                    return Err("invalidParams".to_owned());
+                }
+                break;
+            };
+            let Ok(dir_json) = stobject_to_json(&dir_obj) else {
+                if step == 0 && start_marker.is_some() {
+                    return Err("invalidParams".to_owned());
+                }
+                break;
+            };
+
+            let mut page_keylets: Vec<[u8; 32]> = Vec::new();
+            if let Some(arr) = dir_json.get("Indexes").and_then(|v| v.as_array()) {
+                for idx_val in arr {
+                    if let Some(hex_s) = idx_val.as_str() {
+                        if let Ok(b) = hex::decode(hex_s) {
+                            if let Ok(k32) = <[u8; 32]>::try_from(b.as_slice()) {
+                                page_keylets.push(k32);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(start_k) = pending_start_key.take() {
+                if start_k != [0u8; 32] {
+                    if let Some(pos) = page_keylets.iter().position(|&k| k == start_k) {
+                        page_keylets.drain(..pos);
+                    } else {
+                        return Err("invalidParams".to_owned());
+                    }
+                }
+            }
+
+            let parse_page = |field: &str| -> u64 {
+                dir_json
+                    .get(field)
+                    .and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| u64::from_str_radix(s, 16).ok()))
+                    })
+                    .unwrap_or(0)
+            };
+
+            for chunk in page_keylets.chunks(32) {
+                let futs: Vec<_> = chunk
+                    .iter()
+                    .map(|&k| async move {
+                        let bytes = self.get_checkpoint_entry(cp_seq, k).await.ok().flatten()?;
+                        let obj = decode_stobject(&bytes).ok()?;
+                        let mut j = stobject_to_json(&obj).ok()?;
+                        let hex_k = hex::encode_upper(k);
+                        if let Some(m) = j.as_object_mut() {
+                            m.insert("index".to_owned(), json!(hex_k));
+                        }
+                        Some((hex_k, j))
+                    })
+                    .collect();
+                for item in futures_util::future::join_all(futs)
+                    .await
+                    .into_iter()
+                    .flatten()
+                {
+                    if predicate(&item.1) {
+                        if matched.len() < limit {
+                            matched.push(item);
+                        } else {
+                            let marker = format!("{},{page_num}", item.0);
+                            return Ok((matched, Some(marker)));
+                        }
+                    }
+                }
+            }
+
+            let next_page = {
+                let n = parse_page("IndexNext");
+                if n != 0 {
+                    n
+                } else if step == 0 && start_marker.is_none() && page_keylets.is_empty() {
+                    parse_page("IndexPrevious")
+                } else {
+                    0
+                }
+            };
+            if next_page == 0 || next_page == page_num || visited_pages.contains(&next_page) {
+                break;
+            }
+            if step + 1 == MAX_DIR_PAGES {
+                more_page = Some(next_page);
+                break;
+            }
+            page_num = next_page;
+        }
+
+        let next_marker = more_page.map(|np| format!("{},{np}", hex::encode_upper([0u8; 32])));
+        Ok((matched, next_marker))
+    }
+
     async fn fetch_ledger_hash_hex(&self, seq: u32) -> Option<String> {
         self.get_ledger(seq)
             .await
@@ -2262,8 +2453,10 @@ impl LakehouseReader {
         target_seq: u32,
         type_filter: Option<&str>,
         limit: usize,
+        marker: Option<&Value>,
         tip_seq: u32,
     ) -> Result<Option<Value>, String> {
+        let start_marker = parse_owner_dir_marker(marker)?;
         let _permit = self
             .op_sem
             .try_acquire()
@@ -2284,39 +2477,40 @@ impl LakehouseReader {
             return Ok(None);
         }
         let cap = limit.clamp(1, 400);
-        let raw_objs = self
-            .fetch_owner_directory_objects(cp_seq, *acct.as_bytes(), cap * 2)
-            .await;
-
         let filter_lower = type_filter.map(|s| s.to_ascii_lowercase());
-        let objects: Vec<Value> = raw_objs
-            .into_iter()
-            .map(|(_, v)| v)
-            .filter(|v| {
-                let Some(ref flt) = filter_lower else {
-                    return true;
-                };
-                let let_type = v
-                    .get("LedgerEntryType")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                match flt.as_str() {
-                    "state" => let_type == "ripplestate",
-                    "offer" => let_type == "offer",
-                    "escrow" => let_type == "escrow",
-                    "payment_channel" => let_type == "paychannel",
-                    "check" => let_type == "check",
-                    "nft_offer" => let_type == "nftokenoffer",
-                    "nft_page" => let_type == "nftokenpage",
-                    "deposit_preauth" => let_type == "depositpreauth",
-                    "ticket" => let_type == "ticket",
-                    "signer_list" => let_type == "signerlist",
-                    other => let_type == other,
-                }
-            })
-            .take(cap)
-            .collect();
+        let (raw_objs, next_marker) = self
+            .fetch_owner_directory_page_filtered(
+                cp_seq,
+                *acct.as_bytes(),
+                cap,
+                start_marker,
+                |v| {
+                    let Some(ref flt) = filter_lower else {
+                        return true;
+                    };
+                    let let_type = v
+                        .get("LedgerEntryType")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    match flt.as_str() {
+                        "state" => let_type == "ripplestate",
+                        "offer" => let_type == "offer",
+                        "escrow" => let_type == "escrow",
+                        "payment_channel" => let_type == "paychannel",
+                        "check" => let_type == "check",
+                        "nft_offer" => let_type == "nftokenoffer",
+                        "nft_page" => let_type == "nftokenpage",
+                        "deposit_preauth" => let_type == "depositpreauth",
+                        "ticket" => let_type == "ticket",
+                        "signer_list" => let_type == "signerlist",
+                        other => let_type == other,
+                    }
+                },
+            )
+            .await?;
+
+        let objects: Vec<Value> = raw_objs.into_iter().map(|(_, v)| v).collect();
 
         let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
         let mut resp = json!({
@@ -2329,6 +2523,9 @@ impl LakehouseReader {
             "lakehouse": true,
         });
         attach_historical_state_fields(&mut resp, ledger_hash, cap);
+        if let (Some(obj), Some(m)) = (resp.as_object_mut(), next_marker) {
+            obj.insert("marker".to_owned(), Value::String(m));
+        }
         Ok(Some(resp))
     }
 
@@ -2339,8 +2536,10 @@ impl LakehouseReader {
         account_str: &str,
         target_seq: u32,
         limit: usize,
+        marker: Option<&Value>,
         tip_seq: u32,
     ) -> Result<Option<Value>, String> {
+        let start_marker = parse_owner_dir_marker(marker)?;
         self.stats
             .account_tx_lookups
             .fetch_add(1, Ordering::Relaxed);
@@ -2357,16 +2556,19 @@ impl LakehouseReader {
             return Ok(None);
         }
         let cap = limit.clamp(1, 400);
-        let raw_objs = self
-            .fetch_owner_directory_objects(cp_seq, *acct.as_bytes(), cap * 2)
-            .await;
+        let (raw_objs, next_marker) = self
+            .fetch_owner_directory_page_filtered(
+                cp_seq,
+                *acct.as_bytes(),
+                cap,
+                start_marker,
+                |v| v.get("LedgerEntryType").and_then(|x| x.as_str()) == Some("Offer"),
+            )
+            .await?;
 
         let offers: Vec<Value> = raw_objs
             .into_iter()
-            .filter_map(|(_, v)| {
-                if v.get("LedgerEntryType").and_then(|x| x.as_str()) != Some("Offer") {
-                    return None;
-                }
+            .map(|(_, v)| {
                 let mut o = serde_json::Map::new();
                 o.insert(
                     "flags".to_owned(),
@@ -2397,9 +2599,8 @@ impl LakehouseReader {
                 if let Some(exp) = v.get("Expiration").filter(|x| !x.is_null()) {
                     o.insert("expiration".to_owned(), exp.clone());
                 }
-                Some(Value::Object(o))
+                Value::Object(o)
             })
-            .take(cap)
             .collect();
 
         let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
@@ -2413,6 +2614,9 @@ impl LakehouseReader {
             "lakehouse": true,
         });
         attach_historical_state_fields(&mut resp, ledger_hash, cap);
+        if let (Some(obj), Some(m)) = (resp.as_object_mut(), next_marker) {
+            obj.insert("marker".to_owned(), Value::String(m));
+        }
         Ok(Some(resp))
     }
 
@@ -2527,7 +2731,7 @@ impl LakehouseReader {
             return Ok(None);
         }
         let Some(sle_bytes) = self.get_checkpoint_entry(cp_seq, keylet).await? else {
-            return Ok(None);
+            return Err("entryNotFound".to_owned());
         };
         let sle_obj = decode_stobject(&sle_bytes).map_err(|e| format!("decode AMM: {e}"))?;
         let Some(amm_acct) = sle_obj.get_account(&xrpl_codec::sf::ACCOUNT) else {
@@ -2639,6 +2843,33 @@ impl LakehouseReader {
             "validated": true,
             "lakehouse": true,
         });
+        if let Ok(Some(bl)) = self.get_ledger(hi).await {
+            if bl.header.len() == 118 {
+                let lh = hex::encode_upper(sha512_half_prefixed(b"LWR\0", &bl.header));
+                if let Some(obj) = resp.as_object_mut() {
+                    obj.insert("ledger_hash".to_owned(), Value::String(lh));
+                    if marker.is_none() {
+                        if binary {
+                            obj.insert(
+                                "ledger".to_owned(),
+                                json!({
+                                    "closed": true,
+                                    "ledger_data": hex::encode_upper(&bl.header),
+                                }),
+                            );
+                        } else if let Ok(mut ledger_obj) = parse_header_fields(&bl.header) {
+                            let close_time =
+                                ledger_obj["close_time"].as_u64().unwrap_or(0) as u32;
+                            ledger_obj["close_time_iso"] =
+                                Value::String(lh_ripple_epoch_to_iso(close_time));
+                            ledger_obj["close_time_human"] =
+                                Value::String(lh_ripple_epoch_to_human(close_time));
+                            obj.insert("ledger".to_owned(), ledger_obj);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(m) = next_marker {
             if let Some(obj) = resp.as_object_mut() {
                 obj.insert("marker".to_owned(), json!(hex::encode_upper(m)));
@@ -2820,7 +3051,8 @@ impl LakehouseReader {
                 recv_set.insert(cur.to_owned());
             }
         }
-        Ok(Some(json!({
+        let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
+        let mut resp = json!({
             "status": "success",
             "send_currencies": send_set.into_iter().collect::<Vec<_>>(),
             "receive_currencies": recv_set.into_iter().collect::<Vec<_>>(),
@@ -2828,7 +3060,11 @@ impl LakehouseReader {
             "checkpoint_ledger": cp_seq,
             "validated": true,
             "lakehouse": true,
-        })))
+        });
+        if let (Some(obj), Some(lh)) = (resp.as_object_mut(), ledger_hash) {
+            obj.insert("ledger_hash".to_owned(), Value::String(lh));
+        }
+        Ok(Some(resp))
     }
 
     /// Serves a historical XRPL `account_nfts` RPC request at `target_seq` by range-scanning
@@ -3007,6 +3243,7 @@ impl LakehouseReader {
             .into_iter()
             .map(|(k, v)| (k, json!(format!("{v}"))))
             .collect();
+        let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
         let mut resp = json!({
             "status": "success",
             "account": account_str,
@@ -3015,6 +3252,9 @@ impl LakehouseReader {
             "validated": true,
             "lakehouse": true,
         });
+        if let (Some(obj), Some(lh)) = (resp.as_object_mut(), ledger_hash) {
+            obj.insert("ledger_hash".to_owned(), Value::String(lh));
+        }
         if !ob_json.is_empty() {
             resp["obligations"] = Value::Object(ob_json);
         }
@@ -3134,8 +3374,10 @@ impl LakehouseReader {
         account_str: &str,
         target_seq: u32,
         limit: usize,
+        marker: Option<&Value>,
         tip_seq: u32,
     ) -> Result<Option<Value>, String> {
+        let start_marker = parse_owner_dir_marker(marker)?;
         let _permit = self
             .op_sem
             .try_acquire()
@@ -3258,20 +3500,112 @@ impl LakehouseReader {
             }
         }
 
-        // 2) Merge complete baseline from CHALSTATE v1 OwnerDirectory (older than delta, so only inserts unseen keys!)
-        if let Some(cp) = cp_seq {
-            let dir_objs = self
-                .fetch_owner_directory_objects(cp, acct_bytes, cap * 2)
-                .await;
-            for (_, v) in dir_objs {
-                if v.get("LedgerEntryType").and_then(|x| x.as_str()) != Some("RippleState") {
-                    continue;
+        // 2) Merge complete baseline from CHALSTATE v1 OwnerDirectory with resumable pagination,
+        //    plus deterministic pagination over any trustlines newly created in `(cp, hi]`.
+        let (lines, next_marker) = if let Some(cp) = cp_seq {
+            // Collect newly-created delta lines (absent from checkpoint `cp`) in deterministic order.
+            let mut extra_lines: Vec<((String, String), Value)> = Vec::new();
+            for ((cur_str, peer_str), val_opt) in &lines_map {
+                let Some(val) = val_opt else { continue };
+                let exists_in_cp = if let (Ok(peer_id), Some(cur)) = (
+                    AccountId::from_base58(peer_str),
+                    parse_currency_str_lh(cur_str),
+                ) {
+                    let (lo_b, hi_b) = if acct_bytes < *peer_id.as_bytes() {
+                        (acct_bytes, *peer_id.as_bytes())
+                    } else {
+                        (*peer_id.as_bytes(), acct_bytes)
+                    };
+                    let mut k_in = [0u8; 62];
+                    k_in[0] = 0x00;
+                    k_in[1] = b'r';
+                    k_in[2..22].copy_from_slice(&lo_b);
+                    k_in[22..42].copy_from_slice(&hi_b);
+                    k_in[42..62].copy_from_slice(cur.as_bytes());
+                    let mut rs_keylet = [0u8; 32];
+                    rs_keylet.copy_from_slice(&Sha512::digest(k_in)[..32]);
+                    self.get_checkpoint_entry(cp, rs_keylet)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some()
+                } else {
+                    false
+                };
+                if !exists_in_cp {
+                    extra_lines.push(((cur_str.clone(), peer_str.clone()), val.clone()));
                 }
-                insert_ripple_state_fields(&v, account_str, false, &mut lines_map);
             }
-        }
+            extra_lines.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let lines: Vec<Value> = lines_map.into_values().flatten().take(cap).collect();
+            let encode_extra_marker = |offset: usize| -> String {
+                let mut k = [0u8; 32];
+                k[24..32].copy_from_slice(&(offset as u64).to_be_bytes());
+                format!("{},{}", hex::encode_upper(k), u64::MAX)
+            };
+
+            if let Some((mk, u64::MAX)) = start_marker {
+                if mk[..24] != [0u8; 24] {
+                    return Err("invalidParams".to_owned());
+                }
+                let offset = u64::from_be_bytes(mk[24..32].try_into().unwrap()) as usize;
+                if offset >= extra_lines.len() {
+                    return Err("invalidParams".to_owned());
+                }
+                let end = (offset + cap).min(extra_lines.len());
+                let out_lines: Vec<Value> = extra_lines[offset..end]
+                    .iter()
+                    .map(|(_, v)| v.clone())
+                    .collect();
+                let next_m = if end < extra_lines.len() {
+                    Some(encode_extra_marker(end))
+                } else {
+                    None
+                };
+                (out_lines, next_m)
+            } else {
+                let (dir_objs, mut next_m) = self
+                    .fetch_owner_directory_page_filtered(cp, acct_bytes, cap, start_marker, |v| {
+                        if v.get("LedgerEntryType").and_then(|x| x.as_str()) != Some("RippleState")
+                        {
+                            return false;
+                        }
+                        // Exclude lines deleted in the (cp, hi] delta so pagination counts only live lines.
+                        if let Some((key, _)) = format_ripple_state_line(v, account_str) {
+                            if matches!(lines_map.get(&key), Some(None)) {
+                                return false;
+                            }
+                            return true;
+                        }
+                        false
+                    })
+                    .await?;
+                let mut out_lines: Vec<Value> = Vec::with_capacity(cap);
+                for (_, v) in dir_objs {
+                    if let Some((key, cp_line)) = format_ripple_state_line(&v, account_str) {
+                        match lines_map.get(&key) {
+                            Some(Some(updated)) => out_lines.push(updated.clone()),
+                            Some(None) => {}
+                            None => out_lines.push(cp_line),
+                        }
+                    }
+                }
+                // Once the checkpoint directory is exhausted, append newly-created delta lines
+                // without silently dropping any when `cap` is reached.
+                if next_m.is_none() && !extra_lines.is_empty() {
+                    let take_extra = cap.saturating_sub(out_lines.len()).min(extra_lines.len());
+                    for (_, val) in extra_lines.iter().take(take_extra) {
+                        out_lines.push(val.clone());
+                    }
+                    if take_extra < extra_lines.len() {
+                        next_m = Some(encode_extra_marker(take_extra));
+                    }
+                }
+                (out_lines, next_m)
+            }
+        } else {
+            (lines_map.into_values().flatten().take(cap).collect(), None)
+        };
         let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
         let mut resp = json!({
             "status": "success",
@@ -3284,6 +3618,9 @@ impl LakehouseReader {
             "lakehouse": true,
         });
         attach_historical_state_fields(&mut resp, ledger_hash, cap);
+        if let (Some(obj), Some(m)) = (resp.as_object_mut(), next_marker) {
+            obj.insert("marker".to_owned(), Value::String(m));
+        }
         Ok(Some(resp))
     }
 
@@ -3359,7 +3696,7 @@ impl LakehouseReader {
         }
         let keylet = keylet_oracle(&acct, doc_id);
         let Some(sle_bytes) = self.get_checkpoint_entry(cp_seq, keylet).await? else {
-            return Ok(None);
+            return Err("entryNotFound".to_owned());
         };
         let sle_obj = decode_stobject(&sle_bytes).map_err(|e| format!("decode Oracle: {e}"))?;
         let oracle_json = stobject_to_json(&sle_obj).map_err(|e| format!("Oracle json: {e}"))?;
@@ -3570,7 +3907,7 @@ impl LakehouseReader {
             return Ok(None);
         }
         let Some(sle_bytes) = self.get_checkpoint_entry(cp_seq, keylet).await? else {
-            return Ok(None);
+            return Err("entryNotFound".to_owned());
         };
         let sle_obj = decode_stobject(&sle_bytes).map_err(|e| format!("decode Vault: {e}"))?;
         let vault_json = stobject_to_json(&sle_obj).map_err(|e| format!("Vault json: {e}"))?;
@@ -4788,7 +5125,6 @@ fn compute_book_changes_from_ledger(bl: &BinaryLedger) -> Result<Value, String> 
 
     Ok(json!({
         "status": "success",
-        "type": "bookChanges",
         "ledger_index": bl.seq,
         "ledger_hash": ledger_hash,
         "ledger_time": close_time,
@@ -4855,7 +5191,7 @@ fn extract_transaction_entry_from_ledger(
             "lakehouse": true,
         }));
     }
-    Err("txnNotFound".to_owned())
+    Err("transactionNotFound".to_owned())
 }
 
 fn parse_currency_str_lh(raw: &str) -> Option<xrpl_codec::Currency> {
@@ -5399,6 +5735,48 @@ fn extract_nft_txs_from_ledger(
     Ok(out)
 }
 
+fn format_account_flags(flags: u32) -> Value {
+    json!({
+        "allowTrustLineClawback": (flags & 0x8000_0000) != 0,
+        "allowTrustLineLocking": (flags & 0x4000_0000) != 0,
+        "defaultRipple": (flags & 0x0080_0000) != 0,
+        "depositAuth": (flags & 0x0100_0000) != 0,
+        "disableMasterKey": (flags & 0x0010_0000) != 0,
+        "disallowIncomingCheck": (flags & 0x0800_0000) != 0,
+        "disallowIncomingNFTokenOffer": (flags & 0x0400_0000) != 0,
+        "disallowIncomingPayChan": (flags & 0x1000_0000) != 0,
+        "disallowIncomingTrustline": (flags & 0x2000_0000) != 0,
+        "disallowIncomingXRP": (flags & 0x0008_0000) != 0,
+        "globalFreeze": (flags & 0x0040_0000) != 0,
+        "noFreeze": (flags & 0x0020_0000) != 0,
+        "passwordSpent": (flags & 0x0001_0000) != 0,
+        "requireAuthorization": (flags & 0x0004_0000) != 0,
+        "requireDestinationTag": (flags & 0x0002_0000) != 0,
+    })
+}
+
+fn parse_owner_dir_marker(marker: Option<&Value>) -> Result<Option<([u8; 32], u64)>, String> {
+    let Some(m) = marker else {
+        return Ok(None);
+    };
+    let s = m
+        .as_str()
+        .ok_or_else(|| "invalidParams".to_owned())?
+        .trim();
+    let (key_hex, page_str) = s
+        .split_once(',')
+        .ok_or_else(|| "invalidParams".to_owned())?;
+    if key_hex.len() != 64 || !key_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalidParams".to_owned());
+    }
+    let page_num = page_str
+        .parse::<u64>()
+        .map_err(|_| "invalidParams".to_owned())?;
+    let bytes = hex::decode(key_hex).map_err(|_| "invalidParams".to_owned())?;
+    let key32 = <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| "invalidParams".to_owned())?;
+    Ok(Some((key32, page_num)))
+}
+
 fn attach_historical_state_fields(
     resp: &mut Value,
     ledger_hash: Option<String>,
@@ -5539,22 +5917,17 @@ fn resolve_ledger_entry_keylet(req: &Value) -> Option<[u8; 32]> {
     None
 }
 
-fn insert_ripple_state_fields(
-    f: &Value,
-    account_str: &str,
-    is_deleted: bool,
-    lines_map: &mut HashMap<(String, String), Option<Value>>,
-) {
+fn format_ripple_state_line(f: &Value, account_str: &str) -> Option<((String, String), Value)> {
     let (Some(low), Some(high), Some(bal)) =
         (f.get("LowLimit"), f.get("HighLimit"), f.get("Balance"))
     else {
-        return;
+        return None;
     };
     let (Some(low_iss), Some(high_iss)) = (
         low.get("issuer").and_then(|v| v.as_str()),
         high.get("issuer").and_then(|v| v.as_str()),
     ) else {
-        return;
+        return None;
     };
     let currency = bal
         .get("currency")
@@ -5599,53 +5972,46 @@ fn insert_ripple_state_fields(
                 .unwrap_or(0),
         )
     } else {
-        return;
+        return None;
     };
 
     let key = (currency.clone(), peer.clone());
-    if lines_map.contains_key(&key) {
-        return;
-    }
-    if is_deleted {
-        lines_map.insert(key, None);
-    } else {
-        let mut line = json!({
-            "account": peer,
-            "balance": balance,
-            "currency": currency,
-            "limit": limit,
-            "limit_peer": limit_peer,
-            "quality_in": qin,
-            "quality_out": qout,
-        });
-        if let Some(m) = line.as_object_mut() {
-            if (flags & if is_low { 0x0004_0000 } else { 0x0008_0000 }) != 0 {
-                m.insert("authorized".to_owned(), json!(true));
-            }
-            if (flags & if is_low { 0x0008_0000 } else { 0x0004_0000 }) != 0 {
-                m.insert("peer_authorized".to_owned(), json!(true));
-            }
-            if (flags & if is_low { 0x0010_0000 } else { 0x0020_0000 }) != 0 {
-                m.insert("no_ripple".to_owned(), json!(true));
-            }
-            if (flags & if is_low { 0x0020_0000 } else { 0x0010_0000 }) != 0 {
-                m.insert("no_ripple_peer".to_owned(), json!(true));
-            }
-            if (flags & if is_low { 0x0040_0000 } else { 0x0080_0000 }) != 0 {
-                m.insert("freeze".to_owned(), json!(true));
-            }
-            if (flags & if is_low { 0x0080_0000 } else { 0x0040_0000 }) != 0 {
-                m.insert("freeze_peer".to_owned(), json!(true));
-            }
-            if (flags & if is_low { 0x0200_0000 } else { 0x0400_0000 }) != 0 {
-                m.insert("deep_freeze".to_owned(), json!(true));
-            }
-            if (flags & if is_low { 0x0400_0000 } else { 0x0200_0000 }) != 0 {
-                m.insert("deep_freeze_peer".to_owned(), json!(true));
-            }
+    let mut line = json!({
+        "account": peer,
+        "balance": balance,
+        "currency": currency,
+        "limit": limit,
+        "limit_peer": limit_peer,
+        "quality_in": qin,
+        "quality_out": qout,
+    });
+    if let Some(m) = line.as_object_mut() {
+        if (flags & if is_low { 0x0004_0000 } else { 0x0008_0000 }) != 0 {
+            m.insert("authorized".to_owned(), json!(true));
         }
-        lines_map.insert(key, Some(line));
+        if (flags & if is_low { 0x0008_0000 } else { 0x0004_0000 }) != 0 {
+            m.insert("peer_authorized".to_owned(), json!(true));
+        }
+        if (flags & if is_low { 0x0010_0000 } else { 0x0020_0000 }) != 0 {
+            m.insert("no_ripple".to_owned(), json!(true));
+        }
+        if (flags & if is_low { 0x0020_0000 } else { 0x0010_0000 }) != 0 {
+            m.insert("no_ripple_peer".to_owned(), json!(true));
+        }
+        if (flags & if is_low { 0x0040_0000 } else { 0x0080_0000 }) != 0 {
+            m.insert("freeze".to_owned(), json!(true));
+        }
+        if (flags & if is_low { 0x0080_0000 } else { 0x0040_0000 }) != 0 {
+            m.insert("freeze_peer".to_owned(), json!(true));
+        }
+        if (flags & if is_low { 0x0200_0000 } else { 0x0400_0000 }) != 0 {
+            m.insert("deep_freeze".to_owned(), json!(true));
+        }
+        if (flags & if is_low { 0x0400_0000 } else { 0x0200_0000 }) != 0 {
+            m.insert("deep_freeze_peer".to_owned(), json!(true));
+        }
     }
+    Some((key, line))
 }
 
 enum AccountRootHit {
@@ -6245,6 +6611,7 @@ fn extract_tx_from_ledger(
     Ok(None)
 }
 
+#[allow(dead_code)]
 fn collect_accounts_stobject(obj: &STObject, out: &mut BTreeSet<[u8; 20]>) {
     for (_, val) in obj.iter() {
         match val {
@@ -7028,7 +7395,7 @@ mod local_tests {
 
         let res = compute_book_changes_from_ledger(&bl).unwrap();
         assert_eq!(res["status"], "success");
-        assert_eq!(res["type"], "bookChanges");
+        assert!(res.get("type").is_none());
         assert_eq!(res["ledger_index"], 80_000_000);
         assert_eq!(res["ledger_time"], 750_000_000);
         assert_eq!(res["validated"], true);
@@ -7118,11 +7485,11 @@ mod local_tests {
         assert!(v2.get("meta").is_some());
         assert!(v2.get("metadata").is_none());
 
-        // Absent tx -> txnNotFound
+        // Absent tx -> transactionNotFound
         let absent = [0xAAu8; 32];
         assert_eq!(
             extract_transaction_entry_from_ledger(&bl, &absent, 2).unwrap_err(),
-            "txnNotFound"
+            "transactionNotFound"
         );
 
         // Malformed tx_hash -> invalidParams
@@ -7456,5 +7823,354 @@ mod local_tests {
             .await
             .unwrap();
         assert_eq!(res, None);
+    }
+
+    #[tokio::test]
+    async fn account_tx_rejects_min_gt_max_with_lgr_idxs_invalid() {
+        let lh = make_test_reader_with_checkpoint(50_000_000);
+        let err = lh
+            .handle_account_tx_rpc(AccountTxQuery {
+                account: "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+                ledger_min: Some(50_000_100),
+                ledger_max: Some(50_000_000),
+                limit: 10,
+                tip_seq: 90_000_000,
+                binary: false,
+                forward: false,
+                api_version: 2,
+                marker: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err, "lgrIdxsInvalid");
+    }
+
+    #[tokio::test]
+    async fn transaction_entry_and_vault_info_error_names_match_rippled() {
+        let mut header = vec![0u8; 118];
+        header[0..4].copy_from_slice(&50_000_000u32.to_be_bytes());
+        let bl = BinaryLedger {
+            seq: 50_000_000,
+            header,
+            txs: vec![],
+        };
+        let err = extract_transaction_entry_from_ledger(&bl, &[0xAAu8; 32], 2).unwrap_err();
+        assert_eq!(err, "transactionNotFound");
+
+        // vault_info missing entry returns entryNotFound (code 98)
+        let lh = make_test_reader_with_checkpoint(50_000_000);
+        // Seed negative cache entry so get_checkpoint_entry resolves to Ok(None) locally
+        lh.state_entry_cache
+            .write()
+            .await
+            .insert((50_000_000, [0xAAu8; 32]), None);
+        let err_v = lh
+            .handle_vault_info_rpc(
+                &json!({ "vault_id": "AA".repeat(32) }),
+                50_000_000,
+                90_000_000,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_v, "entryNotFound");
+    }
+
+    #[test]
+    fn format_account_flags_and_owner_dir_marker_parsing() {
+        let flags = format_account_flags(0x0080_0000 | 0x0002_0000 | 0x8000_0000);
+        assert_eq!(flags.as_object().unwrap().len(), 15);
+        assert_eq!(flags["defaultRipple"], true);
+        assert_eq!(flags["requireDestinationTag"], true);
+        assert_eq!(flags["allowTrustLineClawback"], true);
+        assert_eq!(flags["globalFreeze"], false);
+
+        let valid_key = "AB".repeat(32);
+        let valid_m = json!(format!("{valid_key},3"));
+        let (k, p) = parse_owner_dir_marker(Some(&valid_m)).unwrap().unwrap();
+        assert_eq!(k, [0xABu8; 32]);
+        assert_eq!(p, 3);
+        assert!(parse_owner_dir_marker(None).unwrap().is_none());
+
+        for bad in [
+            json!("not-a-marker"),
+            json!("ABCD,0"),
+            json!(format!("{},notanumber", "AA".repeat(32))),
+            json!(12345),
+        ] {
+            assert_eq!(
+                parse_owner_dir_marker(Some(&bad)).unwrap_err(),
+                "invalidParams"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn lakehouse_50m_parity_account_info_gateway_balances_and_owner_dir_pagination() {
+        use xrpl_codec::{serialize, sf, Currency, LedgerEntryType, STAmount, STObject};
+
+        let cp_seq = 50_000_000u32;
+        let tip_seq = 90_000_000u32;
+        let lh = make_test_reader_with_checkpoint(cp_seq);
+
+        // Seed ledger header for #50M so fetch_ledger_hash_hex works without network
+        let mut header = vec![0u8; 118];
+        header[0..4].copy_from_slice(&cp_seq.to_be_bytes());
+        header[112..116].copy_from_slice(&600_000_000u32.to_be_bytes());
+        let expected_hash = hex::encode_upper(sha512_half_prefixed(b"LWR\0", &header));
+        lh.ledger_cache.write().await.insert(
+            cp_seq,
+            Arc::new(BinaryLedger {
+                seq: cp_seq,
+                header,
+                txs: vec![],
+            }),
+        );
+
+        let acct_str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let acct = AccountId::from_base58(acct_str).unwrap();
+        let peer1 = AccountId::from_base58("rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe").unwrap();
+        let peer2 = AccountId([0x22u8; 20]);
+        let peer3 = AccountId::from_base58("rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B").unwrap();
+
+        // 1) AccountRoot with DefaultRipple + RequireDestTag
+        let mut acct_root = STObject::new();
+        acct_root
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        acct_root.set_account(sf::ACCOUNT, acct).unwrap();
+        acct_root
+            .set_amount(sf::BALANCE, STAmount::xrp(100_000_000).unwrap())
+            .unwrap();
+        acct_root.set_u32(sf::FLAGS, 0x0080_0000 | 0x0002_0000).unwrap();
+        acct_root.set_u32(sf::SEQUENCE, 1).unwrap();
+        acct_root.set_u32(sf::OWNER_COUNT, 3).unwrap();
+        let mut acct_k_in = [0u8; 22];
+        acct_k_in[0] = 0x00;
+        acct_k_in[1] = b'a';
+        acct_k_in[2..22].copy_from_slice(acct.as_bytes());
+        let mut acct_keylet = [0u8; 32];
+        acct_keylet.copy_from_slice(&Sha512::digest(acct_k_in)[..32]);
+
+        // 2) 3 RippleState entries (one frozen by issuer `acct`) + 3 Offer entries in OwnerDirectory
+        let usd = Currency::from_iso("USD").unwrap();
+        let make_rs = |peer: AccountId, bal_neg: bool, flags: u32| -> Vec<u8> {
+            let (low, high, is_acct_low) = if acct.as_bytes() < peer.as_bytes() {
+                (acct, peer, true)
+            } else {
+                (peer, acct, false)
+            };
+            let bal_val = if is_acct_low == bal_neg { "-25" } else { "25" };
+            let mut rs = STObject::new();
+            rs.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+                .unwrap();
+            rs.set_u32(sf::FLAGS, flags).unwrap();
+            rs.set_amount(
+                sf::BALANCE,
+                STAmount::parse_iou_str(bal_val, usd, acct).unwrap(),
+            )
+            .unwrap();
+            rs.set_amount(
+                sf::LOW_LIMIT,
+                STAmount::parse_iou_str("1000", usd, low).unwrap(),
+            )
+            .unwrap();
+            rs.set_amount(
+                sf::HIGH_LIMIT,
+                STAmount::parse_iou_str("1000", usd, high).unwrap(),
+            )
+            .unwrap();
+            serialize(&rs).unwrap()
+        };
+        let freeze_flag = |peer: AccountId| -> u32 {
+            if acct.as_bytes() < peer.as_bytes() {
+                0x0040_0000 // LSF_LOW_FREEZE
+            } else {
+                0x0080_0000 // LSF_HIGH_FREEZE
+            }
+        };
+        let make_offer = |seq: u32| -> Vec<u8> {
+            let mut o = STObject::new();
+            o.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Offer.as_u16())
+                .unwrap();
+            o.set_account(sf::ACCOUNT, acct).unwrap();
+            o.set_u32(sf::SEQUENCE, seq).unwrap();
+            o.set_u32(sf::FLAGS, 0).unwrap();
+            o.set_amount(sf::TAKER_GETS, STAmount::xrp(1_000_000).unwrap())
+                .unwrap();
+            o.set_amount(
+                sf::TAKER_PAYS,
+                STAmount::parse_iou_str("10", usd, peer1).unwrap(),
+            )
+            .unwrap();
+            serialize(&o).unwrap()
+        };
+
+        let mut dir_keys: Vec<[u8; 32]> = Vec::new();
+        let entries: Vec<([u8; 32], Vec<u8>)> = vec![
+            ([0x11u8; 32], make_rs(peer1, true, freeze_flag(peer1))),
+            ([0x22u8; 32], make_rs(peer2, true, 0)),
+            ([0x33u8; 32], make_rs(peer3, true, 0)),
+            ([0x44u8; 32], make_offer(10)),
+            ([0x55u8; 32], make_offer(11)),
+            ([0x66u8; 32], make_offer(12)),
+        ];
+        for (k, _) in &entries {
+            dir_keys.push(*k);
+        }
+
+        // Build OwnerDirectory page 0
+        let mut dir_root_in = [0u8; 22];
+        dir_root_in[0] = 0x00;
+        dir_root_in[1] = b'O';
+        dir_root_in[2..22].copy_from_slice(acct.as_bytes());
+        let mut dir_root_keylet = [0u8; 32];
+        dir_root_keylet.copy_from_slice(&Sha512::digest(dir_root_in)[..32]);
+
+        let mut dir_sle = STObject::new();
+        dir_sle
+            .set_u16(
+                sf::LEDGER_ENTRY_TYPE,
+                LedgerEntryType::DirectoryNode.as_u16(),
+            )
+            .unwrap();
+        dir_sle
+            .set_vector256(
+                sf::INDEXES,
+                dir_keys.iter().map(|k| xrpl_crypto::Hash256(*k)).collect(),
+            )
+            .unwrap();
+
+        {
+            let mut cache = lh.state_entry_cache.write().await;
+            cache.insert((cp_seq, acct_keylet), Some(serialize(&acct_root).unwrap()));
+            cache.insert(
+                (cp_seq, dir_root_keylet),
+                Some(serialize(&dir_sle).unwrap()),
+            );
+            for (k, raw) in entries {
+                cache.insert((cp_seq, k), Some(raw));
+            }
+        }
+
+        // A) account_info has ledger_hash, account_flags, and NO as_of_ledger
+        let info = lh
+            .handle_account_info_rpc(acct_str, cp_seq, tip_seq)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(info["ledger_hash"], expected_hash);
+        assert_eq!(info["account_flags"]["defaultRipple"], true);
+        assert_eq!(info["account_flags"]["requireDestinationTag"], true);
+        assert!(info.get("as_of_ledger").is_none());
+
+        // B) account_currencies has ledger_hash
+        let curs = lh
+            .handle_account_currencies_rpc(acct_str, cp_seq, tip_seq)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(curs["ledger_hash"], expected_hash);
+
+        // C) gateway_balances has ledger_hash AND frozen_balances
+        let gw = lh
+            .handle_gateway_balances_rpc(acct_str, &[], cp_seq, tip_seq)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(gw["ledger_hash"], expected_hash);
+        assert!(
+            gw["frozen_balances"][peer1.to_base58()].is_array(),
+            "expected frozen_balances for peer1: {gw}"
+        );
+
+        // D) account_objects pagination: limit=2 returns 2 items + marker, page 2 resumes cleanly
+        let objs_p1 = lh
+            .handle_account_objects_rpc(acct_str, cp_seq, None, 2, None, tip_seq)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(objs_p1["account_objects"].as_array().unwrap().len(), 2);
+        let m1 = objs_p1["marker"].clone();
+        assert!(m1.is_string(), "expected pagination marker on page 1");
+        let objs_p2 = lh
+            .handle_account_objects_rpc(acct_str, cp_seq, None, 4, Some(&m1), tip_seq)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(objs_p2["account_objects"].as_array().unwrap().len(), 4);
+        assert!(objs_p2.get("marker").is_none());
+
+        // E) account_offers pagination: limit=2 returns 2 offers + marker, page 2 returns 1 offer
+        let off_p1 = lh
+            .handle_account_offers_rpc(acct_str, cp_seq, 2, None, tip_seq)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(off_p1["offers"].as_array().unwrap().len(), 2);
+        let om1 = off_p1["marker"].clone();
+        assert!(om1.is_string());
+        let off_p2 = lh
+            .handle_account_offers_rpc(acct_str, cp_seq, 2, Some(&om1), tip_seq)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(off_p2["offers"].as_array().unwrap().len(), 1);
+        assert!(off_p2.get("marker").is_none());
+
+        // F) account_lines pagination: limit=2 returns 2 lines + marker, page 2 returns 1 line
+        let lines_p1 = lh
+            .handle_account_lines_rpc(acct_str, cp_seq, 2, None, tip_seq)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lines_p1["lines"].as_array().unwrap().len(), 2);
+        let lm1 = lines_p1["marker"].clone();
+        assert!(lm1.is_string());
+        let lines_p2 = lh
+            .handle_account_lines_rpc(acct_str, cp_seq, 2, Some(&lm1), tip_seq)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lines_p2["lines"].as_array().unwrap().len(), 1);
+        assert!(lines_p2.get("marker").is_none());
+
+        // G) M3: invalid continuation markers (missing directory page or absent key on page)
+        //    must return Err("invalidParams") rather than silently restarting or returning empty.
+        let missing_key_marker = json!(format!("{},0", "FF".repeat(32)));
+        assert_eq!(
+            lh.handle_account_objects_rpc(acct_str, cp_seq, None, 2, Some(&missing_key_marker), tip_seq)
+                .await
+                .unwrap_err(),
+            "invalidParams"
+        );
+        // Seed negative cache for non-existent page 99
+        let mut page99_in = [0u8; 42];
+        page99_in[0] = 0x00;
+        page99_in[1] = b'd';
+        page99_in[2..34].copy_from_slice(&dir_root_keylet);
+        page99_in[34..42].copy_from_slice(&99u64.to_be_bytes());
+        let mut page99_keylet = [0u8; 32];
+        page99_keylet.copy_from_slice(&Sha512::digest(page99_in)[..32]);
+        lh.state_entry_cache
+            .write()
+            .await
+            .insert((cp_seq, page99_keylet), None);
+        let missing_page_marker = json!(format!("{},99", "00".repeat(32)));
+        assert_eq!(
+            lh.handle_account_objects_rpc(acct_str, cp_seq, None, 2, Some(&missing_page_marker), tip_seq)
+                .await
+                .unwrap_err(),
+            "invalidParams"
+        );
+
+        // H) H1: zero-key page-boundary marker resumes cleanly from the start of an existing page
+        let page0_boundary_marker = json!(format!("{},0", "00".repeat(32)));
+        let objs_boundary = lh
+            .handle_account_objects_rpc(acct_str, cp_seq, None, 2, Some(&page0_boundary_marker), tip_seq)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(objs_boundary["account_objects"].as_array().unwrap().len(), 2);
+        assert!(objs_boundary["marker"].is_string());
     }
 }

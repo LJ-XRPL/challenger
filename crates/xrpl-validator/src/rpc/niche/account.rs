@@ -12,11 +12,14 @@ pub(super) fn account_channels(view: &OpenView, params: &Value) -> Result<Value,
         ),
         None => None,
     };
-    let limit = params
-        .get("limit")
-        .and_then(Value::as_u64)
-        .unwrap_or(200)
-        .clamp(10, MAX_SCAN_ENTRIES as u64) as usize;
+    let limit = match params.get("limit") {
+        None | Some(Value::Null) => 200usize,
+        Some(v) => v
+            .as_u64()
+            .filter(|&n| n != 0)
+            .map(|n| n.min(MAX_SCAN_ENTRIES as u64) as usize)
+            .ok_or_else(|| RpcError::invalid_params("limit must be a positive integer"))?,
+    };
     let marker = parse_dir_page_marker(params)?;
 
     if view
@@ -28,58 +31,134 @@ pub(super) fn account_channels(view: &OpenView, params: &Value) -> Result<Value,
         return Err(RpcError::act_not_found("Account not found."));
     }
 
+    let root_key = Keylet::owner_dir(&account).key;
+    let (mut page_idx, mut resume_obj) = match marker {
+        Some((obj_key, pg)) => (pg, Some(obj_key)),
+        None => (0u64, None),
+    };
+    let max_scan = limit.clamp(200, MAX_SCAN_ENTRIES);
+    let mut visited = HashSet::new();
     let mut channels = Vec::new();
-    let next_marker = owner_dir_for_each_paginated(view, &account, marker, limit, |key, sle| {
-        if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::PayChannel as u16) {
-            let src = sle.get_account(&sf::ACCOUNT);
-            let dst = sle.get_account(&sf::DESTINATION);
-            if src == Some(account) && (dest_filter.is_none() || dst == dest_filter) {
-                let mut ch = serde_json::Map::new();
-                ch.insert("channel_id".to_owned(), Value::String(key.to_string()));
-                ch.insert("account".to_owned(), Value::String(account.to_base58()));
-                if let Some(d) = dst {
-                    ch.insert(
-                        "destination_account".to_owned(),
-                        Value::String(d.to_base58()),
-                    );
-                }
-                if let Some(amt) = sle.get_amount(&sf::AMOUNT) {
-                    ch.insert("amount".to_owned(), amount_to_json(&amt));
-                }
-                if let Some(bal) = sle.get_amount(&sf::BALANCE) {
-                    ch.insert("balance".to_owned(), amount_to_json(&bal));
-                }
-                if let Some(pk) = sle.get_vl(&sf::PUBLIC_KEY) {
-                    if let Ok(pub_key) = PublicKey::from_slice(pk) {
-                        ch.insert(
-                            "public_key".to_owned(),
-                            Value::String(AccountPublicKey::from_public_key(pub_key).to_base58()),
-                        );
-                    }
-                    ch.insert(
-                        "public_key_hex".to_owned(),
-                        Value::String(hex::encode_upper(pk)),
-                    );
-                }
-                if let Some(sd) = sle.get_u32(&sf::SETTLE_DELAY) {
-                    ch.insert("settle_delay".to_owned(), json!(sd));
-                }
-                if let Some(exp) = sle.get_u32(&sf::EXPIRATION) {
-                    ch.insert("expiration".to_owned(), json!(exp));
-                }
-                if let Some(ca) = sle.get_u32(&sf::CANCEL_AFTER) {
-                    ch.insert("cancel_after".to_owned(), json!(ca));
-                }
-                if let Some(st) = sle.get_u32(&sf::SOURCE_TAG) {
-                    ch.insert("source_tag".to_owned(), json!(st));
-                }
-                if let Some(dt) = sle.get_u32(&sf::DESTINATION_TAG) {
-                    ch.insert("destination_tag".to_owned(), json!(dt));
-                }
-                channels.push(Value::Object(ch));
-            }
+    let mut scanned = 0usize;
+    let mut next_marker: Option<(Hash256, u64)> = None;
+    let mut first_page = true;
+
+    for _ in 0..256 {
+        if !visited.insert(page_idx) {
+            break;
         }
-    })?;
+        let page_kl = if page_idx == 0 {
+            Keylet::unchecked(root_key)
+        } else {
+            Keylet::page(root_key, page_idx)
+        };
+        let Some(dir) = view
+            .read(&page_kl)
+            .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?
+        else {
+            if first_page && resume_obj.is_some() {
+                return Err(RpcError::invalid_params("Invalid marker."));
+            }
+            break;
+        };
+        if dir.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::DirectoryNode.as_u16()) {
+            if first_page && resume_obj.is_some() {
+                return Err(RpcError::invalid_params("Invalid marker."));
+            }
+            break;
+        }
+        first_page = false;
+        if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
+            let start_idx = match resume_obj.take() {
+                Some(target) => indexes
+                    .iter()
+                    .position(|k| *k == target)
+                    .ok_or_else(|| RpcError::invalid_params("Invalid marker."))?,
+                None => 0,
+            };
+            let mut stopped = false;
+            for &key in &indexes[start_idx..] {
+                if channels.len() >= limit || scanned >= max_scan {
+                    next_marker = Some((key, page_idx));
+                    stopped = true;
+                    break;
+                }
+                scanned += 1;
+                if let Some(sle) = view
+                    .read(&Keylet::unchecked(key))
+                    .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?
+                {
+                    if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::PayChannel as u16)
+                    {
+                        let src = sle.get_account(&sf::ACCOUNT);
+                        let dst = sle.get_account(&sf::DESTINATION);
+                        if src == Some(account) && (dest_filter.is_none() || dst == dest_filter) {
+                            let mut ch = serde_json::Map::new();
+                            ch.insert("channel_id".to_owned(), Value::String(key.to_string()));
+                            ch.insert("account".to_owned(), Value::String(account.to_base58()));
+                            if let Some(d) = dst {
+                                ch.insert(
+                                    "destination_account".to_owned(),
+                                    Value::String(d.to_base58()),
+                                );
+                            }
+                            if let Some(amt) = sle.get_amount(&sf::AMOUNT) {
+                                ch.insert("amount".to_owned(), amount_to_json(&amt));
+                            }
+                            if let Some(bal) = sle.get_amount(&sf::BALANCE) {
+                                ch.insert("balance".to_owned(), amount_to_json(&bal));
+                            }
+                            if let Some(pk) = sle.get_vl(&sf::PUBLIC_KEY) {
+                                if let Ok(pub_key) = PublicKey::from_slice(pk) {
+                                    ch.insert(
+                                        "public_key".to_owned(),
+                                        Value::String(
+                                            AccountPublicKey::from_public_key(pub_key).to_base58(),
+                                        ),
+                                    );
+                                }
+                                ch.insert(
+                                    "public_key_hex".to_owned(),
+                                    Value::String(hex::encode_upper(pk)),
+                                );
+                            }
+                            if let Some(sd) = sle.get_u32(&sf::SETTLE_DELAY) {
+                                ch.insert("settle_delay".to_owned(), json!(sd));
+                            }
+                            if let Some(exp) = sle.get_u32(&sf::EXPIRATION) {
+                                ch.insert("expiration".to_owned(), json!(exp));
+                            }
+                            if let Some(ca) = sle.get_u32(&sf::CANCEL_AFTER) {
+                                ch.insert("cancel_after".to_owned(), json!(ca));
+                            }
+                            if let Some(st) = sle.get_u32(&sf::SOURCE_TAG) {
+                                ch.insert("source_tag".to_owned(), json!(st));
+                            }
+                            if let Some(dt) = sle.get_u32(&sf::DESTINATION_TAG) {
+                                ch.insert("destination_tag".to_owned(), json!(dt));
+                            }
+                            channels.push(Value::Object(ch));
+                        }
+                    }
+                }
+            }
+            if stopped {
+                break;
+            }
+        } else if resume_obj.is_some() {
+            return Err(RpcError::invalid_params("Invalid marker."));
+        }
+        match dir.get_u64(&sf::INDEX_NEXT) {
+            Some(next) if next != 0 => {
+                if channels.len() >= limit || scanned >= max_scan {
+                    next_marker = peek_next_view_dir_entry(view, root_key, next, &mut visited)?;
+                    break;
+                }
+                page_idx = next;
+            }
+            _ => break,
+        }
+    }
 
     let mut out = serde_json::Map::new();
     out.insert("account".to_owned(), Value::String(account.to_base58()));
@@ -201,94 +280,6 @@ pub(super) fn account_currencies(view: &OpenView, params: &Value) -> Result<Valu
         json!(send.into_iter().collect::<Vec<_>>()),
     );
     Ok(Value::Object(out))
-}
-
-fn owner_dir_for_each_paginated<F>(
-    view: &OpenView,
-    account: &AccountId,
-    marker: Option<(Hash256, u64)>,
-    limit: usize,
-    mut f: F,
-) -> Result<Option<(Hash256, u64)>, RpcError>
-where
-    F: FnMut(Hash256, &STObject),
-{
-    let root_key = Keylet::owner_dir(account).key;
-    let (mut page_idx, mut resume_obj) = match marker {
-        Some((obj_key, pg)) => (pg, Some(obj_key)),
-        None => (0u64, None),
-    };
-    let mut visited = HashSet::new();
-    let mut scanned = 0usize;
-    let mut next_marker: Option<(Hash256, u64)> = None;
-    let mut first_page = true;
-
-    for _ in 0..256 {
-        if !visited.insert(page_idx) {
-            break;
-        }
-        let page_kl = if page_idx == 0 {
-            Keylet::unchecked(root_key)
-        } else {
-            Keylet::page(root_key, page_idx)
-        };
-        let Some(dir) = view
-            .read(&page_kl)
-            .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?
-        else {
-            if first_page && resume_obj.is_some() {
-                return Err(RpcError::invalid_params("Invalid marker."));
-            }
-            break;
-        };
-        if dir.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::DirectoryNode.as_u16()) {
-            if first_page && resume_obj.is_some() {
-                return Err(RpcError::invalid_params("Invalid marker."));
-            }
-            break;
-        }
-        first_page = false;
-        if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
-            let start_idx = match resume_obj.take() {
-                Some(target) => indexes
-                    .iter()
-                    .position(|k| *k == target)
-                    .ok_or_else(|| RpcError::invalid_params("Invalid marker."))?,
-                None => 0,
-            };
-            let mut stopped = false;
-            for &key in &indexes[start_idx..] {
-                if scanned >= limit {
-                    next_marker = Some((key, page_idx));
-                    stopped = true;
-                    break;
-                }
-                scanned += 1;
-                if let Some(sle) = view
-                    .read(&Keylet::unchecked(key))
-                    .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?
-                {
-                    f(key, &sle);
-                }
-            }
-            if stopped {
-                break;
-            }
-        } else {
-            resume_obj = None;
-        }
-        match dir.get_u64(&sf::INDEX_NEXT) {
-            Some(next) if next != 0 => {
-                if scanned >= limit {
-                    next_marker = peek_next_view_dir_entry(view, root_key, next, &mut visited)?;
-                    break;
-                }
-                page_idx = next;
-            }
-            _ => break,
-        }
-    }
-    Ok(next_marker)
 }
 
 fn parse_dir_page_marker(params: &Value) -> Result<Option<(Hash256, u64)>, RpcError> {
@@ -465,8 +456,8 @@ pub(super) fn account_offers(view: &OpenView, params: &Value) -> Result<Value, R
             if stopped {
                 break;
             }
-        } else {
-            resume_obj = None;
+        } else if resume_obj.is_some() {
+            return Err(RpcError::invalid_params("Invalid marker."));
         }
         match dir.get_u64(&sf::INDEX_NEXT) {
             Some(next) if next != 0 => {

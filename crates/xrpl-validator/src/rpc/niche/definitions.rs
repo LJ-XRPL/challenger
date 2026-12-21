@@ -142,24 +142,41 @@ pub(crate) fn channel_verify(params: &Value) -> Result<Value, RpcError> {
         .ok_or_else(|| RpcError::invalid_params("Missing field 'public_key'."))?;
 
     let pk = if let Ok(bytes) = hex::decode(pk_str) {
-        PublicKey::from_slice(&bytes)
-            .map_err(|_| RpcError::invalid_params("Malformed hex 'public_key'."))?
+        if PublicKey::public_key_type(&bytes).is_none() {
+            return Err(RpcError::public_malformed("Malformed 'public_key'."));
+        }
+        PublicKey::from_slice(&bytes).ok()
     } else {
-        AccountPublicKey::from_base58(pk_str)
-            .map(|k| k.0)
-            .map_err(|_| RpcError::invalid_params("Malformed 'public_key'."))?
+        Some(
+            AccountPublicKey::from_base58(pk_str)
+                .map(|k| k.0)
+                .map_err(|_| RpcError::public_malformed("Malformed 'public_key'."))?,
+        )
     };
 
     let amount_be = amount.to_be_bytes();
-    let verified = pk.verify_prefixed(
-        HashPrefix::PaymentChannelClaim,
-        &[channel_id.as_bytes().as_slice(), amount_be.as_slice()],
-        &sig,
-    );
+    let verified = pk.is_some_and(|key| {
+        key.verify_prefixed(
+            HashPrefix::PaymentChannelClaim,
+            &[channel_id.as_bytes().as_slice(), amount_be.as_slice()],
+            &sig,
+        )
+    });
 
     Ok(json!({
         "status": "success",
         "signature_verified": verified,
+    }))
+}
+
+/// Standard `rippled` `random` RPC returning 32 CSPRNG bytes as 64-character uppercase hex.
+pub(crate) fn random_rpc() -> Result<Value, RpcError> {
+    let mut bytes = [0u8; 32];
+    openssl::rand::rand_bytes(&mut bytes)
+        .map_err(|e| RpcError::internal(format!("CSPRNG failed: {e}")))?;
+    Ok(json!({
+        "random": hex::encode_upper(bytes),
+        "status": "success",
     }))
 }
 
@@ -301,10 +318,991 @@ fn cached_server_definitions() -> &'static CachedServerDefinitions {
             "asfAllowTrustLineLocking": 17,
         });
 
+        let ledger_entry_flags = {
+            use xrpl_tx_engine::flags as f;
+            json!({
+                "AccountRoot": {
+                    "lsfPasswordSpent": f::LSF_PASSWORD_SPENT,
+                    "lsfRequireDestTag": f::LSF_REQUIRE_DEST_TAG,
+                    "lsfRequireAuth": f::LSF_REQUIRE_AUTH,
+                    "lsfDisallowXRP": f::LSF_DISALLOW_XRP,
+                    "lsfDisableMaster": f::LSF_DISABLE_MASTER,
+                    "lsfNoFreeze": f::LSF_NO_FREEZE,
+                    "lsfGlobalFreeze": f::LSF_GLOBAL_FREEZE,
+                    "lsfDefaultRipple": f::LSF_DEFAULT_RIPPLE,
+                    "lsfDepositAuth": f::LSF_DEPOSIT_AUTH,
+                    "lsfDisallowIncomingNFTokenOffer": f::LSF_DISALLOW_INCOMING_NFTOKEN_OFFER,
+                    "lsfDisallowIncomingCheck": f::LSF_DISALLOW_INCOMING_CHECK,
+                    "lsfDisallowIncomingPayChan": f::LSF_DISALLOW_INCOMING_PAY_CHAN,
+                    "lsfDisallowIncomingTrustline": f::LSF_DISALLOW_INCOMING_TRUSTLINE,
+                    "lsfAllowTrustLineLocking": f::LSF_ALLOW_TRUST_LINE_LOCKING,
+                    "lsfAllowTrustLineClawback": f::LSF_ALLOW_TRUST_LINE_CLAWBACK,
+                },
+                "Credential": {
+                    "lsfAccepted": f::LSF_ACCEPTED,
+                },
+                "DirectoryNode": {
+                    "lsfNFTokenBuyOffers": f::LSF_NFTOKEN_BUY_OFFERS,
+                    "lsfNFTokenSellOffers": f::LSF_NFTOKEN_SELL_OFFERS,
+                },
+                "MPToken": {
+                    "lsfMPTLocked": f::lsf_mptoken::LSF_MPT_LOCKED,
+                    "lsfMPTAuthorized": f::LSF_MPT_AUTHORIZED,
+                    "lsfMPTAMM": f::LSF_MPT_AMM,
+                },
+                "MPTokenIssuance": {
+                    "lsfMPTLocked": f::lsf_mptoken_issuance::LSF_MPT_LOCKED,
+                    "lsfMPTCanLock": f::LSF_MPT_CAN_LOCK,
+                    "lsfMPTRequireAuth": f::LSF_MPT_REQUIRE_AUTH,
+                    "lsfMPTCanEscrow": f::LSF_MPT_CAN_ESCROW,
+                    "lsfMPTCanTrade": f::LSF_MPT_CAN_TRADE,
+                    "lsfMPTCanTransfer": f::LSF_MPT_CAN_TRANSFER,
+                    "lsfMPTCanClawback": f::LSF_MPT_CAN_CLAWBACK,
+                },
+                "NFTokenOffer": {
+                    "lsfSellNFToken": f::LSF_SELL_NFTOKEN,
+                },
+                "Offer": {
+                    "lsfPassive": f::LSF_PASSIVE,
+                    "lsfSell": f::LSF_SELL,
+                    "lsfHybrid": f::LSF_HYBRID,
+                },
+                "RippleState": {
+                    "lsfLowReserve": f::LSF_LOW_RESERVE,
+                    "lsfHighReserve": f::LSF_HIGH_RESERVE,
+                    "lsfLowAuth": f::LSF_LOW_AUTH,
+                    "lsfHighAuth": f::LSF_HIGH_AUTH,
+                    "lsfLowNoRipple": f::LSF_LOW_NO_RIPPLE,
+                    "lsfHighNoRipple": f::LSF_HIGH_NO_RIPPLE,
+                    "lsfLowFreeze": f::LSF_LOW_FREEZE,
+                    "lsfHighFreeze": f::LSF_HIGH_FREEZE,
+                    "lsfAMMNode": f::LSF_AMM_NODE,
+                    "lsfLowDeepFreeze": f::LSF_LOW_DEEP_FREEZE,
+                    "lsfHighDeepFreeze": f::LSF_HIGH_DEEP_FREEZE,
+                },
+                "SignerList": {
+                    "lsfOneOwnerCount": f::LSF_ONE_OWNER_COUNT,
+                },
+                "Vault": {
+                    "lsfVaultPrivate": 0x0001_0000u32,
+                },
+            })
+        };
+
+        fn build_format_map(entries: &[(&str, &[(&str, &str)])]) -> Value {
+            let mut root = serde_json::Map::with_capacity(entries.len());
+            for &(name, fields) in entries {
+                let arr: Vec<Value> = fields
+                    .iter()
+                    .map(|&(field_name, req)| {
+                        json!({
+                            "name": field_name,
+                            "optionality": req,
+                        })
+                    })
+                    .collect();
+                root.insert(name.to_owned(), Value::Array(arr));
+            }
+            Value::Object(root)
+        }
+
+        let ledger_entry_formats = build_format_map(&[
+            (
+                "common",
+                &[
+                    ("LedgerEntryType", "REQUIRED"),
+                    ("Flags", "REQUIRED"),
+                    ("LedgerIndex", "OPTIONAL"),
+                ],
+            ),
+            (
+                "AccountRoot",
+                &[
+                    ("Account", "REQUIRED"),
+                    ("Sequence", "REQUIRED"),
+                    ("Balance", "REQUIRED"),
+                    ("OwnerCount", "REQUIRED"),
+                    ("PreviousTxnID", "REQUIRED"),
+                    ("PreviousTxnLgrSeq", "REQUIRED"),
+                    ("AccountTxnID", "OPTIONAL"),
+                    ("RegularKey", "OPTIONAL"),
+                    ("EmailHash", "OPTIONAL"),
+                    ("MessageKey", "OPTIONAL"),
+                    ("TickSize", "OPTIONAL"),
+                    ("TransferRate", "OPTIONAL"),
+                    ("Domain", "OPTIONAL"),
+                    ("BurnedNFTokens", "OPTIONAL"),
+                    ("MintedNFTokens", "OPTIONAL"),
+                    ("NFTokenMinter", "OPTIONAL"),
+                    ("AMMID", "OPTIONAL"),
+                    ("TicketCount", "OPTIONAL"),
+                    ("FirstNFTokenSequence", "OPTIONAL"),
+                ],
+            ),
+            (
+                "AMM",
+                &[
+                    ("Account", "REQUIRED"),
+                    ("TradingFee", "DEFAULT"),
+                    ("VoteSlots", "OPTIONAL"),
+                    ("AuctionSlot", "OPTIONAL"),
+                    ("LPTokenBalance", "REQUIRED"),
+                    ("Asset", "REQUIRED"),
+                    ("Asset2", "REQUIRED"),
+                    ("OwnerNode", "REQUIRED"),
+                    ("PreviousTxnID", "OPTIONAL"),
+                    ("PreviousTxnLgrSeq", "OPTIONAL"),
+                ],
+            ),
+            (
+                "Amendments",
+                &[
+                    ("Amendments", "OPTIONAL"),
+                    ("Majorities", "OPTIONAL"),
+                    ("PreviousTxnID", "OPTIONAL"),
+                    ("PreviousTxnLgrSeq", "OPTIONAL"),
+                ],
+            ),
+            (
+                "Check",
+                &[
+                    ("Account", "REQUIRED"),
+                    ("Destination", "REQUIRED"),
+                    ("SendMax", "REQUIRED"),
+                    ("Sequence", "REQUIRED"),
+                    ("OwnerNode", "REQUIRED"),
+                    ("DestinationNode", "REQUIRED"),
+                    ("Expiration", "OPTIONAL"),
+                    ("InvoiceID", "OPTIONAL"),
+                    ("SourceTag", "OPTIONAL"),
+                    ("DestinationTag", "OPTIONAL"),
+                    ("PreviousTxnID", "REQUIRED"),
+                    ("PreviousTxnLgrSeq", "REQUIRED"),
+                ],
+            ),
+            (
+                "Credential",
+                &[
+                    ("Subject", "REQUIRED"),
+                    ("Issuer", "REQUIRED"),
+                    ("CredentialType", "REQUIRED"),
+                    ("Expiration", "OPTIONAL"),
+                    ("URI", "OPTIONAL"),
+                    ("IssuerNode", "REQUIRED"),
+                    ("SubjectNode", "REQUIRED"),
+                    ("PreviousTxnID", "REQUIRED"),
+                    ("PreviousTxnLgrSeq", "REQUIRED"),
+                ],
+            ),
+            (
+                "DID",
+                &[
+                    ("Account", "REQUIRED"),
+                    ("OwnerNode", "REQUIRED"),
+                    ("PreviousTxnID", "REQUIRED"),
+                    ("PreviousTxnLgrSeq", "REQUIRED"),
+                    ("DIDDocument", "OPTIONAL"),
+                    ("URI", "OPTIONAL"),
+                    ("Data", "OPTIONAL"),
+                ],
+            ),
+            (
+                "Delegate",
+                &[
+                    ("Account", "REQUIRED"),
+                    ("Authorize", "REQUIRED"),
+                    ("Permissions", "REQUIRED"),
+                    ("OwnerNode", "REQUIRED"),
+                    ("PreviousTxnID", "REQUIRED"),
+                    ("PreviousTxnLgrSeq", "REQUIRED"),
+                ],
+            ),
+            (
+                "DepositPreauth",
+                &[
+                    ("Account", "REQUIRED"),
+                    ("Authorize", "OPTIONAL"),
+                    ("AuthorizeCredentials", "OPTIONAL"),
+                    ("OwnerNode", "REQUIRED"),
+                    ("PreviousTxnID", "REQUIRED"),
+                    ("PreviousTxnLgrSeq", "REQUIRED"),
+                ],
+            ),
+            (
+                "DirectoryNode",
+                &[
+                    ("Owner", "OPTIONAL"),
+                    ("TakerPaysCurrency", "OPTIONAL"),
+                    ("TakerPaysIssuer", "OPTIONAL"),
+                    ("TakerGetsCurrency", "OPTIONAL"),
+                    ("TakerGetsIssuer", "OPTIONAL"),
+                    ("ExchangeRate", "OPTIONAL"),
+                    ("Indexes", "REQUIRED"),
+                    ("RootIndex", "REQUIRED"),
+                    ("IndexNext", "OPTIONAL"),
+                    ("IndexPrevious", "OPTIONAL"),
+                    ("NFTokenID", "OPTIONAL"),
+                    ("DomainID", "OPTIONAL"),
+                    ("PreviousTxnID", "OPTIONAL"),
+                    ("PreviousTxnLgrSeq", "OPTIONAL"),
+                ],
+            ),
+            (
+                "Escrow",
+                &[
+                    ("Account", "REQUIRED"),
+                    ("Destination", "REQUIRED"),
+                    ("Amount", "REQUIRED"),
+                    ("Condition", "OPTIONAL"),
+                    ("CancelAfter", "OPTIONAL"),
+                    ("FinishAfter", "OPTIONAL"),
+                    ("SourceTag", "OPTIONAL"),
+                    ("DestinationTag", "OPTIONAL"),
+                    ("OwnerNode", "REQUIRED"),
+                    ("DestinationNode", "OPTIONAL"),
+                    ("PreviousTxnID", "REQUIRED"),
+                    ("PreviousTxnLgrSeq", "REQUIRED"),
+                ],
+            ),
+            (
+                "FeeSettings",
+                &[
+                    ("BaseFee", "OPTIONAL"),
+                    ("ReferenceFeeUnits", "OPTIONAL"),
+                    ("ReserveBase", "OPTIONAL"),
+                    ("ReserveIncrement", "OPTIONAL"),
+                    ("BaseFeeDrops", "OPTIONAL"),
+                    ("ReserveBaseDrops", "OPTIONAL"),
+                    ("ReserveIncrementDrops", "OPTIONAL"),
+                    ("PreviousTxnID", "OPTIONAL"),
+                    ("PreviousTxnLgrSeq", "OPTIONAL"),
+                ],
+            ),
+            (
+                "LedgerHashes",
+                &[
+                    ("FirstLedgerSequence", "OPTIONAL"),
+                    ("LastLedgerSequence", "OPTIONAL"),
+                    ("Hashes", "REQUIRED"),
+                ],
+            ),
+            (
+                "MPToken",
+                &[
+                    ("Account", "REQUIRED"),
+                    ("MPTokenIssuanceID", "REQUIRED"),
+                    ("MPTAmount", "DEFAULT"),
+                    ("LockedAmount", "OPTIONAL"),
+                    ("OwnerNode", "REQUIRED"),
+                    ("PreviousTxnID", "REQUIRED"),
+                    ("PreviousTxnLgrSeq", "REQUIRED"),
+                ],
+            ),
+            (
+                "MPTokenIssuance",
+                &[
+                    ("Issuer", "REQUIRED"),
+                    ("Sequence", "REQUIRED"),
+                    ("TransferFee", "DEFAULT"),
+                    ("AssetScale", "DEFAULT"),
+                    ("MaximumAmount", "OPTIONAL"),
+                    ("OutstandingAmount", "REQUIRED"),
+                    ("LockedAmount", "OPTIONAL"),
+                    ("MPTokenMetadata", "OPTIONAL"),
+                    ("OwnerNode", "REQUIRED"),
+                    ("PreviousTxnID", "REQUIRED"),
+                    ("PreviousTxnLgrSeq", "REQUIRED"),
+                ],
+            ),
+            (
+                "NFTokenOffer",
+                &[
+                    ("Owner", "REQUIRED"),
+                    ("NFTokenID", "REQUIRED"),
+                    ("Amount", "REQUIRED"),
+                    ("OwnerNode", "REQUIRED"),
+                    ("NFTokenOfferNode", "REQUIRED"),
+                    ("Destination", "OPTIONAL"),
+                    ("Expiration", "OPTIONAL"),
+                    ("PreviousTxnID", "REQUIRED"),
+                    ("PreviousTxnLgrSeq", "REQUIRED"),
+                ],
+            ),
+            (
+                "NFTokenPage",
+                &[
+                    ("PreviousPageMin", "OPTIONAL"),
+                    ("NextPageMin", "OPTIONAL"),
+                    ("NFTokens", "REQUIRED"),
+                    ("PreviousTxnID", "REQUIRED"),
+                    ("PreviousTxnLgrSeq", "REQUIRED"),
+                ],
+            ),
+            (
+                "NegativeUNL",
+                &[
+                    ("DisabledValidators", "OPTIONAL"),
+                    ("ValidatorToDisable", "OPTIONAL"),
+                    ("ValidatorToReEnable", "OPTIONAL"),
+                    ("PreviousTxnID", "OPTIONAL"),
+                    ("PreviousTxnLgrSeq", "OPTIONAL"),
+                ],
+            ),
+            (
+                "Offer",
+                &[
+                    ("Account", "REQUIRED"),
+                    ("Sequence", "REQUIRED"),
+                    ("TakerPays", "REQUIRED"),
+                    ("TakerGets", "REQUIRED"),
+                    ("BookDirectory", "REQUIRED"),
+                    ("BookNode", "REQUIRED"),
+                    ("OwnerNode", "REQUIRED"),
+                    ("Expiration", "OPTIONAL"),
+                    ("DomainID", "OPTIONAL"),
+                    ("PreviousTxnID", "REQUIRED"),
+                    ("PreviousTxnLgrSeq", "REQUIRED"),
+                ],
+            ),
+            (
+                "Oracle",
+                &[
+                    ("Owner", "REQUIRED"),
+                    ("Provider", "REQUIRED"),
+                    ("PriceDataSeries", "REQUIRED"),
+                    ("AssetClass", "REQUIRED"),
+                    ("LastUpdateTime", "REQUIRED"),
+                    ("URI", "OPTIONAL"),
+                    ("OwnerNode", "REQUIRED"),
+                    ("PreviousTxnID", "REQUIRED"),
+                    ("PreviousTxnLgrSeq", "REQUIRED"),
+                ],
+            ),
+            (
+                "PayChannel",
+                &[
+                    ("Account", "REQUIRED"),
+                    ("Destination", "REQUIRED"),
+                    ("Amount", "REQUIRED"),
+                    ("Balance", "REQUIRED"),
+                    ("PublicKey", "REQUIRED"),
+                    ("SettleDelay", "REQUIRED"),
+                    ("OwnerNode", "REQUIRED"),
+                    ("DestinationNode", "OPTIONAL"),
+                    ("Expiration", "OPTIONAL"),
+                    ("CancelAfter", "OPTIONAL"),
+                    ("SourceTag", "OPTIONAL"),
+                    ("DestinationTag", "OPTIONAL"),
+                    ("PreviousTxnID", "REQUIRED"),
+                    ("PreviousTxnLgrSeq", "REQUIRED"),
+                ],
+            ),
+            (
+                "PermissionedDomain",
+                &[
+                    ("Owner", "REQUIRED"),
+                    ("Sequence", "REQUIRED"),
+                    ("AcceptedCredentials", "REQUIRED"),
+                    ("OwnerNode", "REQUIRED"),
+                    ("PreviousTxnID", "REQUIRED"),
+                    ("PreviousTxnLgrSeq", "REQUIRED"),
+                ],
+            ),
+            (
+                "RippleState",
+                &[
+                    ("Balance", "REQUIRED"),
+                    ("LowLimit", "REQUIRED"),
+                    ("HighLimit", "REQUIRED"),
+                    ("LowNode", "REQUIRED"),
+                    ("HighNode", "REQUIRED"),
+                    ("LowQualityIn", "OPTIONAL"),
+                    ("LowQualityOut", "OPTIONAL"),
+                    ("HighQualityIn", "OPTIONAL"),
+                    ("HighQualityOut", "OPTIONAL"),
+                    ("PreviousTxnID", "REQUIRED"),
+                    ("PreviousTxnLgrSeq", "REQUIRED"),
+                ],
+            ),
+            (
+                "SignerList",
+                &[
+                    ("OwnerNode", "REQUIRED"),
+                    ("SignerQuorum", "REQUIRED"),
+                    ("SignerEntries", "REQUIRED"),
+                    ("SignerListID", "REQUIRED"),
+                    ("PreviousTxnID", "REQUIRED"),
+                    ("PreviousTxnLgrSeq", "REQUIRED"),
+                ],
+            ),
+            (
+                "Ticket",
+                &[
+                    ("Account", "REQUIRED"),
+                    ("OwnerNode", "REQUIRED"),
+                    ("TicketSequence", "REQUIRED"),
+                    ("PreviousTxnID", "REQUIRED"),
+                    ("PreviousTxnLgrSeq", "REQUIRED"),
+                ],
+            ),
+            (
+                "Vault",
+                &[
+                    ("Owner", "REQUIRED"),
+                    ("Sequence", "REQUIRED"),
+                    ("Account", "REQUIRED"),
+                    ("Asset", "REQUIRED"),
+                    ("AssetsTotal", "DEFAULT"),
+                    ("AssetsAvailable", "DEFAULT"),
+                    ("AssetsMaximum", "DEFAULT"),
+                    ("LossUnrealized", "DEFAULT"),
+                    ("ShareMPTID", "REQUIRED"),
+                    ("WithdrawalPolicy", "REQUIRED"),
+                    ("Data", "OPTIONAL"),
+                    ("Scale", "OPTIONAL"),
+                    ("OwnerNode", "REQUIRED"),
+                    ("PreviousTxnID", "REQUIRED"),
+                    ("PreviousTxnLgrSeq", "REQUIRED"),
+                ],
+            ),
+        ]);
+
+        let transaction_flags = {
+            use xrpl_tx_engine::flags as f;
+            json!({
+                "Universal": {
+                    "tfFullyCanonicalSig": f::TF_FULLY_CANONICAL_SIG,
+                    "tfInnerBatchTxn": f::TF_INNER_BATCH_TXN,
+                },
+                "AMMClawback": {
+                    "tfClawTwoAssets": f::TF_CLAW_TWO_ASSETS,
+                },
+                "AMMDeposit": {
+                    "tfLPToken": f::TF_LP_TOKEN,
+                    "tfSingleAsset": f::TF_SINGLE_ASSET,
+                    "tfTwoAsset": f::TF_TWO_ASSET,
+                    "tfOneAssetLPToken": f::TF_ONE_ASSET_LP_TOKEN,
+                    "tfLimitLPToken": f::TF_LIMIT_LP_TOKEN,
+                    "tfTwoAssetIfEmpty": f::TF_TWO_ASSET_IF_EMPTY,
+                },
+                "AMMWithdraw": {
+                    "tfLPToken": f::TF_LP_TOKEN,
+                    "tfWithdrawAll": f::TF_WITHDRAW_ALL,
+                    "tfOneAssetWithdrawAll": f::TF_ONE_ASSET_WITHDRAW_ALL,
+                    "tfSingleAsset": f::TF_SINGLE_ASSET,
+                    "tfTwoAsset": f::TF_TWO_ASSET,
+                    "tfOneAssetLPToken": f::TF_ONE_ASSET_LP_TOKEN,
+                    "tfLimitLPToken": f::TF_LIMIT_LP_TOKEN,
+                },
+                "AccountSet": {
+                    "tfRequireDestTag": f::TF_REQUIRE_DEST_TAG,
+                    "tfOptionalDestTag": f::TF_OPTIONAL_DEST_TAG,
+                    "tfRequireAuth": f::TF_REQUIRE_AUTH,
+                    "tfOptionalAuth": f::TF_OPTIONAL_AUTH,
+                    "tfDisallowXRP": f::TF_DISALLOW_XRP,
+                    "tfAllowXRP": f::TF_ALLOW_XRP,
+                },
+                "Batch": {
+                    "tfAllOrNothing": f::TF_ALL_OR_NOTHING,
+                    "tfOnlyOne": f::TF_ONLY_ONE,
+                    "tfUntilFailure": f::TF_UNTIL_FAILURE,
+                    "tfIndependent": f::TF_INDEPENDENT,
+                },
+                "EnableAmendment": {
+                    "tfGotMajority": f::TF_GOT_MAJORITY,
+                    "tfLostMajority": f::TF_LOST_MAJORITY,
+                },
+                "MPTokenAuthorize": {
+                    "tfMPTUnauthorize": f::TF_MPT_UNAUTHORIZE,
+                },
+                "MPTokenIssuanceCreate": {
+                    "tfMPTCanLock": f::TF_MPT_CAN_LOCK,
+                    "tfMPTRequireAuth": f::TF_MPT_REQUIRE_AUTH,
+                    "tfMPTCanEscrow": f::TF_MPT_CAN_ESCROW,
+                    "tfMPTCanTrade": f::TF_MPT_CAN_TRADE,
+                    "tfMPTCanTransfer": f::TF_MPT_CAN_TRANSFER,
+                    "tfMPTCanClawback": f::TF_MPT_CAN_CLAWBACK,
+                },
+                "MPTokenIssuanceSet": {
+                    "tfMPTLock": f::TF_MPT_LOCK,
+                    "tfMPTUnlock": f::TF_MPT_UNLOCK,
+                },
+                "NFTokenCreateOffer": {
+                    "tfSellNFToken": f::TF_SELL_NFTOKEN,
+                },
+                "NFTokenMint": {
+                    "tfBurnable": f::TF_BURNABLE,
+                    "tfOnlyXRP": f::TF_ONLY_XRP,
+                    "tfTrustLine": f::TF_TRUST_LINE,
+                    "tfTransferable": f::TF_TRANSFERABLE,
+                    "tfMutable": f::TF_MUTABLE,
+                },
+                "OfferCreate": {
+                    "tfPassive": f::TF_PASSIVE,
+                    "tfImmediateOrCancel": f::TF_IMMEDIATE_OR_CANCEL,
+                    "tfFillOrKill": f::TF_FILL_OR_KILL,
+                    "tfSell": f::TF_SELL,
+                    "tfHybrid": f::TF_HYBRID,
+                },
+                "Payment": {
+                    "tfNoRippleDirect": f::TF_NO_RIPPLE_DIRECT,
+                    "tfPartialPayment": f::TF_PARTIAL_PAYMENT,
+                    "tfLimitQuality": f::TF_LIMIT_QUALITY,
+                },
+                "PaymentChannelClaim": {
+                    "tfRenew": f::TF_RENEW,
+                    "tfClose": f::TF_CLOSE,
+                },
+                "TrustSet": {
+                    "tfSetfAuth": f::TF_SET_F_AUTH,
+                    "tfSetNoRipple": f::TF_SET_NO_RIPPLE,
+                    "tfClearNoRipple": f::TF_CLEAR_NO_RIPPLE,
+                    "tfSetFreeze": f::TF_SET_FREEZE,
+                    "tfClearFreeze": f::TF_CLEAR_FREEZE,
+                    "tfSetDeepFreeze": f::TF_SET_DEEP_FREEZE,
+                    "tfClearDeepFreeze": f::TF_CLEAR_DEEP_FREEZE,
+                },
+                "VaultCreate": {
+                    "tfVaultPrivate": 0x0001_0000u32,
+                    "tfVaultShareNonTransferable": 0x0002_0000u32,
+                },
+            })
+        };
+
+        let transaction_formats = build_format_map(&[
+            (
+                "common",
+                &[
+                    ("TransactionType", "REQUIRED"),
+                    ("Account", "REQUIRED"),
+                    ("Fee", "REQUIRED"),
+                    ("Sequence", "REQUIRED"),
+                    ("Flags", "OPTIONAL"),
+                    ("SourceTag", "OPTIONAL"),
+                    ("PreviousTxnID", "OPTIONAL"),
+                    ("LastLedgerSequence", "OPTIONAL"),
+                    ("AccountTxnID", "OPTIONAL"),
+                    ("TicketSequence", "OPTIONAL"),
+                    ("NetworkID", "OPTIONAL"),
+                    ("SigningPubKey", "OPTIONAL"),
+                    ("TxnSignature", "OPTIONAL"),
+                    ("Signers", "OPTIONAL"),
+                    ("Memos", "OPTIONAL"),
+                    ("Delegate", "OPTIONAL"),
+                ],
+            ),
+            (
+                "AMMBid",
+                &[
+                    ("Asset", "REQUIRED"),
+                    ("Asset2", "REQUIRED"),
+                    ("BidMin", "OPTIONAL"),
+                    ("BidMax", "OPTIONAL"),
+                    ("AuthAccounts", "OPTIONAL"),
+                ],
+            ),
+            (
+                "AMMClawback",
+                &[
+                    ("Holder", "REQUIRED"),
+                    ("Asset", "REQUIRED"),
+                    ("Asset2", "REQUIRED"),
+                    ("Amount", "OPTIONAL"),
+                ],
+            ),
+            (
+                "AMMCreate",
+                &[
+                    ("Amount", "REQUIRED"),
+                    ("Amount2", "REQUIRED"),
+                    ("TradingFee", "REQUIRED"),
+                ],
+            ),
+            ("AMMDelete", &[("Asset", "REQUIRED"), ("Asset2", "REQUIRED")]),
+            (
+                "AMMDeposit",
+                &[
+                    ("Asset", "REQUIRED"),
+                    ("Asset2", "REQUIRED"),
+                    ("Amount", "OPTIONAL"),
+                    ("Amount2", "OPTIONAL"),
+                    ("EPrice", "OPTIONAL"),
+                    ("LPTokenOut", "OPTIONAL"),
+                    ("TradingFee", "OPTIONAL"),
+                ],
+            ),
+            (
+                "AMMVote",
+                &[
+                    ("Asset", "REQUIRED"),
+                    ("Asset2", "REQUIRED"),
+                    ("TradingFee", "REQUIRED"),
+                ],
+            ),
+            (
+                "AMMWithdraw",
+                &[
+                    ("Asset", "REQUIRED"),
+                    ("Asset2", "REQUIRED"),
+                    ("Amount", "OPTIONAL"),
+                    ("Amount2", "OPTIONAL"),
+                    ("EPrice", "OPTIONAL"),
+                    ("LPTokenIn", "OPTIONAL"),
+                ],
+            ),
+            (
+                "AccountDelete",
+                &[
+                    ("Destination", "REQUIRED"),
+                    ("DestinationTag", "OPTIONAL"),
+                    ("CredentialIDs", "OPTIONAL"),
+                ],
+            ),
+            (
+                "AccountSet",
+                &[
+                    ("EmailHash", "OPTIONAL"),
+                    ("WalletLocator", "OPTIONAL"),
+                    ("WalletSize", "OPTIONAL"),
+                    ("MessageKey", "OPTIONAL"),
+                    ("Domain", "OPTIONAL"),
+                    ("TransferRate", "OPTIONAL"),
+                    ("SetFlag", "OPTIONAL"),
+                    ("ClearFlag", "OPTIONAL"),
+                    ("TickSize", "OPTIONAL"),
+                    ("NFTokenMinter", "OPTIONAL"),
+                ],
+            ),
+            (
+                "Batch",
+                &[
+                    ("RawTransactions", "REQUIRED"),
+                    ("BatchSigners", "OPTIONAL"),
+                ],
+            ),
+            ("CheckCancel", &[("CheckID", "REQUIRED")]),
+            (
+                "CheckCash",
+                &[
+                    ("CheckID", "REQUIRED"),
+                    ("Amount", "OPTIONAL"),
+                    ("DeliverMin", "OPTIONAL"),
+                ],
+            ),
+            (
+                "CheckCreate",
+                &[
+                    ("Destination", "REQUIRED"),
+                    ("SendMax", "REQUIRED"),
+                    ("DestinationTag", "OPTIONAL"),
+                    ("Expiration", "OPTIONAL"),
+                    ("InvoiceID", "OPTIONAL"),
+                ],
+            ),
+            (
+                "Clawback",
+                &[("Amount", "REQUIRED"), ("Holder", "OPTIONAL")],
+            ),
+            (
+                "CredentialAccept",
+                &[("Issuer", "REQUIRED"), ("CredentialType", "REQUIRED")],
+            ),
+            (
+                "CredentialCreate",
+                &[
+                    ("Subject", "REQUIRED"),
+                    ("CredentialType", "REQUIRED"),
+                    ("Expiration", "OPTIONAL"),
+                    ("URI", "OPTIONAL"),
+                ],
+            ),
+            (
+                "CredentialDelete",
+                &[
+                    ("Subject", "OPTIONAL"),
+                    ("Issuer", "OPTIONAL"),
+                    ("CredentialType", "REQUIRED"),
+                ],
+            ),
+            ("DIDDelete", &[]),
+            (
+                "DIDSet",
+                &[
+                    ("DIDDocument", "OPTIONAL"),
+                    ("URI", "OPTIONAL"),
+                    ("Data", "OPTIONAL"),
+                ],
+            ),
+            (
+                "DelegateSet",
+                &[("Authorize", "REQUIRED"), ("Permissions", "REQUIRED")],
+            ),
+            (
+                "DepositPreauth",
+                &[
+                    ("Authorize", "OPTIONAL"),
+                    ("Unauthorize", "OPTIONAL"),
+                    ("AuthorizeCredentials", "OPTIONAL"),
+                    ("UnauthorizeCredentials", "OPTIONAL"),
+                ],
+            ),
+            (
+                "EnableAmendment",
+                &[("LedgerSequence", "REQUIRED"), ("Amendment", "REQUIRED")],
+            ),
+            (
+                "EscrowCancel",
+                &[("Owner", "REQUIRED"), ("OfferSequence", "REQUIRED")],
+            ),
+            (
+                "EscrowCreate",
+                &[
+                    ("Destination", "REQUIRED"),
+                    ("Amount", "REQUIRED"),
+                    ("Condition", "OPTIONAL"),
+                    ("CancelAfter", "OPTIONAL"),
+                    ("FinishAfter", "OPTIONAL"),
+                    ("DestinationTag", "OPTIONAL"),
+                ],
+            ),
+            (
+                "EscrowFinish",
+                &[
+                    ("Owner", "REQUIRED"),
+                    ("OfferSequence", "REQUIRED"),
+                    ("Fulfillment", "OPTIONAL"),
+                    ("Condition", "OPTIONAL"),
+                    ("CredentialIDs", "OPTIONAL"),
+                ],
+            ),
+            (
+                "LedgerStateFix",
+                &[("LedgerFixType", "REQUIRED"), ("Owner", "OPTIONAL")],
+            ),
+            (
+                "MPTokenAuthorize",
+                &[("MPTokenIssuanceID", "REQUIRED"), ("Holder", "OPTIONAL")],
+            ),
+            (
+                "MPTokenIssuanceCreate",
+                &[
+                    ("AssetScale", "OPTIONAL"),
+                    ("TransferFee", "OPTIONAL"),
+                    ("MaximumAmount", "OPTIONAL"),
+                    ("MPTokenMetadata", "OPTIONAL"),
+                ],
+            ),
+            ("MPTokenIssuanceDestroy", &[("MPTokenIssuanceID", "REQUIRED")]),
+            (
+                "MPTokenIssuanceSet",
+                &[("MPTokenIssuanceID", "REQUIRED"), ("Holder", "OPTIONAL")],
+            ),
+            (
+                "NFTokenAcceptOffer",
+                &[
+                    ("NFTokenSellOffer", "OPTIONAL"),
+                    ("NFTokenBuyOffer", "OPTIONAL"),
+                    ("NFTokenBrokerFee", "OPTIONAL"),
+                ],
+            ),
+            (
+                "NFTokenBurn",
+                &[("NFTokenID", "REQUIRED"), ("Owner", "OPTIONAL")],
+            ),
+            ("NFTokenCancelOffer", &[("NFTokenOffers", "REQUIRED")]),
+            (
+                "NFTokenCreateOffer",
+                &[
+                    ("NFTokenID", "REQUIRED"),
+                    ("Amount", "REQUIRED"),
+                    ("Owner", "OPTIONAL"),
+                    ("Expiration", "OPTIONAL"),
+                    ("Destination", "OPTIONAL"),
+                ],
+            ),
+            (
+                "NFTokenMint",
+                &[
+                    ("NFTokenTaxon", "REQUIRED"),
+                    ("Issuer", "OPTIONAL"),
+                    ("TransferFee", "OPTIONAL"),
+                    ("URI", "OPTIONAL"),
+                    ("Amount", "OPTIONAL"),
+                    ("Expiration", "OPTIONAL"),
+                    ("Destination", "OPTIONAL"),
+                ],
+            ),
+            (
+                "NFTokenModify",
+                &[
+                    ("NFTokenID", "REQUIRED"),
+                    ("Owner", "OPTIONAL"),
+                    ("URI", "OPTIONAL"),
+                ],
+            ),
+            ("OfferCancel", &[("OfferSequence", "REQUIRED")]),
+            (
+                "OfferCreate",
+                &[
+                    ("TakerPays", "REQUIRED"),
+                    ("TakerGets", "REQUIRED"),
+                    ("Expiration", "OPTIONAL"),
+                    ("OfferSequence", "OPTIONAL"),
+                    ("DomainID", "OPTIONAL"),
+                ],
+            ),
+            ("OracleDelete", &[("OracleDocumentID", "REQUIRED")]),
+            (
+                "OracleSet",
+                &[
+                    ("OracleDocumentID", "REQUIRED"),
+                    ("LastUpdateTime", "REQUIRED"),
+                    ("Provider", "OPTIONAL"),
+                    ("URI", "OPTIONAL"),
+                    ("AssetClass", "OPTIONAL"),
+                    ("PriceDataSeries", "REQUIRED"),
+                ],
+            ),
+            (
+                "Payment",
+                &[
+                    ("Destination", "REQUIRED"),
+                    ("Amount", "REQUIRED"),
+                    ("SendMax", "OPTIONAL"),
+                    ("Paths", "DEFAULT"),
+                    ("InvoiceID", "OPTIONAL"),
+                    ("DestinationTag", "OPTIONAL"),
+                    ("DeliverMin", "OPTIONAL"),
+                    ("CredentialIDs", "OPTIONAL"),
+                    ("DomainID", "OPTIONAL"),
+                ],
+            ),
+            (
+                "PaymentChannelClaim",
+                &[
+                    ("Channel", "REQUIRED"),
+                    ("Amount", "OPTIONAL"),
+                    ("Balance", "OPTIONAL"),
+                    ("Signature", "OPTIONAL"),
+                    ("PublicKey", "OPTIONAL"),
+                    ("CredentialIDs", "OPTIONAL"),
+                ],
+            ),
+            (
+                "PaymentChannelCreate",
+                &[
+                    ("Destination", "REQUIRED"),
+                    ("Amount", "REQUIRED"),
+                    ("SettleDelay", "REQUIRED"),
+                    ("PublicKey", "REQUIRED"),
+                    ("CancelAfter", "OPTIONAL"),
+                    ("DestinationTag", "OPTIONAL"),
+                ],
+            ),
+            (
+                "PaymentChannelFund",
+                &[
+                    ("Channel", "REQUIRED"),
+                    ("Amount", "REQUIRED"),
+                    ("Expiration", "OPTIONAL"),
+                ],
+            ),
+            ("PermissionedDomainDelete", &[("DomainID", "REQUIRED")]),
+            (
+                "PermissionedDomainSet",
+                &[
+                    ("DomainID", "OPTIONAL"),
+                    ("AcceptedCredentials", "REQUIRED"),
+                ],
+            ),
+            (
+                "SetFee",
+                &[
+                    ("LedgerSequence", "OPTIONAL"),
+                    ("BaseFee", "OPTIONAL"),
+                    ("ReferenceFeeUnits", "OPTIONAL"),
+                    ("ReserveBase", "OPTIONAL"),
+                    ("ReserveIncrement", "OPTIONAL"),
+                    ("BaseFeeDrops", "OPTIONAL"),
+                    ("ReserveBaseDrops", "OPTIONAL"),
+                    ("ReserveIncrementDrops", "OPTIONAL"),
+                ],
+            ),
+            ("SetRegularKey", &[("RegularKey", "OPTIONAL")]),
+            (
+                "SignerListSet",
+                &[("SignerQuorum", "REQUIRED"), ("SignerEntries", "OPTIONAL")],
+            ),
+            ("TicketCreate", &[("TicketCount", "REQUIRED")]),
+            (
+                "TrustSet",
+                &[
+                    ("LimitAmount", "OPTIONAL"),
+                    ("QualityIn", "OPTIONAL"),
+                    ("QualityOut", "OPTIONAL"),
+                ],
+            ),
+            (
+                "UNLModify",
+                &[
+                    ("UNLModifyDisabling", "REQUIRED"),
+                    ("LedgerSequence", "REQUIRED"),
+                    ("UNLModifyValidator", "REQUIRED"),
+                ],
+            ),
+            (
+                "VaultClawback",
+                &[
+                    ("VaultID", "REQUIRED"),
+                    ("Holder", "REQUIRED"),
+                    ("Amount", "OPTIONAL"),
+                ],
+            ),
+            (
+                "VaultCreate",
+                &[
+                    ("Asset", "REQUIRED"),
+                    ("AssetsMaximum", "OPTIONAL"),
+                    ("MPTokenMetadata", "OPTIONAL"),
+                    ("DomainID", "OPTIONAL"),
+                    ("WithdrawalPolicy", "OPTIONAL"),
+                    ("Data", "OPTIONAL"),
+                    ("Scale", "OPTIONAL"),
+                ],
+            ),
+            ("VaultDelete", &[("VaultID", "REQUIRED")]),
+            (
+                "VaultDeposit",
+                &[("VaultID", "REQUIRED"), ("Amount", "REQUIRED")],
+            ),
+            (
+                "VaultSet",
+                &[
+                    ("VaultID", "REQUIRED"),
+                    ("AssetsMaximum", "OPTIONAL"),
+                    ("DomainID", "OPTIONAL"),
+                    ("Data", "OPTIONAL"),
+                ],
+            ),
+            (
+                "VaultWithdraw",
+                &[
+                    ("VaultID", "REQUIRED"),
+                    ("Amount", "REQUIRED"),
+                    ("Destination", "OPTIONAL"),
+                    ("DestinationTag", "OPTIONAL"),
+                ],
+            ),
+        ]);
+
         let payload = json!({
             "ACCOUNT_SET_FLAGS": account_set_flags,
             "FIELDS": fields,
+            "LEDGER_ENTRY_FLAGS": ledger_entry_flags,
+            "LEDGER_ENTRY_FORMATS": ledger_entry_formats,
             "LEDGER_ENTRY_TYPES": Value::Object(ledger_entry_types),
+            "TRANSACTION_FLAGS": transaction_flags,
+            "TRANSACTION_FORMATS": transaction_formats,
             "TRANSACTION_RESULTS": Value::Object(tx_results),
             "TRANSACTION_TYPES": Value::Object(tx_types),
             "TYPES": Value::Object(types),

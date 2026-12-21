@@ -2,6 +2,56 @@
 
 use super::*;
 
+pub(crate) fn rippled_error_code(code: &str) -> Option<i32> {
+    match code {
+        "tooBusy" => Some(9),
+        "noClosed" => Some(15),
+        "noCurrent" => Some(16),
+        "noNetwork" => Some(17),
+        "actNotFound" => Some(19),
+        "lgrNotFound" => Some(21),
+        "txnNotFound" => Some(29),
+        "invalidParams" => Some(31),
+        "unknownCmd" => Some(32),
+        "actMalformed" => Some(35),
+        "channelMalformed" => Some(45),
+        "channelAmtMalformed" => Some(46),
+        "dstActMalformed" => Some(48),
+        "dstActNotFound" => Some(50),
+        "lgrIdxsInvalid" => Some(57),
+        "publicMalformed" => Some(62),
+        "srcActMalformed" => Some(65),
+        "srcActNotFound" => Some(67),
+        "internal" => Some(73),
+        "invalidLgrRange" => Some(79),
+        "objectNotFound" => Some(92),
+        "transactionSigned" => Some(96),
+        "entryNotFound" => Some(98),
+        "transactionNotFound" => None,
+        _ => None,
+    }
+}
+
+pub(crate) fn build_rpc_error_envelope(
+    id: &serde_json::Value,
+    code: &str,
+    msg: &str,
+    explicit_error_code: Option<i32>,
+) -> serde_json::Value {
+    let mut env = serde_json::json!({
+        "id": id,
+        "status": "error",
+        "error": code,
+        "error_message": msg,
+    });
+    if let Some(ec) = explicit_error_code.or_else(|| rippled_error_code(code)) {
+        if let Some(obj) = env.as_object_mut() {
+            obj.insert("error_code".to_owned(), serde_json::json!(ec));
+        }
+    }
+    env
+}
+
 pub(super) fn format_complete_ledgers(state: &AppState, seq: u32) -> String {
     if seq == 0 {
         "empty".to_owned()
@@ -54,18 +104,23 @@ async fn handle_rippled_rpc_inner(
     };
     let err = |code: &str, msg: &str| {
         (
-            serde_json::json!({
-                "id": id,
-                "status": "error",
-                "error": code,
-                "error_message": msg,
-            }),
+            build_rpc_error_envelope(&id, code, msg, None),
             RpcBackend::Relay,
         )
     };
 
     match cmd {
         "ping" => ok(serde_json::json!({})),
+        "random" => {
+            let mut bytes = [0u8; 32];
+            if rand::RngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut bytes).is_err() {
+                return err("internal", "CSPRNG failure");
+            }
+            ok(serde_json::json!({
+                "random": hex::encode_upper(bytes),
+                "status": "success",
+            }))
+        }
         "subscribe" => {
             let sub_ledger = req
                 .get("streams")
@@ -799,7 +854,7 @@ fn is_client_validation_rpc_error(err_resp: &serde_json::Value) -> bool {
 
 fn parse_account_tx_params(
     ws_req: &serde_json::Value,
-) -> Result<ParsedAccountTxParams, &'static str> {
+) -> Result<ParsedAccountTxParams, (&'static str, &'static str)> {
     let parse_ledger_bound = |key: &str| -> Option<u32> {
         ws_req
             .get(key)
@@ -812,6 +867,11 @@ fn parse_account_tx_params(
     };
     let ledger_min = parse_ledger_bound("ledger_index_min");
     let ledger_max = parse_ledger_bound("ledger_index_max");
+    if let (Some(min), Some(max)) = (ledger_min, ledger_max) {
+        if min > max {
+            return Err(("lgrIdxsInvalid", "Ledger indexes invalid."));
+        }
+    }
     let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
     let binary = ws_req
         .get("binary")
@@ -826,19 +886,19 @@ fn parse_account_tx_params(
         None => None,
         Some(m) => {
             let Some(obj) = m.as_object() else {
-                return Err("invalidParams");
+                return Err(("invalidParams", "Invalid marker."));
             };
             let Some(l) = obj
                 .get("ledger")
                 .and_then(|v| v.as_u64())
                 .and_then(|n| u32::try_from(n).ok())
             else {
-                return Err("invalidParams");
+                return Err(("invalidParams", "Invalid marker."));
             };
             let s = match obj.get("seq") {
                 Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
                     Some(n) => n,
-                    None => return Err("invalidParams"),
+                    None => return Err(("invalidParams", "Invalid marker.")),
                 },
                 None => {
                     if forward {
@@ -917,16 +977,23 @@ async fn try_lakehouse_state_rpc(
                 .map(ok)
         }
         "account_lines" => {
-            if ws_req.get("marker").is_some() || ws_req.get("peer").is_some() {
+            if ws_req.get("peer").is_some() {
                 return None;
             }
             let acct = ws_req.get("account").and_then(|v| v.as_str())?;
             let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
-            lh.handle_account_lines_rpc(acct, seq, limit, tip_seq)
+            let marker = ws_req.get("marker");
+            match lh
+                .handle_account_lines_rpc(acct, seq, limit, marker, tip_seq)
                 .await
-                .ok()
-                .flatten()
-                .map(ok)
+            {
+                Ok(Some(res)) => Some(ok(res)),
+                Err(e) if e == "invalidParams" => Some((
+                    build_rpc_error_envelope(id, "invalidParams", "Invalid marker.", None),
+                    RpcBackend::Relay,
+                )),
+                _ => None,
+            }
         }
         "ledger_entry" => lh
             .handle_ledger_entry_rpc_req(ws_req, seq, tip_seq)
@@ -938,31 +1005,41 @@ async fn try_lakehouse_state_rpc(
             let unsupported = ws_req
                 .get("deletion_blockers_only")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-                || ws_req.get("marker").is_some();
+                .unwrap_or(false);
             if unsupported {
                 return None;
             }
             let acct = ws_req.get("account").and_then(|v| v.as_str())?;
             let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
             let obj_type = ws_req.get("type").and_then(|v| v.as_str());
-            lh.handle_account_objects_rpc(acct, seq, obj_type, limit, tip_seq)
+            let marker = ws_req.get("marker");
+            match lh
+                .handle_account_objects_rpc(acct, seq, obj_type, limit, marker, tip_seq)
                 .await
-                .ok()
-                .flatten()
-                .map(ok)
+            {
+                Ok(Some(res)) => Some(ok(res)),
+                Err(e) if e == "invalidParams" => Some((
+                    build_rpc_error_envelope(id, "invalidParams", "Invalid marker.", None),
+                    RpcBackend::Relay,
+                )),
+                _ => None,
+            }
         }
         "account_offers" => {
-            if ws_req.get("marker").is_some() {
-                return None;
-            }
             let acct = ws_req.get("account").and_then(|v| v.as_str())?;
             let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
-            lh.handle_account_offers_rpc(acct, seq, limit, tip_seq)
+            let marker = ws_req.get("marker");
+            match lh
+                .handle_account_offers_rpc(acct, seq, limit, marker, tip_seq)
                 .await
-                .ok()
-                .flatten()
-                .map(ok)
+            {
+                Ok(Some(res)) => Some(ok(res)),
+                Err(e) if e == "invalidParams" => Some((
+                    build_rpc_error_envelope(id, "invalidParams", "Invalid marker.", None),
+                    RpcBackend::Relay,
+                )),
+                _ => None,
+            }
         }
         "amm_info" => {
             if ws_req.get("account").is_some() {
@@ -989,12 +1066,7 @@ async fn try_lakehouse_state_rpc(
             {
                 Ok(Some(res)) => Some(ok(res)),
                 Err(e) if e == "invalidParams" => Some((
-                    serde_json::json!({
-                        "id": id,
-                        "status": "error",
-                        "error": "invalidParams",
-                        "error_message": "Invalid marker.",
-                    }),
+                    build_rpc_error_envelope(id, "invalidParams", "Invalid marker.", None),
                     RpcBackend::Relay,
                 )),
                 _ => None,
@@ -1079,21 +1151,16 @@ async fn try_lakehouse_state_rpc(
             {
                 Ok(Some(res)) => Some(ok(res)),
                 Err(e) if e == "invalidParams" => Some((
-                    serde_json::json!({
-                        "id": id,
-                        "status": "error",
-                        "error": "invalidParams",
-                        "error_message": "Malformed 'tx_hash'.",
-                    }),
+                    build_rpc_error_envelope(id, "invalidParams", "Malformed 'tx_hash'.", None),
                     RpcBackend::Relay,
                 )),
-                Err(e) if e == "txnNotFound" => Some((
-                    serde_json::json!({
-                        "id": id,
-                        "status": "error",
-                        "error": "txnNotFound",
-                        "error_message": "Transaction not found.",
-                    }),
+                Err(e) if e == "transactionNotFound" || e == "txnNotFound" => Some((
+                    build_rpc_error_envelope(
+                        id,
+                        "transactionNotFound",
+                        "Transaction not found.",
+                        None,
+                    ),
                     RpcBackend::Lakehouse,
                 )),
                 _ => None,
@@ -1120,12 +1187,18 @@ async fn try_lakehouse_state_rpc(
             .ok()
             .flatten()
             .map(ok),
-        "vault_info" => lh
-            .handle_vault_info_rpc(ws_req, seq, tip_seq)
-            .await
-            .ok()
-            .flatten()
-            .map(ok),
+        "vault_info" => match lh.handle_vault_info_rpc(ws_req, seq, tip_seq).await {
+            Ok(Some(res)) => Some(ok(res)),
+            Err(e) if e == "entryNotFound" => Some((
+                build_rpc_error_envelope(id, "entryNotFound", "Entry not found.", None),
+                RpcBackend::Lakehouse,
+            )),
+            Err(e) if e == "invalidParams" => Some((
+                build_rpc_error_envelope(id, "invalidParams", "Invalid parameters.", None),
+                RpcBackend::Relay,
+            )),
+            _ => None,
+        },
         "deposit_authorized" => {
             if ws_req.get("credentials").is_some() {
                 return None;
@@ -1180,7 +1253,7 @@ async fn try_lakehouse_state_rpc(
 
 fn parse_nft_history_params(
     ws_req: &serde_json::Value,
-) -> Result<ParsedAccountTxParams, &'static str> {
+) -> Result<ParsedAccountTxParams, (&'static str, &'static str)> {
     let mut p = parse_account_tx_params(ws_req)?;
     if ws_req.get("limit").is_none() {
         p.limit = 200;
@@ -1507,6 +1580,8 @@ struct RawHubResultMeta<'a> {
     #[serde(default)]
     error: Option<std::borrow::Cow<'a, str>>,
     #[serde(default)]
+    error_code: Option<i32>,
+    #[serde(default)]
     error_message: Option<std::borrow::Cow<'a, str>>,
     #[serde(default)]
     account: Option<std::borrow::Cow<'a, str>>,
@@ -1524,6 +1599,7 @@ enum RawAccountLinesOutcome {
     Hit(Arc<String>, RpcBackend),
     UpstreamError {
         error: String,
+        error_code: Option<i32>,
         error_message: String,
         raw_result: String,
     },
@@ -1552,6 +1628,7 @@ fn extract_account_lines_marker_raw(raw_result: &str) -> Option<String> {
 fn splice_ws_error_reply(
     id: &serde_json::Value,
     error: &str,
+    error_code: Option<i32>,
     error_message: &str,
     raw_result: &str,
 ) -> String {
@@ -1560,12 +1637,16 @@ fn splice_ws_error_reply(
     let msg_json = serde_json::to_string(error_message)
         .unwrap_or_else(|_| "\"upstream RPC error\"".to_owned());
     let mut out = String::with_capacity(
-        80 + id_json.len() + err_json.len() + msg_json.len() + raw_result.len(),
+        96 + id_json.len() + err_json.len() + msg_json.len() + raw_result.len(),
     );
     out.push_str("{\"id\":");
     out.push_str(&id_json);
     out.push_str(",\"status\":\"error\",\"error\":");
     out.push_str(&err_json);
+    if let Some(ec) = error_code.or_else(|| rippled_error_code(error)) {
+        out.push_str(",\"error_code\":");
+        out.push_str(&ec.to_string());
+    }
     out.push_str(",\"error_message\":");
     out.push_str(&msg_json);
     out.push_str(",\"result\":");
@@ -1710,6 +1791,7 @@ async fn fetch_account_lines_raw_to_cache(
                     .error
                     .map(|c| c.into_owned())
                     .unwrap_or_else(|| "unknown".to_owned()),
+                error_code: meta.error_code,
                 error_message: meta
                     .error_message
                     .map(|c| c.into_owned())
@@ -1869,11 +1951,12 @@ pub(super) async fn try_fast_ws_rpc_cache(
             }
             RawAccountLinesOutcome::UpstreamError {
                 error,
+                error_code,
                 error_message,
                 raw_result,
             } => {
                 return Some((
-                    splice_ws_error_reply(id, &error, &error_message, &raw_result),
+                    splice_ws_error_reply(id, &error, error_code, &error_message, &raw_result),
                     RpcBackend::Hub,
                 ));
             }
@@ -2032,15 +2115,20 @@ async fn proxy_rippled_rpc_inner(
         .filter(|(_, s, _)| *s > 0)
     else {
         return (
-            serde_json::json!({
-                "id": id,
-                "status": "error",
-                "error": "noNetwork",
-                "error_message": "relay is syncing validated ledgers",
-            }),
+            build_rpc_error_envelope(id, "noNetwork", "relay is syncing validated ledgers", None),
             RpcBackend::Relay,
         );
     };
+
+    // Validate `account_tx` bounds/marker before routing to either Lakehouse or live Hub.
+    if cmd == "account_tx" {
+        if let Err((code, msg)) = parse_account_tx_params(ws_req) {
+            return (
+                build_rpc_error_envelope(id, code, msg, None),
+                RpcBackend::Relay,
+            );
+        }
+    }
 
     // 1) Direct R2 Lakehouse fast path for historical `ledger` (>1,000 ledgers behind tip)
     //    and explicitly historical `account_tx`.
@@ -2071,14 +2159,9 @@ async fn proxy_rippled_rpc_inner(
         } else if cmd == "account_tx" {
             let p = match parse_account_tx_params(ws_req) {
                 Ok(p) => p,
-                Err(code) => {
+                Err((code, msg)) => {
                     return (
-                        serde_json::json!({
-                            "id": id,
-                            "status": "error",
-                            "error": code,
-                            "error_message": "Invalid marker.",
-                        }),
+                        build_rpc_error_envelope(id, code, msg, None),
                         RpcBackend::Relay,
                     );
                 }
@@ -2347,7 +2430,7 @@ async fn proxy_rippled_rpc_inner(
         } else if let Some(seq) = parse_numeric_ledger_index(ws_req) {
             if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
                 if let Some(resp) =
-                    try_lakehouse_state_rpc(lh, cmd, ws_req, seq, tip_seq, &id).await
+                    try_lakehouse_state_rpc(lh, cmd, ws_req, seq, tip_seq, id).await
                 {
                     return resp;
                 }
@@ -2551,12 +2634,7 @@ async fn proxy_rippled_rpc_inner(
                     );
                 }
                 return (
-                    serde_json::json!({
-                        "id": id,
-                        "status": "error",
-                        "error": "txnNotFound",
-                        "error_message": "Transaction not found.",
-                    }),
+                    build_rpc_error_envelope(id, "txnNotFound", "Transaction not found.", None),
                     RpcBackend::Lakehouse,
                 );
             }
@@ -2650,13 +2728,25 @@ async fn proxy_rippled_rpc_inner(
                             .and_then(|s| s.as_str())
                             .unwrap_or("success");
                         if status == "error" {
-                            hub_error_resp = Some(serde_json::json!({
+                            let err_str = result
+                                .get("error")
+                                .and_then(|e| e.as_str())
+                                .unwrap_or("unknown");
+                            let err_code_val = result
+                                .get("error_code")
+                                .cloned()
+                                .or_else(|| rippled_error_code(err_str).map(serde_json::Value::from));
+                            let mut env = serde_json::json!({
                                 "id": id,
                                 "status": "error",
                                 "error": result.get("error").cloned().unwrap_or_else(|| serde_json::json!("unknown")),
                                 "error_message": result.get("error_message").cloned().unwrap_or_else(|| serde_json::json!("upstream RPC error")),
                                 "result": result,
-                            }));
+                            });
+                            if let (Some(obj), Some(ec)) = (env.as_object_mut(), err_code_val) {
+                                obj.insert("error_code".to_owned(), ec);
+                            }
+                            hub_error_resp = Some(env);
                             break;
                         }
                         // Seamless Hub + Lakehouse stitching when hub's retention window didn't
@@ -2665,14 +2755,9 @@ async fn proxy_rippled_rpc_inner(
                             if let Some(lh) = &state.lakehouse {
                                 let p = match parse_account_tx_params(ws_req) {
                                     Ok(p) => p,
-                                    Err(code) => {
+                                    Err((code, msg)) => {
                                         return (
-                                            serde_json::json!({
-                                                "id": id,
-                                                "status": "error",
-                                                "error": code,
-                                                "error_message": "Invalid marker.",
-                                            }),
+                                            build_rpc_error_envelope(id, code, msg, None),
                                             RpcBackend::Relay,
                                         );
                                     }
@@ -2964,14 +3049,9 @@ async fn proxy_rippled_rpc_inner(
                     if let Some(acct) = ws_req.get("account").and_then(|v| v.as_str()) {
                         let p = match parse_account_tx_params(ws_req) {
                             Ok(p) => p,
-                            Err(code) => {
+                            Err((code, msg)) => {
                                 return (
-                                    serde_json::json!({
-                                        "id": id,
-                                        "status": "error",
-                                        "error": code,
-                                        "error_message": "Invalid marker.",
-                                    }),
+                                    build_rpc_error_envelope(id, code, msg, None),
                                     RpcBackend::Relay,
                                 );
                             }
@@ -3048,7 +3128,7 @@ async fn proxy_rippled_rpc_inner(
                 _ => {
                     if let Some(seq) = parse_numeric_ledger_index(ws_req) {
                         if let Some(resp) =
-                            try_lakehouse_state_rpc(lh, cmd, ws_req, seq, tip_seq, &id).await
+                            try_lakehouse_state_rpc(lh, cmd, ws_req, seq, tip_seq, id).await
                         {
                             return resp;
                         }
@@ -3065,12 +3145,7 @@ async fn proxy_rippled_rpc_inner(
     }
     let err_code = if saw_503 { "tooBusy" } else { "internal" };
     (
-        serde_json::json!({
-            "id": id,
-            "status": "error",
-            "error": err_code,
-            "error_message": last_err,
-        }),
+        build_rpc_error_envelope(id, err_code, &last_err, None),
         RpcBackend::Hub,
     )
 }
@@ -3095,7 +3170,7 @@ pub(super) async fn http_rpc_handler(
     );
 
     if body.len() > 64 * 1024 {
-        return (StatusCode::PAYLOAD_TOO_LARGE, resp_headers, r#"{"result":{"status":"error","error":"invalidParams","error_message":"request too large"}}"#.to_owned()).into_response();
+        return (StatusCode::PAYLOAD_TOO_LARGE, resp_headers, r#"{"result":{"status":"error","error":"invalidParams","error_code":31,"error_message":"request too large"}}"#.to_owned()).into_response();
     }
 
     let (extracted_ip, _) = extract_client_ip_with_edge(
@@ -3130,7 +3205,7 @@ pub(super) async fn http_rpc_handler(
         .and_then(|m| m.as_str())
         .unwrap_or("");
     if method.is_empty() {
-        return (StatusCode::BAD_REQUEST, resp_headers, r#"{"result":{"status":"error","error":"invalidParams","error_message":"missing method"}}"#.to_owned()).into_response();
+        return (StatusCode::BAD_REQUEST, resp_headers, r#"{"result":{"status":"error","error":"invalidParams","error_code":31,"error_message":"missing method"}}"#.to_owned()).into_response();
     }
 
     // Normalize HTTP JSON-RPC `{method, params: [{...}]}` into WS shape `{command, ...}`.
@@ -3203,6 +3278,11 @@ pub(super) async fn http_rpc_handler(
             if !obj.contains_key("status") {
                 if let Some(st) = res.get("status").cloned() {
                     obj.insert("status".to_owned(), st);
+                }
+            }
+            if !obj.contains_key("error_code") {
+                if let Some(ec) = res.get("error_code").cloned() {
+                    obj.insert("error_code".to_owned(), ec);
                 }
             }
         }
@@ -3318,10 +3398,18 @@ mod tests {
             }))
             .unwrap_err();
             assert_eq!(
-                err, "invalidParams",
+                err.0, "invalidParams",
                 "expected invalidParams for {bad_marker}"
             );
         }
+
+        // ledger_index_min > ledger_index_max must return Err(("lgrIdxsInvalid", _))
+        let range_err = parse_account_tx_params(&serde_json::json!({
+            "ledger_index_min": 50_000_100,
+            "ledger_index_max": 50_000_000,
+        }))
+        .unwrap_err();
+        assert_eq!(range_err.0, "lgrIdxsInvalid");
     }
 
     #[test]
@@ -3541,5 +3629,90 @@ mod tests {
         assert_eq!(txs[0]["hash"], "AAAA");
         assert_eq!(txs[1]["hash"], "BBBB");
         assert_eq!(txs[2]["hash"], "CCCC");
+    }
+
+    #[test]
+    fn rippled_error_code_and_error_envelope_parity() {
+        let expected = [
+            ("tooBusy", Some(9)),
+            ("noClosed", Some(15)),
+            ("noCurrent", Some(16)),
+            ("noNetwork", Some(17)),
+            ("actNotFound", Some(19)),
+            ("lgrNotFound", Some(21)),
+            ("txnNotFound", Some(29)),
+            ("invalidParams", Some(31)),
+            ("unknownCmd", Some(32)),
+            ("actMalformed", Some(35)),
+            ("channelMalformed", Some(45)),
+            ("channelAmtMalformed", Some(46)),
+            ("dstActMalformed", Some(48)),
+            ("dstActNotFound", Some(50)),
+            ("lgrIdxsInvalid", Some(57)),
+            ("publicMalformed", Some(62)),
+            ("srcActMalformed", Some(65)),
+            ("srcActNotFound", Some(67)),
+            ("internal", Some(73)),
+            ("invalidLgrRange", Some(79)),
+            ("objectNotFound", Some(92)),
+            ("transactionSigned", Some(96)),
+            ("entryNotFound", Some(98)),
+            ("transactionNotFound", None),
+        ];
+        for (name, code) in expected {
+            assert_eq!(
+                rippled_error_code(name),
+                code,
+                "mismatch for error '{name}'"
+            );
+        }
+
+        // Standard locally generated error includes error_code
+        let env = build_rpc_error_envelope(&serde_json::json!(7), "lgrIdxsInvalid", "bad range", None);
+        assert_eq!(env["id"], 7);
+        assert_eq!(env["status"], "error");
+        assert_eq!(env["error"], "lgrIdxsInvalid");
+        assert_eq!(env["error_code"], 57);
+
+        // transactionNotFound omits numeric error_code
+        let env_tnf = build_rpc_error_envelope(
+            &serde_json::json!(8),
+            "transactionNotFound",
+            "Transaction not found.",
+            None,
+        );
+        assert_eq!(env_tnf["error"], "transactionNotFound");
+        assert!(env_tnf.get("error_code").is_none());
+
+        // Explicit upstream error_code is preserved verbatim
+        let env_up = build_rpc_error_envelope(
+            &serde_json::json!(9),
+            "customUpstreamErr",
+            "boom",
+            Some(999),
+        );
+        assert_eq!(env_up["error_code"], 999);
+
+        // splice_ws_error_reply preserves upstream error_code or falls back to rippled_error_code
+        let spliced: serde_json::Value = serde_json::from_str(&splice_ws_error_reply(
+            &serde_json::json!(10),
+            "actNotFound",
+            Some(19),
+            "Account not found.",
+            r#"{"error":"actNotFound","error_code":19,"status":"error"}"#,
+        ))
+        .unwrap();
+        assert_eq!(spliced["error_code"], 19);
+        assert_eq!(spliced["error"], "actNotFound");
+
+        let spliced_tnf: serde_json::Value = serde_json::from_str(&splice_ws_error_reply(
+            &serde_json::json!(11),
+            "transactionNotFound",
+            None,
+            "Transaction not found.",
+            r#"{"error":"transactionNotFound","status":"error"}"#,
+        ))
+        .unwrap();
+        assert!(spliced_tnf.get("error_code").is_none());
     }
 }
