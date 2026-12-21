@@ -425,12 +425,22 @@ impl OverlayHandle {
         let bytes = frame.freeze();
         let priority = is_priority_outbound(msg);
 
+        let requires_txrr2 = matches!(
+            msg,
+            PeerMessage::HaveShortTxs(_) | PeerMessage::GetShortTxs(_)
+        );
         let tx = {
             let tbl = self.inner.table.read().expect("peer table lock poisoned");
-            tbl.by_id
+            let handle = tbl
+                .by_id
                 .get(&peer_id)
-                .ok_or(OverlayError::PeerNotFound(peer_id.0))?
-                .write_sender(priority)
+                .ok_or(OverlayError::PeerNotFound(peer_id.0))?;
+            if requires_txrr2 && !handle.is_txrr2() {
+                return Err(OverlayError::Framing(
+                    "peer did not negotiate txrr2=1".to_owned(),
+                ));
+            }
+            handle.write_sender(priority)
         };
 
         tx.try_send(bytes).map_err(|e| match e {
@@ -509,11 +519,19 @@ impl OverlayHandle {
         let bytes = frame.freeze();
         let priority = is_priority_outbound(msg);
 
+        let requires_txrr2 = matches!(
+            msg,
+            PeerMessage::HaveShortTxs(_) | PeerMessage::GetShortTxs(_)
+        );
         let targets: Vec<PeerHandle> = {
             let tbl = self.inner.table.read().expect("peer table lock poisoned");
             tbl.by_id
                 .iter()
-                .filter(|(&id, _)| Some(id) != exclude && !known_peers.contains(id))
+                .filter(|(&id, h)| {
+                    Some(id) != exclude
+                        && !known_peers.contains(id)
+                        && (!requires_txrr2 || h.is_txrr2())
+                })
                 .map(|(_, h)| h.clone())
                 .collect()
         };
@@ -640,9 +658,10 @@ impl OverlayHandle {
         self.broadcast(&PeerMessage::Validation(validation)).await
     }
 
-    /// Broadcasts a [`TMTransaction`] to all active peers.
+    /// Broadcasts a [`TMTransaction`] to all active peers using adaptive `txrr2=1` relay
+    /// for negotiated peers and standard coalesced relay for legacy peers.
     pub async fn broadcast_transaction(&self, tx: TMTransaction) -> usize {
-        self.broadcast(&PeerMessage::Transaction(tx)).await
+        self.relay_transaction(None, tx).await
     }
 
     /// Broadcasts a [`TMStatusChange`] to all active peers.

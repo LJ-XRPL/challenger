@@ -58,9 +58,9 @@ X-Protocol-Ctl: ledgerreplay=1;txrr=1;txrr2=1
 ### 3.2 Per-Link Salted 64-Bit Short Transaction IDs
 To prevent cross-peer collision grinding and cross-link correlation while cutting announcement overhead by **4x** (32 bytes → 8 bytes):
 
-1. Immediately after TLS handshake completion, both peers derive a link-local 128-bit SipHash key `K_link` from the existing 64-byte TLS `Session-Signature` / finished shared value (`tls_shared_value`):
+1. Immediately after TLS handshake completion, both peers derive a link-local 128-bit SipHash key `K_link` from the negotiated 32-byte `Hash256` TLS session cookie (`session_cookie = SHA-512Half(tls_finished_shared_value)`):
    ```text
-   K_link = SHA-512Half("TXRR2_SHORTID\0" || tls_shared_value)[0..16]
+   K_link = SHA-512Half("TXRR2_SHORTID\0" || session_cookie)[0..16]
    ```
 2. For any transaction with 32-byte canonical XRPL transaction hash `tx_hash`, its 8-byte link short ID is:
    ```text
@@ -77,7 +77,8 @@ Two new overlay message types are assigned immediately after `mtHAVE_TRANSACTION
 message TMHaveShortTxs {
     // Packed concatenation of 8-byte little-endian uint64 short IDs.
     // MUST satisfy: short_ids.size() % 8 == 0 && short_ids.size() <= 4096 (max 512 IDs).
-    required bytes short_ids = 1;
+    // Empty announcements omit the field on the wire and are ignored by receivers.
+    optional bytes short_ids = 1;
 }
 
 // mtGET_SHORT_TXS = 66 (hard max payload: 4 KiB)
@@ -85,7 +86,8 @@ message TMHaveShortTxs {
 message TMGetShortTxs {
     // Packed concatenation of 8-byte little-endian uint64 short IDs.
     // MUST satisfy: short_ids.size() % 8 == 0 && short_ids.size() <= 2048 (max 256 IDs).
-    required bytes short_ids = 1;
+    // Empty requests omit the field on the wire and are ignored by receivers.
+    optional bytes short_ids = 1;
 }
 ```
 
@@ -97,21 +99,21 @@ When a node validates and accepts a **new, previously unseen** transaction `T` (
 
 1. **Origin Suppression**: Record `(P_origin, tx_hash)` so `T` is never pushed or announced back to `P_origin`.
 2. **Eager-Push Set ($k = 4$ peers)**:
-   - Select up to `k = 4` active peers (excluding `P_origin` and peers already known to hold `T`):
+   - Select up to `k = 4` active `txrr2=1` peers (excluding `P_origin` and peers already known to hold `T`):
      - 2 lowest-RTT active peers (minimizes propagation latency),
-     - 2 rotated random active peers per 30 s epoch (maintains low graph diameter and prevents clustering).
-   - Send full `T` to these `k` peers using 5 ms micro-batched `TMTransactions (64)` (or coalesced `TMTransaction` for non-`txrr2` peers) with `TCP_NODELAY`.
+     - 2 hash-rotated diverse active peers seeded from `tx_hash` (maintains low graph diameter and spreads load uniformly across all peers on every ledger).
+   - Send full `T` to these `k` peers using 5 ms micro-batched `TMTransactions (64)` (and standard coalesced `TMTransaction` to non-`txrr2` legacy peers) with `TCP_NODELAY`.
 3. **Lazy-Announce Set ($N - k$ `txrr2=1` peers)**:
    - For all remaining `txrr2=1` peers (excluding `P_origin` and known holders), compute `short_id = SipHash-2-4(K_link, tx_hash)`, record `(short_id -> tx_hash)` in that peer's bounded announced map (max `2,048` entries, FIFO eviction), and enqueue `short_id` into that peer's `TMHaveShortTxs` batch.
    - Flush each peer's `TMHaveShortTxs` batch every **`20 ms`** or when **`64` IDs** accumulate.
 4. **Receiver Deduplication & Pull**:
    - On receiving `TMHaveShortTxs`, look up each `short_id` in the peer's bounded rotating short-ID dedup filter (e.g., `4,096` entries, ~32 KiB/peer).
    - **Hit (~96.5%)**: drop silently (zero reply bytes).
-   - **Miss (~3.5%)**: if not already in-flight from another peer, batch into `TMGetShortTxs` and send on the bulk outbound lane.
+   - **Miss (~3.5%)**: if not already in-flight on this peer link (per-peer bounded in-flight dedup since short IDs are link-local), batch into `TMGetShortTxs` and send on the bulk outbound lane.
 5. **Sender Pull Fulfillment (Strict Anti-Amplification)**:
    - On receiving `TMGetShortTxs`, for each requested `short_id`:
      - Look up **and remove** `short_id` from that peer's `announced` map. If absent (never announced to this peer, or already pulled), ignore it.
-     - Fetch raw `TMTransaction` bytes from the shared bounded recent-tx cache (e.g. `4,096` txs) subject to a per-peer pull rate limiter (`256 KiB` burst / `1 MiB/s` sustained).
+     - Fetch raw `TMTransaction` bytes from the shared bounded recent-tx cache (e.g. `4,096` txs) subject to a per-peer pull rate limiter (`256 KiB` burst / `1 MiB/s` sustained of raw transaction payload bytes).
      - Return all resolved transactions in a single `TMTransactions (64)` frame on the bulk outbound lane.
 
 ---
