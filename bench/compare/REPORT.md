@@ -20,6 +20,49 @@ Cells show **req/s (p50 latency)**. At 64 clients, **p99 latency** is also liste
 | **Speedup at 64 clients** | **1.0x (baseline)** | **7.99x faster** | **4.81x faster** | **4.66x faster** | **12.76x faster** |
 | **Peak RSS (total stack)** | **25.2 MB** | 145.8 MB (5.8x) | ~298 MB (11.8x) | ~300 MB (11.9x) | 1,548 MB (61.4x: Clio + Cassandra + `xrpld`) |
 
+## 1b. Varied 12-Method RPC Scaling (`--workload varied`, 8 vCPU AMD EPYC Genoa)
+
+- **Workload (12 methods):** `account_info`, `account_lines`, `account_objects`, `account_offers`, `account_currencies`, `account_tx`, `book_offers`, `gateway_balances`, `ledger` (`transactions: true`), `ledger_data`, `ledger_closed`, and `fee`.
+- **Reproduce:** `python3 bench/compare/rpc_matrix.py --workload varied --target ...`
+
+| Concurrency / Metric | Challenger (Bonneville, 8t) | `xahaud 2026.12.7` (rwdb RAM, 8t) | `xrpld 3.3.0` (NuDB, 8t) |
+|---|---:|---:|---:|
+| 1 client (1,200 reqs) | **3,729** (0.23 ms) | 2,567 (0.32 ms) | 2,419 (0.37 ms) |
+| 8 clients (6,000 reqs) | **15,441** (0.34 ms) | 12,214 (0.56 ms) | 6,209 (1.15 ms) |
+| 32 clients (12,000 reqs) | **24,224** (0.91 ms) | 19,800 (1.42 ms) | 6,130 (5.09 ms) |
+| 64 clients (12,000 reqs) | **28,492** (1.40 ms / 9.34 ms p99) | 20,688 (2.68 ms / 6.58 ms p99) | 6,258 (10.02 ms / 16.99 ms p99) |
+| **Speedup at 64 clients** | **1.0x (baseline)** | **1.38x faster** | **4.55x faster** |
+| **Peak RSS** | **27.7 MB** | 247.4 MB (8.9x) | 122.9 MB (4.4x) |
+
+```mermaid
+xychart-beta
+    title "Varied 12-Method RPC Throughput (req/s, 8 vCPU AMD EPYC)"
+    x-axis ["1 client", "8 clients", "32 clients", "64 clients"]
+    y-axis "Requests / sec" 0 --> 32000
+    line "Challenger (Bonneville)" [3729, 15441, 24224, 28492]
+    line "xahaud (rwdb RAM)" [2567, 12214, 19800, 20688]
+    line "xrpld 3.3.0 (NuDB)" [2419, 6209, 6130, 6258]
+```
+
+**64-client per-method p50 latency (ms):**
+
+| Method | Challenger (Bonneville) | `xahaud` (rwdb RAM) | `xrpld 3.3.0` (NuDB) |
+|---|---:|---:|---:|
+| `ledger_closed` | **1.23 ms** | 3.33 ms | 9.34 ms |
+| `book_offers` | **1.26 ms** | 2.68 ms* | 9.36 ms |
+| `account_info` | **1.26 ms** | 3.36 ms | 9.19 ms |
+| `fee` | **1.28 ms** | 3.39 ms | 9.32 ms |
+| `ledger_data` | **1.29 ms** | 3.28 ms | 9.19 ms |
+| `ledger` (`transactions: true`) | **1.30 ms** | 3.35 ms | 9.43 ms |
+| `account_objects` | **1.45 ms** | 3.33 ms | 9.24 ms |
+| `account_offers` | **1.47 ms** | 3.22 ms | 9.18 ms |
+| `account_tx` | **1.48 ms** | 3.33 ms | 9.51 ms |
+| `account_lines` | **1.50 ms** | 3.35 ms | 9.26 ms |
+| `gateway_balances` | **1.53 ms** | 3.30 ms | 9.46 ms |
+| `account_currencies` | **1.69 ms**† | 3.26 ms | 9.31 ms |
+
+*\*`book_offers` uses native `XAH` on `xahaud` and `XRP` on XRPL nodes (0 errors). †Challenger rejected 54 `account_currencies` calls at 64 clients (`0.45%` of 12,000 total requests; `5.44%` of 992 `account_currencies` calls) under its aggregate-scan concurrency permit (`try_acquire_gateway_scan_permit`).*
+
 ## 2. Storage Engine Head-to-Head (`bench/storebench`)
 
 Measured on real XRPL Mainnet state objects (`bench/storebench/REPORT.md`), directly comparing Bonneville against `rippled`'s NuDB and RocksDB C++ backends:

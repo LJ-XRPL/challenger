@@ -34,32 +34,50 @@ GENESIS_ACCOUNT = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
 USD_ISSUER = "rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B"  # Bitstamp (for mainnet profile)
 
 
-def build_payloads(profile: str, account: str) -> list[bytes]:
+def build_payloads(profile: str, account: str, workload: str = "core", native_currency: str = "XRP") -> list[tuple[str, bytes]]:
     ledger_idx = "validated" if profile == "mainnet" else "closed"
     issuer = USD_ISSUER if profile == "mainnet" else account
-    queries = [
-        {"method": "account_info", "params": [{"account": account, "ledger_index": ledger_idx}]},
-        {"method": "ledger_data", "params": [{"ledger_index": ledger_idx, "limit": 1, "binary": True}]},
-        {
-            "method": "book_offers",
-            "params": [
-                {
-                    "taker_pays": {"currency": "XRP"},
-                    "taker_gets": {"currency": "USD", "issuer": issuer},
-                    "ledger_index": ledger_idx,
-                    "limit": 10,
-                }
-            ],
-        },
-        {"method": "ledger_closed", "params": [{}]},
+    core_queries = [
+        ("account_info", {"method": "account_info", "params": [{"account": account, "ledger_index": ledger_idx}]}),
+        ("ledger_data", {"method": "ledger_data", "params": [{"ledger_index": ledger_idx, "limit": 1, "binary": True}]}),
+        (
+            "book_offers",
+            {
+                "method": "book_offers",
+                "params": [
+                    {
+                        "taker_pays": {"currency": native_currency},
+                        "taker_gets": {"currency": "USD", "issuer": issuer},
+                        "ledger_index": ledger_idx,
+                        "limit": 10,
+                    }
+                ],
+            },
+        ),
+        ("ledger_closed", {"method": "ledger_closed", "params": [{}]}),
     ]
-    return [json.dumps(q, separators=(",", ":")).encode("utf-8") for q in queries]
+    if workload == "core":
+        queries = core_queries
+    else:
+        # 12-method varied XRPL RPC mix: account state, owner-dir scans, DEX, history, ledger, fee/status
+        queries = core_queries + [
+            ("account_lines", {"method": "account_lines", "params": [{"account": account, "ledger_index": ledger_idx, "limit": 20}]}),
+            ("account_objects", {"method": "account_objects", "params": [{"account": account, "ledger_index": ledger_idx, "limit": 20}]}),
+            ("account_offers", {"method": "account_offers", "params": [{"account": account, "ledger_index": ledger_idx, "limit": 20}]}),
+            ("account_currencies", {"method": "account_currencies", "params": [{"account": account, "ledger_index": ledger_idx}]}),
+            ("account_tx", {"method": "account_tx", "params": [{"account": account, "limit": 10}]}),
+            ("gateway_balances", {"method": "gateway_balances", "params": [{"account": account, "ledger_index": ledger_idx}]}),
+            ("ledger", {"method": "ledger", "params": [{"ledger_index": ledger_idx, "transactions": True}]}),
+            ("fee", {"method": "fee", "params": [{}]}),
+        ]
+    return [(name, json.dumps(q, separators=(",", ":")).encode("utf-8")) for name, q in queries]
 
 
-def _worker_run(args: tuple[str, int, str, bool, list[bytes], int, float]) -> tuple[list[float], int]:
+def _worker_run(args: tuple[str, int, str, bool, list[tuple[str, bytes]], int, float]) -> tuple[list[float], dict[str, list[float]], int]:
     host, port, path, use_tls, payloads, count, timeout = args
     headers = {"Content-Type": "application/json", "Connection": "keep-alive"}
     latencies_ms: list[float] = []
+    per_method: dict[str, list[float]] = {name: [] for name, _ in payloads}
     errors = 0
     conn = None
 
@@ -72,7 +90,7 @@ def _worker_run(args: tuple[str, int, str, bool, list[bytes], int, float]) -> tu
         conn = connect()
         n_payloads = len(payloads)
         for i in range(count):
-            body = payloads[i % n_payloads]
+            mname, body = payloads[i % n_payloads]
             t0 = time.perf_counter()
             try:
                 conn.request("POST", path, body=body, headers=headers)
@@ -88,6 +106,7 @@ def _worker_run(args: tuple[str, int, str, bool, list[bytes], int, float]) -> tu
                     errors += 1
                 else:
                     latencies_ms.append(dt_ms)
+                    per_method[mname].append(dt_ms)
             except Exception:
                 errors += 1
                 try:
@@ -101,7 +120,7 @@ def _worker_run(args: tuple[str, int, str, bool, list[bytes], int, float]) -> tu
                 conn.close()
             except Exception:
                 pass
-    return latencies_ms, errors
+    return latencies_ms, per_method, errors
 
 
 def percentile(sorted_vals: list[float], pct: float) -> float:
@@ -159,7 +178,7 @@ def probe_server(url: str, timeout: float) -> dict:
 
 def run_level(
     url: str,
-    payloads: list[bytes],
+    payloads: list[tuple[str, bytes]],
     clients: int,
     total_requests: int,
     timeout: float,
@@ -179,27 +198,31 @@ def run_level(
 
     t0 = time.perf_counter()
     all_lats: list[float] = []
+    all_pm: dict[str, list[float]] = {name: [] for name, _ in payloads}
     total_errors = 0
 
+    def merge_pm(pm: dict[str, list[float]]) -> None:
+        for k, v in pm.items():
+            all_pm[k].extend(v)
+
     if clients == 1:
-        lats, errs = _worker_run((host, port, path, use_tls, payloads, counts[0], timeout))
+        lats, pm, errs = _worker_run((host, port, path, use_tls, payloads, counts[0], timeout))
         all_lats.extend(lats)
+        merge_pm(pm)
         total_errors += errs
     else:
-        # Spread concurrent keep-alive client loops across processes using threads inside each process if clients > max_procs
         if clients <= max_procs:
             tasks = [(host, port, path, use_tls, payloads, c, timeout) for c in counts]
             with ProcessPoolExecutor(max_workers=clients) as pool:
-                for lats, errs in pool.map(_worker_run, tasks):
+                for lats, pm, errs in pool.map(_worker_run, tasks):
                     all_lats.extend(lats)
+                    merge_pm(pm)
                     total_errors += errs
         else:
-            # Partition client counts evenly across `max_procs` processes
             groups: list[list[int]] = [[] for _ in range(max_procs)]
             for idx, c in enumerate(counts):
                 groups[idx % max_procs].append(c)
 
-            # Use threads for each process group via spawn-safe helper
             with ProcessPoolExecutor(max_workers=max_procs) as pool:
                 futs = [
                     pool.submit(_run_group_in_proc, host, port, path, use_tls, payloads, g, timeout)
@@ -207,13 +230,22 @@ def run_level(
                     if g
                 ]
                 for f in futs:
-                    lats, errs = f.result()
+                    lats, pm, errs = f.result()
                     all_lats.extend(lats)
+                    merge_pm(pm)
                     total_errors += errs
 
     elapsed = time.perf_counter() - t0
     all_lats.sort()
     ok = len(all_lats)
+    per_method_summary = {}
+    for k, v in all_pm.items():
+        v.sort()
+        per_method_summary[k] = {
+            "ok": len(v),
+            "p50_ms": round(percentile(v, 50.0), 3),
+            "p99_ms": round(percentile(v, 99.0), 3),
+        }
     return {
         "clients": clients,
         "requests": total_requests,
@@ -224,6 +256,7 @@ def run_level(
         "p50_ms": round(percentile(all_lats, 50.0), 3),
         "p95_ms": round(percentile(all_lats, 95.0), 3),
         "p99_ms": round(percentile(all_lats, 99.0), 3),
+        "per_method": per_method_summary,
     }
 
 
@@ -232,13 +265,14 @@ def _run_group_in_proc(
     port: int,
     path: str,
     use_tls: bool,
-    payloads: list[bytes],
+    payloads: list[tuple[str, bytes]],
     batch_counts: list[int],
     timeout: float,
-) -> tuple[list[float], int]:
+) -> tuple[list[float], dict[str, list[float]], int]:
     from concurrent.futures import ThreadPoolExecutor
 
     blats: list[float] = []
+    bpm: dict[str, list[float]] = {name: [] for name, _ in payloads}
     berrs = 0
     with ThreadPoolExecutor(max_workers=len(batch_counts)) as tpool:
         futs = [
@@ -246,10 +280,12 @@ def _run_group_in_proc(
             for c in batch_counts
         ]
         for f in futs:
-            l, e = f.result()
+            l, pm, e = f.result()
             blats.extend(l)
+            for k, v in pm.items():
+                bpm[k].extend(v)
             berrs += e
-    return blats, berrs
+    return blats, bpm, berrs
 
 
 def main() -> int:
@@ -276,6 +312,12 @@ def main() -> int:
         choices=["standalone", "mainnet"],
         default="standalone",
         help="Query profile: standalone (closed ledger) or mainnet (validated ledger + Bitstamp USD)",
+    )
+    parser.add_argument(
+        "--workload",
+        choices=["core", "varied"],
+        default="core",
+        help="RPC mix: core (4 methods) or varied (12 methods across account/DEX/history/ledger/fee)",
     )
     parser.add_argument("--account", default=GENESIS_ACCOUNT, help="Account address for account_info")
     parser.add_argument("--timeout", type=float, default=10.0, help="Per-request HTTP timeout in seconds")
@@ -307,12 +349,20 @@ def main() -> int:
     if args.requests is not None and args.requests < 1:
         print("invalid --requests: must be >= 1", file=sys.stderr)
         return 2
-    payloads = build_payloads(args.profile, args.account)
+    sample_payloads = build_payloads(args.profile, args.account, args.workload)
 
-    default_req_map = {1: 1000, 8: 6400, 32: 12800, 64: 12800}
-    report: dict = {"profile": args.profile, "account": args.account, "targets": {}}
+    default_req_map = {1: 1200, 8: 6000, 32: 12000, 64: 12000} if args.workload == "varied" else {1: 1000, 8: 6400, 32: 12800, 64: 12800}
+    report: dict = {
+        "profile": args.profile,
+        "workload": args.workload,
+        "methods": [m for m, _ in sample_payloads],
+        "account": args.account,
+        "targets": {},
+    }
 
     for name, url in targets:
+        native_ccy = "XAH" if "xahau" in name.lower() else "XRP"
+        payloads = build_payloads(args.profile, args.account, args.workload, native_currency=native_ccy)
         safe_url = sanitize_url(url)
         meta = probe_server(url, args.timeout)
         print(f"\n=== Target: {name} ({safe_url}) -> {meta} ===")

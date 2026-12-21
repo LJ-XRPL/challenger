@@ -68,6 +68,31 @@ xychart-beta
     line "Clio 2.8.0 (Cassandra)" [1415, 4943, 8175, 8602]
 ```
 
+### 2b. Varied 12-Method RPC Scaling (`--workload varied`, 8 vCPU AMD EPYC Genoa)
+
+To test broader real-world RPC coverage beyond the 4-method core mix, we ran a matched **12-method varied workload** (`account_info`, `account_lines`, `account_objects`, `account_offers`, `account_currencies`, `account_tx`, `book_offers`, `gateway_balances`, `ledger` with `transactions: true`, `ledger_data`, `ledger_closed`, and `fee`) sequentially on the same 8-vCPU AMD EPYC Genoa host with matched 8-thread configs:
+
+| Concurrency / Metric | Challenger (Bonneville, 8t) | `xahaud 2026.12.7` (rwdb RAM, 8t) | `xrpld 3.3.0` (NuDB, 8t) |
+|---|---:|---:|---:|
+| 1 client (1,200 reqs) | **3,729** (0.23 ms) | 2,567 (0.32 ms) | 2,419 (0.37 ms) |
+| 8 clients (6,000 reqs) | **15,441** (0.34 ms) | 12,214 (0.56 ms) | 6,209 (1.15 ms) |
+| 32 clients (12,000 reqs) | **24,224** (0.91 ms) | 19,800 (1.42 ms) | 6,130 (5.09 ms) |
+| 64 clients (12,000 reqs) | **28,492** (1.40 ms / 9.34 ms p99) | 20,688 (2.68 ms / 6.58 ms p99) | 6,258 (10.02 ms / 16.99 ms p99) |
+| **Speedup at 64 clients** | **1.0x (baseline)** | **1.38x faster** | **4.55x faster** |
+| **Peak RSS** | **27.7 MB** | 247.4 MB (8.9x) | 122.9 MB (4.4x) |
+
+*Note: `xahaud` and `xrpld` had 0 errors across all 12 methods (`book_offers` used native `XAH` on `xahaud` and `XRP` on XRPL nodes). Challenger had 0 errors on 11/12 methods and 15 / 54 rejected requests on `account_currencies` at 32 / 64 clients (`0.12%` / `0.45%` of total requests; `5.44%` of 64-client `account_currencies` calls) under its aggregate-scan concurrency permit (`try_acquire_gateway_scan_permit`).*
+
+```mermaid
+xychart-beta
+    title "Varied 12-Method RPC Throughput (req/s, 8 vCPU AMD EPYC)"
+    x-axis ["1 client", "8 clients", "32 clients", "64 clients"]
+    y-axis "Requests / sec" 0 --> 32000
+    line "Challenger (Bonneville)" [3729, 15441, 24224, 28492]
+    line "xahaud (rwdb RAM)" [2567, 12214, 19800, 20688]
+    line "xrpld 3.3.0 (NuDB)" [2419, 6209, 6130, 6258]
+```
+
 Full side-by-side report & reproducible driver: [`bench/compare/REPORT.md`](compare/REPORT.md) · [`bench/compare/rpc_matrix.py`](compare/rpc_matrix.py) · [challenger.lukejudges.com/benchmarks](https://challenger.lukejudges.com/benchmarks).
 
 ---

@@ -16,9 +16,12 @@ python3 bench/compare/rpc_matrix.py \
   --target xahaud=http://127.0.0.1:5007 \
   --target clio=http://127.0.0.1:5008 \
   --profile standalone \
+  --workload varied \
   --concurrency 1,8,32,64 \
   --json bench/compare/results.json
 ```
+
+Pass `--workload core` for the 4-method mix (`account_info`, `ledger_data`, `book_offers`, `ledger_closed`) or `--workload varied` for the 12-method mix (adds `account_lines`, `account_objects`, `account_offers`, `account_currencies`, `account_tx`, `gateway_balances`, `ledger`, and `fee`).
 
 For live Mainnet-synced nodes (queries `ledger_index: "validated"` and Bitstamp USD orderbook):
 
