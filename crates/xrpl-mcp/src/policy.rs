@@ -1,0 +1,1298 @@
+//! Agent-native transaction policy engine (`AgentPolicy`) and strict builders for
+//! machine payment rails (`PaymentChannel*` and `Escrow*`).
+//!
+//! All checks are **fail-closed**: missing or non-numeric `Fee`/`Amount` fields, unknown
+//! transaction types, blocked or non-allowlisted destinations, oversized spend/fees, and
+//! missing or unsuccessful simulations are rejected deterministically.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use xrpl_crypto::{AccountId, PublicKey};
+
+use crate::sandbox::MAX_SAFE_FEE_DROPS;
+
+/// Default hard cap on XRP value per transaction (`100 XRP` = `100,000,000` drops).
+pub const DEFAULT_MAX_XRP_PER_TX_DROPS: u64 = 100_000_000;
+
+/// Default hard cap on transaction `Fee` (`0.1 XRP` = `100,000` drops).
+pub const DEFAULT_MAX_FEE_DROPS: u64 = 100_000;
+
+/// Maximum legal native XRP amount on XRPL (`100,000,000,000 XRP` in drops).
+pub const MAX_XRP_DROPS: u64 = 100_000_000_000_000_000;
+
+/// Minimum allowed `SettleDelay` for `PaymentChannelCreate` (60 seconds).
+pub const MIN_CHANNEL_SETTLE_DELAY_SECS: u32 = 60;
+
+/// Maximum allowed `SettleDelay` for `PaymentChannelCreate` (365 days in seconds).
+pub const MAX_CHANNEL_SETTLE_DELAY_SECS: u32 = 31_536_000;
+
+/// Maximum serialized DER length for an XRPL cryptocondition in bytes.
+const MAX_CONDITION_BYTES: usize = 128;
+
+/// Maximum serialized DER length for an XRPL cryptocondition fulfillment in bytes.
+const MAX_FULFILLMENT_BYTES: usize = 256;
+
+/// `tfRenew` flag for `PaymentChannelClaim`.
+const TF_RENEW: u32 = 0x0001_0000;
+
+/// `tfClose` flag for `PaymentChannelClaim`.
+const TF_CLOSE: u32 = 0x0002_0000;
+
+/// Default safe subset of XRPL transaction types permitted for autonomous agents.
+pub const DEFAULT_ALLOWED_TX_TYPES: &[&str] = &[
+    "Payment",
+    "PaymentChannelCreate",
+    "PaymentChannelFund",
+    "PaymentChannelClaim",
+    "EscrowCreate",
+    "EscrowFinish",
+    "OfferCreate",
+    "OfferCancel",
+];
+
+const FORBIDDEN_SECRET_KEYS: &[&str] =
+    &["secret", "seed", "master_seed", "private_key", "passphrase"];
+
+fn default_max_xrp_per_tx_drops() -> u64 {
+    DEFAULT_MAX_XRP_PER_TX_DROPS
+}
+
+fn default_max_fee_drops() -> u64 {
+    DEFAULT_MAX_FEE_DROPS
+}
+
+fn default_allowed_tx_types() -> Vec<String> {
+    DEFAULT_ALLOWED_TX_TYPES
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
+fn default_require_simulation() -> bool {
+    true
+}
+
+/// Deterministic guardrail policy evaluated against proposed XRPL transactions before
+/// approving a signing handoff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentPolicy {
+    /// Hard cap on native XRP value per transaction (in drops).
+    #[serde(default = "default_max_xrp_per_tx_drops")]
+    pub max_xrp_per_tx_drops: u64,
+    /// Hard cap on transaction `Fee` (in drops).
+    #[serde(default = "default_max_fee_drops")]
+    pub max_fee_drops: u64,
+    /// Allowlist of permitted XRPL `TransactionType` names.
+    #[serde(default = "default_allowed_tx_types")]
+    pub allowed_tx_types: Vec<String>,
+    /// Optional destination allowlist. Empty means any non-blocked destination is permitted.
+    #[serde(default)]
+    pub allowed_destinations: Vec<String>,
+    /// Explicit destination denylist (always enforced, even if also present in allowlist).
+    #[serde(default)]
+    pub blocked_destinations: Vec<String>,
+    /// When `true` (default), requires a passing simulation (`simulated_ok: true` and
+    /// `engine_result == "tesSUCCESS"`) before approving signing handoff.
+    #[serde(default = "default_require_simulation")]
+    pub require_simulation: bool,
+}
+
+impl Default for AgentPolicy {
+    fn default() -> Self {
+        Self {
+            max_xrp_per_tx_drops: DEFAULT_MAX_XRP_PER_TX_DROPS,
+            max_fee_drops: DEFAULT_MAX_FEE_DROPS,
+            allowed_tx_types: default_allowed_tx_types(),
+            allowed_destinations: Vec::new(),
+            blocked_destinations: Vec::new(),
+            require_simulation: true,
+        }
+    }
+}
+
+/// Deterministic outcome of evaluating a transaction against an [`AgentPolicy`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyVerdict {
+    /// `true` iff every policy guardrail passed with zero violations.
+    pub allowed: bool,
+    /// Human-readable list of policy violations (empty when `allowed == true`).
+    pub reasons: Vec<String>,
+    /// Effective native XRP value extracted from the transaction (in drops).
+    pub effective_xrp_drops: u64,
+    /// Transaction fee extracted from the transaction (in drops).
+    pub fee_drops: u64,
+}
+
+impl AgentPolicy {
+    /// Evaluates a proposed XRPL transaction JSON and optional simulation result against
+    /// this policy using strict fail-closed validation.
+    #[must_use]
+    pub fn evaluate(&self, tx_json: &Value, sim_result: Option<&Value>) -> PolicyVerdict {
+        let mut reasons = Vec::new();
+        let mut effective_xrp_drops = 0u64;
+        let mut fee_drops = 0u64;
+
+        let Some(obj) = tx_json.as_object() else {
+            return PolicyVerdict {
+                allowed: false,
+                reasons: vec!["tx_json must be a JSON object".to_owned()],
+                effective_xrp_drops: 0,
+                fee_drops: 0,
+            };
+        };
+
+        // 1. Never allow secret material in transaction payloads.
+        for key in FORBIDDEN_SECRET_KEYS {
+            if obj.contains_key(*key) {
+                reasons.push(format!("tx_json contains forbidden secret field `{key}`"));
+            }
+        }
+
+        // 2. TransactionType allowlist check (fail-closed on missing/non-string/unknown).
+        let tx_type = match obj.get("TransactionType").and_then(Value::as_str) {
+            Some(s) if !s.trim().is_empty() => {
+                let s = s.trim();
+                if !self.allowed_tx_types.iter().any(|allowed| allowed == s) {
+                    reasons.push(format!("TransactionType `{s}` is not permitted by policy"));
+                }
+                Some(s)
+            }
+            _ => {
+                reasons.push("missing or non-string `TransactionType`".to_owned());
+                None
+            }
+        };
+
+        // 3. Account validation (fail-closed on missing or invalid classic r-address).
+        match obj.get("Account").and_then(Value::as_str) {
+            Some(acct) if AccountId::from_base58(acct).is_ok() => {}
+            Some(acct) => reasons.push(format!("invalid `Account` classic address `{acct}`")),
+            None => reasons.push("missing or non-string `Account`".to_owned()),
+        }
+
+        // 4. Fee validation (strictly numeric drops required).
+        match obj.get("Fee") {
+            Some(fee_val) => match parse_strict_drops(fee_val, "Fee") {
+                Ok(drops) => {
+                    fee_drops = drops;
+                    if drops > self.max_fee_drops {
+                        reasons.push(format!(
+                            "Fee {drops} drops exceeds policy max_fee_drops ({})",
+                            self.max_fee_drops
+                        ));
+                    }
+                }
+                Err(e) => reasons.push(e),
+            },
+            None => reasons.push("missing required numeric `Fee`".to_owned()),
+        }
+
+        // 5. Amount / effective XRP value extraction & spend cap check.
+        if let Some(tt) = tx_type {
+            match extract_effective_xrp_drops(tt, obj) {
+                Ok(drops) => {
+                    effective_xrp_drops = drops;
+                    if drops > self.max_xrp_per_tx_drops {
+                        reasons.push(format!(
+                            "effective XRP value {drops} drops exceeds policy max_xrp_per_tx_drops ({})",
+                            self.max_xrp_per_tx_drops
+                        ));
+                    }
+                }
+                Err(e) => reasons.push(e),
+            }
+        }
+
+        // 6. Destination validation, denylist, and optional allowlist.
+        let requires_destination = matches!(
+            tx_type,
+            Some("Payment" | "PaymentChannelCreate" | "EscrowCreate")
+        );
+        match obj.get("Destination") {
+            Some(Value::String(dest)) => {
+                if AccountId::from_base58(dest).is_err() {
+                    reasons.push(format!("invalid `Destination` classic address `{dest}`"));
+                } else {
+                    if self.blocked_destinations.iter().any(|b| b == dest) {
+                        reasons.push(format!(
+                            "Destination `{dest}` is explicitly blocked by policy"
+                        ));
+                    }
+                    if !self.allowed_destinations.is_empty()
+                        && !self.allowed_destinations.iter().any(|a| a == dest)
+                    {
+                        reasons.push(format!(
+                            "Destination `{dest}` is not in policy allowed_destinations"
+                        ));
+                    }
+                }
+            }
+            Some(_) => {
+                reasons.push("`Destination` must be a classic XRPL address string".to_owned())
+            }
+            None if requires_destination => {
+                reasons.push(format!(
+                    "missing required `Destination` for {}",
+                    tx_type.unwrap_or("transaction")
+                ));
+            }
+            None => {}
+        }
+
+        // 7. Simulation gate.
+        if self.require_simulation {
+            validate_simulation_gate(sim_result, &mut reasons);
+        }
+
+        PolicyVerdict {
+            allowed: reasons.is_empty(),
+            reasons,
+            effective_xrp_drops,
+            fee_drops,
+        }
+    }
+}
+
+fn validate_simulation_gate(sim_result: Option<&Value>, reasons: &mut Vec<String>) {
+    let Some(sim) = sim_result else {
+        reasons.push("simulation required by policy but no sim_result was provided".to_owned());
+        return;
+    };
+    let Some(sim_obj) = sim.as_object() else {
+        reasons.push("sim_result must be a JSON object".to_owned());
+        return;
+    };
+
+    // Extract engine_result from top-level or rpc_xls69 `result` wrapper.
+    let engine_result = sim_obj
+        .get("engine_result")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            if sim_obj.get("simulation_mode").and_then(Value::as_str) == Some("rpc_xls69") {
+                sim_obj
+                    .get("result")
+                    .and_then(|r| {
+                        r.get("engine_result")
+                            .or_else(|| r.pointer("/meta/TransactionResult"))
+                    })
+                    .and_then(Value::as_str)
+            } else {
+                None
+            }
+        });
+
+    // Determine whether simulation explicitly reported success (fail-closed if missing).
+    let simulated_ok = if let Some(v) = sim_obj.get("simulated_ok") {
+        v.as_bool() == Some(true)
+    } else if sim_obj.get("simulated").and_then(Value::as_bool) == Some(true) {
+        sim_obj.get("success").and_then(Value::as_bool) == Some(true)
+    } else {
+        false
+    };
+
+    if !simulated_ok {
+        reasons.push(
+            "simulation gate failed: `simulated_ok` must be true (or `simulated: true` with `success: true`)"
+                .to_owned(),
+        );
+    }
+
+    match engine_result {
+        Some("tesSUCCESS") => {}
+        Some(other) => reasons.push(format!(
+            "simulation gate failed: engine_result is `{other}`, expected `tesSUCCESS`"
+        )),
+        None => {
+            reasons.push("simulation gate failed: missing `engine_result` in sim_result".to_owned())
+        }
+    }
+}
+
+fn parse_strict_drops(val: &Value, field: &str) -> Result<u64, String> {
+    let drops = match val {
+        Value::String(s) => {
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!(
+                    "`{field}` must be a non-negative numeric drops string"
+                ));
+            }
+            s.parse::<u64>()
+                .map_err(|_| format!("`{field}` drops integer overflow"))?
+        }
+        Value::Number(n) => n
+            .as_u64()
+            .ok_or_else(|| format!("`{field}` must be a non-negative integer drops value"))?,
+        _ => {
+            return Err(format!(
+                "`{field}` must be a numeric drops string or non-negative integer"
+            ));
+        }
+    };
+    if drops > MAX_XRP_DROPS {
+        return Err(format!(
+            "`{field}` ({drops} drops) exceeds maximum legal XRP supply ({MAX_XRP_DROPS} drops)"
+        ));
+    }
+    Ok(drops)
+}
+
+fn parse_positive_drops(val: &Value, field: &str) -> Result<u64, String> {
+    let drops = parse_strict_drops(val, field)?;
+    if drops == 0 {
+        return Err(format!("`{field}` must be > 0 drops"));
+    }
+    Ok(drops)
+}
+
+fn validate_iou_object(val: &Value, field: &str) -> Result<(), String> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| format!("`{field}` must be an XRP drops string or IOU object"))?;
+    let currency = obj
+        .get("currency")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("`{field}.currency` must be a non-empty string"))?;
+    if currency.eq_ignore_ascii_case("XRP") {
+        return Err(format!(
+            "`{field}` IOU object cannot use currency `XRP`; specify drops string instead"
+        ));
+    }
+    let issuer = obj
+        .get("issuer")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("`{field}.issuer` must be a classic XRPL address"))?;
+    if AccountId::from_base58(issuer).is_err() {
+        return Err(format!(
+            "`{field}.issuer` is not a valid classic XRPL address"
+        ));
+    }
+    let value_str = obj
+        .get("value")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("`{field}.value` must be a numeric string"))?;
+    let parsed: f64 = value_str
+        .parse()
+        .map_err(|_| format!("`{field}.value` is not a valid number"))?;
+    if !parsed.is_finite() || parsed <= 0.0 {
+        return Err(format!("`{field}.value` must be a finite positive number"));
+    }
+    Ok(())
+}
+
+fn extract_effective_xrp_drops(tx_type: &str, obj: &Map<String, Value>) -> Result<u64, String> {
+    // Reject conflicting Amount + DeliverMax aliases.
+    if let (Some(amt), Some(dm)) = (obj.get("Amount"), obj.get("DeliverMax")) {
+        if amt != dm {
+            return Err("tx_json specifies conflicting `Amount` and `DeliverMax`".to_owned());
+        }
+    }
+
+    match tx_type {
+        "Payment" => {
+            let amt_val = obj
+                .get("Amount")
+                .or_else(|| obj.get("DeliverMax"))
+                .ok_or_else(|| "missing required numeric `Amount` for Payment".to_owned())?;
+            let mut drops = parse_strict_drops(amt_val, "Amount")?;
+            if let Some(send_max) = obj.get("SendMax") {
+                let sm_drops = parse_strict_drops(send_max, "SendMax")?;
+                drops = drops.max(sm_drops);
+            }
+            Ok(drops)
+        }
+        "PaymentChannelCreate" | "PaymentChannelFund" | "EscrowCreate" => {
+            let amt_val = obj
+                .get("Amount")
+                .ok_or_else(|| format!("missing required numeric `Amount` for {tx_type}"))?;
+            parse_strict_drops(amt_val, "Amount")
+        }
+        "PaymentChannelClaim" => {
+            let mut drops = 0u64;
+            if let Some(amt_val) = obj.get("Amount") {
+                drops = drops.max(parse_strict_drops(amt_val, "Amount")?);
+            }
+            if let Some(bal_val) = obj.get("Balance") {
+                drops = drops.max(parse_strict_drops(bal_val, "Balance")?);
+            }
+            Ok(drops)
+        }
+        "OfferCreate" => {
+            let taker_pays = obj
+                .get("TakerPays")
+                .ok_or_else(|| "missing required `TakerPays` for OfferCreate".to_owned())?;
+            let taker_gets = obj
+                .get("TakerGets")
+                .ok_or_else(|| "missing required `TakerGets` for OfferCreate".to_owned())?;
+            let mut drops = 0u64;
+            if taker_pays.is_object() {
+                validate_iou_object(taker_pays, "TakerPays")?;
+            } else {
+                drops = drops.max(parse_strict_drops(taker_pays, "TakerPays")?);
+            }
+            if taker_gets.is_object() {
+                validate_iou_object(taker_gets, "TakerGets")?;
+            } else {
+                drops = drops.max(parse_strict_drops(taker_gets, "TakerGets")?);
+            }
+            Ok(drops)
+        }
+        "EscrowFinish" | "EscrowCancel" | "OfferCancel" => {
+            if let Some(amt_val) = obj.get("Amount") {
+                parse_strict_drops(amt_val, "Amount")
+            } else {
+                Ok(0)
+            }
+        }
+        _ => {
+            if let Some(amt_val) = obj.get("Amount") {
+                parse_strict_drops(amt_val, "Amount")
+            } else {
+                Ok(0)
+            }
+        }
+    }
+}
+
+fn reject_forbidden_secrets(args: &Value) -> Result<(), String> {
+    if let Some(obj) = args.as_object() {
+        for key in FORBIDDEN_SECRET_KEYS {
+            if obj.contains_key(*key) {
+                return Err(format!(
+                    "refusing to accept `{key}`: challenger-mcp never handles private keys"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn require_classic_address<'a>(args: &'a Value, field: &str) -> Result<&'a str, String> {
+    let raw = args
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("missing required parameter `{field}`"))?;
+    AccountId::from_base58(raw)
+        .map_err(|_| format!("invalid XRPL classic address for `{field}`: `{raw}`"))?;
+    Ok(raw)
+}
+
+fn require_hex_64(args: &Value, field: &str) -> Result<String, String> {
+    let raw = args
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .ok_or_else(|| format!("missing required parameter `{field}` (64-char hex)"))?;
+    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("`{field}` must be a 64-character hex string"));
+    }
+    Ok(raw.to_ascii_uppercase())
+}
+
+fn validate_public_key_hex(raw: &str, field: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 66 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "`{field}` must be a 66-character hex compressed XRPL public key (33 bytes)"
+        ));
+    }
+    let bytes = hex::decode(trimmed).map_err(|_| format!("invalid hex for `{field}`"))?;
+    PublicKey::from_slice(&bytes)
+        .map_err(|_| format!("`{field}` is not a valid Ed25519 or secp256k1 XRPL public key"))?;
+    Ok(trimmed.to_ascii_uppercase())
+}
+
+fn validate_hex_bytes(raw: &str, field: &str, max_bytes: usize) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed.len().is_multiple_of(2)
+        || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(format!(
+            "`{field}` must be a non-empty even-length hex string"
+        ));
+    }
+    let byte_len = trimmed.len() / 2;
+    if byte_len > max_bytes {
+        return Err(format!(
+            "`{field}` ({byte_len} bytes) exceeds maximum of {max_bytes} bytes"
+        ));
+    }
+    Ok(trimmed.to_ascii_uppercase())
+}
+
+fn parse_optional_u32(args: &Value, field: &str) -> Result<Option<u32>, String> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .and_then(|u| u32::try_from(u).ok())
+                .ok_or_else(|| format!("`{field}` must be an unsigned 32-bit integer"))?;
+            Ok(Some(n))
+        }
+    }
+}
+
+fn parse_optional_positive_u32(args: &Value, field: &str) -> Result<Option<u32>, String> {
+    match parse_optional_u32(args, field)? {
+        Some(0) => Err(format!("`{field}` must be > 0")),
+        other => Ok(other),
+    }
+}
+
+fn apply_optional_fee(args: &Value, tx: &mut Map<String, Value>) -> Result<(), String> {
+    if let Some(fee_val) = args.get("fee_drops").filter(|v| !v.is_null()) {
+        let drops = parse_positive_drops(fee_val, "fee_drops")?;
+        if drops > MAX_SAFE_FEE_DROPS {
+            return Err(format!(
+                "`fee_drops` ({drops}) exceeds safety cap ({MAX_SAFE_FEE_DROPS} drops)"
+            ));
+        }
+        tx.insert("Fee".to_owned(), Value::String(drops.to_string()));
+    }
+    Ok(())
+}
+
+/// Validates parameters and builds an unsigned XRPL Payment Channel transaction JSON
+/// (`PaymentChannelCreate`, `PaymentChannelFund`, or `PaymentChannelClaim`).
+pub fn build_channel_tx_json(args: &Value) -> Result<Value, String> {
+    reject_forbidden_secrets(args)?;
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "missing required parameter `action` (`create`, `fund`, or `claim`)".to_owned()
+        })?;
+    let account = require_classic_address(args, "account")?;
+
+    let mut tx = Map::new();
+    tx.insert("Account".to_owned(), json!(account));
+
+    match action.to_ascii_lowercase().as_str() {
+        "create" | "paymentchannelcreate" => {
+            let destination = require_classic_address(args, "destination")?;
+            if destination == account {
+                return Err("`destination` must differ from `account`".to_owned());
+            }
+            let amount_val = args
+                .get("amount_drops")
+                .ok_or_else(|| "missing required parameter `amount_drops`".to_owned())?;
+            let amount_drops = parse_positive_drops(amount_val, "amount_drops")?;
+
+            let settle_delay = parse_optional_u32(args, "settle_delay")?
+                .ok_or_else(|| "missing required parameter `settle_delay` (seconds)".to_owned())?;
+            if !(MIN_CHANNEL_SETTLE_DELAY_SECS..=MAX_CHANNEL_SETTLE_DELAY_SECS)
+                .contains(&settle_delay)
+            {
+                return Err(format!(
+                    "`settle_delay` ({settle_delay}s) must be within [{MIN_CHANNEL_SETTLE_DELAY_SECS}, {MAX_CHANNEL_SETTLE_DELAY_SECS}] seconds"
+                ));
+            }
+
+            let pk_raw = args
+                .get("public_key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing required parameter `public_key` (66-hex)".to_owned())?;
+            let public_key = validate_public_key_hex(pk_raw, "public_key")?;
+
+            tx.insert("TransactionType".to_owned(), json!("PaymentChannelCreate"));
+            tx.insert("Destination".to_owned(), json!(destination));
+            tx.insert("Amount".to_owned(), json!(amount_drops.to_string()));
+            tx.insert("SettleDelay".to_owned(), json!(settle_delay));
+            tx.insert("PublicKey".to_owned(), json!(public_key));
+
+            if let Some(cancel_after) = parse_optional_positive_u32(args, "cancel_after")? {
+                tx.insert("CancelAfter".to_owned(), json!(cancel_after));
+            }
+            if let Some(tag) = parse_optional_u32(args, "destination_tag")? {
+                tx.insert("DestinationTag".to_owned(), json!(tag));
+            }
+            if let Some(tag) = parse_optional_u32(args, "source_tag")? {
+                tx.insert("SourceTag".to_owned(), json!(tag));
+            }
+        }
+        "fund" | "paymentchannelfund" => {
+            let channel = require_hex_64(args, "channel")?;
+            let amount_val = args
+                .get("amount_drops")
+                .ok_or_else(|| "missing required parameter `amount_drops`".to_owned())?;
+            let amount_drops = parse_positive_drops(amount_val, "amount_drops")?;
+
+            tx.insert("TransactionType".to_owned(), json!("PaymentChannelFund"));
+            tx.insert("Channel".to_owned(), json!(channel));
+            tx.insert("Amount".to_owned(), json!(amount_drops.to_string()));
+
+            if let Some(expiration) = parse_optional_positive_u32(args, "expiration")? {
+                tx.insert("Expiration".to_owned(), json!(expiration));
+            }
+        }
+        "claim" | "paymentchannelclaim" => {
+            let channel = require_hex_64(args, "channel")?;
+            let balance_drops = match args.get("balance_drops").filter(|v| !v.is_null()) {
+                Some(v) => Some(parse_positive_drops(v, "balance_drops")?),
+                None => None,
+            };
+            let amount_drops = match args.get("amount_drops").filter(|v| !v.is_null()) {
+                Some(v) => Some(parse_positive_drops(v, "amount_drops")?),
+                None => None,
+            };
+            if let (Some(bal), Some(amt)) = (balance_drops, amount_drops) {
+                if bal > amt {
+                    return Err(format!(
+                        "`balance_drops` ({bal}) cannot exceed `amount_drops` ({amt})"
+                    ));
+                }
+            }
+
+            let signature = match args.get("signature").filter(|v| !v.is_null()) {
+                Some(Value::String(s)) => Some(validate_hex_bytes(s, "signature", 128)?),
+                Some(_) => return Err("`signature` must be a hex string".to_owned()),
+                None => None,
+            };
+            let public_key = match args.get("public_key").filter(|v| !v.is_null()) {
+                Some(Value::String(s)) => Some(validate_public_key_hex(s, "public_key")?),
+                Some(_) => return Err("`public_key` must be a 66-char hex string".to_owned()),
+                None => None,
+            };
+            if signature.is_some() && public_key.is_none() {
+                return Err(
+                    "`public_key` is required when `signature` is provided on PaymentChannelClaim"
+                        .to_owned(),
+                );
+            }
+
+            let renew = match args.get("renew") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err("`renew` must be a boolean".to_owned()),
+            };
+            let close = match args.get("close") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err("`close` must be a boolean".to_owned()),
+            };
+
+            tx.insert("TransactionType".to_owned(), json!("PaymentChannelClaim"));
+            tx.insert("Channel".to_owned(), json!(channel));
+            if let Some(bal) = balance_drops {
+                tx.insert("Balance".to_owned(), json!(bal.to_string()));
+            }
+            if let Some(amt) = amount_drops {
+                tx.insert("Amount".to_owned(), json!(amt.to_string()));
+            }
+            if let Some(sig) = signature {
+                tx.insert("Signature".to_owned(), json!(sig));
+            }
+            if let Some(pk) = public_key {
+                tx.insert("PublicKey".to_owned(), json!(pk));
+            }
+            if renew && close {
+                return Err(
+                    "PaymentChannelClaim cannot set both `renew` and `close` simultaneously"
+                        .to_owned(),
+                );
+            }
+            let mut flags = 0u32;
+            if renew {
+                flags |= TF_RENEW;
+            }
+            if close {
+                flags |= TF_CLOSE;
+            }
+            if flags != 0 {
+                tx.insert("Flags".to_owned(), json!(flags));
+            }
+        }
+        other => {
+            return Err(format!(
+                "unsupported channel action `{other}`: expected `create`, `fund`, or `claim`"
+            ));
+        }
+    }
+
+    apply_optional_fee(args, &mut tx)?;
+    Ok(Value::Object(tx))
+}
+
+/// Validates parameters and builds an unsigned XRPL Escrow transaction JSON
+/// (`EscrowCreate`, `EscrowFinish`, or `EscrowCancel`).
+pub fn build_escrow_tx_json(args: &Value) -> Result<Value, String> {
+    reject_forbidden_secrets(args)?;
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "missing required parameter `action` (`create`, `finish`, or `cancel`)".to_owned()
+        })?;
+    let account = require_classic_address(args, "account")?;
+
+    let mut tx = Map::new();
+    tx.insert("Account".to_owned(), json!(account));
+
+    match action.to_ascii_lowercase().as_str() {
+        "create" | "escrowcreate" => {
+            let destination = require_classic_address(args, "destination")?;
+            let amount_val = args
+                .get("amount_drops")
+                .ok_or_else(|| "missing required parameter `amount_drops`".to_owned())?;
+            let amount_drops = parse_positive_drops(amount_val, "amount_drops")?;
+
+            let finish_after = parse_optional_positive_u32(args, "finish_after")?;
+            let cancel_after = parse_optional_positive_u32(args, "cancel_after")?;
+            let condition = match args.get("condition").filter(|v| !v.is_null()) {
+                Some(Value::String(s)) => {
+                    Some(validate_hex_bytes(s, "condition", MAX_CONDITION_BYTES)?)
+                }
+                Some(_) => return Err("`condition` must be a hex string".to_owned()),
+                None => None,
+            };
+
+            if finish_after.is_none() && cancel_after.is_none() {
+                return Err(
+                    "EscrowCreate requires at least one time bound (`finish_after` or `cancel_after`)"
+                        .to_owned(),
+                );
+            }
+            if finish_after.is_none() && condition.is_none() {
+                return Err(
+                    "EscrowCreate requires at least one of `finish_after` or `condition`"
+                        .to_owned(),
+                );
+            }
+            if let (Some(fa), Some(ca)) = (finish_after, cancel_after) {
+                if ca <= fa {
+                    return Err(format!(
+                        "`cancel_after` ({ca}) must be strictly greater than `finish_after` ({fa})"
+                    ));
+                }
+            }
+
+            tx.insert("TransactionType".to_owned(), json!("EscrowCreate"));
+            tx.insert("Destination".to_owned(), json!(destination));
+            tx.insert("Amount".to_owned(), json!(amount_drops.to_string()));
+            if let Some(fa) = finish_after {
+                tx.insert("FinishAfter".to_owned(), json!(fa));
+            }
+            if let Some(ca) = cancel_after {
+                tx.insert("CancelAfter".to_owned(), json!(ca));
+            }
+            if let Some(cond) = condition {
+                tx.insert("Condition".to_owned(), json!(cond));
+            }
+            if let Some(tag) = parse_optional_u32(args, "destination_tag")? {
+                tx.insert("DestinationTag".to_owned(), json!(tag));
+            }
+            if let Some(tag) = parse_optional_u32(args, "source_tag")? {
+                tx.insert("SourceTag".to_owned(), json!(tag));
+            }
+        }
+        "finish" | "escrowfinish" => {
+            let owner = require_classic_address(args, "owner")?;
+            let offer_sequence = parse_optional_positive_u32(args, "offer_sequence")?
+                .ok_or_else(|| "missing required parameter `offer_sequence` (> 0)".to_owned())?;
+
+            let condition = match args.get("condition").filter(|v| !v.is_null()) {
+                Some(Value::String(s)) => {
+                    Some(validate_hex_bytes(s, "condition", MAX_CONDITION_BYTES)?)
+                }
+                Some(_) => return Err("`condition` must be a hex string".to_owned()),
+                None => None,
+            };
+            let fulfillment = match args.get("fulfillment").filter(|v| !v.is_null()) {
+                Some(Value::String(s)) => {
+                    Some(validate_hex_bytes(s, "fulfillment", MAX_FULFILLMENT_BYTES)?)
+                }
+                Some(_) => return Err("`fulfillment` must be a hex string".to_owned()),
+                None => None,
+            };
+            if condition.is_some() != fulfillment.is_some() {
+                return Err(
+                    "EscrowFinish requires both `condition` and `fulfillment` together, or neither"
+                        .to_owned(),
+                );
+            }
+
+            tx.insert("TransactionType".to_owned(), json!("EscrowFinish"));
+            tx.insert("Owner".to_owned(), json!(owner));
+            tx.insert("OfferSequence".to_owned(), json!(offer_sequence));
+            if let Some(cond) = condition {
+                tx.insert("Condition".to_owned(), json!(cond));
+            }
+            if let Some(ful) = fulfillment {
+                tx.insert("Fulfillment".to_owned(), json!(ful));
+            }
+        }
+        "cancel" | "escrowcancel" => {
+            let owner = require_classic_address(args, "owner")?;
+            let offer_sequence = parse_optional_positive_u32(args, "offer_sequence")?
+                .ok_or_else(|| "missing required parameter `offer_sequence` (> 0)".to_owned())?;
+
+            tx.insert("TransactionType".to_owned(), json!("EscrowCancel"));
+            tx.insert("Owner".to_owned(), json!(owner));
+            tx.insert("OfferSequence".to_owned(), json!(offer_sequence));
+        }
+        other => {
+            return Err(format!(
+                "unsupported escrow action `{other}`: expected `create`, `finish`, or `cancel`"
+            ));
+        }
+    }
+
+    apply_optional_fee(args, &mut tx)?;
+    Ok(Value::Object(tx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALICE: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+    const BOB: &str = "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe";
+    const VALID_ED_PK: &str = "ED04EEC318D6B15C512EF26C8D1271E22F3F552F542C2F67B1B036CD24DC2D1DAE";
+    const VALID_CHAN_ID: &str = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+
+    fn charlie_addr() -> String {
+        AccountId([0x42; 20]).to_base58()
+    }
+
+    fn ok_sim() -> Value {
+        json!({
+            "simulated_ok": true,
+            "engine_result": "tesSUCCESS"
+        })
+    }
+
+    fn base_payment() -> Value {
+        json!({
+            "TransactionType": "Payment",
+            "Account": ALICE,
+            "Destination": BOB,
+            "Amount": "5000000",
+            "Fee": "12"
+        })
+    }
+
+    #[test]
+    fn policy_allows_valid_payment_with_passing_simulation() {
+        let policy = AgentPolicy::default();
+        let verdict = policy.evaluate(&base_payment(), Some(&ok_sim()));
+        assert!(verdict.allowed, "unexpected reasons: {:?}", verdict.reasons);
+        assert!(verdict.reasons.is_empty());
+        assert_eq!(verdict.effective_xrp_drops, 5_000_000);
+        assert_eq!(verdict.fee_drops, 12);
+    }
+
+    #[test]
+    fn policy_fail_closed_on_missing_or_non_numeric_fee_and_amount() {
+        let policy = AgentPolicy::default();
+
+        // Missing Fee
+        let v_no_fee = policy.evaluate(
+            &json!({
+                "TransactionType": "Payment",
+                "Account": ALICE,
+                "Destination": BOB,
+                "Amount": "1000"
+            }),
+            Some(&ok_sim()),
+        );
+        assert!(!v_no_fee.allowed);
+        assert!(v_no_fee.reasons.iter().any(|r| r.contains("Fee")));
+
+        // Non-numeric Fee
+        for bad_fee in [
+            json!("abc"),
+            json!("-10"),
+            json!("+10"),
+            json!(""),
+            json!(null),
+        ] {
+            let v = policy.evaluate(
+                &json!({
+                    "TransactionType": "Payment",
+                    "Account": ALICE,
+                    "Destination": BOB,
+                    "Amount": "1000",
+                    "Fee": bad_fee
+                }),
+                Some(&ok_sim()),
+            );
+            assert!(!v.allowed, "expected bad fee {bad_fee} to be rejected");
+        }
+
+        // Missing Amount
+        let v_no_amt = policy.evaluate(
+            &json!({
+                "TransactionType": "Payment",
+                "Account": ALICE,
+                "Destination": BOB,
+                "Fee": "12"
+            }),
+            Some(&ok_sim()),
+        );
+        assert!(!v_no_amt.allowed);
+        assert!(v_no_amt.reasons.iter().any(|r| r.contains("Amount")));
+
+        // Non-numeric Amount
+        for bad_amt in [
+            json!("10.5"),
+            json!("nope"),
+            json!(-5),
+            json!(null),
+            json!({}),
+        ] {
+            let v = policy.evaluate(
+                &json!({
+                    "TransactionType": "Payment",
+                    "Account": ALICE,
+                    "Destination": BOB,
+                    "Amount": bad_amt,
+                    "Fee": "12"
+                }),
+                Some(&ok_sim()),
+            );
+            assert!(!v.allowed, "expected bad amount {bad_amt} to be rejected");
+        }
+    }
+
+    #[test]
+    fn policy_enforces_spend_cap_fee_cap_and_tx_type_allowlist() {
+        let policy = AgentPolicy {
+            max_xrp_per_tx_drops: 10_000_000,
+            max_fee_drops: 50,
+            ..AgentPolicy::default()
+        };
+
+        // Oversized amount
+        let v_amt = policy.evaluate(
+            &json!({
+                "TransactionType": "Payment",
+                "Account": ALICE,
+                "Destination": BOB,
+                "Amount": "10000001",
+                "Fee": "12"
+            }),
+            Some(&ok_sim()),
+        );
+        assert!(!v_amt.allowed);
+        assert_eq!(v_amt.effective_xrp_drops, 10_000_001);
+        assert!(v_amt
+            .reasons
+            .iter()
+            .any(|r| r.contains("max_xrp_per_tx_drops")));
+
+        // Oversized fee
+        let v_fee = policy.evaluate(
+            &json!({
+                "TransactionType": "Payment",
+                "Account": ALICE,
+                "Destination": BOB,
+                "Amount": "1000",
+                "Fee": "51"
+            }),
+            Some(&ok_sim()),
+        );
+        assert!(!v_fee.allowed);
+        assert_eq!(v_fee.fee_drops, 51);
+        assert!(v_fee.reasons.iter().any(|r| r.contains("max_fee_drops")));
+
+        // Disallowed tx type (e.g. AccountSet / SetRegularKey / AccountDelete)
+        let v_type = policy.evaluate(
+            &json!({
+                "TransactionType": "SetRegularKey",
+                "Account": ALICE,
+                "Fee": "12"
+            }),
+            Some(&ok_sim()),
+        );
+        assert!(!v_type.allowed);
+        assert!(v_type.reasons.iter().any(|r| r.contains("SetRegularKey")));
+    }
+
+    #[test]
+    fn policy_enforces_destination_allowlist_and_denylist() {
+        let charlie = charlie_addr();
+        let policy = AgentPolicy {
+            allowed_destinations: vec![BOB.to_owned()],
+            blocked_destinations: vec![charlie.clone()],
+            ..AgentPolicy::default()
+        };
+
+        // Allowed destination passes
+        assert!(policy.evaluate(&base_payment(), Some(&ok_sim())).allowed);
+
+        // Non-allowlisted destination fails
+        let v_other = policy.evaluate(
+            &json!({
+                "TransactionType": "Payment",
+                "Account": ALICE,
+                "Destination": charlie,
+                "Amount": "1000",
+                "Fee": "12"
+            }),
+            Some(&ok_sim()),
+        );
+        assert!(!v_other.allowed);
+        assert!(v_other.reasons.iter().any(|r| r.contains("blocked")));
+        assert!(v_other
+            .reasons
+            .iter()
+            .any(|r| r.contains("allowed_destinations")));
+
+        // Explicit denylist overrides allowlist if both contain the same address
+        let conflict_policy = AgentPolicy {
+            allowed_destinations: vec![BOB.to_owned()],
+            blocked_destinations: vec![BOB.to_owned()],
+            ..AgentPolicy::default()
+        };
+        assert!(
+            !conflict_policy
+                .evaluate(&base_payment(), Some(&ok_sim()))
+                .allowed
+        );
+    }
+
+    #[test]
+    fn policy_enforces_simulation_gate() {
+        let policy = AgentPolicy::default();
+
+        // Missing sim_result -> rejected
+        let v_none = policy.evaluate(&base_payment(), None);
+        assert!(!v_none.allowed);
+        assert!(v_none
+            .reasons
+            .iter()
+            .any(|r| r.contains("simulation required")));
+
+        // simulated_ok: false -> rejected even if engine_result says tesSUCCESS
+        let v_not_ok = policy.evaluate(
+            &base_payment(),
+            Some(&json!({ "simulated_ok": false, "engine_result": "tesSUCCESS" })),
+        );
+        assert!(!v_not_ok.allowed);
+
+        // Failed TER -> rejected
+        let v_tec = policy.evaluate(
+            &base_payment(),
+            Some(&json!({ "simulated_ok": true, "engine_result": "tecUNFUNDED_PAYMENT" })),
+        );
+        assert!(!v_tec.allowed);
+        assert!(v_tec
+            .reasons
+            .iter()
+            .any(|r| r.contains("tecUNFUNDED_PAYMENT")));
+
+        // Missing simulated_ok -> rejected (fail-closed)
+        let v_missing_flag = policy.evaluate(
+            &base_payment(),
+            Some(&json!({ "engine_result": "tesSUCCESS" })),
+        );
+        assert!(!v_missing_flag.allowed);
+
+        // Output shape of simulate_tx_sync -> accepted
+        let v_local_sim = policy.evaluate(
+            &base_payment(),
+            Some(&json!({ "simulated": true, "success": true, "engine_result": "tesSUCCESS" })),
+        );
+        assert!(v_local_sim.allowed);
+
+        // When require_simulation is false, None sim_result is allowed
+        let relaxed = AgentPolicy {
+            require_simulation: false,
+            ..AgentPolicy::default()
+        };
+        assert!(relaxed.evaluate(&base_payment(), None).allowed);
+    }
+
+    #[test]
+    fn channel_builder_validates_create_fund_and_claim() {
+        // Valid create
+        let create = build_channel_tx_json(&json!({
+            "action": "create",
+            "account": ALICE,
+            "destination": BOB,
+            "amount_drops": "10000000",
+            "settle_delay": 3600,
+            "public_key": VALID_ED_PK,
+            "fee_drops": "15"
+        }))
+        .unwrap();
+        assert_eq!(create["TransactionType"], "PaymentChannelCreate");
+        assert_eq!(create["Amount"], "10000000");
+        assert_eq!(create["SettleDelay"], 3600);
+        assert_eq!(create["Fee"], "15");
+
+        // Rejects invalid settle_delay (too low / too high), zero amount, self-destination, bad pubkey
+        assert!(build_channel_tx_json(&json!({
+            "action": "create",
+            "account": ALICE,
+            "destination": BOB,
+            "amount_drops": "1000",
+            "settle_delay": 10,
+            "public_key": VALID_ED_PK
+        }))
+        .unwrap_err()
+        .contains("settle_delay"));
+
+        assert!(build_channel_tx_json(&json!({
+            "action": "create",
+            "account": ALICE,
+            "destination": ALICE,
+            "amount_drops": "1000",
+            "settle_delay": 300,
+            "public_key": VALID_ED_PK
+        }))
+        .unwrap_err()
+        .contains("differ"));
+
+        assert!(build_channel_tx_json(&json!({
+            "action": "create",
+            "account": ALICE,
+            "destination": BOB,
+            "amount_drops": "0",
+            "settle_delay": 300,
+            "public_key": VALID_ED_PK
+        }))
+        .unwrap_err()
+        .contains("> 0"));
+
+        // Valid fund
+        let fund = build_channel_tx_json(&json!({
+            "action": "fund",
+            "account": ALICE,
+            "channel": VALID_CHAN_ID,
+            "amount_drops": 5_000_000u64,
+            "expiration": 810_000_000u32
+        }))
+        .unwrap();
+        assert_eq!(fund["TransactionType"], "PaymentChannelFund");
+        assert_eq!(fund["Amount"], "5000000");
+
+        // Valid claim with close flag
+        let claim = build_channel_tx_json(&json!({
+            "action": "claim",
+            "account": BOB,
+            "channel": VALID_CHAN_ID,
+            "balance_drops": "2000000",
+            "amount_drops": "5000000",
+            "close": true
+        }))
+        .unwrap();
+        assert_eq!(claim["TransactionType"], "PaymentChannelClaim");
+        assert_eq!(claim["Flags"], TF_CLOSE);
+
+        // Claim rejects balance_drops > amount_drops
+        assert!(build_channel_tx_json(&json!({
+            "action": "claim",
+            "account": BOB,
+            "channel": VALID_CHAN_ID,
+            "balance_drops": "6000000",
+            "amount_drops": "5000000"
+        }))
+        .unwrap_err()
+        .contains("cannot exceed"));
+
+        // Claim rejects signature without public_key
+        assert!(build_channel_tx_json(&json!({
+            "action": "claim",
+            "account": BOB,
+            "channel": VALID_CHAN_ID,
+            "signature": "AABBCCDD"
+        }))
+        .unwrap_err()
+        .contains("public_key"));
+    }
+
+    #[test]
+    fn escrow_builder_validates_create_finish_and_cancel() {
+        // Valid create with finish_after & cancel_after
+        let create = build_escrow_tx_json(&json!({
+            "action": "create",
+            "account": ALICE,
+            "destination": BOB,
+            "amount_drops": "25000000",
+            "finish_after": 810_000_000u32,
+            "cancel_after": 810_086_400u32
+        }))
+        .unwrap();
+        assert_eq!(create["TransactionType"], "EscrowCreate");
+        assert_eq!(create["Amount"], "25000000");
+        assert_eq!(create["FinishAfter"], 810_000_000);
+        assert_eq!(create["CancelAfter"], 810_086_400);
+
+        // Rejects create with neither finish_after nor condition
+        assert!(build_escrow_tx_json(&json!({
+            "action": "create",
+            "account": ALICE,
+            "destination": BOB,
+            "amount_drops": "25000000"
+        }))
+        .unwrap_err()
+        .contains("finish_after"));
+
+        // Rejects cancel_after <= finish_after
+        assert!(build_escrow_tx_json(&json!({
+            "action": "create",
+            "account": ALICE,
+            "destination": BOB,
+            "amount_drops": "25000000",
+            "finish_after": 810_000_000u32,
+            "cancel_after": 810_000_000u32
+        }))
+        .unwrap_err()
+        .contains("strictly greater"));
+
+        // Valid finish (time-based, no condition/fulfillment)
+        let finish = build_escrow_tx_json(&json!({
+            "action": "finish",
+            "account": BOB,
+            "owner": ALICE,
+            "offer_sequence": 42
+        }))
+        .unwrap();
+        assert_eq!(finish["TransactionType"], "EscrowFinish");
+        assert_eq!(finish["Owner"], ALICE);
+        assert_eq!(finish["OfferSequence"], 42);
+
+        // Rejects finish with condition but no fulfillment
+        assert!(build_escrow_tx_json(&json!({
+            "action": "finish",
+            "account": BOB,
+            "owner": ALICE,
+            "offer_sequence": 42,
+            "condition": "A0258020E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855810100"
+        }))
+        .unwrap_err()
+        .contains("together"));
+
+        // Valid cancel
+        let cancel = build_escrow_tx_json(&json!({
+            "action": "cancel",
+            "account": ALICE,
+            "owner": ALICE,
+            "offer_sequence": 42
+        }))
+        .unwrap();
+        assert_eq!(cancel["TransactionType"], "EscrowCancel");
+        assert_eq!(cancel["OfferSequence"], 42);
+
+        // Rejects invalid classic address
+        assert!(build_escrow_tx_json(&json!({
+            "action": "cancel",
+            "account": "not-an-r-address",
+            "owner": ALICE,
+            "offer_sequence": 42
+        }))
+        .unwrap_err()
+        .contains("invalid XRPL classic address"));
+    }
+}

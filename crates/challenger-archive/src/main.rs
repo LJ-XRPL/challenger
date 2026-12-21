@@ -17,7 +17,7 @@ use challenger_archive::binary::{
 use challenger_archive::nft_idx::{
     collect_tx_affected_nfts, DEFAULT_NFT_BACKFILL_START, XLS20_ACTIVATION_LEDGER,
 };
-use challenger_archive::{blooms, nft_idx, pack, r2};
+use challenger_archive::{blooms, export, nft_idx, pack, r2};
 use pack::{encode_pack_with_codec, read_ledger_from_pack_with_dict, PackCodec, PackEntry};
 use r2::{ObjectStore, R2Client};
 use roaring::RoaringBitmap;
@@ -64,6 +64,9 @@ struct Config {
     build_tx_global: bool,
     backfill_nft_idx: bool,
     with_nft_blooms: bool,
+    export_jsonl: bool,
+    export_verify: bool,
+    out_path: Option<PathBuf>,
     checkpoint_interval: u32,
     archive_url: String,
 }
@@ -101,6 +104,9 @@ fn parse_args() -> Result<Config, String> {
     let mut build_tx_global = false;
     let mut backfill_nft_idx = false;
     let mut with_nft_blooms = false;
+    let mut export_jsonl = false;
+    let mut export_verify = true;
+    let mut out_path: Option<PathBuf> = None;
     let mut checkpoint_interval: u32 = 1_000_000;
     let mut archive_url = "https://archive.lukejudges.com".to_owned();
 
@@ -225,6 +231,19 @@ fn parse_args() -> Result<Config, String> {
                 backfill_nft_idx = true;
                 binary_mode = true;
             }
+            "export-jsonl" | "--export-jsonl" | "export-table" | "--export-table" => {
+                export_jsonl = true;
+                binary_mode = true;
+            }
+            "--verify" => {
+                export_verify = true;
+            }
+            "--no-verify" => {
+                export_verify = false;
+            }
+            "--out" => {
+                out_path = Some(PathBuf::from(args.next().ok_or("--out requires path")?));
+            }
             "--with-blooms" | "--build-nft-blooms" => {
                 with_nft_blooms = true;
             }
@@ -242,7 +261,7 @@ fn parse_args() -> Result<Config, String> {
                 println!(
                     "challenger-archive — Immutable R2 Lakehouse XRPL archiver\n\
                      \nUSAGE:\n  challenger-archive --from <SEQ> --to <SEQ> [OPTIONS]\n\
-                     \nOPTIONS:\n  --pack-size <N>        Ledgers per CHALPACK (default 1000)\n  --workers <N>          Parallel RPC fetchers (default 16)\n  --zstd-level <1..19>   Zstd compression level (default 3)\n  --rpc <URL>            Full-history JSON-RPC endpoint (repeatable)\n  --local-dir <DIR>      Write packs locally instead of R2\n  --r2-endpoint <URL>    Cloudflare R2 S3 endpoint (or R2_ENDPOINT env)\n  --r2-bucket <NAME>     Cloudflare R2 bucket name (or R2_BUCKET env)\n  --verify-read <SEQ>    Read back a ledger from the store and print summary"
+                     \nOPTIONS:\n  --pack-size <N>        Ledgers per CHALPACK (default 1000)\n  --workers <N>          Parallel RPC fetchers (default 16)\n  --zstd-level <1..19>   Zstd compression level (default 3)\n  --rpc <URL>            Full-history JSON-RPC endpoint (repeatable)\n  --local-dir <DIR>      Write packs locally instead of R2\n  --r2-endpoint <URL>    Cloudflare R2 S3 endpoint (or R2_ENDPOINT env)\n  --r2-bucket <NAME>     Cloudflare R2 bucket name (or R2_BUCKET env)\n  --verify-read <SEQ>    Read back a ledger from the store and print summary\n  export-jsonl           Stream verified flat transaction rows as NDJSON/JSONL (--start, --end, --verify, --out)"
                 );
                 std::process::exit(0);
             }
@@ -283,6 +302,9 @@ fn parse_args() -> Result<Config, String> {
         build_tx_global,
         backfill_nft_idx,
         with_nft_blooms,
+        export_jsonl,
+        export_verify,
+        out_path,
         checkpoint_interval: checkpoint_interval.max(1000),
         archive_url,
     })
@@ -448,11 +470,7 @@ fn collect_affected_accounts_from_meta(meta: &STObject, out: &mut BTreeSet<[u8; 
 
 /// Collects accounts affected by a transaction: `tx.Account` plus
 /// `TxMeta::getAffectedAccounts` (`AffectedNodes` `NewFields`/`FinalFields`).
-fn collect_tx_affected_accounts(
-    tx_bytes: &[u8],
-    meta_bytes: &[u8],
-    out: &mut BTreeSet<[u8; 20]>,
-) {
+fn collect_tx_affected_accounts(tx_bytes: &[u8], meta_bytes: &[u8], out: &mut BTreeSet<[u8; 20]>) {
     if let Ok(obj) = decode_stobject(tx_bytes) {
         if let Some(acct) = obj.get_account(&xrpl_codec::sf::ACCOUNT) {
             out.insert(*acct.as_bytes());
@@ -587,11 +605,17 @@ fn extract_accounts_from_ledger(
 
 #[tokio::main]
 async fn main() -> Result<(), String> {
-    tracing_subscriber::fmt()
-        .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
-        .init();
-
     let cfg = parse_args()?;
+    let env_filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into());
+    if cfg.export_jsonl {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_env_filter(env_filter)
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(env_filter).init();
+    }
+
     let store = build_store(&cfg)?;
 
     if let Some(train_out) = &cfg.train_dict {
@@ -741,6 +765,20 @@ async fn main() -> Result<(), String> {
         };
         return tx_global::run_build_tx_global(Arc::new(store), from, to, work_dir, cfg.overwrite)
             .await;
+    }
+
+    if cfg.export_jsonl {
+        export::run_export_jsonl(
+            Arc::new(store),
+            dict_bytes,
+            cfg.from_seq,
+            cfg.to_seq,
+            cfg.pack_size,
+            cfg.export_verify,
+            cfg.out_path,
+        )
+        .await?;
+        return Ok(());
     }
 
     if cfg.backfill_nft_idx {

@@ -374,10 +374,8 @@ mod tests {
 
     #[tokio::test]
     async fn nft_bloom_requires_complete_shard_coverage() {
-        let dir = std::env::temp_dir().join(format!(
-            "challenger-nft-bloom-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("challenger-nft-bloom-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let store = Arc::new(ObjectStore::Local(dir.clone()));

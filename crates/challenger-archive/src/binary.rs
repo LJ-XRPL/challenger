@@ -326,18 +326,26 @@ mod tests {
         );
 
         // Absent keys (before first, between keys, after last) return None.
-        assert!(lookup_nft_bitmap_in_raw(&raw, &[0x01; 32]).unwrap().is_none());
-        assert!(lookup_nft_bitmap_in_raw(&raw, &[0x30; 32]).unwrap().is_none());
-        assert!(lookup_nft_bitmap_in_raw(&raw, &[0xFF; 32]).unwrap().is_none());
+        assert!(lookup_nft_bitmap_in_raw(&raw, &[0x01; 32])
+            .unwrap()
+            .is_none());
+        assert!(lookup_nft_bitmap_in_raw(&raw, &[0x30; 32])
+            .unwrap()
+            .is_none());
+        assert!(lookup_nft_bitmap_in_raw(&raw, &[0xFF; 32])
+            .unwrap()
+            .is_none());
 
         // Zstd round-trip + key extraction for bloom builder.
         let zst = zstd::encode_all(raw.as_slice(), 3).unwrap();
+        assert_eq!(lookup_nft_bitmap_in_zst(&zst, &id_b).unwrap(), Some(bm_b));
+        assert!(lookup_nft_bitmap_in_zst(&zst, &[0x42; 32])
+            .unwrap()
+            .is_none());
         assert_eq!(
-            lookup_nft_bitmap_in_zst(&zst, &id_b).unwrap(),
-            Some(bm_b)
+            extract_nfts_from_roar(&zst).unwrap(),
+            vec![id_a, id_b, id_c]
         );
-        assert!(lookup_nft_bitmap_in_zst(&zst, &[0x42; 32]).unwrap().is_none());
-        assert_eq!(extract_nfts_from_roar(&zst).unwrap(), vec![id_a, id_b, id_c]);
 
         // Bad magic and truncated payload are rejected.
         let mut bad_magic = raw.clone();
@@ -354,10 +362,14 @@ mod tests {
         assert_eq!(raw.len(), 12);
         assert_eq!(&raw[0..8], NFT_INDEX_MAGIC);
         assert_eq!(u32::from_le_bytes(raw[8..12].try_into().unwrap()), 0);
-        assert!(lookup_nft_bitmap_in_raw(&raw, &[0x11; 32]).unwrap().is_none());
+        assert!(lookup_nft_bitmap_in_raw(&raw, &[0x11; 32])
+            .unwrap()
+            .is_none());
 
         let zst = zstd::encode_all(raw.as_slice(), 3).unwrap();
-        assert!(lookup_nft_bitmap_in_zst(&zst, &[0x11; 32]).unwrap().is_none());
+        assert!(lookup_nft_bitmap_in_zst(&zst, &[0x11; 32])
+            .unwrap()
+            .is_none());
         assert!(extract_nfts_from_roar(&zst).unwrap().is_empty());
     }
 }

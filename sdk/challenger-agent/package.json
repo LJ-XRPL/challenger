@@ -1,0 +1,54 @@
+{
+  "name": "@challenger-xrpl/agent",
+  "version": "0.1.0",
+  "description": "Zero-trust XRPL verification, fail-closed policy simulation, and anti-censorship mesh broadcast SDK for autonomous AI agents.",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    }
+  },
+  "files": [
+    "src/index.mjs",
+    "src/index.d.ts",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "peerDependencies": {
+    "challenger-light-xrpl": ">=0.1.0",
+    "challenger-mesh": ">=0.1.0"
+  },
+  "peerDependenciesMeta": {
+    "challenger-light-xrpl": {
+      "optional": true
+    },
+    "challenger-mesh": {
+      "optional": true
+    }
+  },
+  "keywords": [
+    "xrpl",
+    "xrp",
+    "ai-agent",
+    "mcp",
+    "zero-trust",
+    "shamap",
+    "light-client",
+    "policy",
+    "challenger"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LJ-XRPL/challenger.git",
+    "directory": "sdk/challenger-agent"
+  }
+}

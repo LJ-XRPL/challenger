@@ -170,6 +170,9 @@ impl McpServer {
             "xrpl_account_query" => self.tool_account_query(args).await,
             "xrpl_lakehouse_status" => crate::mesh::tool_lakehouse_status(args).await,
             "xrpl_lakehouse_ledger" => crate::mesh::tool_lakehouse_ledger(args).await,
+            "xrpl_policy_check" => self.tool_policy_check(args).await,
+            "xrpl_channel_prepare" => self.tool_channel_prepare(args).await,
+            "xrpl_escrow_prepare" => self.tool_escrow_prepare(args).await,
             _ => Err(format!("unknown tool `{name}`")),
         }
     }
@@ -1398,6 +1401,109 @@ impl McpServer {
         }))
     }
 
+    async fn tool_policy_check(&self, args: &Value) -> Result<Value, String> {
+        let tx_json = args
+            .get("tx_json")
+            .ok_or_else(|| "missing required parameter `tx_json`".to_owned())?;
+        let policy: crate::policy::AgentPolicy = match args.get("policy") {
+            None | Some(Value::Null) => crate::policy::AgentPolicy::default(),
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|e| format!("invalid `policy` configuration: {e}"))?,
+        };
+        let run_simulate = match args.get("run_simulate") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("`run_simulate` must be a boolean".to_owned()),
+        };
+
+        let effective_sim: Option<Value> = if run_simulate {
+            if let Some(rpc) = self.rpc.as_ref() {
+                match rpc
+                    .call(
+                        "simulate",
+                        json!({ "tx_json": tx_json, "ledger_index": "validated" }),
+                    )
+                    .await
+                {
+                    Ok(res) => {
+                        let engine_result = res
+                            .get("engine_result")
+                            .or_else(|| res.pointer("/meta/TransactionResult"))
+                            .and_then(Value::as_str);
+                        let ok = engine_result == Some("tesSUCCESS");
+                        Some(json!({
+                            "simulated_ok": ok,
+                            "engine_result": engine_result,
+                            "simulation_mode": "rpc_xls69",
+                            "result": res,
+                        }))
+                    }
+                    Err(e) => Some(json!({
+                        "simulated_ok": false,
+                        "engine_result": "rpc_error",
+                        "error": e.to_string(),
+                    })),
+                }
+            } else {
+                let tip = self.resolve_tip().await;
+                let tx_clone = tx_json.clone();
+                match self
+                    .run_blocking("policy_simulate", move || {
+                        simulate_tx_sync(None, &tip, &tx_clone, None)
+                    })
+                    .await
+                {
+                    Ok(mut sim) => {
+                        let ok = sim.get("success").and_then(Value::as_bool) == Some(true)
+                            && sim.get("engine_result").and_then(Value::as_str)
+                                == Some("tesSUCCESS");
+                        if let Some(obj) = sim.as_object_mut() {
+                            obj.insert("simulated_ok".to_owned(), Value::Bool(ok));
+                        }
+                        Some(sim)
+                    }
+                    Err(e) => Some(json!({
+                        "simulated_ok": false,
+                        "engine_result": "simulation_error",
+                        "error": e,
+                    })),
+                }
+            }
+        } else {
+            args.get("sim_result").filter(|v| !v.is_null()).cloned()
+        };
+
+        let verdict = policy.evaluate(tx_json, effective_sim.as_ref());
+        Ok(json!({
+            "allowed": verdict.allowed,
+            "reasons": verdict.reasons,
+            "effective_xrp_drops": verdict.effective_xrp_drops,
+            "fee_drops": verdict.fee_drops,
+            "policy": policy,
+            "simulation": effective_sim,
+        }))
+    }
+
+    async fn tool_channel_prepare(&self, args: &Value) -> Result<Value, String> {
+        let tx_json = crate::policy::build_channel_tx_json(args)?;
+        let tip = self.resolve_tip().await;
+        let rpc = self.rpc.clone();
+        self.run_blocking("channel_prepare", move || {
+            prepare_tx_sync(rpc, &tip, &tx_json, None)
+        })
+        .await
+    }
+
+    async fn tool_escrow_prepare(&self, args: &Value) -> Result<Value, String> {
+        let tx_json = crate::policy::build_escrow_tx_json(args)?;
+        let tip = self.resolve_tip().await;
+        let rpc = self.rpc.clone();
+        self.run_blocking("escrow_prepare", move || {
+            prepare_tx_sync(rpc, &tip, &tx_json, None)
+        })
+        .await
+    }
+
     async fn handle_resource_read(&self, params: &Value) -> Result<Value, (i32, String)> {
         let uri = params
             .get("uri")
@@ -1419,7 +1525,7 @@ impl McpServer {
     }
 }
 
-/// Returns the JSON Schema definitions for all 23 AI-native Challenger MCP tools.
+/// Returns the JSON Schema definitions for all AI-native Challenger MCP tools.
 #[must_use]
 pub fn tool_definitions() -> Vec<Value> {
     vec![
@@ -2095,6 +2201,119 @@ pub fn tool_definitions() -> Vec<Value> {
                     }
                 },
                 "required": ["ledger_index"]
+            }
+        }),
+        json!({
+            "name": "xrpl_policy_check",
+            "description": "Evaluate a proposed XRPL transaction JSON against a fail-closed AgentPolicy (max XRP spend cap, max Fee cap, tx-type allowlist, destination allowlist/denylist, and simulation gate). Optionally runs live XLS-69 `simulate` RPC (or local engine) when `run_simulate: true`.",
+            "annotations": {
+                "title": "Evaluate Agent Transaction Policy",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tx_json": {
+                        "type": "object",
+                        "description": "Proposed unsigned XRPL transaction JSON (must include TransactionType, Account, numeric Fee, and numeric Amount where applicable)."
+                    },
+                    "policy": {
+                        "type": "object",
+                        "description": "Optional AgentPolicy overrides (defaults: 100 XRP cap, 0.1 XRP fee cap, safe tx subset, require_simulation: true).",
+                        "properties": {
+                            "max_xrp_per_tx_drops": { "type": "integer", "minimum": 0 },
+                            "max_fee_drops": { "type": "integer", "minimum": 0 },
+                            "allowed_tx_types": { "type": "array", "items": { "type": "string" } },
+                            "allowed_destinations": { "type": "array", "items": { "type": "string" } },
+                            "blocked_destinations": { "type": "array", "items": { "type": "string" } },
+                            "require_simulation": { "type": "boolean", "default": true }
+                        }
+                    },
+                    "sim_result": {
+                        "type": "object",
+                        "description": "Optional prior simulation result (must include `simulated_ok: true` and `engine_result: \"tesSUCCESS\"`, or the direct output of `xrpl_simulate_tx`)."
+                    },
+                    "run_simulate": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, runs live XLS-69 `simulate` via RPC (or local tx-engine if offline) before evaluating the policy."
+                    }
+                },
+                "required": ["tx_json"]
+            }
+        }),
+        json!({
+            "name": "xrpl_channel_prepare",
+            "description": "1-call unsigned transaction builder for high-frequency agent micro-payment channels (`PaymentChannelCreate`, `PaymentChannelFund`, `PaymentChannelClaim`) with strict parameter validation (classic addresses, drops > 0, settle_delay bounds [60s, 365d]), simulation, and key-free signing handoff.",
+            "annotations": {
+                "title": "Prepare XRPL Payment Channel Transaction",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["create", "fund", "claim"],
+                        "description": "Channel action: `create` (PaymentChannelCreate), `fund` (PaymentChannelFund), or `claim` (PaymentChannelClaim)."
+                    },
+                    "account": { "type": "string", "description": "Sender classic XRPL r-address." },
+                    "destination": { "type": "string", "description": "Recipient classic r-address (required for `create`; must differ from `account`)." },
+                    "channel": { "type": "string", "description": "64-char hex Payment Channel ID (required for `fund` and `claim`)." },
+                    "amount_drops": { "description": "XRP amount in drops (> 0, string or integer; required for `create` and `fund`, optional for `claim`)." },
+                    "balance_drops": { "description": "Cumulative claimed XRP drops (> 0, optional for `claim`; must be <= `amount_drops` if both set)." },
+                    "settle_delay": { "type": "integer", "minimum": 60, "maximum": 31536000, "description": "Settlement delay in seconds [60, 31536000] (required for `create`)." },
+                    "public_key": { "type": "string", "description": "66-char hex compressed XRPL public key (required for `create`, and for `claim` when `signature` is provided)." },
+                    "signature": { "type": "string", "description": "Optional hex claim signature for `claim`." },
+                    "cancel_after": { "type": "integer", "minimum": 1, "description": "Optional Ripple epoch CancelAfter timestamp for `create`." },
+                    "expiration": { "type": "integer", "minimum": 1, "description": "Optional Ripple epoch Expiration timestamp for `fund`." },
+                    "destination_tag": { "type": "integer", "minimum": 0, "description": "Optional DestinationTag for `create`." },
+                    "source_tag": { "type": "integer", "minimum": 0, "description": "Optional SourceTag for `create`." },
+                    "renew": { "type": "boolean", "default": false, "description": "Set tfRenew flag on `claim`." },
+                    "close": { "type": "boolean", "default": false, "description": "Set tfClose flag on `claim`." },
+                    "fee_drops": { "description": "Optional explicit Fee in drops (> 0, <= 1,000,000)." }
+                },
+                "required": ["action", "account"]
+            }
+        }),
+        json!({
+            "name": "xrpl_escrow_prepare",
+            "description": "1-call unsigned transaction builder for conditional or time-locked agent settlements (`EscrowCreate`, `EscrowFinish`, `EscrowCancel`) with strict invariant validation (classic addresses, drops > 0, cancel_after > finish_after, paired condition/fulfillment), simulation, and key-free signing handoff.",
+            "annotations": {
+                "title": "Prepare XRPL Escrow Transaction",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["create", "finish", "cancel"],
+                        "description": "Escrow action: `create` (EscrowCreate), `finish` (EscrowFinish), or `cancel` (EscrowCancel)."
+                    },
+                    "account": { "type": "string", "description": "Sender classic XRPL r-address." },
+                    "destination": { "type": "string", "description": "Recipient classic r-address (required for `create`)." },
+                    "owner": { "type": "string", "description": "Escrow creator classic r-address (required for `finish` and `cancel`)." },
+                    "offer_sequence": { "type": "integer", "minimum": 1, "description": "Sequence number of the EscrowCreate tx (required for `finish` and `cancel`)." },
+                    "amount_drops": { "description": "XRP amount in drops (> 0, string or integer; required for `create`)." },
+                    "finish_after": { "type": "integer", "minimum": 1, "description": "Optional Ripple epoch FinishAfter timestamp for `create`." },
+                    "cancel_after": { "type": "integer", "minimum": 1, "description": "Optional Ripple epoch CancelAfter timestamp for `create` (must be > `finish_after` if both set)." },
+                    "condition": { "type": "string", "description": "Optional hex-encoded PREIMAGE-SHA-256 DER cryptocondition (<= 128 bytes; required with `fulfillment` on `finish`)." },
+                    "fulfillment": { "type": "string", "description": "Optional hex-encoded cryptocondition fulfillment (<= 256 bytes; must be paired with `condition` on `finish`)." },
+                    "destination_tag": { "type": "integer", "minimum": 0, "description": "Optional DestinationTag for `create`." },
+                    "source_tag": { "type": "integer", "minimum": 0, "description": "Optional SourceTag for `create`." },
+                    "fee_drops": { "description": "Optional explicit Fee in drops (> 0, <= 1,000,000)." }
+                },
+                "required": ["action", "account"]
             }
         }),
     ]

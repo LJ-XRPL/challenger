@@ -10,6 +10,7 @@
 pub mod http;
 pub mod mcp;
 pub mod mesh;
+pub mod policy;
 pub mod rpc_client;
 pub mod sandbox;
 
@@ -53,7 +54,7 @@ mod tests {
             .await
             .expect("tools/list returns response");
         let list = tools["result"]["tools"].as_array().unwrap();
-        assert_eq!(list.len(), 31);
+        assert_eq!(list.len(), 34);
         assert!(list.iter().any(|t| t["name"] == "xrpl_simulate_tx"));
         assert!(list.iter().any(|t| t["name"] == "xrpl_sandbox_exec"));
         assert!(list.iter().any(|t| t["name"] == "xrpl_prepare_tx"));
@@ -78,6 +79,9 @@ mod tests {
         assert!(list.iter().any(|t| t["name"] == "xrpl_account_query"));
         assert!(list.iter().any(|t| t["name"] == "xrpl_lakehouse_status"));
         assert!(list.iter().any(|t| t["name"] == "xrpl_lakehouse_ledger"));
+        assert!(list.iter().any(|t| t["name"] == "xrpl_policy_check"));
+        assert!(list.iter().any(|t| t["name"] == "xrpl_channel_prepare"));
+        assert!(list.iter().any(|t| t["name"] == "xrpl_escrow_prepare"));
     }
 
     #[test]
@@ -191,6 +195,9 @@ mod tests {
         assert!(paths.contains_key("/tools/xrpl_account_query"));
         assert!(paths.contains_key("/tools/xrpl_lakehouse_status"));
         assert!(paths.contains_key("/tools/xrpl_lakehouse_ledger"));
+        assert!(paths.contains_key("/tools/xrpl_policy_check"));
+        assert!(paths.contains_key("/tools/xrpl_channel_prepare"));
+        assert!(paths.contains_key("/tools/xrpl_escrow_prepare"));
     }
 
     #[test]
@@ -1086,5 +1093,119 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err_manifest_ssrf.contains("SSRF blocked"));
+    }
+
+    #[tokio::test]
+    async fn mcp_policy_check_and_machine_payment_rails_tools() {
+        let srv = McpServer::new(None, "https://challenger.lukejudges.com".into());
+
+        // 1. xrpl_policy_check: approves valid tx + passing sim_result
+        let ok = srv
+            .call_tool(
+                "xrpl_policy_check",
+                &json!({
+                    "tx_json": {
+                        "TransactionType": "Payment",
+                        "Account": ALICE,
+                        "Destination": BOB,
+                        "Amount": "5000000",
+                        "Fee": "12"
+                    },
+                    "policy": {
+                        "max_xrp_per_tx_drops": 10_000_000,
+                        "max_fee_drops": 100,
+                        "allowed_destinations": [BOB]
+                    },
+                    "sim_result": {
+                        "simulated_ok": true,
+                        "engine_result": "tesSUCCESS"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok["allowed"], true);
+        assert_eq!(ok["effective_xrp_drops"], 5_000_000);
+        assert_eq!(ok["fee_drops"], 12);
+        assert!(ok["reasons"].as_array().unwrap().is_empty());
+
+        // 2. xrpl_policy_check: fail-closed when run_simulate: true fails offline (unfunded account)
+        let denied = srv
+            .call_tool(
+                "xrpl_policy_check",
+                &json!({
+                    "tx_json": {
+                        "TransactionType": "Payment",
+                        "Account": ALICE,
+                        "Destination": BOB,
+                        "Amount": "5000000",
+                        "Fee": "12"
+                    },
+                    "run_simulate": true
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied["allowed"], false);
+        assert!(!denied["reasons"].as_array().unwrap().is_empty());
+
+        // 3. xrpl_channel_prepare builds canonical unsigned PaymentChannelCreate blob & digest
+        let chan = srv
+            .call_tool(
+                "xrpl_channel_prepare",
+                &json!({
+                    "action": "create",
+                    "account": ALICE,
+                    "destination": BOB,
+                    "amount_drops": "10000000",
+                    "settle_delay": 3600,
+                    "public_key": "ED04EEC318D6B15C512EF26C8D1271E22F3F552F542C2F67B1B036CD24DC2D1DAE"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            chan["unsigned_tx_json"]["TransactionType"],
+            "PaymentChannelCreate"
+        );
+        assert_eq!(chan["unsigned_tx_json"]["SettleDelay"], 3600);
+        assert_eq!(chan["signing_digest_hex"].as_str().unwrap().len(), 64);
+        assert!(!chan["unsigned_tx_blob_hex"].as_str().unwrap().is_empty());
+
+        // 4. xrpl_escrow_prepare builds canonical unsigned EscrowCreate blob & digest
+        let esc = srv
+            .call_tool(
+                "xrpl_escrow_prepare",
+                &json!({
+                    "action": "create",
+                    "account": ALICE,
+                    "destination": BOB,
+                    "amount_drops": "25000000",
+                    "finish_after": 810_000_000u32,
+                    "cancel_after": 810_086_400u32
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(esc["unsigned_tx_json"]["TransactionType"], "EscrowCreate");
+        assert_eq!(esc["unsigned_tx_json"]["FinishAfter"], 810_000_000);
+        assert_eq!(esc["signing_digest_hex"].as_str().unwrap().len(), 64);
+        assert!(!esc["unsigned_tx_blob_hex"].as_str().unwrap().is_empty());
+
+        // 5. xrpl_escrow_prepare rejects invalid parameters cleanly
+        let bad_esc = srv
+            .call_tool(
+                "xrpl_escrow_prepare",
+                &json!({
+                    "action": "create",
+                    "account": ALICE,
+                    "destination": BOB,
+                    "amount_drops": "0",
+                    "finish_after": 810_000_000u32
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(bad_esc.contains("> 0"));
     }
 }

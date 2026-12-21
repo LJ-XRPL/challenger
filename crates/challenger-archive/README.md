@@ -70,6 +70,11 @@ challenger-archive --build-tx-global --from 32000 --to 108820000 --state-dir ./t
 # 8. Train 112 KB XRPL zstd dictionary & verify random-access ledger reads
 challenger-archive --train-dict ./xrpl-v1.zdict
 challenger-archive --pack-size 1000 --binary --dict ./xrpl-v1.zdict --verify-read 32570
+
+# 9. Stream cryptographically verified flat transaction rows as NDJSON/JSONL -> DuckDB/Parquet
+challenger-archive export-jsonl --start 108000000 --end 108000999 --verify --out ./txs.jsonl
+python3 crates/challenger-archive/scripts/lakehouse_to_parquet.py \
+  --start 108000000 --end 108000999 --out ./txs.parquet
 ```
 
 ## Zero-Trust Cryptographic Verification

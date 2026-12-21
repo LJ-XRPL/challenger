@@ -46,7 +46,7 @@ Using the built-in `setup_relay` prompt and `xrpl_mesh_join_guide` tool, your lo
 2. Pick **zero-port-forward mode** by default (outbound Cloudflare Quick Tunnel—no domain, no router port forwarding, home IP hidden) for macOS/Linux/Windows, or Caddy TLS for a VPS.
 3. Ask for your confirmation, launch the relay, and **self-verify** it via `xrpl_mesh_relay_health` and `xrpl_mesh_status`.
 
-## Available Tools (31)
+## Available Tools (34)
 
 | Tool | Category | What it does |
 |---|---|---|
@@ -73,6 +73,9 @@ Using the built-in `setup_relay` prompt and `xrpl_mesh_join_guide` tool, your lo
 | `xrpl_sandbox_inspect` | Sandbox | Compare forked sandbox account state side-by-side with live Mainnet baseline |
 | `xrpl_sandbox_drop` | Sandbox | Tear down a sandbox immediately (auto-TTL 30 min) |
 | `xrpl_prepare_tx` | Handoff | Simulate + encode unsigned canonical tx blob & `STX\0` signing digest for human wallet signing (refuses seeds/private keys) |
+| `xrpl_policy_check` | Policy | Fail-closed `AgentPolicy` evaluator (XRP spend cap, fee cap, tx-type allowlist, destination allowlist/denylist, simulation gate, optional live XLS-69 `simulate`) |
+| `xrpl_channel_prepare` | Machine Rails | 1-call unsigned tx builder for high-frequency agent micro-payments (`PaymentChannelCreate` / `PaymentChannelFund` / `PaymentChannelClaim`) with strict validation |
+| `xrpl_escrow_prepare` | Machine Rails | 1-call unsigned tx builder for conditional/time-locked agent settlements (`EscrowCreate` / `EscrowFinish` / `EscrowCancel`) with strict validation |
 | `xrpl_submit_preflight` | Pre-flight | Key-free validator for a signed hex `tx_blob`: verifies canonical `STObject`, Ed25519/secp256k1 `TxnSignature` (or `Signers`), and live fee, `LastLedgerSequence`, `Sequence`, and XRP balance without ever broadcasting |
 | `xrpl_pay_resolve` | Pay | Resolve a Challenger Pay `@handle` or `r`-address and verify its Ed25519 claim locally |
 | `xrpl_pay_directory` | Pay | Search the Challenger Pay `@handle` directory, returning only Ed25519-verified entries |

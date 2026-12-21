@@ -204,6 +204,15 @@ pub fn read_ledger_from_pack_with_dict(
     dict: Option<&[u8]>,
 ) -> Result<Option<Vec<u8>>, String> {
     let footer = decode_footer(pack_bytes)?;
+    read_ledger_from_pack_with_footer(pack_bytes, &footer, seq, dict)
+}
+
+pub fn read_ledger_from_pack_with_footer(
+    pack_bytes: &[u8],
+    footer: &PackFooter,
+    seq: u32,
+    dict: Option<&[u8]>,
+) -> Result<Option<Vec<u8>>, String> {
     let Some(rel) = seq.checked_sub(footer.base_seq) else {
         return Ok(None);
     };

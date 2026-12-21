@@ -139,11 +139,7 @@ pub fn extract_affected_nfts_from_tx_meta(
 
 /// Decodes serialized XRPL `tx_bytes` and `meta_bytes` and appends all affected 32-byte
 /// `NFTokenID`s into `out`.
-pub fn collect_tx_affected_nfts(
-    tx_bytes: &[u8],
-    meta_bytes: &[u8],
-    out: &mut BTreeSet<[u8; 32]>,
-) {
+pub fn collect_tx_affected_nfts(tx_bytes: &[u8], meta_bytes: &[u8], out: &mut BTreeSet<[u8; 32]>) {
     let tx_obj = decode_stobject(tx_bytes).ok();
     let meta_obj = decode_stobject(meta_bytes).ok();
     match (tx_obj, meta_obj) {
@@ -216,8 +212,8 @@ pub fn extract_nft_index_from_pack(
         if seq < XLS20_ACTIVATION_LEDGER {
             continue;
         }
-        let start =
-            usize::try_from(slot.offset).map_err(|_| "CHALPACK slot offset overflow".to_string())?;
+        let start = usize::try_from(slot.offset)
+            .map_err(|_| "CHALPACK slot offset overflow".to_string())?;
         let end = start
             .checked_add(slot.len as usize)
             .ok_or_else(|| "CHALPACK slot range overflow".to_string())?;
@@ -675,7 +671,8 @@ mod tests {
             )
             .unwrap();
         let split_meta = wrap_meta(split_nodes);
-        let split_affected = extract_affected_nfts_from_tx_meta(&STObject::new(), Some(&split_meta));
+        let split_affected =
+            extract_affected_nfts_from_tx_meta(&STObject::new(), Some(&split_meta));
         assert!(split_affected.contains(minted.as_bytes()));
         assert!(
             !split_affected.contains(relocated.as_bytes()),
@@ -703,7 +700,8 @@ mod tests {
             )
             .unwrap();
         let merge_meta = wrap_meta(merge_nodes);
-        let merge_affected = extract_affected_nfts_from_tx_meta(&STObject::new(), Some(&merge_meta));
+        let merge_affected =
+            extract_affected_nfts_from_tx_meta(&STObject::new(), Some(&merge_meta));
         assert!(
             merge_affected.is_empty(),
             "same-owner NFTokenPage merge with no net change must emit nothing, got {merge_affected:?}"
