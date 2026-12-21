@@ -17,7 +17,7 @@ use xrpl_crypto::{Hash256, NodePublicKey, SecretKey};
 use crate::error::OverlayError;
 use crate::framing::try_decode_frame;
 use crate::handshake::{PeerHandshakeInfo, ProtocolVersion};
-use crate::messages::{NodeStatus, PeerMessage, PingType, TMPing};
+use crate::messages::{NodeStatus, PeerMessage, PingType, TMPing, TMTransaction, TMTransactions};
 
 /// Unique identifier assigned to a connected peer within an [`crate::OverlayManager`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -634,11 +634,40 @@ impl PeerControlLimiter {
     }
 }
 
+/// Maximum transactions coalesced into a single outbound `TMTransactions` wire frame.
+const MAX_OUTBOUND_TX_BATCH_COUNT: usize = 64;
+/// Maximum raw transaction payload bytes coalesced into a single outbound `TMTransactions` frame.
+const MAX_OUTBOUND_TX_BATCH_BYTES: usize = 256 * 1024;
+/// Default micro-linger window for coalescing outbound `TMTransaction` relays into `TMTransactions`.
+pub const DEFAULT_TX_BATCH_LINGER: Duration = Duration::from_millis(5);
+
+/// Returns `true` for consensus and control messages that must preempt bulk data/gossip
+/// on the outbound peer write path (matching `rippled` priority lane semantics).
+#[must_use]
+pub(crate) fn is_priority_outbound(msg: &PeerMessage) -> bool {
+    matches!(
+        msg,
+        PeerMessage::ProposeSet(_)
+            | PeerMessage::Validation(_)
+            | PeerMessage::HaveTransactionSet(_)
+            | PeerMessage::GetObjectByHash(_)
+            | PeerMessage::Ping(_)
+            | PeerMessage::StatusChange(_)
+            | PeerMessage::Manifests(_)
+            | PeerMessage::Squelch(_)
+            | PeerMessage::ValidatorListCollection(_)
+            | PeerMessage::HaveTransactions(_)
+            | PeerMessage::Cluster(_)
+    )
+}
+
 /// Internal handle to an active peer session.
 #[derive(Debug, Clone)]
 pub(crate) struct PeerHandle {
     info: Arc<RwLock<PeerInfo>>,
-    write_tx: mpsc::Sender<Bytes>,
+    priority_write_tx: mpsc::Sender<Bytes>,
+    bulk_write_tx: mpsc::Sender<Bytes>,
+    tx_batch_tx: mpsc::Sender<TMTransaction>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -647,15 +676,35 @@ impl PeerHandle {
         self.info.read().expect("peer info lock poisoned").clone()
     }
 
-    pub(crate) fn try_send_bytes(&self, frame: Bytes) -> Result<(), OverlayError> {
-        self.write_tx.try_send(frame).map_err(|e| match e {
+    pub(crate) fn try_send_bytes_for(
+        &self,
+        priority: bool,
+        frame: Bytes,
+    ) -> Result<(), OverlayError> {
+        let tx = if priority {
+            &self.priority_write_tx
+        } else {
+            &self.bulk_write_tx
+        };
+        tx.try_send(frame).map_err(|e| match e {
             mpsc::error::TrySendError::Full(_) => OverlayError::WriteQueueFull,
             mpsc::error::TrySendError::Closed(_) => OverlayError::ChannelClosed,
         })
     }
 
-    pub(crate) fn write_sender(&self) -> mpsc::Sender<Bytes> {
-        self.write_tx.clone()
+    pub(crate) fn try_send_tx(&self, tx: TMTransaction) -> Result<(), OverlayError> {
+        self.tx_batch_tx.try_send(tx).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => OverlayError::WriteQueueFull,
+            mpsc::error::TrySendError::Closed(_) => OverlayError::ChannelClosed,
+        })
+    }
+
+    pub(crate) fn write_sender(&self, priority: bool) -> mpsc::Sender<Bytes> {
+        if priority {
+            self.priority_write_tx.clone()
+        } else {
+            self.bulk_write_tx.clone()
+        }
     }
 
     pub(crate) fn close(&self) {
@@ -848,6 +897,7 @@ pub(crate) struct PeerSessionArgs<S> {
     pub(crate) ping_interval: Duration,
     pub(crate) ping_timeout: Duration,
     pub(crate) write_queue_capacity: usize,
+    pub(crate) tx_batch_linger: Duration,
     pub(crate) event_tx: OverlayEventSender,
     pub(crate) table: Arc<RwLock<PeerTable>>,
     pub(crate) pings_sent: Arc<AtomicU64>,
@@ -886,13 +936,25 @@ where
     };
 
     let info = Arc::new(RwLock::new(initial_info.clone()));
-    let (write_tx, write_rx) = mpsc::channel::<Bytes>(args.write_queue_capacity.max(8));
+    let peer_supports_tx_batch = args
+        .handshake
+        .user_agent
+        .as_deref()
+        .is_some_and(|ua| ua.starts_with("challenger/"));
+    let bulk_cap = args.write_queue_capacity.max(8);
+    let priority_cap = bulk_cap;
+    let tx_batch_cap = bulk_cap.max(64);
+    let (priority_write_tx, priority_write_rx) = mpsc::channel::<Bytes>(priority_cap);
+    let (bulk_write_tx, bulk_write_rx) = mpsc::channel::<Bytes>(bulk_cap);
+    let (tx_batch_tx, tx_batch_rx) = mpsc::channel::<TMTransaction>(tx_batch_cap);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (ready_tx, ready_rx) = oneshot::channel();
 
     let handle = PeerHandle {
         info: Arc::clone(&info),
-        write_tx: write_tx.clone(),
+        priority_write_tx: priority_write_tx.clone(),
+        bulk_write_tx,
+        tx_batch_tx,
         shutdown_tx,
     };
 
@@ -904,9 +966,13 @@ where
         args.leftover,
         args.ping_interval,
         args.ping_timeout,
+        args.tx_batch_linger,
+        peer_supports_tx_batch,
         info,
-        write_tx,
-        write_rx,
+        priority_write_tx,
+        priority_write_rx,
+        bulk_write_rx,
+        tx_batch_rx,
         shutdown_rx,
         args.manager_shutdown_rx,
         ready_rx,
@@ -933,9 +999,13 @@ async fn run_peer_session<S>(
     mut read_buf: BytesMut,
     ping_interval: Duration,
     ping_timeout: Duration,
+    tx_batch_linger: Duration,
+    peer_supports_tx_batch: bool,
     info: Arc<RwLock<PeerInfo>>,
     write_tx: mpsc::Sender<Bytes>,
-    mut write_rx: mpsc::Receiver<Bytes>,
+    mut priority_write_rx: mpsc::Receiver<Bytes>,
+    mut bulk_write_rx: mpsc::Receiver<Bytes>,
+    mut tx_batch_rx: mpsc::Receiver<TMTransaction>,
     mut shutdown_rx: watch::Receiver<bool>,
     mut manager_shutdown_rx: watch::Receiver<bool>,
     ready_rx: oneshot::Receiver<()>,
@@ -984,7 +1054,82 @@ async fn run_peer_session<S>(
     let (writer_done_tx, mut writer_done_rx) = oneshot::channel::<&'static str>();
 
     let writer_task = tokio::spawn(async move {
+        const MAX_COALESCED_FRAMES: usize = 64;
+        const MAX_COALESCED_BYTES: usize = 512 * 1024;
         let mut exit_reason: Option<&'static str> = None;
+        let mut pending_txs: Vec<TMTransaction> = Vec::new();
+        let mut pending_tx_bytes: usize = 0;
+        let mut tx_linger_deadline: Option<tokio::time::Instant> = None;
+
+        async fn flush_tx_batch<W: AsyncWrite + Unpin>(
+            peer_id: PeerId,
+            writer: &mut W,
+            pending_txs: &mut Vec<TMTransaction>,
+            pending_tx_bytes: &mut usize,
+            tx_linger_deadline: &mut Option<tokio::time::Instant>,
+            use_tm_transactions: bool,
+            timeout: Duration,
+        ) -> Result<(), &'static str> {
+            *tx_linger_deadline = None;
+            *pending_tx_bytes = 0;
+            if pending_txs.is_empty() {
+                return Ok(());
+            }
+            let batch = std::mem::take(pending_txs);
+            let mut frame = BytesMut::new();
+            if use_tm_transactions && batch.len() > 1 {
+                let batch_msg = PeerMessage::Transactions(TMTransactions {
+                    transactions: batch,
+                });
+                if let Err(err) = batch_msg.encode_frame(&mut frame) {
+                    tracing::warn!(
+                        %peer_id,
+                        error = %err,
+                        "failed to encode TMTransactions batch; falling back to individual TMTransaction frames"
+                    );
+                    frame.clear();
+                    if let PeerMessage::Transactions(TMTransactions { transactions }) = batch_msg {
+                        for tx in transactions {
+                            if let Err(e) = PeerMessage::Transaction(tx).encode_frame(&mut frame) {
+                                tracing::warn!(
+                                    %peer_id,
+                                    error = %e,
+                                    "dropped outbound TMTransaction that failed wire encoding"
+                                );
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Coalesce individual TMTransaction frames into a single contiguous write buffer
+                // so C++ rippled peers without `txrr=1` still get single-syscall/single-TLS-write
+                // batching without ever receiving an unnegotiated `mtTRANSACTIONS` (64) frame.
+                for tx in batch {
+                    if let Err(e) = PeerMessage::Transaction(tx).encode_frame(&mut frame) {
+                        tracing::warn!(
+                            %peer_id,
+                            error = %e,
+                            "dropped outbound TMTransaction that failed wire encoding"
+                        );
+                    }
+                }
+            }
+            if frame.is_empty() {
+                return Ok(());
+            }
+            let bytes = frame.freeze();
+            match tokio::time::timeout(timeout, async {
+                writer.write_all(&bytes).await?;
+                writer.flush().await
+            })
+            .await
+            {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(_)) => Err("write error"),
+                Err(_) => Err("write timeout"),
+            }
+        }
+
         loop {
             if *writer_shutdown_rx.borrow() || *writer_mgr_shutdown_rx.borrow() {
                 break;
@@ -1001,20 +1146,16 @@ async fn run_peer_session<S>(
                         break;
                     }
                 }
-                maybe_frame = write_rx.recv() => {
-                    let Some(frame) = maybe_frame else {
+                maybe_prio = priority_write_rx.recv() => {
+                    let Some(frame) = maybe_prio else {
                         break;
                     };
                     let write_res = tokio::time::timeout(WRITE_TIMEOUT, async {
-                        const MAX_COALESCED_FRAMES: usize = 64;
-                        const MAX_COALESCED_BYTES: usize = 512 * 1024;
                         writer.write_all(&frame).await?;
                         let mut frames = 1usize;
                         let mut bytes = frame.len();
-                        // Coalesce immediately available frames up to a bounded batch before flushing
-                        // so sustained traffic cannot trigger spurious WRITE_TIMEOUT disconnects.
                         while frames < MAX_COALESCED_FRAMES && bytes < MAX_COALESCED_BYTES {
-                            let Ok(next) = write_rx.try_recv() else {
+                            let Ok(next) = priority_write_rx.try_recv() else {
                                 break;
                             };
                             bytes = bytes.saturating_add(next.len());
@@ -1036,7 +1177,139 @@ async fn run_peer_session<S>(
                         }
                     }
                 }
+                maybe_tx = tx_batch_rx.recv(), if pending_txs.len() < MAX_OUTBOUND_TX_BATCH_COUNT && pending_tx_bytes < MAX_OUTBOUND_TX_BATCH_BYTES => {
+                    let Some(tx) = maybe_tx else {
+                        if let Err(reason) = flush_tx_batch(
+                            peer_id,
+                            &mut writer,
+                            &mut pending_txs,
+                            &mut pending_tx_bytes,
+                            &mut tx_linger_deadline,
+                            peer_supports_tx_batch && !tx_batch_linger.is_zero(),
+                            WRITE_TIMEOUT,
+                        )
+                        .await
+                        {
+                            exit_reason = Some(reason);
+                        }
+                        break;
+                    };
+                    pending_tx_bytes = pending_tx_bytes.saturating_add(tx.raw_transaction.len());
+                    pending_txs.push(tx);
+                    if !tx_batch_linger.is_zero() {
+                        while pending_txs.len() < MAX_OUTBOUND_TX_BATCH_COUNT
+                            && pending_tx_bytes < MAX_OUTBOUND_TX_BATCH_BYTES
+                        {
+                            let Ok(next_tx) = tx_batch_rx.try_recv() else {
+                                break;
+                            };
+                            pending_tx_bytes =
+                                pending_tx_bytes.saturating_add(next_tx.raw_transaction.len());
+                            pending_txs.push(next_tx);
+                        }
+                    }
+                    if tx_batch_linger.is_zero()
+                        || pending_txs.len() >= MAX_OUTBOUND_TX_BATCH_COUNT
+                        || pending_tx_bytes >= MAX_OUTBOUND_TX_BATCH_BYTES
+                    {
+                        if let Err(reason) = flush_tx_batch(
+                            peer_id,
+                            &mut writer,
+                            &mut pending_txs,
+                            &mut pending_tx_bytes,
+                            &mut tx_linger_deadline,
+                            peer_supports_tx_batch && !tx_batch_linger.is_zero(),
+                            WRITE_TIMEOUT,
+                        )
+                        .await
+                        {
+                            exit_reason = Some(reason);
+                            break;
+                        }
+                    } else if tx_linger_deadline.is_none() {
+                        tx_linger_deadline = Some(tokio::time::Instant::now() + tx_batch_linger);
+                    }
+                }
+                _ = async {
+                    if let Some(deadline) = tx_linger_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    }
+                }, if tx_linger_deadline.is_some() => {
+                    while pending_txs.len() < MAX_OUTBOUND_TX_BATCH_COUNT
+                        && pending_tx_bytes < MAX_OUTBOUND_TX_BATCH_BYTES
+                    {
+                        let Ok(next_tx) = tx_batch_rx.try_recv() else {
+                            break;
+                        };
+                        pending_tx_bytes =
+                            pending_tx_bytes.saturating_add(next_tx.raw_transaction.len());
+                        pending_txs.push(next_tx);
+                    }
+                    if let Err(reason) = flush_tx_batch(
+                        peer_id,
+                        &mut writer,
+                        &mut pending_txs,
+                        &mut pending_tx_bytes,
+                        &mut tx_linger_deadline,
+                        peer_supports_tx_batch && !tx_batch_linger.is_zero(),
+                        WRITE_TIMEOUT,
+                    )
+                    .await
+                    {
+                        exit_reason = Some(reason);
+                        break;
+                    }
+                }
+                maybe_bulk = bulk_write_rx.recv() => {
+                    let Some(frame) = maybe_bulk else {
+                        break;
+                    };
+                    let write_res = tokio::time::timeout(WRITE_TIMEOUT, async {
+                        writer.write_all(&frame).await?;
+                        let mut frames = 1usize;
+                        let mut bytes = frame.len();
+                        // Always drain any newly-arrived priority frames ahead of additional bulk frames.
+                        while frames < MAX_COALESCED_FRAMES && bytes < MAX_COALESCED_BYTES {
+                            let next = match priority_write_rx.try_recv() {
+                                Ok(f) => f,
+                                Err(_) => match bulk_write_rx.try_recv() {
+                                    Ok(f) => f,
+                                    Err(_) => break,
+                                },
+                            };
+                            bytes = bytes.saturating_add(next.len());
+                            frames += 1;
+                            writer.write_all(&next).await?;
+                        }
+                        writer.flush().await
+                    })
+                    .await;
+                    match write_res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => {
+                            exit_reason = Some("write error");
+                            break;
+                        }
+                        Err(_) => {
+                            exit_reason = Some("write timeout");
+                            break;
+                        }
+                    }
+                }
             }
+        }
+        // Best-effort bounded flush of any lingering transactions on graceful shutdown.
+        if exit_reason.is_none() && !pending_txs.is_empty() {
+            let _ = flush_tx_batch(
+                peer_id,
+                &mut writer,
+                &mut pending_txs,
+                &mut pending_tx_bytes,
+                &mut tx_linger_deadline,
+                peer_supports_tx_batch && !tx_batch_linger.is_zero(),
+                Duration::from_millis(250),
+            )
+            .await;
         }
         let _ = tokio::time::timeout(Duration::from_secs(1), writer.shutdown()).await;
         if let Some(reason) = exit_reason {

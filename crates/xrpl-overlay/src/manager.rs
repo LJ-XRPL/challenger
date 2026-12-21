@@ -25,9 +25,9 @@ use crate::messages::{
     TMValidation,
 };
 use crate::peer::{
-    create_and_spawn_peer, OverlayEventReceiver, OverlayEventSender, PeerDirection, PeerHandle,
-    PeerId, PeerInfo, PeerSessionArgs, PeerTable, SeenPeers, TxDedupFilter,
-    DEFAULT_TX_DEDUP_CAPACITY,
+    create_and_spawn_peer, is_priority_outbound, OverlayEventReceiver, OverlayEventSender,
+    PeerDirection, PeerHandle, PeerId, PeerInfo, PeerSessionArgs, PeerTable, SeenPeers,
+    TxDedupFilter, DEFAULT_TX_BATCH_LINGER, DEFAULT_TX_DEDUP_CAPACITY,
 };
 use crate::tls::{
     accept_tls, connect_tls, looks_like_tls_client_hello, PeerStream, TlsMaterial, TransportMode,
@@ -111,6 +111,13 @@ pub struct OverlayConfig {
     ///
     /// Set to `0` to relay to all eligible peers without a fan-out cap.
     pub tx_relay_fanout: usize,
+    /// Micro-linger window for coalescing outbound `TMTransaction` relays into a single
+    /// `TMTransactions` wire batch per peer (default `5ms`).
+    ///
+    /// High-priority consensus frames always preempt the linger window immediately, and
+    /// single-transaction flushes still emit a compact `TMTransaction` frame. Set to
+    /// `Duration::ZERO` to disable linger batching.
+    pub tx_batch_linger: Duration,
 }
 
 impl OverlayConfig {
@@ -145,6 +152,7 @@ impl OverlayConfig {
             verify_consensus_signatures: true,
             tx_dedup_capacity: DEFAULT_TX_DEDUP_CAPACITY,
             tx_relay_fanout: DEFAULT_TX_RELAY_FANOUT,
+            tx_batch_linger: DEFAULT_TX_BATCH_LINGER,
         }
     }
 
@@ -328,6 +336,9 @@ impl OverlayHandle {
         let tcp_stream = tokio::time::timeout_at(deadline, TcpStream::connect(addr))
             .await
             .map_err(|_| OverlayError::Timeout("TCP connect"))??;
+        if let Err(e) = tcp_stream.set_nodelay(true) {
+            tracing::debug!(%addr, error = %e, "failed to enable TCP_NODELAY on outbound peer socket");
+        }
 
         let local_tcp_addr = tcp_stream.local_addr()?;
         let peer_tcp_addr = tcp_stream.peer_addr()?;
@@ -397,13 +408,14 @@ impl OverlayHandle {
         let mut frame = BytesMut::new();
         msg.encode_frame(&mut frame)?;
         let bytes = frame.freeze();
+        let priority = is_priority_outbound(msg);
 
         let tx = {
             let tbl = self.inner.table.read().expect("peer table lock poisoned");
             tbl.by_id
                 .get(&peer_id)
                 .ok_or(OverlayError::PeerNotFound(peer_id.0))?
-                .write_sender()
+                .write_sender(priority)
         };
 
         tx.try_send(bytes).map_err(|e| match e {
@@ -444,11 +456,30 @@ impl OverlayHandle {
             }
         }
 
+        if let PeerMessage::Transaction(tx) = msg {
+            let targets: Vec<PeerHandle> = {
+                let tbl = self.inner.table.read().expect("peer table lock poisoned");
+                tbl.by_id
+                    .iter()
+                    .filter(|(&id, _)| Some(id) != exclude && !known_peers.contains(id))
+                    .map(|(_, h)| h.clone())
+                    .collect()
+            };
+            let mut sent = 0usize;
+            for handle in targets {
+                if handle.try_send_tx(tx.clone()).is_ok() {
+                    sent += 1;
+                }
+            }
+            return sent;
+        }
+
         let mut frame = BytesMut::new();
         if msg.encode_frame(&mut frame).is_err() {
             return 0;
         }
         let bytes = frame.freeze();
+        let priority = is_priority_outbound(msg);
 
         let targets: Vec<PeerHandle> = {
             let tbl = self.inner.table.read().expect("peer table lock poisoned");
@@ -461,7 +492,7 @@ impl OverlayHandle {
 
         let mut sent = 0usize;
         for handle in targets {
-            if handle.try_send_bytes(bytes.clone()).is_ok() {
+            if handle.try_send_bytes_for(priority, bytes.clone()).is_ok() {
                 sent += 1;
             }
         }
@@ -489,13 +520,6 @@ impl OverlayHandle {
             SeenPeers::default()
         };
 
-        let msg = PeerMessage::Transaction(tx);
-        let mut frame = BytesMut::new();
-        if msg.encode_frame(&mut frame).is_err() {
-            return 0;
-        }
-        let bytes = frame.freeze();
-
         let mut targets: Vec<PeerHandle> = {
             let tbl = self.inner.table.read().expect("peer table lock poisoned");
             tbl.by_id
@@ -515,7 +539,7 @@ impl OverlayHandle {
 
         let mut sent = 0usize;
         for handle in targets {
-            if handle.try_send_bytes(bytes.clone()).is_ok() {
+            if handle.try_send_tx(tx.clone()).is_ok() {
                 sent += 1;
             }
         }
@@ -899,6 +923,9 @@ async fn handle_inbound_owned(
     if *inner.shutdown_tx.borrow() {
         return;
     }
+    if let Err(e) = stream.set_nodelay(true) {
+        tracing::debug!(%peer_addr, error = %e, "failed to enable TCP_NODELAY on inbound peer socket");
+    }
     let mut shutdown_rx = inner.shutdown_tx.subscribe();
     if *shutdown_rx.borrow() {
         return;
@@ -1195,6 +1222,7 @@ async fn register_authenticated_peer(
                 ping_interval: inner.config.ping_interval,
                 ping_timeout: inner.config.ping_timeout,
                 write_queue_capacity: inner.config.write_queue_capacity,
+                tx_batch_linger: inner.config.tx_batch_linger,
                 event_tx: inner.event_tx.clone(),
                 table: Arc::clone(&inner.table),
                 pings_sent: Arc::clone(&inner.pings_sent),
@@ -1302,17 +1330,40 @@ mod tests {
                     Err(e) => panic!("unexpected send_to error: {e}"),
                 }
             }
-            // Also verify a small ping returns WriteQueueFull immediately without blocking
+            // Bulk saturation must NOT reject high-priority consensus/control frames:
+            // the priority lane remains available independently until its own capacity fills.
             let ping = PeerMessage::Ping(TMPing {
                 ping_type: PingType::PtPing,
                 seq: Some(1),
                 ping_time: None,
                 net_time: None,
             });
-            assert!(matches!(
-                node_a.send_to(peer_id, &ping).await,
-                Err(OverlayError::WriteQueueFull)
-            ));
+            assert!(
+                node_a.send_to(peer_id, &ping).await.is_ok(),
+                "priority lane should accept ping even when bulk lane is full"
+            );
+            // Filling the priority lane itself must also return WriteQueueFull non-blockingly.
+            let mut saw_prio_full = false;
+            for seq in 2..=512u32 {
+                let p = PeerMessage::Ping(TMPing {
+                    ping_type: PingType::PtPing,
+                    seq: Some(seq),
+                    ping_time: None,
+                    net_time: None,
+                });
+                match node_a.send_to(peer_id, &p).await {
+                    Ok(()) => {}
+                    Err(OverlayError::WriteQueueFull) => {
+                        saw_prio_full = true;
+                        break;
+                    }
+                    Err(e) => panic!("unexpected priority send_to error: {e}"),
+                }
+            }
+            assert!(
+                saw_prio_full,
+                "expected priority lane WriteQueueFull when saturated"
+            );
         })
         .await;
         assert!(
@@ -1810,5 +1861,232 @@ mod tests {
 
         client.shutdown().await;
         server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn outbound_tx_burst_coalesces_into_tm_transactions_batch() {
+        let (pk_a, sk_a) = Seed::from_passphrase("tx-batch-a")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (pk_b, sk_b) = Seed::from_passphrase("tx-batch-b")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+
+        let mut cfg_a = OverlayConfig::new(pk_a, sk_a, "127.0.0.1:0".parse().unwrap());
+        cfg_a.tx_batch_linger = Duration::from_millis(15);
+        let mut cfg_b = OverlayConfig::new(pk_b, sk_b, "127.0.0.1:0".parse().unwrap());
+        cfg_b.tx_batch_linger = Duration::from_millis(15);
+
+        let (node_a, _rx_a) = OverlayManager::start(cfg_a).await.unwrap();
+        let (node_b, mut rx_b) = OverlayManager::start(cfg_b).await.unwrap();
+
+        let _peer_id = node_a.connect(node_b.local_addr()).await.unwrap();
+        // Drain PeerConnected on node_b
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx_b.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 1. Blast 16 unique transactions; they should coalesce into TMTransactions batch(es).
+        const N: usize = 16;
+        for i in 0..N {
+            let tx = TMTransaction {
+                raw_transaction: vec![0xAA, 0xBB, i as u8, (i as u8).wrapping_mul(7)],
+                status: crate::messages::TransactionStatus::TsNew,
+                receive_timestamp: None,
+                deferred: None,
+            };
+            assert_eq!(node_a.broadcast_transaction(tx).await, 1);
+        }
+
+        let mut received_txs = 0usize;
+        let mut saw_batch_frame = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while received_txs < N && tokio::time::Instant::now() < deadline {
+            if let Ok(Some(OverlayEvent::Message { message, .. })) =
+                tokio::time::timeout(Duration::from_millis(200), rx_b.recv()).await
+            {
+                match message {
+                    PeerMessage::Transactions(batch) => {
+                        if batch.transactions.len() > 1 {
+                            saw_batch_frame = true;
+                        }
+                        received_txs += batch.transactions.len();
+                    }
+                    PeerMessage::Transaction(_) => {
+                        received_txs += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(received_txs, N, "all 16 transactions must be delivered");
+        assert!(
+            saw_batch_frame,
+            "expected burst of 16 transactions to coalesce into TMTransactions batch frame"
+        );
+
+        // 2. A lone transaction after quiet period must still emit a compact single TMTransaction.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let lone_tx = TMTransaction {
+            raw_transaction: vec![0xCC, 0xDD, 0xEE, 0xFF],
+            status: crate::messages::TransactionStatus::TsNew,
+            receive_timestamp: None,
+            deferred: None,
+        };
+        assert_eq!(node_a.broadcast_transaction(lone_tx).await, 1);
+        let mut saw_single = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(OverlayEvent::Message { message, .. })) =
+                tokio::time::timeout(Duration::from_millis(200), rx_b.recv()).await
+            {
+                if matches!(message, PeerMessage::Transaction(_)) {
+                    saw_single = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_single,
+            "expected lone transaction to emit compact PeerMessage::Transaction"
+        );
+
+        node_a.shutdown().await;
+        node_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn priority_frame_preempts_tx_batch_linger() {
+        let (pk_a, sk_a) = Seed::from_passphrase("prio-preempt-a")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (pk_b, sk_b) = Seed::from_passphrase("prio-preempt-b")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+
+        let mut cfg_a = OverlayConfig::new(pk_a, sk_a, "127.0.0.1:0".parse().unwrap());
+        // Long linger window so we can prove priority frames do not wait for tx batch linger.
+        cfg_a.tx_batch_linger = Duration::from_millis(250);
+        let cfg_b = OverlayConfig::new(pk_b, sk_b, "127.0.0.1:0".parse().unwrap());
+
+        let (node_a, _rx_a) = OverlayManager::start(cfg_a).await.unwrap();
+        let (node_b, mut rx_b) = OverlayManager::start(cfg_b).await.unwrap();
+
+        let peer_id = node_a.connect(node_b.local_addr()).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx_b.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Enqueue 1 tx (arms 250ms linger), then immediately send a priority StatusChange.
+        let tx = TMTransaction {
+            raw_transaction: vec![0x11, 0x22, 0x33, 0x44],
+            status: crate::messages::TransactionStatus::TsNew,
+            receive_timestamp: None,
+            deferred: None,
+        };
+        assert_eq!(node_a.broadcast_transaction(tx).await, 1);
+
+        let t0 = std::time::Instant::now();
+        let status = PeerMessage::StatusChange(TMStatusChange {
+            new_status: Some(crate::messages::NodeStatus::NsValidating),
+            new_event: None,
+            ledger_seq: Some(42),
+            ledger_hash: None,
+            ledger_hash_previous: None,
+            network_time: None,
+            first_seq: None,
+            last_seq: None,
+        });
+        node_a.send_to(peer_id, &status).await.unwrap();
+
+        let ev = tokio::time::timeout(Duration::from_millis(100), rx_b.recv())
+            .await
+            .expect("priority StatusChange must arrive well before 250ms tx batch linger")
+            .unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(100),
+            "priority frame was delayed by tx linger"
+        );
+        match ev {
+            OverlayEvent::Message {
+                message: PeerMessage::StatusChange(s),
+                ..
+            } => assert_eq!(s.ledger_seq, Some(42)),
+            other => panic!("expected priority StatusChange first, got {other:?}"),
+        }
+
+        // The lingering transaction should still flush cleanly after the linger window.
+        let ev2 = tokio::time::timeout(Duration::from_secs(1), rx_b.recv())
+            .await
+            .expect("lingering transaction must still flush")
+            .unwrap();
+        assert!(matches!(
+            ev2,
+            OverlayEvent::Message {
+                message: PeerMessage::Transaction(_),
+                ..
+            }
+        ));
+
+        node_a.shutdown().await;
+        node_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rippled_peer_receives_coalesced_individual_tm_transactions() {
+        let (pk_a, sk_a) = Seed::from_passphrase("rippled-compat-a")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (pk_b, sk_b) = Seed::from_passphrase("rippled-compat-b")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+
+        let mut cfg_a = OverlayConfig::new(pk_a, sk_a, "127.0.0.1:0".parse().unwrap());
+        cfg_a.tx_batch_linger = Duration::from_millis(15);
+        let mut cfg_b = OverlayConfig::new(pk_b, sk_b, "127.0.0.1:0".parse().unwrap());
+        // Simulate a C++ rippled peer that has not negotiated `txrr=1`.
+        cfg_b.user_agent = "rippled-3.4.1".to_owned();
+
+        let (node_a, _rx_a) = OverlayManager::start(cfg_a).await.unwrap();
+        let (node_b, mut rx_b) = OverlayManager::start(cfg_b).await.unwrap();
+
+        let _peer_id = node_a.connect(node_b.local_addr()).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx_b.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        const N: usize = 12;
+        for i in 0..N {
+            let tx = TMTransaction {
+                raw_transaction: vec![0xDE, 0xAD, i as u8, 0x01],
+                status: crate::messages::TransactionStatus::TsNew,
+                receive_timestamp: None,
+                deferred: None,
+            };
+            assert_eq!(node_a.broadcast_transaction(tx).await, 1);
+        }
+
+        let mut singles = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while singles < N && tokio::time::Instant::now() < deadline {
+            if let Ok(Some(OverlayEvent::Message { message, .. })) =
+                tokio::time::timeout(Duration::from_millis(200), rx_b.recv()).await
+            {
+                match message {
+                    PeerMessage::Transaction(_) => singles += 1,
+                    PeerMessage::Transactions(_) => {
+                        panic!("must not emit unnegotiated TMTransactions (64) to rippled peer")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(singles, N, "all 12 transactions must arrive as individual TMTransaction frames");
+
+        node_a.shutdown().await;
+        node_b.shutdown().await;
     }
 }
