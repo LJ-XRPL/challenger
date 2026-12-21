@@ -1905,6 +1905,8 @@ impl NodeRuntime {
             if !probe.applied {
                 return Ok(probe);
             }
+            self.ledger_mgr
+                .record_verified_sig(id, self.open_view.rules());
             let ter = if flags.contains(ApplyFlags::FAIL_HARD) {
                 TER::TelInsufFeeP
             } else {
@@ -1923,6 +1925,10 @@ impl NodeRuntime {
             engine.probe(&mut self.open_view, tx, flags)?
         };
         if result.applied {
+            if !is_pseudo_tx(tx) {
+                self.ledger_mgr
+                    .record_verified_sig(id, self.open_view.rules());
+            }
             self.tx_queue.remove_applied(tx);
         }
         Ok(result)

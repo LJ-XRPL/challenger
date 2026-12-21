@@ -123,6 +123,20 @@ Recorded on a shared single VM using [`bench/node/run-baselines.sh`](node/run-ba
 | Hot-path close only | **29.48 ms** | **33,921 TPS** |
 | Close + NodeStore persistence | **32.05 ms** | **31,202 TPS** |
 
+### Block-STM Deep Execution & Live Mainnet Canary (2026-12-21, Step A + `libsecp256k1` + `VerifiedSigCache`)
+
+Full reports and logs live in [`bench/node/runs/20261221T095127Z-deep/REPORT.md`](node/runs/20261221T095127Z-deep/REPORT.md) (8-vCPU Linux + head-to-head vs `xrpld 3.3.0` & `xahaud 2026.12.7`) and [`bench/node/runs/20261221T100900Z-macpro-32c/REPORT.md`](node/runs/20261221T100900Z-macpro-32c/REPORT.md) (16C/32T Xeon W-3245 Mac Pro + live Mainnet canary). Re-run via `bash bench/node/run-all.sh`:
+
+| Workload | 8-vCPU Linux (`hermes`) | 16C/32T Xeon Mac Pro | Notes |
+|---|---:|---:|---|
+| **500 txs (warm sigs)** | **15.05 ms (33,220 TPS, 4.14x)** | 26.01 ms cold (19,222 TPS) | Bit-for-bit hash parity vs sequential |
+| **2,000 txs (warm sigs)** | **51.12 ms (39,124 TPS, 3.52x)** | **67.85 ms (29,477 TPS)** | Cold `libsecp256k1` verify: 11 ms (~182k sigs/s on Mac Pro) |
+| **5,000 txs (warm sigs)** | **131.03 ms (38,160 TPS, 3.60x)** | **153.33 ms (32,609 TPS)** | Cold `libsecp256k1` verify: 26 ms (~192k sigs/s on Mac Pro) |
+| **20 × 500-tx sustained soak** | **p50 19.50 ms, 24,415 TPS** | p50 28.99 ms, 15,261 TPS | 10,000 txs with Bonneville persistence |
+| **344 complex DEX/NFT/SendMax** | **23.87 ms (14,414 TPS)** | **25.19 ms at 8T (13,654 TPS, 2.08x)** | 12 DEX books + crossing offers + `SendMax` + 80 `NFTokenMint` |
+| **Live Mainnet canary (Mac Pro)** | — | **`pre=1ms`, `exec=9ms`, `enc=1ms`** | 436 consecutive validated ledgers (`109136803–109137238`, 48 peers) |
+| **Standalone head-to-head RPC (8c)** | **3,928 req/s (25.4 MB RSS)** | — | +68% vs `xrpld 3.3.0` NuDB (2,334 req/s, 439 MB RSS); 2.8x faster 12-offer DEX submit |
+
 ### Live Mainnet Shadow & Pitwall Differential Oracle
 
 - **Mainnet shadow node ([`docs/STATUS.md`](../docs/STATUS.md)):** 154,701+ consecutive validated ledgers, 32 peers, 6.8+ days continuous uptime; Pitwall replayed 100,000+ transactions byte for byte over multi-week monitoring.

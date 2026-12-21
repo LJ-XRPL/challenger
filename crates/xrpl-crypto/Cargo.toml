@@ -10,7 +10,8 @@ readme = "README.md"
 description = "XRP Ledger cryptography: SHA-512Half, hash prefixes, Base58Check, secp256k1 and Ed25519 keys and signatures."
 
 [features]
-default = []
+default = ["libsecp256k1"]
+libsecp256k1 = ["dep:secp256k1"]
 pq = ["dep:fips204"]
 # Experimental: route prefixed SHA-512Half kernels through the Rattle-verified
 # `xrpl-ffi-rattle-bridge` (native O3 FFI on x86_64-linux with RATTLE_FFI_DIR;
@@ -32,5 +33,11 @@ xrpl-ffi-rattle-bridge = { path = "../../experimental/rattle/xrpl-ffi-rattle/rus
 [dev-dependencies]
 serde_json.workspace = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+secp256k1 = { version = "0.29", default-features = false, features = ["global-context"], optional = true }
+
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 sha2 = { version = "0.10", features = ["asm"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

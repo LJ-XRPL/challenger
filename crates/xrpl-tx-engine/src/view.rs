@@ -5,7 +5,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use xrpl_codec::{serialize, sf, Currency, LedgerEntryType, STAmount, STObject, K_MAX_NATIVE_N};
@@ -38,6 +37,13 @@ pub trait ReadView {
     fn fees(&self) -> &FeeSettings;
     /// Reads and verifies the ledger entry identified by `keylet`.
     fn read(&self, keylet: &Keylet) -> Result<Option<STObject>, TxEngineError>;
+    /// Zero-clone read of the ledger entry identified by `keylet`.
+    ///
+    /// Views backed by an `Arc<STObject>` cache (`OpenView`) return a shallow `Arc::clone`
+    /// rather than deep-cloning the `STObject` tree.
+    fn read_arc(&self, keylet: &Keylet) -> Result<Option<Arc<STObject>>, TxEngineError> {
+        Ok(self.read(keylet)?.map(Arc::new))
+    }
     /// Returns `true` if `keylet` exists and matches its expected `LedgerEntryType`.
     fn exists(&self, keylet: &Keylet) -> Result<bool, TxEngineError>;
     /// Returns the smallest state key strictly greater than `key` (and strictly less than `limit`, if `Some`).
@@ -455,11 +461,48 @@ struct ViewLayer {
     fees: FeeSettings,
     tx_count: u32,
     tx_ids: HashSet<[u8; 32]>,
-    sle_cache: HashMap<Hash256, Option<STObject>>,
+    sle_cache: BTreeMap<Hash256, Option<Arc<STObject>>>,
     dirty_keys: BTreeSet<Hash256>,
     pending_txs: Vec<([u8; 32], Vec<u8>)>,
     saved_in_memory_deferred: Option<bool>,
     write_log_len: usize,
+}
+
+/// Key interval `(start, end]` or `(start, end)` scanned by [`ReadView::succ`].
+///
+/// Used by Block-STM speculative execution to detect range conflicts (e.g. concurrent
+/// orderbook directory insertions/deletions or NFToken page splits) without serializing
+/// transactions operating on disjoint key ranges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuccRange {
+    /// Exclusive lower bound passed to [`ReadView::succ`].
+    pub start: Hash256,
+    /// Upper bound: `Some(found)` (inclusive) when `succ` returned `Some(found)`, or
+    /// `limit` (exclusive) when `succ` returned `None`.
+    pub end: Option<Hash256>,
+    /// Whether `end` is inclusive (`true` for `Some(found)`) or exclusive (`false` for `None`).
+    pub end_inclusive: bool,
+}
+
+/// Lightweight read-set and `succ()` range log captured during a single speculative
+/// transaction execution.
+#[derive(Debug, Default)]
+pub struct SpeculativeTracker {
+    /// State keys observed via [`ReadView::read`] or [`ReadView::exists`].
+    pub read_keys: Vec<Hash256>,
+    /// Key ranges scanned via [`ReadView::succ`].
+    pub succ_ranges: Vec<SuccRange>,
+}
+
+impl SpeculativeTracker {
+    /// Creates a pre-allocated tracker to avoid repeated reallocations on hot paths.
+    #[must_use]
+    pub fn with_capacity(reads: usize, succs: usize) -> Self {
+        Self {
+            read_keys: Vec::with_capacity(reads),
+            succ_ranges: Vec::with_capacity(succs),
+        }
+    }
 }
 
 /// Concrete `SHAMap`- or [`StateBacking`]-backed ledger view (`rippled::OpenView` / `Ledger`).
@@ -474,19 +517,24 @@ pub struct OpenView {
     fees: FeeSettings,
     open: bool,
     read_tracker: Option<Arc<Mutex<BTreeSet<Hash256>>>>,
-    succ_tracker: Option<Arc<AtomicBool>>,
+    spec_tracker: Option<Arc<Mutex<SpeculativeTracker>>>,
     /// Optional read-only overlay snapshot of a parent `OpenView`'s `sle_cache`,
-    /// used for O(1) speculative fork views in Block-STM parallel execution.
-    base_overlay: Option<Arc<HashMap<Hash256, Option<STObject>>>>,
+    /// used for shallow-cloned speculative fork views in Block-STM parallel execution.
+    base_overlay: Option<Arc<BTreeMap<Hash256, Option<Arc<STObject>>>>>,
+    /// Optional frozen read-only overlay of earlier Block-STM windows (2-level overlay so
+    /// per-wave snapshots only clone the small active window delta instead of all ledger writes).
+    frozen_overlay: Option<Arc<BTreeMap<Hash256, Option<Arc<STObject>>>>>,
     /// Move-based stack of read-only parent layers (outermost first, nearest parent last).
     parent_layers: Vec<ViewLayer>,
     /// Buffered `(tx_id, payload)` entries for `tx_map` added while layered; flushed to
     /// `tx_map` only when the outermost layer commits to the root view.
     pending_txs: Vec<([u8; 32], Vec<u8>)>,
-    /// Per-ledger decoded SLE write cache (`Some(sle)` = live, `None` = erased).
-    sle_cache: HashMap<Hash256, Option<STObject>>,
+    /// Per-ledger decoded SLE write cache (`Some(Arc<sle>)` = live, `None` = erased).
+    /// Stored as a `BTreeMap` with `Arc<STObject>` values so `snapshot_overlay()` avoids
+    /// deep `STObject` clones and `succ()` runs in `O(log N)` instead of scanning all entries.
+    sle_cache: BTreeMap<Hash256, Option<Arc<STObject>>>,
     /// Per-ledger decoded SLE read-through cache (avoids repeated `SHAMap` decode during preclaim).
-    read_cache: Mutex<HashMap<Hash256, Option<STObject>>>,
+    read_cache: Mutex<HashMap<Hash256, Option<Arc<STObject>>>>,
     /// Keys in `sle_cache` not yet flushed/exported.
     dirty_keys: BTreeSet<Hash256>,
     /// Optional per-transaction write-key log for conflict tracking during sequential fallback.
@@ -505,8 +553,9 @@ impl Clone for OpenView {
             fees: self.fees,
             open: self.open,
             read_tracker: self.read_tracker.clone(),
-            succ_tracker: self.succ_tracker.clone(),
+            spec_tracker: self.spec_tracker.clone(),
             base_overlay: self.base_overlay.clone(),
+            frozen_overlay: self.frozen_overlay.clone(),
             parent_layers: self.parent_layers.clone(),
             pending_txs: self.pending_txs.clone(),
             sle_cache: self.sle_cache.clone(),
@@ -554,11 +603,12 @@ impl OpenView {
             fees,
             open,
             read_tracker: None,
-            succ_tracker: None,
+            spec_tracker: None,
             base_overlay: None,
+            frozen_overlay: None,
             parent_layers: Vec::new(),
             pending_txs: Vec::new(),
-            sle_cache: HashMap::new(),
+            sle_cache: BTreeMap::new(),
             read_cache: Mutex::new(HashMap::new()),
             dirty_keys: BTreeSet::new(),
             write_log: None,
@@ -650,11 +700,12 @@ impl OpenView {
             fees,
             open,
             read_tracker: None,
-            succ_tracker: None,
+            spec_tracker: None,
             base_overlay: None,
+            frozen_overlay: None,
             parent_layers: Vec::new(),
             pending_txs: Vec::new(),
-            sle_cache: HashMap::new(),
+            sle_cache: BTreeMap::new(),
             read_cache: Mutex::new(HashMap::new()),
             dirty_keys: BTreeSet::new(),
             write_log: None,
@@ -687,11 +738,12 @@ impl OpenView {
             fees,
             open,
             read_tracker: None,
-            succ_tracker: None,
+            spec_tracker: None,
             base_overlay: None,
+            frozen_overlay: None,
             parent_layers: Vec::new(),
             pending_txs: Vec::new(),
-            sle_cache: HashMap::new(),
+            sle_cache: BTreeMap::new(),
             read_cache: Mutex::new(HashMap::new()),
             dirty_keys: BTreeSet::new(),
             write_log: None,
@@ -740,11 +792,12 @@ impl OpenView {
             fees,
             open,
             read_tracker: None,
-            succ_tracker: None,
+            spec_tracker: None,
             base_overlay: None,
+            frozen_overlay: None,
             parent_layers: Vec::new(),
             pending_txs: Vec::new(),
-            sle_cache: HashMap::new(),
+            sle_cache: BTreeMap::new(),
             read_cache: Mutex::new(HashMap::new()),
             dirty_keys: BTreeSet::new(),
             write_log: None,
@@ -780,11 +833,12 @@ impl OpenView {
             fees,
             open,
             read_tracker: None,
-            succ_tracker: None,
+            spec_tracker: None,
             base_overlay: None,
+            frozen_overlay: None,
             parent_layers: Vec::new(),
             pending_txs: Vec::new(),
-            sle_cache: HashMap::new(),
+            sle_cache: BTreeMap::new(),
             read_cache: Mutex::new(HashMap::new()),
             dirty_keys: BTreeSet::new(),
             write_log: None,
@@ -805,7 +859,11 @@ impl OpenView {
     pub fn dirty_mutations(&self) -> Result<Vec<StateMutationEntry>, TxEngineError> {
         let mut out = Vec::with_capacity(self.dirty_keys.len());
         for key in &self.dirty_keys {
-            match self.sle_cache.get(key) {
+            let entry = self
+                .sle_cache
+                .get(key)
+                .or_else(|| self.frozen_overlay.as_ref().and_then(|f| f.get(key)));
+            match entry {
                 Some(Some(sle)) => out.push((*key, Some(serialize(sle)?))),
                 Some(None) => out.push((*key, None)),
                 None => {}
@@ -831,9 +889,9 @@ impl OpenView {
         self.read_tracker.clone()
     }
 
-    /// Installs an optional tracker set to `true` whenever [`ReadView::succ`] is called.
-    pub fn set_succ_tracker(&mut self, tracker: Option<Arc<AtomicBool>>) {
-        self.succ_tracker = tracker;
+    /// Installs an optional speculative read-key and `succ()` range tracker.
+    pub fn set_spec_tracker(&mut self, tracker: Option<Arc<Mutex<SpeculativeTracker>>>) {
+        self.spec_tracker = tracker;
     }
 
     /// Enables or disables per-transaction write-key logging on this view.
@@ -849,11 +907,37 @@ impl OpenView {
             .unwrap_or_default()
     }
 
-    /// Captures an immutable snapshot of this view's in-memory `sle_cache` overlay for
-    /// sharing across a window of parallel speculative transactions.
+    /// Captures a shallow-cloned immutable snapshot of this view's in-memory `sle_cache` overlay
+    /// for sharing across a window of parallel speculative transactions.
     #[must_use]
-    pub fn snapshot_overlay(&self) -> Arc<HashMap<Hash256, Option<STObject>>> {
+    pub fn snapshot_overlay(&self) -> Arc<BTreeMap<Hash256, Option<Arc<STObject>>>> {
         Arc::new(self.sle_cache.clone())
+    }
+
+    /// Captures a 2-level `(frozen_overlay, active_overlay)` snapshot for Block-STM waves.
+    ///
+    /// When `self.sle_cache` exceeds `FREEZE_THRESHOLD` entries, it is merged into
+    /// `self.frozen_overlay` once and cleared, so subsequent waves only shallow-clone the
+    /// small active window delta (`< 512` entries) rather than the entire ledger's writes.
+    #[allow(clippy::type_complexity)]
+    pub fn snapshot_overlays(
+        &mut self,
+    ) -> (
+        Option<Arc<BTreeMap<Hash256, Option<Arc<STObject>>>>>,
+        Option<Arc<BTreeMap<Hash256, Option<Arc<STObject>>>>>,
+    ) {
+        const FREEZE_THRESHOLD: usize = 512;
+        if self.parent_layers.is_empty() && self.sle_cache.len() >= FREEZE_THRESHOLD {
+            let mut merged = match self.frozen_overlay.take() {
+                Some(existing) => Arc::try_unwrap(existing).unwrap_or_else(|arc| (*arc).clone()),
+                None => BTreeMap::new(),
+            };
+            merged.append(&mut self.sle_cache);
+            self.frozen_overlay = Some(Arc::new(merged));
+            return (self.frozen_overlay.clone(), None);
+        }
+        let active = (!self.sle_cache.is_empty()).then(|| Arc::new(self.sle_cache.clone()));
+        (self.frozen_overlay.clone(), active)
     }
 
     /// Creates a lightweight read-only-base speculative fork of this view for Block-STM
@@ -862,9 +946,20 @@ impl OpenView {
     #[must_use]
     pub fn fork_speculative(
         &self,
-        base_overlay: Arc<HashMap<Hash256, Option<STObject>>>,
-        read_tracker: Arc<Mutex<BTreeSet<Hash256>>>,
-        succ_tracker: Arc<AtomicBool>,
+        base_overlay: Arc<BTreeMap<Hash256, Option<Arc<STObject>>>>,
+        spec_tracker: Arc<Mutex<SpeculativeTracker>>,
+    ) -> Self {
+        self.fork_speculative_layered(self.frozen_overlay.clone(), Some(base_overlay), spec_tracker)
+    }
+
+    /// Creates a lightweight 2-level read-only-base speculative fork of this view for Block-STM
+    /// parallel execution using `(frozen_overlay, base_overlay)`.
+    #[must_use]
+    pub fn fork_speculative_layered(
+        &self,
+        frozen_overlay: Option<Arc<BTreeMap<Hash256, Option<Arc<STObject>>>>>,
+        base_overlay: Option<Arc<BTreeMap<Hash256, Option<Arc<STObject>>>>>,
+        spec_tracker: Arc<Mutex<SpeculativeTracker>>,
     ) -> Self {
         let state = match &self.state {
             StateStore::InMemory { map, .. } => StateStore::InMemory {
@@ -883,29 +978,93 @@ impl OpenView {
             rules: self.rules.clone(),
             fees: self.fees,
             open: self.open,
-            read_tracker: Some(read_tracker),
-            succ_tracker: Some(succ_tracker),
-            base_overlay: Some(base_overlay),
+            read_tracker: None,
+            spec_tracker: Some(spec_tracker),
+            base_overlay,
+            frozen_overlay,
             parent_layers: Vec::new(),
             pending_txs: Vec::new(),
-            sle_cache: HashMap::new(),
+            sle_cache: BTreeMap::new(),
             read_cache: Mutex::new(HashMap::new()),
             dirty_keys: BTreeSet::new(),
             write_log: None,
         }
     }
 
-    /// Extracts all state mutations `(key, Some(sle) | None)` written to a speculative fork,
+    /// Extracts all state mutations `(key, Some(Arc<sle>) | None)` written to a speculative fork,
     /// sorted ascending by key.
-    pub fn take_speculative_delta(&mut self) -> Vec<(Hash256, Option<STObject>)> {
+    pub fn take_speculative_delta(&mut self) -> Vec<(Hash256, Option<Arc<STObject>>)> {
         let dirty = std::mem::take(&mut self.dirty_keys);
         let mut out = Vec::with_capacity(dirty.len());
         for key in dirty {
-            if let Some(val) = self.sle_cache.remove(&key) {
+            let val = self
+                .sle_cache
+                .remove(&key)
+                .or_else(|| self.frozen_overlay.as_ref().and_then(|f| f.get(&key).cloned()));
+            if let Some(val) = val {
                 out.push((key, val));
             }
         }
         out
+    }
+
+    /// Commits a validated speculative transaction's state delta, burned drops, and `tx_id`
+    /// reservation into `self` without serializing metadata or mutating `tx_map` yet.
+    ///
+    /// Returns the assigned `TransactionIndex` (`self.tx_count` before increment) so the caller
+    /// can stamp `sfTransactionIndex`, encode `meta.to_bytes()` + `encode_tx_node_data` in
+    /// parallel, and bulk-insert into `tx_map` via [`Self::raw_tx_insert_preencoded_batch`].
+    ///
+    /// Note: Like [`Self::commit_speculative_tx`], mutations are applied incrementally; on any
+    /// returned `Err`, the caller must discard this working view rather than publishing it.
+    pub fn commit_speculative_tx_deferred(
+        &mut self,
+        tx_id: Hash256,
+        delta: Vec<(Hash256, Option<Arc<STObject>>)>,
+        drops_burned: u64,
+    ) -> Result<u32, TxEngineError> {
+        if self.tx_exists(&tx_id) {
+            return Err(TxEngineError::InvalidViewOperation(
+                "duplicate transaction id in ledger",
+            ));
+        }
+        let tx_index = self.tx_count;
+        self.tx_ids.insert(*tx_id.as_bytes());
+        self.tx_count = self.tx_count.saturating_add(1);
+        let fees_key = Keylet::fees().key;
+        let mut fees_touched = false;
+        for (key, val) in delta {
+            if key == fees_key {
+                fees_touched = true;
+            }
+            match val {
+                Some(sle) => self.raw_replace_arc(key, sle)?,
+                None => {
+                    let _ = self.raw_erase(&key)?;
+                }
+            }
+        }
+        if drops_burned > 0 {
+            self.raw_destroy_xrp(drops_burned);
+        }
+        if fees_touched {
+            self.sync_fees()?;
+        }
+        Ok(tx_index)
+    }
+
+    /// Bulk-inserts pre-encoded `(tx_id, payload)` entries into `self.tx_map` for transactions
+    /// previously reserved via [`Self::commit_speculative_tx_deferred`].
+    pub fn raw_tx_insert_preencoded_batch(
+        &mut self,
+        entries: Vec<([u8; 32], Vec<u8>)>,
+    ) -> Result<(), TxEngineError> {
+        if self.parent_layers.is_empty() {
+            self.tx_map.insert_batch_parallel(entries)?;
+        } else {
+            self.pending_txs.extend(entries);
+        }
+        Ok(())
     }
 
     /// Commits a validated speculative transaction's precomputed metadata (patching
@@ -915,7 +1074,7 @@ impl OpenView {
         tx_id: Hash256,
         tx_bytes: &[u8],
         mut meta: TransactionMetaData,
-        delta: Vec<(Hash256, Option<STObject>)>,
+        delta: Vec<(Hash256, Option<Arc<STObject>>)>,
         drops_burned: u64,
     ) -> Result<(), TxEngineError> {
         meta.object.set_u32(sf::TRANSACTION_INDEX, self.tx_count)?;
@@ -928,7 +1087,7 @@ impl OpenView {
                 fees_touched = true;
             }
             match val {
-                Some(sle) => self.raw_replace(key, &sle)?,
+                Some(sle) => self.raw_replace_arc(key, sle)?,
                 None => {
                     let _ = self.raw_erase(&key)?;
                 }
@@ -1007,19 +1166,37 @@ impl OpenView {
         matches!(self.state, StateStore::Backed(_))
     }
 
+    /// Drains and returns all buffered state mutations `(key, Some(Arc<sle>) | None)`
+    /// accumulated in this view, sorted ascending by key, for caller-side (e.g. parallel)
+    /// canonical serialization.
+    #[allow(clippy::type_complexity)]
+    pub fn take_dirty_entries(&mut self) -> Vec<([u8; 32], Option<Arc<STObject>>)> {
+        let dirty = std::mem::take(&mut self.dirty_keys);
+        let mut out = Vec::with_capacity(dirty.len());
+        for key in dirty {
+            let entry = self
+                .sle_cache
+                .get(&key)
+                .or_else(|| self.frozen_overlay.as_ref().and_then(|f| f.get(&key)));
+            if let Some(val) = entry {
+                out.push((key.0, val.as_ref().map(Arc::clone)));
+            }
+        }
+        out
+    }
+
     /// Serializes and returns all buffered state mutations `(key, Some(blob) | None)`
     /// accumulated in this view, sorted ascending by key.
     #[allow(clippy::type_complexity)]
     pub fn take_dirty_changes(
         &mut self,
     ) -> Result<Vec<([u8; 32], Option<Vec<u8>>)>, TxEngineError> {
-        let dirty = std::mem::take(&mut self.dirty_keys);
-        let mut out = Vec::with_capacity(dirty.len());
-        for key in dirty {
-            match self.sle_cache.get(&key) {
-                Some(Some(sle)) => out.push((key.0, Some(serialize(sle)?))),
-                Some(None) => out.push((key.0, None)),
-                None => {}
+        let entries = self.take_dirty_entries();
+        let mut out = Vec::with_capacity(entries.len());
+        for (key, val) in entries {
+            match val {
+                Some(sle) => out.push((key, Some(serialize(&sle)?))),
+                None => out.push((key, None)),
             }
         }
         Ok(out)
@@ -1036,7 +1213,11 @@ impl OpenView {
             unreachable!()
         };
         while let Some(key) = remaining.iter().next().copied() {
-            let step: Result<(), TxEngineError> = match self.sle_cache.get(&key) {
+            let entry = self
+                .sle_cache
+                .get(&key)
+                .or_else(|| self.frozen_overlay.as_ref().and_then(|f| f.get(&key)));
+            let step: Result<(), TxEngineError> = match entry {
                 Some(Some(sle)) => serialize(sle)
                     .map_err(TxEngineError::from)
                     .and_then(|bytes| {
@@ -1072,13 +1253,22 @@ impl OpenView {
             deferred: false,
         } = &mut self.state
         {
-            self.sle_cache.remove(&key);
             self.dirty_keys.remove(&key);
             map.upsert(*key.as_bytes(), bytes.to_vec())?;
+            if self
+                .frozen_overlay
+                .as_ref()
+                .is_some_and(|f| f.contains_key(&key))
+            {
+                let sle = STObject::from_bytes(bytes)?;
+                self.sle_cache.insert(key, Some(Arc::new(sle)));
+            } else {
+                self.sle_cache.remove(&key);
+            }
             return Ok(());
         }
         let sle = STObject::from_bytes(bytes)?;
-        self.sle_cache.insert(key, Some(sle));
+        self.sle_cache.insert(key, Some(Arc::new(sle)));
         self.dirty_keys.insert(key);
         Ok(())
     }
@@ -1149,7 +1339,7 @@ impl OpenView {
         if let Some(log) = &mut self.write_log {
             log.push(key);
         }
-        self.sle_cache.insert(key, Some(sle));
+        self.sle_cache.insert(key, Some(Arc::new(sle)));
         match &mut self.state {
             StateStore::InMemory {
                 map,
@@ -1172,13 +1362,27 @@ impl OpenView {
             } => Some(serialize(sle)?),
             _ => None,
         };
-        self.raw_replace_preencoded(key, sle.clone(), bytes)
+        self.raw_replace_preencoded(key, Arc::new(sle.clone()), bytes)
+    }
+
+    fn raw_replace_arc(
+        &mut self,
+        key: Hash256,
+        sle: Arc<STObject>,
+    ) -> Result<(), TxEngineError> {
+        let bytes = match &self.state {
+            StateStore::InMemory {
+                deferred: false, ..
+            } => Some(serialize(&sle)?),
+            _ => None,
+        };
+        self.raw_replace_preencoded(key, sle, bytes)
     }
 
     fn raw_replace_preencoded(
         &mut self,
         key: Hash256,
-        sle: STObject,
+        sle: Arc<STObject>,
         bytes: Option<Vec<u8>>,
     ) -> Result<(), TxEngineError> {
         if let Some(log) = &mut self.write_log {
@@ -1259,7 +1463,7 @@ impl OpenView {
         struct Rollback<'a> {
             view: &'a mut OpenView,
             depth: usize,
-            saved_reads: Option<Mutex<HashMap<Hash256, Option<STObject>>>>,
+            saved_reads: Option<Mutex<HashMap<Hash256, Option<Arc<STObject>>>>>,
         }
         impl Drop for Rollback<'_> {
             fn drop(&mut self) {
@@ -1334,10 +1538,10 @@ impl OpenView {
     }
 
     /// Looks up `key` across the active delta, `parent_layers` (nearest parent first),
-    /// and `base_overlay`. Returns `Some(Some(sle))` for live, `Some(None)` for tombstone,
-    /// or `None` when the key is not present in any overlay layer.
+    /// `base_overlay`, and `frozen_overlay`. Returns `Some(Some(&Arc<sle>))` for live,
+    /// `Some(None)` for tombstone, or `None` when not present in any overlay layer.
     #[inline]
-    fn lookup_overlay(&self, key: &Hash256) -> Option<Option<&STObject>> {
+    fn lookup_overlay_arc(&self, key: &Hash256) -> Option<Option<&Arc<STObject>>> {
         if let Some(v) = self.sle_cache.get(key) {
             return Some(v.as_ref());
         }
@@ -1349,7 +1553,15 @@ impl OpenView {
         if let Some(v) = self.base_overlay.as_ref().and_then(|ov| ov.get(key)) {
             return Some(v.as_ref());
         }
+        if let Some(v) = self.frozen_overlay.as_ref().and_then(|ov| ov.get(key)) {
+            return Some(v.as_ref());
+        }
         None
+    }
+
+    #[inline]
+    fn lookup_overlay(&self, key: &Hash256) -> Option<Option<&STObject>> {
+        self.lookup_overlay_arc(key).map(|v| v.map(Arc::as_ref))
     }
 
     /// Deletes an SLE directly from the state `SHAMap` (`rawErase`).
@@ -1518,18 +1730,23 @@ impl ReadView for OpenView {
         &self.fees
     }
 
-    fn read(&self, keylet: &Keylet) -> Result<Option<STObject>, TxEngineError> {
+    fn read_arc(&self, keylet: &Keylet) -> Result<Option<Arc<STObject>>, TxEngineError> {
         if let Some(tracker) = &self.read_tracker {
             if let Ok(mut guard) = tracker.lock() {
                 guard.insert(keylet.key);
             }
         }
-        if let Some(cached) = self.lookup_overlay(&keylet.key) {
+        if let Some(tracker) = &self.spec_tracker {
+            if let Ok(mut guard) = tracker.lock() {
+                guard.read_keys.push(keylet.key);
+            }
+        }
+        if let Some(cached) = self.lookup_overlay_arc(&keylet.key) {
             let Some(sle) = cached else {
                 return Ok(None);
             };
             check_keylet_type(keylet, sle)?;
-            return Ok(Some(sle.clone()));
+            return Ok(Some(Arc::clone(sle)));
         }
         if let Ok(rc) = self.read_cache.lock() {
             if let Some(cached) = rc.get(&keylet.key) {
@@ -1537,7 +1754,7 @@ impl ReadView for OpenView {
                     return Ok(None);
                 };
                 check_keylet_type(keylet, sle)?;
-                return Ok(Some(sle.clone()));
+                return Ok(Some(Arc::clone(sle)));
             }
         }
         let Some(bytes) = self.base_get(keylet.key.as_bytes())? else {
@@ -1546,18 +1763,27 @@ impl ReadView for OpenView {
             }
             return Ok(None);
         };
-        let sle = STObject::from_bytes(&bytes)?;
+        let sle = Arc::new(STObject::from_bytes(&bytes)?);
         if let Ok(mut rc) = self.read_cache.lock() {
-            rc.insert(keylet.key, Some(sle.clone()));
+            rc.insert(keylet.key, Some(Arc::clone(&sle)));
         }
         check_keylet_type(keylet, &sle)?;
         Ok(Some(sle))
+    }
+
+    fn read(&self, keylet: &Keylet) -> Result<Option<STObject>, TxEngineError> {
+        Ok(self.read_arc(keylet)?.map(|a| (*a).clone()))
     }
 
     fn exists(&self, keylet: &Keylet) -> Result<bool, TxEngineError> {
         if let Some(tracker) = &self.read_tracker {
             if let Ok(mut guard) = tracker.lock() {
                 guard.insert(keylet.key);
+            }
+        }
+        if let Some(tracker) = &self.spec_tracker {
+            if let Ok(mut guard) = tracker.lock() {
+                guard.read_keys.push(keylet.key);
             }
         }
         if let Some(cached) = self.lookup_overlay(&keylet.key) {
@@ -1593,75 +1819,111 @@ impl ReadView for OpenView {
     }
 
     fn succ(&self, key: &Hash256, limit: Option<&Hash256>) -> Option<Hash256> {
-        if let Some(tracker) = &self.succ_tracker {
-            tracker.store(true, Ordering::Relaxed);
-        }
-        if self.parent_layers.is_empty()
+        let result = if self.parent_layers.is_empty()
             && self.base_overlay.is_none()
+            && self.frozen_overlay.is_none()
             && (!self.is_deferred() || self.sle_cache.is_empty())
         {
-            return self
-                .base_succ(key.as_bytes(), limit.map(Hash256::as_bytes))
-                .map(Hash256);
-        }
-        let mut overlay_cand: Option<Hash256> = self
-            .sle_cache
-            .iter()
-            .filter_map(|(k, v)| {
-                (v.is_some() && k > key && limit.is_none_or(|lim| k < lim)).then_some(*k)
-            })
-            .min();
+            self.base_succ(key.as_bytes(), limit.map(Hash256::as_bytes))
+                .map(Hash256)
+        } else {
+            let eff_upper = |cur: Option<Hash256>| -> Option<Hash256> {
+                match (limit, cur) {
+                    (Some(l), Some(c)) => Some((*l).min(c)),
+                    (Some(l), None) => Some(*l),
+                    (None, Some(c)) => Some(c),
+                    (None, None) => None,
+                }
+            };
+            let range_upper = |upper: Option<Hash256>| -> Option<Bound<Hash256>> {
+                match upper {
+                    Some(u) if *key >= u => None,
+                    Some(u) => Some(Bound::Excluded(u)),
+                    None => Some(Bound::Unbounded),
+                }
+            };
 
-        for layer in self.parent_layers.iter().rev() {
-            let cand = layer
-                .sle_cache
-                .iter()
-                .filter_map(|(k, v)| {
-                    (v.is_some()
-                        && k > key
-                        && limit.is_none_or(|lim| k < lim)
-                        && overlay_cand.is_none_or(|cur| k < &cur)
-                        && matches!(self.lookup_overlay(k), Some(Some(_))))
-                    .then_some(*k)
-                })
-                .min();
-            if let Some(c) = cand {
-                overlay_cand = Some(overlay_cand.map_or(c, |cur| cur.min(c)));
+            let mut overlay_cand: Option<Hash256> = range_upper(eff_upper(None)).and_then(|ub| {
+                self.sle_cache
+                    .range((Bound::Excluded(*key), ub))
+                    .find_map(|(k, v)| v.is_some().then_some(*k))
+            });
+
+            for layer in self.parent_layers.iter().rev() {
+                if let Some(ub) = range_upper(eff_upper(overlay_cand)) {
+                    if let Some(c) = layer
+                        .sle_cache
+                        .range((Bound::Excluded(*key), ub))
+                        .find_map(|(k, v)| {
+                            (v.is_some() && matches!(self.lookup_overlay(k), Some(Some(_))))
+                                .then_some(*k)
+                        })
+                    {
+                        overlay_cand = Some(overlay_cand.map_or(c, |cur| cur.min(c)));
+                    }
+                }
+            }
+
+            if let Some(ov) = &self.base_overlay {
+                if let Some(ub) = range_upper(eff_upper(overlay_cand)) {
+                    if let Some(c) = ov.range((Bound::Excluded(*key), ub)).find_map(|(k, v)| {
+                        (v.is_some() && matches!(self.lookup_overlay(k), Some(Some(_))))
+                            .then_some(*k)
+                    }) {
+                        overlay_cand = Some(overlay_cand.map_or(c, |cur| cur.min(c)));
+                    }
+                }
+            }
+
+            if let Some(ov) = &self.frozen_overlay {
+                if let Some(ub) = range_upper(eff_upper(overlay_cand)) {
+                    if let Some(c) = ov.range((Bound::Excluded(*key), ub)).find_map(|(k, v)| {
+                        (v.is_some() && matches!(self.lookup_overlay(k), Some(Some(_))))
+                            .then_some(*k)
+                    }) {
+                        overlay_cand = Some(overlay_cand.map_or(c, |cur| cur.min(c)));
+                    }
+                }
+            }
+
+            let base_limit = eff_upper(overlay_cand);
+            let mut base_cand = None;
+            if base_limit.is_none_or(|u| *key < u) {
+                let mut cursor = *key;
+                while let Some(next) = self
+                    .base_succ(cursor.as_bytes(), base_limit.as_ref().map(Hash256::as_bytes))
+                    .map(Hash256)
+                {
+                    if matches!(self.lookup_overlay(&next), Some(None)) {
+                        cursor = next;
+                        continue;
+                    }
+                    base_cand = Some(next);
+                    break;
+                }
+            }
+
+            [overlay_cand, base_cand].into_iter().flatten().min()
+        };
+
+        if let Some(tracker) = &self.spec_tracker {
+            if let Ok(mut guard) = tracker.lock() {
+                guard.succ_ranges.push(match result {
+                    Some(found) => SuccRange {
+                        start: *key,
+                        end: Some(found),
+                        end_inclusive: true,
+                    },
+                    None => SuccRange {
+                        start: *key,
+                        end: limit.copied(),
+                        end_inclusive: false,
+                    },
+                });
             }
         }
 
-        if let Some(ov) = &self.base_overlay {
-            let cand = ov
-                .iter()
-                .filter_map(|(k, v)| {
-                    (v.is_some()
-                        && k > key
-                        && limit.is_none_or(|lim| k < lim)
-                        && overlay_cand.is_none_or(|cur| k < &cur)
-                        && matches!(self.lookup_overlay(k), Some(Some(_))))
-                    .then_some(*k)
-                })
-                .min();
-            if let Some(c) = cand {
-                overlay_cand = Some(overlay_cand.map_or(c, |cur| cur.min(c)));
-            }
-        }
-
-        let mut base_cand = None;
-        let mut cursor = *key;
-        while let Some(next) = self
-            .base_succ(cursor.as_bytes(), limit.map(Hash256::as_bytes))
-            .map(Hash256)
-        {
-            if matches!(self.lookup_overlay(&next), Some(None)) {
-                cursor = next;
-                continue;
-            }
-            base_cand = Some(next);
-            break;
-        }
-
-        [overlay_cand, base_cand].into_iter().flatten().min()
+        result
     }
 
     fn tx_exists(&self, tx_id: &Hash256) -> bool {
@@ -2050,7 +2312,7 @@ impl SandboxCommit {
                         to.raw_insert_preencoded(k, sle, bytes)?;
                     }
                     PreparedWrite::Replace(k, sle, bytes) => {
-                        to.raw_replace_preencoded(k, sle, bytes)?;
+                        to.raw_replace_preencoded(k, Arc::new(sle), bytes)?;
                     }
                     PreparedWrite::Erase(k) => {
                         let _ = to.raw_erase(&k)?;
@@ -2722,5 +2984,77 @@ mod tests {
         let issuer_bal = sb2.balance_hook_mpt(&issuer, &mpt_id, 1_000);
         assert_eq!(issuer_bal.mantissa(), 0);
         assert!(!issuer_bal.is_negative());
+    }
+
+    #[test]
+    fn speculative_fork_succ_ranges_and_overlay_tombstones() {
+        let mut parent = OpenView::genesis(Rules::empty(), FeeSettings::default(), false);
+        parent.set_deferred_flush(true).unwrap();
+
+        let dummy_sle = |seq: u32| {
+            let mut sle = STObject::new();
+            sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot as u16)
+                .unwrap();
+            sle.set_u32(sf::SEQUENCE, seq).unwrap();
+            sle
+        };
+
+        let k1 = Hash256([0x10; 32]);
+        let k2 = Hash256([0x20; 32]);
+        let k3 = Hash256([0x30; 32]);
+        let k4 = Hash256([0x40; 32]);
+        let k5 = Hash256([0x50; 32]);
+
+        parent.raw_insert(k1, &dummy_sle(1)).unwrap();
+        parent.raw_insert(k3, &dummy_sle(3)).unwrap();
+        parent.raw_insert(k5, &dummy_sle(5)).unwrap();
+
+        let base_overlay = parent.snapshot_overlay();
+        let tracker = Arc::new(Mutex::new(SpeculativeTracker::with_capacity(8, 8)));
+        let mut fork = parent.fork_speculative(base_overlay, Arc::clone(&tracker));
+
+        // Erase k3 in fork, insert k2 in fork; succ(k1, Some(k5)) should return k2,
+        // succ(k2, Some(k5)) should skip tombstoned k3 and return None (< k5).
+        fork.raw_erase(&k3).unwrap();
+        fork.raw_insert(k2, &dummy_sle(2)).unwrap();
+
+        assert_eq!(fork.succ(&k1, Some(&k5)), Some(k2));
+        assert_eq!(fork.succ(&k2, Some(&k5)), None);
+        assert_eq!(fork.succ(&k2, None), Some(k5));
+        // Edge case: start >= limit must return None without panicking.
+        assert_eq!(fork.succ(&k4, Some(&k4)), None);
+        assert_eq!(fork.succ(&k5, Some(&k1)), None);
+
+        let guard = tracker.lock().unwrap();
+        assert_eq!(
+            guard.succ_ranges,
+            vec![
+                SuccRange {
+                    start: k1,
+                    end: Some(k2),
+                    end_inclusive: true,
+                },
+                SuccRange {
+                    start: k2,
+                    end: Some(k5),
+                    end_inclusive: false,
+                },
+                SuccRange {
+                    start: k2,
+                    end: Some(k5),
+                    end_inclusive: true,
+                },
+                SuccRange {
+                    start: k4,
+                    end: Some(k4),
+                    end_inclusive: false,
+                },
+                SuccRange {
+                    start: k5,
+                    end: Some(k1),
+                    end_inclusive: false,
+                },
+            ]
+        );
     }
 }

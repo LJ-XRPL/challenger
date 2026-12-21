@@ -2281,3 +2281,1298 @@ fn ledger_manager_online_delete_and_retention_never_prune_tip_and_keep_window_re
         assert_eq!(snap.header.ledger_seq, seq);
     }
 }
+
+#[test]
+fn block_stm_complex_dex_nft_path_payment_matches_sequential_bit_for_bit() {
+    let dir_seq = temp_dir("block_stm_complex_seq");
+    let dir_par = temp_dir("block_stm_complex_par");
+
+    let make_mgr = |dir: &Path| {
+        let ini = format!(
+            "[node_db]\ntype = bonneville\npath = {}/nodes\n[database_path]\n{}/db\n",
+            dir.display(),
+            dir.display()
+        );
+        let mut cfg = ValidatorConfig::from_ini_str(&ini, dir).unwrap();
+        cfg.start_fresh = true;
+        cfg.standalone = true;
+        let mgr = LedgerManager::open_or_init(&cfg).unwrap();
+        assert!(mgr.has_bonneville());
+        mgr
+    };
+
+    let mut mgr_seq = make_mgr(&dir_seq);
+    let mut mgr_par = make_mgr(&dir_par);
+
+    let (gen_pk, gen_sk) = Seed::from_passphrase("masterpassphrase")
+        .derive_account_keypair(KeyType::Secp256k1)
+        .unwrap();
+    let gen_id = gen_pk.account_id();
+
+    let sign_raw = |mut tx: STObject,
+                    pk: &xrpl_crypto::AccountPublicKey,
+                    sk: &xrpl_crypto::AccountPrivateKey|
+     -> Vec<u8> {
+        tx.set_vl(sf::SIGNING_PUB_KEY, pk.as_bytes().to_vec())
+            .unwrap();
+        sign_transaction(&mut tx, pk.as_public_key(), sk.as_secret_key()).unwrap();
+        serialize(&tx).unwrap()
+    };
+
+    let make_xrp_payment = |src_id: AccountId, dst_id: AccountId, drops: u64, seq: u32| {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, src_id).unwrap();
+        tx.set_account(sf::DESTINATION, dst_id).unwrap();
+        tx.set_amount(sf::AMOUNT, xrpl_codec::STAmount::xrp(drops).unwrap())
+            .unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx
+    };
+
+    let make_trust_set = |acct: AccountId, limit: xrpl_codec::STAmount, seq: u32| {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::TrustSet as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, acct).unwrap();
+        tx.set_amount(sf::LIMIT_AMOUNT, limit).unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx
+    };
+
+    let make_iou_payment =
+        |src_id: AccountId, dst_id: AccountId, amount: xrpl_codec::STAmount, seq: u32| {
+            let mut tx = STObject::new();
+            tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+                .unwrap();
+            tx.set_account(sf::ACCOUNT, src_id).unwrap();
+            tx.set_account(sf::DESTINATION, dst_id).unwrap();
+            tx.set_amount(sf::AMOUNT, amount).unwrap();
+            tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+                .unwrap();
+            tx.set_u32(sf::SEQUENCE, seq).unwrap();
+            tx
+        };
+
+    let make_offer_create = |acct: AccountId,
+                             taker_pays: xrpl_codec::STAmount,
+                             taker_gets: xrpl_codec::STAmount,
+                             seq: u32| {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::OfferCreate as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, acct).unwrap();
+        tx.set_amount(sf::TAKER_PAYS, taker_pays).unwrap();
+        tx.set_amount(sf::TAKER_GETS, taker_gets).unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx
+    };
+
+    let make_cross_payment = |src_id: AccountId,
+                              dst_id: AccountId,
+                              amount: xrpl_codec::STAmount,
+                              send_max: xrpl_codec::STAmount,
+                              seq: u32| {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, src_id).unwrap();
+        tx.set_account(sf::DESTINATION, dst_id).unwrap();
+        tx.set_amount(sf::AMOUNT, amount).unwrap();
+        tx.set_amount(sf::SEND_MAX, send_max).unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx
+    };
+
+    let make_nft_mint = |acct: AccountId, taxon: u32, seq: u32| {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::NFTokenMint as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, acct).unwrap();
+        tx.set_u32(sf::NFTOKEN_TAXON, taxon).unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx
+    };
+
+    let usd = xrpl_codec::Currency::from_bytes([
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b'U', b'S', b'D', 0, 0, 0, 0, 0,
+    ]);
+    let eur = xrpl_codec::Currency::from_bytes([
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b'E', b'U', b'R', 0, 0, 0, 0, 0,
+    ]);
+    let gbp = xrpl_codec::Currency::from_bytes([
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b'G', b'B', b'P', 0, 0, 0, 0, 0,
+    ]);
+
+    // 36 accounts + 3 issuers (USD, EUR, GBP).
+    let accounts: Vec<_> = (0..36u32)
+        .map(|i| {
+            Seed::from_passphrase(&format!("cx_acct_{i}"))
+                .derive_account_keypair(KeyType::Secp256k1)
+                .unwrap()
+        })
+        .collect();
+    let (usd_pk, usd_sk) = Seed::from_passphrase("cx_usd_issuer")
+        .derive_account_keypair(KeyType::Secp256k1)
+        .unwrap();
+    let (eur_pk, eur_sk) = Seed::from_passphrase("cx_eur_issuer")
+        .derive_account_keypair(KeyType::Secp256k1)
+        .unwrap();
+    let (gbp_pk, gbp_sk) = Seed::from_passphrase("cx_gbp_issuer")
+        .derive_account_keypair(KeyType::Secp256k1)
+        .unwrap();
+    let usd_id = usd_pk.account_id();
+    let eur_id = eur_pk.account_id();
+    let gbp_id = gbp_pk.account_id();
+
+    // Ledger 2: fund all accounts and issuers.
+    let mut fund_set = TxSet::new();
+    let mut gen_seq = 1u32;
+    for (pk, _) in &accounts {
+        let tx = make_xrp_payment(gen_id, pk.account_id(), 500_000_000, gen_seq);
+        fund_set.insert_raw(sign_raw(tx, &gen_pk, &gen_sk)).unwrap();
+        gen_seq += 1;
+    }
+    for id in [usd_id, eur_id, gbp_id] {
+        let tx = make_xrp_payment(gen_id, id, 500_000_000, gen_seq);
+        fund_set.insert_raw(sign_raw(tx, &gen_pk, &gen_sk)).unwrap();
+        gen_seq += 1;
+    }
+    let fund_req = CloseLedgerRequest {
+        parent_header: mgr_seq.lcl_snapshot().unwrap().header,
+        ordered_txs: canonical_tx_order(&fund_set).unwrap(),
+        tx_set: fund_set,
+        close_time: 100,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+    let l2_seq = mgr_seq.close_ledger(&fund_req).unwrap();
+    let l2_par = mgr_par.close_ledger(&fund_req).unwrap();
+    assert_eq!(l2_seq.hash, l2_par.hash);
+
+    let acct_seq = |mgr: &LedgerManager, hdr: &LedgerHeader, id: &AccountId| -> u32 {
+        let snap = mgr.flat_snapshot_for(hdr).unwrap();
+        let raw = snap
+            .get(&Keylet::account(id).key.0)
+            .unwrap()
+            .expect("account exists");
+        STObject::from_bytes(&raw)
+            .unwrap()
+            .get_u32(&sf::SEQUENCE)
+            .unwrap()
+    };
+
+    // Ledger 3: establish trustlines and seed IOUs across 3 disjoint orderbook groups:
+    //   accounts[0..8]:   USD
+    //   accounts[8..16]:  EUR
+    //   accounts[16..24]: GBP
+    let mut setup_set = TxSet::new();
+    let base_s = acct_seq(&mgr_seq, &l2_seq, &accounts[0].0.account_id());
+    for (pk, sk) in &accounts[0..8] {
+        let ts = make_trust_set(
+            pk.account_id(),
+            xrpl_codec::STAmount::iou_from_u64(50_000, 0, false, usd, usd_id).unwrap(),
+            base_s,
+        );
+        setup_set.insert_raw(sign_raw(ts, pk, sk)).unwrap();
+    }
+    for (pk, sk) in &accounts[8..16] {
+        let ts = make_trust_set(
+            pk.account_id(),
+            xrpl_codec::STAmount::iou_from_u64(50_000, 0, false, eur, eur_id).unwrap(),
+            base_s,
+        );
+        setup_set.insert_raw(sign_raw(ts, pk, sk)).unwrap();
+    }
+    for (pk, sk) in &accounts[16..24] {
+        let ts = make_trust_set(
+            pk.account_id(),
+            xrpl_codec::STAmount::iou_from_u64(50_000, 0, false, gbp, gbp_id).unwrap(),
+            base_s,
+        );
+        setup_set.insert_raw(sign_raw(ts, pk, sk)).unwrap();
+    }
+    let setup_req = CloseLedgerRequest {
+        parent_header: l2_seq.clone(),
+        ordered_txs: canonical_tx_order(&setup_set).unwrap(),
+        tx_set: setup_set,
+        close_time: 110,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+    let l3_seq = mgr_seq.close_ledger(&setup_req).unwrap();
+    let l3_par = mgr_par.close_ledger(&setup_req).unwrap();
+    assert_eq!(l3_seq.hash, l3_par.hash);
+
+    // Ledger 4: issue IOUs to makers (even indices) in each book.
+    let mut issue_set = TxSet::new();
+    let mut usd_s = acct_seq(&mgr_seq, &l3_seq, &usd_id);
+    let mut eur_s = acct_seq(&mgr_seq, &l3_seq, &eur_id);
+    let mut gbp_s = acct_seq(&mgr_seq, &l3_seq, &gbp_id);
+    for (pk, _) in &accounts[0..4] {
+        let pay = make_iou_payment(
+            usd_id,
+            pk.account_id(),
+            xrpl_codec::STAmount::iou_from_u64(5_000, 0, false, usd, usd_id).unwrap(),
+            usd_s,
+        );
+        issue_set
+            .insert_raw(sign_raw(pay, &usd_pk, &usd_sk))
+            .unwrap();
+        usd_s += 1;
+    }
+    for (pk, _) in &accounts[8..12] {
+        let pay = make_iou_payment(
+            eur_id,
+            pk.account_id(),
+            xrpl_codec::STAmount::iou_from_u64(5_000, 0, false, eur, eur_id).unwrap(),
+            eur_s,
+        );
+        issue_set
+            .insert_raw(sign_raw(pay, &eur_pk, &eur_sk))
+            .unwrap();
+        eur_s += 1;
+    }
+    for (pk, _) in &accounts[16..20] {
+        let pay = make_iou_payment(
+            gbp_id,
+            pk.account_id(),
+            xrpl_codec::STAmount::iou_from_u64(5_000, 0, false, gbp, gbp_id).unwrap(),
+            gbp_s,
+        );
+        issue_set
+            .insert_raw(sign_raw(pay, &gbp_pk, &gbp_sk))
+            .unwrap();
+        gbp_s += 1;
+    }
+    let issue_req = CloseLedgerRequest {
+        parent_header: l3_seq.clone(),
+        ordered_txs: canonical_tx_order(&issue_set).unwrap(),
+        tx_set: issue_set,
+        close_time: 120,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+    let l4_seq = mgr_seq.close_ledger(&issue_req).unwrap();
+    let l4_par = mgr_par.close_ledger(&issue_req).unwrap();
+    assert_eq!(l4_seq.hash, l4_par.hash);
+
+    // Ledger 5: complex parallel workload mixing:
+    //   1) Resting OfferCreates across 3 disjoint orderbooks (USD/XRP, EUR/XRP, GBP/XRP)
+    //   2) Crossing OfferCreates hitting the same orderbooks (exercising `succ_ranges` invalidation)
+    //   3) Cross-currency `SendMax` Payments sweeping offers across USD, EUR, GBP books
+    //   4) NFTokenMints across 12 independent owners + same-owner multi-mint (exercising NFTokenPage `succ`)
+    let mut complex_set = TxSet::new();
+    let mut seqs: Vec<u32> = accounts
+        .iter()
+        .map(|(pk, _)| acct_seq(&mgr_seq, &l4_seq, &pk.account_id()))
+        .collect();
+
+    // USD book: makers [0..4] sell USD for XRP; takers [4..6] buy USD via OfferCreate; [6..8] via SendMax Payment.
+    for i in 0..4usize {
+        let (pk, sk) = &accounts[i];
+        let offer = make_offer_create(
+            pk.account_id(),
+            xrpl_codec::STAmount::xrp(5_000_000 + (i as u64) * 100_000).unwrap(),
+            xrpl_codec::STAmount::iou_from_u64(100, 0, false, usd, usd_id).unwrap(),
+            seqs[i],
+        );
+        complex_set.insert_raw(sign_raw(offer, pk, sk)).unwrap();
+        seqs[i] += 1;
+    }
+    for i in 4..6usize {
+        let (pk, sk) = &accounts[i];
+        let offer = make_offer_create(
+            pk.account_id(),
+            xrpl_codec::STAmount::iou_from_u64(50, 0, false, usd, usd_id).unwrap(),
+            xrpl_codec::STAmount::xrp(3_000_000).unwrap(),
+            seqs[i],
+        );
+        complex_set.insert_raw(sign_raw(offer, pk, sk)).unwrap();
+        seqs[i] += 1;
+    }
+    for i in 6..8usize {
+        let (pk, sk) = &accounts[i];
+        let pay = make_cross_payment(
+            pk.account_id(),
+            pk.account_id(),
+            xrpl_codec::STAmount::iou_from_u64(25, 0, false, usd, usd_id).unwrap(),
+            xrpl_codec::STAmount::xrp(2_000_000).unwrap(),
+            seqs[i],
+        );
+        complex_set.insert_raw(sign_raw(pay, pk, sk)).unwrap();
+        seqs[i] += 1;
+    }
+
+    // EUR book: makers [8..12] sell EUR for XRP; takers [12..14] OfferCreate; [14..16] SendMax Payment.
+    for i in 8..12usize {
+        let (pk, sk) = &accounts[i];
+        let offer = make_offer_create(
+            pk.account_id(),
+            xrpl_codec::STAmount::xrp(4_000_000 + ((i - 8) as u64) * 100_000).unwrap(),
+            xrpl_codec::STAmount::iou_from_u64(100, 0, false, eur, eur_id).unwrap(),
+            seqs[i],
+        );
+        complex_set.insert_raw(sign_raw(offer, pk, sk)).unwrap();
+        seqs[i] += 1;
+    }
+    for i in 12..14usize {
+        let (pk, sk) = &accounts[i];
+        let offer = make_offer_create(
+            pk.account_id(),
+            xrpl_codec::STAmount::iou_from_u64(50, 0, false, eur, eur_id).unwrap(),
+            xrpl_codec::STAmount::xrp(2_500_000).unwrap(),
+            seqs[i],
+        );
+        complex_set.insert_raw(sign_raw(offer, pk, sk)).unwrap();
+        seqs[i] += 1;
+    }
+    for i in 14..16usize {
+        let (pk, sk) = &accounts[i];
+        let pay = make_cross_payment(
+            pk.account_id(),
+            pk.account_id(),
+            xrpl_codec::STAmount::iou_from_u64(25, 0, false, eur, eur_id).unwrap(),
+            xrpl_codec::STAmount::xrp(1_500_000).unwrap(),
+            seqs[i],
+        );
+        complex_set.insert_raw(sign_raw(pay, pk, sk)).unwrap();
+        seqs[i] += 1;
+    }
+
+    // GBP book: makers [16..20] sell GBP for XRP; takers [20..22] OfferCreate; [22..24] SendMax Payment.
+    for i in 16..20usize {
+        let (pk, sk) = &accounts[i];
+        let offer = make_offer_create(
+            pk.account_id(),
+            xrpl_codec::STAmount::xrp(6_000_000 + ((i - 16) as u64) * 100_000).unwrap(),
+            xrpl_codec::STAmount::iou_from_u64(100, 0, false, gbp, gbp_id).unwrap(),
+            seqs[i],
+        );
+        complex_set.insert_raw(sign_raw(offer, pk, sk)).unwrap();
+        seqs[i] += 1;
+    }
+    for i in 20..22usize {
+        let (pk, sk) = &accounts[i];
+        let offer = make_offer_create(
+            pk.account_id(),
+            xrpl_codec::STAmount::iou_from_u64(50, 0, false, gbp, gbp_id).unwrap(),
+            xrpl_codec::STAmount::xrp(3_500_000).unwrap(),
+            seqs[i],
+        );
+        complex_set.insert_raw(sign_raw(offer, pk, sk)).unwrap();
+        seqs[i] += 1;
+    }
+    for i in 22..24usize {
+        let (pk, sk) = &accounts[i];
+        let pay = make_cross_payment(
+            pk.account_id(),
+            pk.account_id(),
+            xrpl_codec::STAmount::iou_from_u64(25, 0, false, gbp, gbp_id).unwrap(),
+            xrpl_codec::STAmount::xrp(2_000_000).unwrap(),
+            seqs[i],
+        );
+        complex_set.insert_raw(sign_raw(pay, pk, sk)).unwrap();
+        seqs[i] += 1;
+    }
+
+    // NFTokenMints: accounts[24..36] mint NFTs (including 2 mints each for [24..28] to test same-owner contention).
+    for i in 24..36usize {
+        let (pk, sk) = &accounts[i];
+        let mint1 = make_nft_mint(pk.account_id(), i as u32, seqs[i]);
+        complex_set.insert_raw(sign_raw(mint1, pk, sk)).unwrap();
+        seqs[i] += 1;
+        if i < 28 {
+            let mint2 = make_nft_mint(pk.account_id(), (i + 100) as u32, seqs[i]);
+            complex_set.insert_raw(sign_raw(mint2, pk, sk)).unwrap();
+            seqs[i] += 1;
+        }
+    }
+
+    let ordered = canonical_tx_order(&complex_set).unwrap();
+    assert!(ordered.len() >= 40);
+    let complex_req = CloseLedgerRequest {
+        parent_header: l4_seq.clone(),
+        tx_set: complex_set,
+        ordered_txs: ordered,
+        close_time: 130,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+
+    let (res_seq, _) = mgr_seq
+        .close_ledger_deferred_with_mode(&complex_req, false)
+        .unwrap();
+    let (res_par, _) = mgr_par
+        .close_ledger_deferred_with_mode(&complex_req, true)
+        .unwrap();
+
+    assert_eq!(
+        res_par.header.account_hash, res_seq.header.account_hash,
+        "complex DEX/NFT/SendMax parallel close must match sequential account_hash bit-for-bit"
+    );
+    assert_eq!(
+        res_par.header.tx_hash, res_seq.header.tx_hash,
+        "complex DEX/NFT/SendMax parallel close must match sequential tx_hash bit-for-bit"
+    );
+    assert_eq!(
+        res_par.header.hash, res_seq.header.hash,
+        "complex DEX/NFT/SendMax parallel close must match sequential ledger hash bit-for-bit"
+    );
+    assert_eq!(res_par.header.drops, res_seq.header.drops);
+    assert_eq!(res_par.applied_txs, res_seq.applied_txs);
+    assert_eq!(res_par.failed_txs, res_seq.failed_txs);
+    assert_eq!(res_par.retried_txs, res_seq.retried_txs);
+    assert!(
+        res_par.applied_txs.len() >= 30,
+        "expected most complex DEX/NFT/SendMax txs to apply, got {}",
+        res_par.applied_txs.len()
+    );
+
+    let _ = std::fs::remove_dir_all(dir_seq);
+    let _ = std::fs::remove_dir_all(dir_par);
+}
+
+#[test]
+#[ignore = "release-mode throughput benchmark: run with `cargo test --release -p xrpl-validator --lib bench_block_stm_complex_300_tx -- --ignored --nocapture`"]
+fn bench_block_stm_complex_300_tx() {
+    let dir_seq = temp_dir("bench_complex_seq");
+    let dir_par = temp_dir("bench_complex_par");
+
+    let make_mgr = |dir: &Path| {
+        let ini = format!(
+            "[node_db]\ntype = bonneville\npath = {}/nodes\n[database_path]\n{}/db\n",
+            dir.display(),
+            dir.display()
+        );
+        let mut cfg = ValidatorConfig::from_ini_str(&ini, dir).unwrap();
+        cfg.start_fresh = true;
+        cfg.standalone = true;
+        LedgerManager::open_or_init(&cfg).unwrap()
+    };
+
+    let mut mgr_seq = make_mgr(&dir_seq);
+    let mut mgr_par = make_mgr(&dir_par);
+
+    let (gen_pk, gen_sk) = Seed::from_passphrase("masterpassphrase")
+        .derive_account_keypair(KeyType::Secp256k1)
+        .unwrap();
+    let gen_id = gen_pk.account_id();
+
+    let sign_raw = |mut tx: STObject,
+                    pk: &xrpl_crypto::AccountPublicKey,
+                    sk: &xrpl_crypto::AccountPrivateKey|
+     -> Vec<u8> {
+        tx.set_vl(sf::SIGNING_PUB_KEY, pk.as_bytes().to_vec())
+            .unwrap();
+        sign_transaction(&mut tx, pk.as_public_key(), sk.as_secret_key()).unwrap();
+        serialize(&tx).unwrap()
+    };
+
+    let make_xrp_payment = |src_id: AccountId, dst_id: AccountId, drops: u64, seq: u32| {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, src_id).unwrap();
+        tx.set_account(sf::DESTINATION, dst_id).unwrap();
+        tx.set_amount(sf::AMOUNT, xrpl_codec::STAmount::xrp(drops).unwrap())
+            .unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx
+    };
+
+    let make_trust_set = |acct: AccountId, limit: xrpl_codec::STAmount, seq: u32| {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::TrustSet as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, acct).unwrap();
+        tx.set_amount(sf::LIMIT_AMOUNT, limit).unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx
+    };
+
+    let make_iou_payment =
+        |src_id: AccountId, dst_id: AccountId, amount: xrpl_codec::STAmount, seq: u32| {
+            let mut tx = STObject::new();
+            tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+                .unwrap();
+            tx.set_account(sf::ACCOUNT, src_id).unwrap();
+            tx.set_account(sf::DESTINATION, dst_id).unwrap();
+            tx.set_amount(sf::AMOUNT, amount).unwrap();
+            tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+                .unwrap();
+            tx.set_u32(sf::SEQUENCE, seq).unwrap();
+            tx
+        };
+
+    let make_offer_create = |acct: AccountId,
+                             taker_pays: xrpl_codec::STAmount,
+                             taker_gets: xrpl_codec::STAmount,
+                             seq: u32| {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::OfferCreate as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, acct).unwrap();
+        tx.set_amount(sf::TAKER_PAYS, taker_pays).unwrap();
+        tx.set_amount(sf::TAKER_GETS, taker_gets).unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx
+    };
+
+    let make_cross_payment = |src_id: AccountId,
+                              dst_id: AccountId,
+                              amount: xrpl_codec::STAmount,
+                              send_max: xrpl_codec::STAmount,
+                              seq: u32| {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, src_id).unwrap();
+        tx.set_account(sf::DESTINATION, dst_id).unwrap();
+        tx.set_amount(sf::AMOUNT, amount).unwrap();
+        tx.set_amount(sf::SEND_MAX, send_max).unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx
+    };
+
+    let make_nft_mint = |acct: AccountId, taxon: u32, seq: u32| {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::NFTokenMint as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, acct).unwrap();
+        tx.set_u32(sf::NFTOKEN_TAXON, taxon).unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx
+    };
+
+    // 12 disjoint orderbooks x 12 traders = 144 DEX/SendMax txs + 80 NFTokenMints + 120 disjoint XRP payments = 344 complex txs.
+    const NUM_BOOKS: usize = 12;
+    const PER_BOOK: usize = 12;
+    const NUM_NFT: usize = 80;
+    const NUM_PAY: usize = 120;
+    let total_accts = NUM_BOOKS * PER_BOOK + NUM_NFT + NUM_PAY * 2;
+
+    let currencies: Vec<xrpl_codec::Currency> = (0..NUM_BOOKS)
+        .map(|b| {
+            let mut raw = [0u8; 20];
+            raw[12] = b'B';
+            raw[13] = b'0' + (b / 10) as u8;
+            raw[14] = b'0' + (b % 10) as u8;
+            xrpl_codec::Currency::from_bytes(raw)
+        })
+        .collect();
+    let issuers: Vec<_> = (0..NUM_BOOKS)
+        .map(|b| {
+            Seed::from_passphrase(&format!("bench_cx_issuer_{b}"))
+                .derive_account_keypair(KeyType::Secp256k1)
+                .unwrap()
+        })
+        .collect();
+    let accounts: Vec<_> = (0..total_accts)
+        .map(|i| {
+            Seed::from_passphrase(&format!("bench_cx_acct_{i}"))
+                .derive_account_keypair(KeyType::Secp256k1)
+                .unwrap()
+        })
+        .collect();
+
+    // Ledger 2: fund all accounts & issuers.
+    let mut fund_set = TxSet::new();
+    let mut gen_seq = 1u32;
+    for (pk, _) in &accounts {
+        let tx = make_xrp_payment(gen_id, pk.account_id(), 500_000_000, gen_seq);
+        fund_set.insert_raw(sign_raw(tx, &gen_pk, &gen_sk)).unwrap();
+        gen_seq += 1;
+    }
+    for (pk, _) in &issuers {
+        let tx = make_xrp_payment(gen_id, pk.account_id(), 500_000_000, gen_seq);
+        fund_set.insert_raw(sign_raw(tx, &gen_pk, &gen_sk)).unwrap();
+        gen_seq += 1;
+    }
+    let fund_req = CloseLedgerRequest {
+        parent_header: mgr_seq.lcl_snapshot().unwrap().header,
+        ordered_txs: canonical_tx_order(&fund_set).unwrap(),
+        tx_set: fund_set,
+        close_time: 100,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+    let l2_seq = mgr_seq.close_ledger(&fund_req).unwrap();
+    let l2_par = mgr_par.close_ledger(&fund_req).unwrap();
+    assert_eq!(l2_seq.hash, l2_par.hash);
+
+    let acct_seq = |mgr: &LedgerManager, hdr: &LedgerHeader, id: &AccountId| -> u32 {
+        let snap = mgr.flat_snapshot_for(hdr).unwrap();
+        let raw = snap.get(&Keylet::account(id).key.0).unwrap().unwrap();
+        STObject::from_bytes(&raw)
+            .unwrap()
+            .get_u32(&sf::SEQUENCE)
+            .unwrap()
+    };
+
+    // Ledger 3: trustlines for all DEX traders.
+    let mut trust_set = TxSet::new();
+    let base_s = acct_seq(&mgr_seq, &l2_seq, &accounts[0].0.account_id());
+    for b in 0..NUM_BOOKS {
+        let iss_id = issuers[b].0.account_id();
+        let cur = currencies[b];
+        for j in 0..PER_BOOK {
+            let (pk, sk) = &accounts[b * PER_BOOK + j];
+            let ts = make_trust_set(
+                pk.account_id(),
+                xrpl_codec::STAmount::iou_from_u64(50_000, 0, false, cur, iss_id).unwrap(),
+                base_s,
+            );
+            trust_set.insert_raw(sign_raw(ts, pk, sk)).unwrap();
+        }
+    }
+    let trust_req = CloseLedgerRequest {
+        parent_header: l2_seq.clone(),
+        ordered_txs: canonical_tx_order(&trust_set).unwrap(),
+        tx_set: trust_set,
+        close_time: 110,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+    let l3_seq = mgr_seq.close_ledger(&trust_req).unwrap();
+    let l3_par = mgr_par.close_ledger(&trust_req).unwrap();
+    assert_eq!(l3_seq.hash, l3_par.hash);
+
+    // Ledger 4: issue IOUs to first 6 makers in each book.
+    let mut issue_set = TxSet::new();
+    for b in 0..NUM_BOOKS {
+        let (iss_pk, iss_sk) = &issuers[b];
+        let iss_id = iss_pk.account_id();
+        let cur = currencies[b];
+        let mut iss_s = acct_seq(&mgr_seq, &l3_seq, &iss_id);
+        for j in 0..6usize {
+            let (pk, _) = &accounts[b * PER_BOOK + j];
+            let pay = make_iou_payment(
+                iss_id,
+                pk.account_id(),
+                xrpl_codec::STAmount::iou_from_u64(5_000, 0, false, cur, iss_id).unwrap(),
+                iss_s,
+            );
+            issue_set
+                .insert_raw(sign_raw(pay, iss_pk, iss_sk))
+                .unwrap();
+            iss_s += 1;
+        }
+    }
+    let issue_req = CloseLedgerRequest {
+        parent_header: l3_seq.clone(),
+        ordered_txs: canonical_tx_order(&issue_set).unwrap(),
+        tx_set: issue_set,
+        close_time: 120,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+    let l4_seq = mgr_seq.close_ledger(&issue_req).unwrap();
+    let l4_par = mgr_par.close_ledger(&issue_req).unwrap();
+    assert_eq!(l4_seq.hash, l4_par.hash);
+
+    // Ledger 5: 344 complex txs (12 disjoint DEX books with makers + crossing offers + SendMax payments, 80 NFT mints, 120 disjoint XRP payments).
+    let mut complex_set = TxSet::new();
+    let mut seqs: Vec<u32> = accounts
+        .iter()
+        .map(|(pk, _)| acct_seq(&mgr_seq, &l4_seq, &pk.account_id()))
+        .collect();
+
+    for b in 0..NUM_BOOKS {
+        let iss_id = issuers[b].0.account_id();
+        let cur = currencies[b];
+        let off = b * PER_BOOK;
+        for j in 0..6usize {
+            let (pk, sk) = &accounts[off + j];
+            let offer = make_offer_create(
+                pk.account_id(),
+                xrpl_codec::STAmount::xrp(5_000_000 + (j as u64) * 100_000).unwrap(),
+                xrpl_codec::STAmount::iou_from_u64(100, 0, false, cur, iss_id).unwrap(),
+                seqs[off + j],
+            );
+            complex_set.insert_raw(sign_raw(offer, pk, sk)).unwrap();
+            seqs[off + j] += 1;
+        }
+        for j in 6..9usize {
+            let (pk, sk) = &accounts[off + j];
+            let offer = make_offer_create(
+                pk.account_id(),
+                xrpl_codec::STAmount::iou_from_u64(50, 0, false, cur, iss_id).unwrap(),
+                xrpl_codec::STAmount::xrp(3_000_000).unwrap(),
+                seqs[off + j],
+            );
+            complex_set.insert_raw(sign_raw(offer, pk, sk)).unwrap();
+            seqs[off + j] += 1;
+        }
+        for j in 9..12usize {
+            let (pk, sk) = &accounts[off + j];
+            let pay = make_cross_payment(
+                pk.account_id(),
+                pk.account_id(),
+                xrpl_codec::STAmount::iou_from_u64(25, 0, false, cur, iss_id).unwrap(),
+                xrpl_codec::STAmount::xrp(2_000_000).unwrap(),
+                seqs[off + j],
+            );
+            complex_set.insert_raw(sign_raw(pay, pk, sk)).unwrap();
+            seqs[off + j] += 1;
+        }
+    }
+
+    let nft_start = NUM_BOOKS * PER_BOOK;
+    for i in 0..NUM_NFT {
+        let idx = nft_start + i;
+        let (pk, sk) = &accounts[idx];
+        let mint = make_nft_mint(pk.account_id(), i as u32, seqs[idx]);
+        complex_set.insert_raw(sign_raw(mint, pk, sk)).unwrap();
+        seqs[idx] += 1;
+    }
+
+    let pay_start = nft_start + NUM_NFT;
+    for i in 0..NUM_PAY {
+        let src_idx = pay_start + i * 2;
+        let dst_idx = pay_start + i * 2 + 1;
+        let (pk, sk) = &accounts[src_idx];
+        let dst_id = accounts[dst_idx].0.account_id();
+        let pay = make_xrp_payment(pk.account_id(), dst_id, 1_000_000, seqs[src_idx]);
+        complex_set.insert_raw(sign_raw(pay, pk, sk)).unwrap();
+        seqs[src_idx] += 1;
+    }
+
+    let ordered = canonical_tx_order(&complex_set).unwrap();
+    let n_txs = ordered.len();
+    let req = CloseLedgerRequest {
+        parent_header: l4_seq.clone(),
+        tx_set: complex_set,
+        ordered_txs: ordered,
+        close_time: 130,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+
+    let t_seq = Instant::now();
+    let (res_seq, _) = mgr_seq
+        .close_ledger_deferred_with_mode(&req, false)
+        .unwrap();
+    let seq_ms = t_seq.elapsed().as_secs_f64() * 1000.0;
+    let seq_exec_ms = mgr_seq
+        .store_metrics
+        .close_last_tx_exec_ms
+        .load(Ordering::Relaxed);
+    let seq_encode_ms = mgr_seq
+        .store_metrics
+        .close_last_encode_ms
+        .load(Ordering::Relaxed);
+
+    let t_par = Instant::now();
+    let (res_par, _) = mgr_par.close_ledger_deferred_with_mode(&req, true).unwrap();
+    let par_ms = t_par.elapsed().as_secs_f64() * 1000.0;
+    let par_preverify_ms = mgr_par
+        .store_metrics
+        .close_last_preverify_ms
+        .load(Ordering::Relaxed);
+    let par_exec_ms = mgr_par
+        .store_metrics
+        .close_last_tx_exec_ms
+        .load(Ordering::Relaxed);
+    let par_encode_ms = mgr_par
+        .store_metrics
+        .close_last_encode_ms
+        .load(Ordering::Relaxed);
+
+    assert_eq!(res_par.header.hash, res_seq.header.hash);
+    assert_eq!(res_par.header.account_hash, res_seq.header.account_hash);
+    assert_eq!(res_par.header.tx_hash, res_seq.header.tx_hash);
+    assert_eq!(res_par.applied_txs, res_seq.applied_txs);
+
+    let seq_tps = (n_txs as f64) / (seq_ms / 1000.0);
+    let par_tps = (n_txs as f64) / (par_ms / 1000.0);
+    eprintln!(
+        "COMPLEX {n_txs}-TX BENCH (12 DEX books + crossing offers + SendMax + 80 NFT + 120 XRP pay):\n  \
+         sequential: total={seq_ms:.2}ms ({seq_tps:.0} TPS) | exec={seq_exec_ms}ms | encode={seq_encode_ms}ms\n  \
+         parallel:   total={par_ms:.2}ms ({par_tps:.0} TPS) | preverify={par_preverify_ms}ms | exec={par_exec_ms}ms | encode={par_encode_ms}ms\n  \
+         speedup:    {:.2}x (applied={}/{n_txs})",
+        seq_ms / par_ms,
+        res_par.applied_txs.len(),
+    );
+
+    let _ = std::fs::remove_dir_all(dir_seq);
+    let _ = std::fs::remove_dir_all(dir_par);
+}
+
+#[test]
+#[ignore = "release-mode scaling & contention matrix: run with `cargo test --release -p xrpl-validator --lib bench_block_stm_scaling_matrix -- --ignored --nocapture`"]
+fn bench_block_stm_scaling_matrix() {
+    let (gen_pk, gen_sk) = Seed::from_passphrase("masterpassphrase")
+        .derive_account_keypair(KeyType::Secp256k1)
+        .unwrap();
+    let gen_id = gen_pk.account_id();
+
+    let sign_raw = |mut tx: STObject,
+                    pk: &xrpl_crypto::AccountPublicKey,
+                    sk: &xrpl_crypto::AccountPrivateKey|
+     -> Vec<u8> {
+        tx.set_vl(sf::SIGNING_PUB_KEY, pk.as_bytes().to_vec())
+            .unwrap();
+        sign_transaction(&mut tx, pk.as_public_key(), sk.as_secret_key()).unwrap();
+        serialize(&tx).unwrap()
+    };
+
+    let make_xrp_payment = |src_id: AccountId, dst_id: AccountId, drops: u64, seq: u32| {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, src_id).unwrap();
+        tx.set_account(sf::DESTINATION, dst_id).unwrap();
+        tx.set_amount(sf::AMOUNT, xrpl_codec::STAmount::xrp(drops).unwrap())
+            .unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx
+    };
+
+    let run_case = |label: &str, n_txs: usize, hot_pct: usize| {
+        let dir_seq = temp_dir(&format!("mtx_{label}_seq"));
+        let dir_par = temp_dir(&format!("mtx_{label}_par"));
+        let make_mgr = |dir: &Path| {
+            let ini = format!(
+                "[node_db]\ntype = bonneville\npath = {}/nodes\n[database_path]\n{}/db\n",
+                dir.display(),
+                dir.display()
+            );
+            let mut cfg = ValidatorConfig::from_ini_str(&ini, dir).unwrap();
+            cfg.start_fresh = true;
+            cfg.standalone = true;
+            LedgerManager::open_or_init(&cfg).unwrap()
+        };
+        let mut mgr_seq = make_mgr(&dir_seq);
+        let mut mgr_par = make_mgr(&dir_par);
+
+        let senders: Vec<_> = (0..n_txs)
+            .map(|i| {
+                Seed::from_passphrase(&format!("mtx_{label}_s_{i}"))
+                    .derive_account_keypair(KeyType::Secp256k1)
+                    .unwrap()
+            })
+            .collect();
+        let receivers: Vec<AccountId> = (0..n_txs)
+            .map(|i| {
+                Seed::from_passphrase(&format!("mtx_{label}_r_{i}"))
+                    .derive_account_keypair(KeyType::Secp256k1)
+                    .unwrap()
+                    .0
+                    .account_id()
+            })
+            .collect();
+        let hot_dst = Seed::from_passphrase(&format!("mtx_{label}_hot"))
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id();
+
+        // Fund all senders + hot_dst in batches of 500 to keep genesis setup fast.
+        let mut parent = mgr_seq.lcl_snapshot().unwrap().header;
+        let mut gen_seq = 1u32;
+        let mut close_t = 100u32;
+        let all_fund: Vec<AccountId> = senders
+            .iter()
+            .map(|(pk, _)| pk.account_id())
+            .chain(std::iter::once(hot_dst))
+            .collect();
+        for chunk in all_fund.chunks(500) {
+            let mut fset = TxSet::new();
+            for &id in chunk {
+                let tx = make_xrp_payment(gen_id, id, 100_000_000, gen_seq);
+                fset.insert_raw(sign_raw(tx, &gen_pk, &gen_sk)).unwrap();
+                gen_seq += 1;
+            }
+            let freq = CloseLedgerRequest {
+                parent_header: parent.clone(),
+                ordered_txs: canonical_tx_order(&fset).unwrap(),
+                tx_set: fset,
+                close_time: close_t,
+                close_time_agreed: true,
+                close_time_resolution: 10,
+                consensus_fail: false,
+            };
+            close_t += 10;
+            let h_seq = mgr_seq.close_ledger(&freq).unwrap();
+            let h_par = mgr_par.close_ledger(&freq).unwrap();
+            assert_eq!(h_seq.hash, h_par.hash);
+            parent = h_seq;
+        }
+
+        // Build workload ledger: hot_pct% go to hot_dst, rest go to disjoint receivers[i].
+        let mut tx_set = TxSet::new();
+        for i in 0..n_txs {
+            let (pk, sk) = &senders[i];
+            let dst = if (i * 100) / n_txs < hot_pct {
+                hot_dst
+            } else {
+                receivers[i]
+            };
+            let snap = mgr_seq.flat_snapshot_for(&parent).unwrap();
+            let raw = snap.get(&Keylet::account(&pk.account_id()).key.0).unwrap().unwrap();
+            let seq = STObject::from_bytes(&raw).unwrap().get_u32(&sf::SEQUENCE).unwrap();
+            let tx = make_xrp_payment(pk.account_id(), dst, 20_000_000, seq);
+            tx_set.insert_raw(sign_raw(tx, pk, sk)).unwrap();
+        }
+
+        let ordered = canonical_tx_order(&tx_set).unwrap();
+        let req = CloseLedgerRequest {
+            parent_header: parent,
+            tx_set,
+            ordered_txs: ordered,
+            close_time: close_t,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+
+        let t_seq = Instant::now();
+        let (res_seq, _) = mgr_seq
+            .close_ledger_deferred_with_mode(&req, false)
+            .unwrap();
+        let seq_ms = t_seq.elapsed().as_secs_f64() * 1000.0;
+
+        let t_par = Instant::now();
+        let (res_par, _) = mgr_par
+            .close_ledger_deferred_with_mode(&req, true)
+            .unwrap();
+        let par_ms = t_par.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(res_par.header.hash, res_seq.header.hash);
+        assert_eq!(res_par.applied_txs.len(), n_txs);
+
+        let seq_tps = (n_txs as f64) / (seq_ms / 1000.0);
+        let par_tps = (n_txs as f64) / (par_ms / 1000.0);
+        let p_pre = mgr_par
+            .store_metrics
+            .close_last_preverify_ms
+            .load(Ordering::Relaxed);
+        let p_exec = mgr_par
+            .store_metrics
+            .close_last_tx_exec_ms
+            .load(Ordering::Relaxed);
+        let p_enc = mgr_par
+            .store_metrics
+            .close_last_encode_ms
+            .load(Ordering::Relaxed);
+        let p_bonn = mgr_par
+            .store_metrics
+            .bonneville_last_apply_ms
+            .load(Ordering::Relaxed);
+        eprintln!(
+            "MATRIX_JSON {{\"case\":\"{label}\",\"n_txs\":{n_txs},\"hot_pct\":{hot_pct},\"seq_ms\":{seq_ms:.2},\"par_ms\":{par_ms:.2},\"pre_ms\":{p_pre},\"exec_ms\":{p_exec},\"enc_ms\":{p_enc},\"bonn_ms\":{p_bonn},\"seq_tps\":{seq_tps:.0},\"par_tps\":{par_tps:.0},\"speedup\":{:.2}}}",
+            seq_ms / par_ms
+        );
+
+        let _ = std::fs::remove_dir_all(dir_seq);
+        let _ = std::fs::remove_dir_all(dir_par);
+    };
+
+    // 1. Batch-size scaling (0% contention, fully disjoint)
+    for n in [100usize, 500, 1000, 2000] {
+        run_case(&format!("scale_{n}"), n, 0);
+    }
+    // 2. Contention spectrum at 500 txs (0% -> 100% hot destination)
+    for hot in [0usize, 25, 50, 80, 100] {
+        run_case(&format!("hot_{hot}pct"), 500, hot);
+    }
+}
+
+#[test]
+#[ignore = "deep release benchmark (5k tx scaling, cold vs warm sig cache, 20-ledger soak)"]
+fn bench_deep_suite() {
+    let (gen_pk, gen_sk) = Seed::from_passphrase("masterpassphrase")
+        .derive_account_keypair(KeyType::Secp256k1)
+        .unwrap();
+    let gen_id = gen_pk.account_id();
+
+    let sign_raw = |mut tx: STObject,
+                    pk: &xrpl_crypto::AccountPublicKey,
+                    sk: &xrpl_crypto::AccountPrivateKey|
+     -> Vec<u8> {
+        tx.set_vl(sf::SIGNING_PUB_KEY, pk.as_bytes().to_vec())
+            .unwrap();
+        sign_transaction(&mut tx, pk.as_public_key(), sk.as_secret_key()).unwrap();
+        serialize(&tx).unwrap()
+    };
+
+    let make_xrp_payment = |src_id: AccountId, dst_id: AccountId, drops: u64, seq: u32| {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, src_id).unwrap();
+        tx.set_account(sf::DESTINATION, dst_id).unwrap();
+        tx.set_amount(sf::AMOUNT, xrpl_codec::STAmount::xrp(drops).unwrap())
+            .unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx
+    };
+
+    let make_mgr = |dir: &Path| {
+        let ini = format!(
+            "[node_db]\ntype = bonneville\npath = {}/nodes\n[database_path]\n{}/db\n",
+            dir.display(),
+            dir.display()
+        );
+        let mut cfg = ValidatorConfig::from_ini_str(&ini, dir).unwrap();
+        cfg.start_fresh = true;
+        cfg.standalone = true;
+        LedgerManager::open_or_init(&cfg).unwrap()
+    };
+
+    // --- Part A: Cold vs Warm VerifiedSigCache scaling up to 5,000 txs ---
+    for n_txs in [500usize, 1000, 2000, 5000] {
+        let dir_seq = temp_dir(&format!("deep_s_{n_txs}"));
+        let dir_cold = temp_dir(&format!("deep_c_{n_txs}"));
+        let dir_warm = temp_dir(&format!("deep_w_{n_txs}"));
+        let mut mgr_seq = make_mgr(&dir_seq);
+        let mut mgr_cold = make_mgr(&dir_cold);
+        let mut mgr_warm = make_mgr(&dir_warm);
+
+        let senders: Vec<_> = (0..n_txs)
+            .map(|i| {
+                Seed::from_passphrase(&format!("deep_{n_txs}_s_{i}"))
+                    .derive_account_keypair(KeyType::Secp256k1)
+                    .unwrap()
+            })
+            .collect();
+        let receivers: Vec<AccountId> = (0..n_txs)
+            .map(|i| {
+                Seed::from_passphrase(&format!("deep_{n_txs}_r_{i}"))
+                    .derive_account_keypair(KeyType::Secp256k1)
+                    .unwrap()
+                    .0
+                    .account_id()
+            })
+            .collect();
+
+        let mut parent = mgr_seq.lcl_snapshot().unwrap().header;
+        let mut gen_seq = 1u32;
+        let mut close_t = 100u32;
+        for chunk in senders.chunks(500) {
+            let mut fset = TxSet::new();
+            for (pk, _) in chunk {
+                let tx = make_xrp_payment(gen_id, pk.account_id(), 100_000_000, gen_seq);
+                fset.insert_raw(sign_raw(tx, &gen_pk, &gen_sk)).unwrap();
+                gen_seq += 1;
+            }
+            let freq = CloseLedgerRequest {
+                parent_header: parent.clone(),
+                ordered_txs: canonical_tx_order(&fset).unwrap(),
+                tx_set: fset,
+                close_time: close_t,
+                close_time_agreed: true,
+                close_time_resolution: 10,
+                consensus_fail: false,
+            };
+            close_t += 10;
+            let h1 = mgr_seq.close_ledger(&freq).unwrap();
+            let h2 = mgr_cold.close_ledger(&freq).unwrap();
+            let h3 = mgr_warm.close_ledger(&freq).unwrap();
+            assert_eq!(h1.hash, h2.hash);
+            assert_eq!(h1.hash, h3.hash);
+            parent = h1;
+        }
+
+        let snap = mgr_seq.flat_snapshot_for(&parent).unwrap();
+        let mut tx_set = TxSet::new();
+        for i in 0..n_txs {
+            let (pk, sk) = &senders[i];
+            let raw = snap
+                .get(&Keylet::account(&pk.account_id()).key.0)
+                .unwrap()
+                .unwrap();
+            let seq = STObject::from_bytes(&raw)
+                .unwrap()
+                .get_u32(&sf::SEQUENCE)
+                .unwrap();
+            let tx = make_xrp_payment(pk.account_id(), receivers[i], 20_000_000, seq);
+            tx_set.insert_raw(sign_raw(tx, pk, sk)).unwrap();
+        }
+        let ordered = canonical_tx_order(&tx_set).unwrap();
+
+        // Pre-populate VerifiedSigCache on mgr_warm (simulating P2P/RPC ingest prior to close).
+        let warm_rules = mgr_warm.rules_for_header(&parent).unwrap();
+        for otx in &ordered {
+            mgr_warm.record_verified_sig(otx.tx_id, &warm_rules);
+        }
+
+        let req = CloseLedgerRequest {
+            parent_header: parent,
+            tx_set,
+            ordered_txs: ordered,
+            close_time: close_t,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+
+        let t_seq = Instant::now();
+        let (r_seq, _) = mgr_seq.close_ledger_deferred_with_mode(&req, false).unwrap();
+        let seq_ms = t_seq.elapsed().as_secs_f64() * 1000.0;
+
+        let t_cold = Instant::now();
+        let (r_cold, _) = mgr_cold.close_ledger_deferred_with_mode(&req, true).unwrap();
+        let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+        let c_pre = mgr_cold.store_metrics.close_last_preverify_ms.load(Ordering::Relaxed);
+        let c_exec = mgr_cold.store_metrics.close_last_tx_exec_ms.load(Ordering::Relaxed);
+        let c_enc = mgr_cold.store_metrics.close_last_encode_ms.load(Ordering::Relaxed);
+        let c_bonn = mgr_cold.store_metrics.bonneville_last_apply_ms.load(Ordering::Relaxed);
+
+        let t_warm = Instant::now();
+        let (r_warm, _) = mgr_warm.close_ledger_deferred_with_mode(&req, true).unwrap();
+        let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
+        let w_pre = mgr_warm.store_metrics.close_last_preverify_ms.load(Ordering::Relaxed);
+        let w_exec = mgr_warm.store_metrics.close_last_tx_exec_ms.load(Ordering::Relaxed);
+        let w_enc = mgr_warm.store_metrics.close_last_encode_ms.load(Ordering::Relaxed);
+        let w_bonn = mgr_warm.store_metrics.bonneville_last_apply_ms.load(Ordering::Relaxed);
+
+        assert_eq!(r_seq.header.hash, r_cold.header.hash);
+        assert_eq!(r_seq.header.hash, r_warm.header.hash);
+        assert_eq!(r_warm.applied_txs.len(), n_txs);
+
+        eprintln!(
+            "DEEP_SCALE_JSON {{\"n_txs\":{n_txs},\"seq_ms\":{seq_ms:.2},\"seq_tps\":{:.0},\"cold_ms\":{cold_ms:.2},\"cold_tps\":{:.0},\"cold_pre\":{c_pre},\"cold_exec\":{c_exec},\"cold_enc\":{c_enc},\"cold_bonn\":{c_bonn},\"warm_ms\":{warm_ms:.2},\"warm_tps\":{:.0},\"warm_pre\":{w_pre},\"warm_exec\":{w_exec},\"warm_enc\":{w_enc},\"warm_bonn\":{w_bonn},\"cold_speedup\":{:.2},\"warm_speedup\":{:.2}}}",
+            (n_txs as f64) / (seq_ms / 1000.0),
+            (n_txs as f64) / (cold_ms / 1000.0),
+            (n_txs as f64) / (warm_ms / 1000.0),
+            seq_ms / cold_ms,
+            seq_ms / warm_ms,
+        );
+
+        let _ = std::fs::remove_dir_all(dir_seq);
+        let _ = std::fs::remove_dir_all(dir_cold);
+        let _ = std::fs::remove_dir_all(dir_warm);
+    }
+
+    // --- Part B: Sustained 20-ledger soak (20 x 500 txs = 10,000 txs) with warm sig cache ---
+    let dir_soak = temp_dir("deep_soak_20x500");
+    let mut mgr = make_mgr(&dir_soak);
+    const SOAK_ACCTS: usize = 500;
+    const SOAK_LEDGERS: usize = 20;
+    let senders: Vec<_> = (0..SOAK_ACCTS)
+        .map(|i| {
+            Seed::from_passphrase(&format!("soak_s_{i}"))
+                .derive_account_keypair(KeyType::Secp256k1)
+                .unwrap()
+        })
+        .collect();
+    let receivers: Vec<AccountId> = (0..SOAK_ACCTS)
+        .map(|i| {
+            Seed::from_passphrase(&format!("soak_r_{i}"))
+                .derive_account_keypair(KeyType::Secp256k1)
+                .unwrap()
+                .0
+                .account_id()
+        })
+        .collect();
+    let mut parent = mgr.lcl_snapshot().unwrap().header;
+    let mut fset = TxSet::new();
+    for (i, (pk, _)) in senders.iter().enumerate() {
+        let tx = make_xrp_payment(gen_id, pk.account_id(), 500_000_000, (i + 1) as u32);
+        fset.insert_raw(sign_raw(tx, &gen_pk, &gen_sk)).unwrap();
+    }
+    let freq = CloseLedgerRequest {
+        parent_header: parent.clone(),
+        ordered_txs: canonical_tx_order(&fset).unwrap(),
+        tx_set: fset,
+        close_time: 100,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+    parent = mgr.close_ledger(&freq).unwrap();
+
+    let snap = mgr.flat_snapshot_for(&parent).unwrap();
+    let mut seqs: Vec<u32> = senders
+        .iter()
+        .map(|(pk, _)| {
+            let raw = snap.get(&Keylet::account(&pk.account_id()).key.0).unwrap().unwrap();
+            STObject::from_bytes(&raw).unwrap().get_u32(&sf::SEQUENCE).unwrap()
+        })
+        .collect();
+
+    let mut close_times_ms: Vec<f64> = Vec::with_capacity(SOAK_LEDGERS);
+    let mut close_t = 110u32;
+    for round in 0..SOAK_LEDGERS {
+        let mut tx_set = TxSet::new();
+        for i in 0..SOAK_ACCTS {
+            let (pk, sk) = &senders[i];
+            let dst = receivers[(i + round) % SOAK_ACCTS];
+            let tx = make_xrp_payment(pk.account_id(), dst, 1_000_000, seqs[i]);
+            tx_set.insert_raw(sign_raw(tx, pk, sk)).unwrap();
+            seqs[i] += 1;
+        }
+        let ordered = canonical_tx_order(&tx_set).unwrap();
+        let rules = mgr.rules_for_header(&parent).unwrap();
+        for otx in &ordered {
+            mgr.record_verified_sig(otx.tx_id, &rules);
+        }
+        let req = CloseLedgerRequest {
+            parent_header: parent.clone(),
+            tx_set,
+            ordered_txs: ordered,
+            close_time: close_t,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+        close_t += 10;
+        let t0 = Instant::now();
+        let (res, prepared) = mgr.close_ledger_deferred(&req).unwrap();
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if let Some(job) = prepared {
+            let p = job.persist().unwrap();
+            mgr.mark_closed_persisted(p.hash).unwrap();
+        }
+        assert_eq!(res.applied_txs.len(), SOAK_ACCTS);
+        close_times_ms.push(ms);
+        parent = res.header;
+    }
+
+    close_times_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let total_ms: f64 = close_times_ms.iter().sum();
+    let p50 = close_times_ms[SOAK_LEDGERS / 2];
+    let p95 = close_times_ms[(SOAK_LEDGERS * 95) / 100];
+    let max_ms = *close_times_ms.last().unwrap();
+    let sustained_tps = ((SOAK_ACCTS * SOAK_LEDGERS) as f64) / (total_ms / 1000.0);
+    eprintln!(
+        "DEEP_SOAK_JSON {{\"ledgers\":{SOAK_LEDGERS},\"txs_per_ledger\":{SOAK_ACCTS},\"total_txs\":{},\"p50_ms\":{p50:.2},\"p95_ms\":{p95:.2},\"max_ms\":{max_ms:.2},\"sustained_tps\":{sustained_tps:.0}}}",
+        SOAK_ACCTS * SOAK_LEDGERS
+    );
+    let _ = std::fs::remove_dir_all(dir_soak);
+}

@@ -80,5 +80,6 @@ pub use tx::{
 };
 pub use view::{
     ApplyResult, ApplyView, DeferredCredits, IouAdjustment, IouCreditEntry, LazyStateProvider,
-    OpenView, PaymentSandbox, PaymentSandboxCommit, ReadView, Sandbox, SandboxCommit, StateBacking,
+    OpenView, PaymentSandbox, PaymentSandboxCommit, ReadView, Sandbox, SandboxCommit,
+    SpeculativeTracker, StateBacking, SuccRange,
 };

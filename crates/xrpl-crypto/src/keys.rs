@@ -440,15 +440,68 @@ impl PublicKey {
         if must_be_fully_canonical && canonicality != EcdsaCanonicality::FullyCanonical {
             return false;
         }
-        let Ok(vk) = K256VerifyingKey::from_sec1_bytes(&self.0) else {
-            return false;
-        };
-        let Ok(parsed_sig) = K256Signature::from_scalars(r_be, s_be) else {
-            return false;
-        };
-        let normalized = parsed_sig.normalize_s().unwrap_or(parsed_sig);
-        vk.verify_prehash(digest, &normalized).is_ok()
+        #[cfg(all(
+            feature = "libsecp256k1",
+            not(target_arch = "wasm32"),
+            not(kani),
+            not(miri)
+        ))]
+        {
+            verify_secp256k1_raw_libsecp256k1(&self.0, digest, r_be, s_be)
+        }
+        #[cfg(not(all(
+            feature = "libsecp256k1",
+            not(target_arch = "wasm32"),
+            not(kani),
+            not(miri)
+        )))]
+        {
+            verify_secp256k1_raw_k256(&self.0, digest, r_be, s_be)
+        }
     }
+}
+
+#[cfg(all(
+    feature = "libsecp256k1",
+    not(target_arch = "wasm32"),
+    not(kani),
+    not(miri)
+))]
+fn verify_secp256k1_raw_libsecp256k1(
+    pubkey_33: &[u8; 33],
+    digest: &[u8; 32],
+    r_be: [u8; 32],
+    s_be: [u8; 32],
+) -> bool {
+    let Ok(pk) = secp256k1::PublicKey::from_slice(pubkey_33) else {
+        return false;
+    };
+    let mut compact = [0u8; 64];
+    compact[..32].copy_from_slice(&r_be);
+    compact[32..].copy_from_slice(&s_be);
+    let Ok(mut sig) = secp256k1::ecdsa::Signature::from_compact(&compact) else {
+        return false;
+    };
+    sig.normalize_s();
+    let msg = secp256k1::Message::from_digest(*digest);
+    secp256k1::SECP256K1.verify_ecdsa(&msg, &sig, &pk).is_ok()
+}
+
+#[allow(dead_code)]
+fn verify_secp256k1_raw_k256(
+    pubkey_33: &[u8; 33],
+    digest: &[u8; 32],
+    r_be: [u8; 32],
+    s_be: [u8; 32],
+) -> bool {
+    let Ok(vk) = K256VerifyingKey::from_sec1_bytes(pubkey_33) else {
+        return false;
+    };
+    let Ok(parsed_sig) = K256Signature::from_scalars(r_be, s_be) else {
+        return false;
+    };
+    let normalized = parsed_sig.normalize_s().unwrap_or(parsed_sig);
+    vk.verify_prehash(digest, &normalized).is_ok()
 }
 
 fn verify_ed25519_raw(pubkey_33: &[u8; 33], message: &[u8], sig: &[u8]) -> bool {
@@ -1154,4 +1207,121 @@ fn calculate_tweak(generator: &[u8; 33], ordinal: u32) -> Result<Zeroizing<[u8; 
         }
     }
     Err(CryptoError::KeyDerivationFailed)
+}
+
+#[cfg(all(
+    test,
+    feature = "libsecp256k1",
+    not(target_arch = "wasm32"),
+    not(kani),
+    not(miri)
+))]
+mod libsecp256k1_differential_tests {
+    use super::*;
+
+    #[test]
+    fn libsecp256k1_matches_k256_on_valid_high_s_and_invalid_inputs() {
+        for i in 0..32u32 {
+            let (pk, sk) = Seed::from_passphrase(&format!("diff_secp_{i}"))
+                .derive_account_keypair(KeyType::Secp256k1)
+                .unwrap();
+            let msg = format!("xrpl-challenger-diff-msg-{i}");
+            let digest = sha512_half(msg.as_bytes());
+            let sig = sk.as_secret_key().sign_digest(&digest).unwrap();
+            let (canon, r_be, s_be) =
+                parse_der_ecdsa_canonical(sig.as_bytes()).expect("valid DER");
+            assert_eq!(canon, EcdsaCanonicality::FullyCanonical);
+
+            let lib_ok =
+                verify_secp256k1_raw_libsecp256k1(&pk.as_public_key().0, &digest, r_be, s_be);
+            let k256_ok = verify_secp256k1_raw_k256(&pk.as_public_key().0, &digest, r_be, s_be);
+            assert!(lib_ok && k256_ok, "valid sig mismatch at {i}");
+
+            let s_scalar = K256Signature::from_scalars(r_be, s_be).unwrap();
+            let s_neg = (-*s_scalar.s()).to_bytes();
+            let mut high_s_be = [0u8; 32];
+            high_s_be.copy_from_slice(&s_neg);
+            assert_eq!(
+                verify_secp256k1_raw_libsecp256k1(&pk.as_public_key().0, &digest, r_be, high_s_be),
+                verify_secp256k1_raw_k256(&pk.as_public_key().0, &digest, r_be, high_s_be),
+                "high-S raw mismatch at {i}"
+            );
+            assert!(verify_secp256k1_raw_libsecp256k1(
+                &pk.as_public_key().0,
+                &digest,
+                r_be,
+                high_s_be
+            ));
+
+            let mut bad_digest = digest;
+            bad_digest[0] ^= 0x01;
+            assert!(!verify_secp256k1_raw_libsecp256k1(
+                &pk.as_public_key().0,
+                &bad_digest,
+                r_be,
+                s_be
+            ));
+            assert!(!verify_secp256k1_raw_k256(
+                &pk.as_public_key().0,
+                &bad_digest,
+                r_be,
+                s_be
+            ));
+
+            let mut bad_r = r_be;
+            bad_r[31] ^= 0x01;
+            assert_eq!(
+                verify_secp256k1_raw_libsecp256k1(&pk.as_public_key().0, &digest, bad_r, s_be),
+                verify_secp256k1_raw_k256(&pk.as_public_key().0, &digest, bad_r, s_be),
+            );
+        }
+
+        let (valid_pk, valid_sk) = Seed::from_passphrase("diff_secp_invalid_pk_fixture")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let valid_digest = sha512_half(b"xrpl-invalid-pk-fixture");
+        let valid_sig = valid_sk.as_secret_key().sign_digest(&valid_digest).unwrap();
+        let (_, valid_r, valid_s) =
+            parse_der_ecdsa_canonical(valid_sig.as_bytes()).expect("valid DER");
+        assert!(verify_secp256k1_raw_k256(
+            &valid_pk.as_public_key().0,
+            &valid_digest,
+            valid_r,
+            valid_s
+        ));
+
+        let bad_prefix_pk = [0x04u8; 33];
+        let mut x_ge_p_pk = [0xFFu8; 33];
+        x_ge_p_pk[0] = 0x02;
+        for bad_pk in [bad_prefix_pk, x_ge_p_pk] {
+            assert!(K256VerifyingKey::from_sec1_bytes(&bad_pk).is_err());
+            assert!(secp256k1::PublicKey::from_slice(&bad_pk).is_err());
+            assert!(!verify_secp256k1_raw_libsecp256k1(
+                &bad_pk,
+                &valid_digest,
+                valid_r,
+                valid_s
+            ));
+            assert!(!verify_secp256k1_raw_k256(
+                &bad_pk,
+                &valid_digest,
+                valid_r,
+                valid_s
+            ));
+        }
+
+        let zero = [0u8; 32];
+        assert!(!verify_secp256k1_raw_libsecp256k1(
+            &valid_pk.as_public_key().0,
+            &valid_digest,
+            zero,
+            zero
+        ));
+        assert!(!verify_secp256k1_raw_k256(
+            &valid_pk.as_public_key().0,
+            &valid_digest,
+            zero,
+            zero
+        ));
+    }
 }

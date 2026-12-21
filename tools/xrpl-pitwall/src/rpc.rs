@@ -621,15 +621,45 @@ fn parse_rippled_ledger(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_ascii_uppercase();
-    let parent_hash = lgr
+    let mut parent_hash = lgr
         .get("parent_hash")
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_uppercase();
-    let close_time = opt_u64_field(lgr, "close_time").unwrap_or(0) as u32;
-    let parent_close_time = opt_u64_field(lgr, "parent_close_time").unwrap_or(0) as u32;
-    let close_time_resolution = opt_u64_field(lgr, "close_time_resolution").unwrap_or(10) as u8;
-    let total_coins = opt_u64_field(lgr, "total_coins").unwrap_or(0);
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase);
+    let mut close_time = opt_u64_field(lgr, "close_time").map(|v| v as u32);
+    let mut parent_close_time = opt_u64_field(lgr, "parent_close_time").map(|v| v as u32);
+    let mut close_time_resolution = opt_u64_field(lgr, "close_time_resolution").map(|v| v as u8);
+    let mut total_coins = opt_u64_field(lgr, "total_coins");
+
+    // When `binary: true` is requested, rippled/Clio omit JSON header fields and return
+    // the 118-byte (or 150-byte with hash) canonical header in `ledger.ledger_data`.
+    let needs_binary_fallback = parent_hash.is_none()
+        || close_time.is_none()
+        || parent_close_time.is_none()
+        || close_time_resolution.is_none()
+        || total_coins.is_none();
+    if needs_binary_fallback {
+        if let Some(hex_hdr) = lgr.get("ledger_data").and_then(Value::as_str) {
+            let raw = hex::decode(hex_hdr).map_err(|e| {
+                PitwallError::Rpc(format!("invalid hex in ledger.ledger_data: {e}"))
+            })?;
+            let hdr =
+                xrpl_shamap::LedgerHeader::decode_raw(&raw, raw.len() >= 150).map_err(|e| {
+                    PitwallError::Rpc(format!("invalid binary ledger header in ledger_data: {e}"))
+                })?;
+            parent_hash.get_or_insert_with(|| hex::encode_upper(hdr.parent_hash));
+            close_time.get_or_insert(hdr.close_time);
+            parent_close_time.get_or_insert(hdr.parent_close_time);
+            close_time_resolution.get_or_insert(hdr.close_time_resolution);
+            total_coins.get_or_insert(hdr.drops);
+        }
+    }
+
+    let parent_hash = parent_hash.unwrap_or_default();
+    let close_time = close_time.unwrap_or(0);
+    let parent_close_time = parent_close_time.unwrap_or(0);
+    let close_time_resolution = close_time_resolution.unwrap_or(10);
+    let total_coins = total_coins.unwrap_or(0);
 
     let mut txs = Vec::new();
     if with_txs {

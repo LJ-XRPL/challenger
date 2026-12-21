@@ -161,6 +161,66 @@ impl SHAMap {
         insert_into_inner(&mut self.root, 0, leaf)
     }
 
+    /// Inserts a batch of `(key, data)` leaves using 16-way parallel top-nibble partitioning.
+    ///
+    /// Leaf hashing (`SHA-512Half`), radix tree insertion, and branch subtree hashing all run
+    /// concurrently across the 16 root branches via `rayon`. Atomic on error: if any key is a
+    /// duplicate or encounters an unloaded branch, `self` is left unchanged.
+    pub fn insert_batch_parallel(
+        &mut self,
+        entries: Vec<([u8; 32], Vec<u8>)>,
+    ) -> Result<(), SHAMapError> {
+        self.ensure_mutable()?;
+        if entries.len() < 16 {
+            let saved = Arc::clone(&self.root);
+            for (k, v) in entries {
+                if let Err(err) = self.insert(k, v) {
+                    self.root = saved;
+                    return Err(err);
+                }
+            }
+            return Ok(());
+        }
+
+        let mut buckets: [Vec<([u8; 32], Vec<u8>)>; BRANCH_FACTOR] =
+            std::array::from_fn(|_| Vec::new());
+        for (k, v) in entries {
+            let b = select_branch(0, &k) as usize;
+            buckets[b].push((k, v));
+        }
+
+        let kind = self.kind;
+        let mut new_root = Arc::clone(&self.root);
+        let root_mut = InnerNode::make_mut(&mut new_root);
+        let slots: [BranchSlot; BRANCH_FACTOR] =
+            std::array::from_fn(|b| std::mem::replace(&mut root_mut.branches[b], BranchSlot::Empty));
+
+        use rayon::prelude::*;
+        let updated: Vec<Result<BranchSlot, SHAMapError>> = slots
+            .into_par_iter()
+            .zip(buckets.into_par_iter())
+            .map(|(mut slot, bucket)| {
+                if bucket.is_empty() {
+                    return Ok(slot);
+                }
+                for (k, v) in bucket {
+                    let leaf = Arc::new(LeafNode::new(kind, k, v));
+                    insert_into_branch_slot(&mut slot, 1, leaf)?;
+                }
+                if let BranchSlot::Inner(ref child) = slot {
+                    let _ = child.hash();
+                }
+                Ok(slot)
+            })
+            .collect();
+
+        for (b, res) in updated.into_iter().enumerate() {
+            root_mut.branches[b] = res?;
+        }
+        self.root = new_root;
+        Ok(())
+    }
+
     /// Inserts a raw serialized transaction into a [`SHAMapKind::TransactionNoMeta`] map,
     /// deriving its key from `sha512_half(TXN\0 || data)` and returning that key.
     pub fn insert_tx(&mut self, data: Vec<u8>) -> Result<[u8; 32], SHAMapError> {
@@ -413,6 +473,30 @@ fn find_leaf<'a>(
                 depth += 1;
             }
         }
+    }
+}
+
+fn insert_into_branch_slot(
+    slot: &mut BranchSlot,
+    depth: u8,
+    leaf: Arc<LeafNode>,
+) -> Result<(), SHAMapError> {
+    match slot {
+        BranchSlot::Empty => {
+            *slot = BranchSlot::Leaf(leaf);
+            Ok(())
+        }
+        BranchSlot::Unloaded(hash) => Err(SHAMapError::MissingNode { hash: **hash }),
+        BranchSlot::Leaf(existing_leaf) => {
+            if existing_leaf.key == leaf.key {
+                return Err(SHAMapError::DuplicateKey(Hash256(leaf.key)));
+            }
+            let existing_clone = Arc::clone(existing_leaf);
+            let split_subtree = build_split_subtree(depth, existing_clone, leaf)?;
+            *slot = BranchSlot::Inner(split_subtree);
+            Ok(())
+        }
+        BranchSlot::Inner(child_inner) => insert_into_inner(child_inner, depth, leaf),
     }
 }
 
@@ -881,5 +965,40 @@ mod tests {
             Err(SHAMapError::KeyNotFound(_))
         ));
         assert!(Arc::ptr_eq(&map.root, &fork.root));
+    }
+
+    #[test]
+    fn insert_batch_parallel_matches_serial_and_is_atomic_on_duplicate() {
+        let entries: Vec<([u8; 32], Vec<u8>)> = (0..256u32)
+            .map(|i| {
+                let k = xrpl_crypto::sha512_half(&i.to_be_bytes());
+                let v = vec![(i & 0xFF) as u8; 48];
+                (k, v)
+            })
+            .collect();
+
+        let mut serial = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        for (k, v) in &entries {
+            serial.insert(*k, v.clone()).unwrap();
+        }
+
+        let mut parallel = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        parallel.insert_batch_parallel(entries.clone()).unwrap();
+        assert_eq!(parallel.root_hash(), serial.root_hash());
+        assert_eq!(parallel.len(), serial.len());
+
+        // Atomic rollback on duplicate key: root hash and len must remain unchanged.
+        let before_hash = parallel.root_hash();
+        let before_len = parallel.len();
+        let mut with_dup: Vec<([u8; 32], Vec<u8>)> = (1000..1030u32)
+            .map(|i| (xrpl_crypto::sha512_half(&i.to_be_bytes()), vec![7u8; 24]))
+            .collect();
+        with_dup.push(entries[42].clone());
+        assert!(matches!(
+            parallel.insert_batch_parallel(with_dup),
+            Err(SHAMapError::DuplicateKey(_))
+        ));
+        assert_eq!(parallel.root_hash(), before_hash);
+        assert_eq!(parallel.len(), before_len);
     }
 }

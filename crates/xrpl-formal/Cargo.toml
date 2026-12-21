@@ -12,7 +12,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 # Force pure-Rust software SHA-256/SHA-512 (disabling sha2-asm C FFI) so Miri and Kani
 # can symbolically verify and interpret cryptographic/SHAMap/Keylet paths without FFI stubs.
 sha2 = { version = "0.10", features = ["force-soft"] }
-xrpl-crypto = { path = "../xrpl-crypto" }
+xrpl-crypto = { path = "../xrpl-crypto", default-features = false }
 xrpl-codec = { path = "../xrpl-codec" }
 xrpl-shamap = { path = "../xrpl-shamap" }
 xrpl-consensus = { path = "../xrpl-consensus" }

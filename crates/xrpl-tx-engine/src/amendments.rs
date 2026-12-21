@@ -1507,6 +1507,30 @@ impl Rules {
         Self::default()
     }
 
+    /// Returns a deterministic 64-bit fingerprint over all enabled amendments in this rule set.
+    ///
+    /// Used to key pre-verified signature caches so any amendment transition automatically
+    /// invalidates cached verification entries.
+    #[must_use]
+    pub fn fingerprint(&self) -> u64 {
+        fn mix(h: &mut u64, id: &Hash256) {
+            for chunk in id.0.chunks_exact(8) {
+                let w = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
+                *h ^= w;
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for id in &self.inner.presets {
+            mix(&mut h, id);
+        }
+        h ^= 0xff51_afd7_ed55_8ccd;
+        for id in &self.inner.ledger_amendments {
+            mix(&mut h, id);
+        }
+        h
+    }
+
     /// Creates `Rules` with all 96 mainnet amendments enabled (matching `xrpld.cfg`).
     #[must_use]
     pub fn mainnet_defaults() -> Self {

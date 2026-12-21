@@ -132,6 +132,7 @@ pub(crate) struct CloseLedgerJob {
     flat_snap: Option<Arc<StateSnapshot>>,
     flat: Option<Arc<Mutex<FlatState>>>,
     store_metrics: Arc<StorageMetrics>,
+    verified_sigs: Arc<Mutex<VerifiedSigCache>>,
     amendment_table: AmendmentTable,
     network_id: Option<u32>,
     allow_parallel: bool,
@@ -168,6 +169,7 @@ impl CloseLedgerJob {
             flat_snap: flat_snap_opt,
             flat,
             store_metrics,
+            verified_sigs,
             amendment_table,
             network_id,
             allow_parallel,
@@ -178,7 +180,9 @@ impl CloseLedgerJob {
             const LEDGER_RETRY_PASSES: usize = 1;
             const PARALLEL_PREVERIFY_THRESHOLD: usize = 8;
             const PARALLEL_BLOCK_STM_THRESHOLD: usize = 12;
+            const PARALLEL_ENCODE_THRESHOLD: usize = 16;
             const BLOCK_STM_WINDOW_SIZE: usize = 64;
+            const BLOCK_STM_MIN_WAVE_SIZE: usize = 8;
             const BLOCK_STM_MAX_WAVES: usize = 4;
 
             update_skip_list(&mut view, &req.parent_header)
@@ -209,9 +213,11 @@ impl CloseLedgerJob {
 
             struct SpeculativeExec {
                 base_cursor: usize,
+                wave_id: usize,
                 res: xrpl_tx_engine::ApplyResult,
-                read_keys: BTreeSet<Hash256>,
-                delta: Vec<(Hash256, Option<STObject>)>,
+                read_keys: Vec<Hash256>,
+                succ_ranges: Vec<xrpl_tx_engine::SuccRange>,
+                delta: Vec<(Hash256, Option<Arc<STObject>>)>,
                 drops_burned: u64,
             }
 
@@ -220,36 +226,43 @@ impl CloseLedgerJob {
                 Pending,
                 /// Speculatively executed against `view` state at `base_cursor`.
                 Executed(SpeculativeExec),
-                /// Must execute sequentially when `cursor` reaches it (e.g. `used_succ` or error).
+                /// Must execute sequentially when `cursor` reaches it (e.g. error or invariant).
                 ForceSequential,
             }
 
             fn is_spec_invalidated(
                 spec: &SpeculativeExec,
-                last_write_cursor: &HashMap<Hash256, usize>,
+                last_write_cursor: &BTreeMap<Hash256, usize>,
             ) -> bool {
-                spec.read_keys.iter().any(|k| {
+                if spec.read_keys.iter().any(|k| {
                     last_write_cursor
                         .get(k)
                         .is_some_and(|&w| w >= spec.base_cursor)
-                }) || spec.delta.iter().any(|(k, _)| {
-                    last_write_cursor
-                        .get(k)
-                        .is_some_and(|&w| w >= spec.base_cursor)
-                })
-            }
-
-            fn uses_orderbook_succ(tx_obj: &STObject) -> bool {
-                let Some(raw_type) = tx_obj.get_u16(&sf::TRANSACTION_TYPE) else {
-                    return false;
-                };
-                match TransactionType::from_u16(raw_type) {
-                    Some(TransactionType::OfferCreate) => true,
-                    Some(TransactionType::Payment) => {
-                        tx_obj.get(&sf::PATHS).is_some() || tx_obj.get(&sf::SEND_MAX).is_some()
-                    }
-                    _ => false,
+                }) {
+                    return true;
                 }
+                if spec.delta.iter().any(|(k, _)| {
+                    last_write_cursor
+                        .get(k)
+                        .is_some_and(|&w| w >= spec.base_cursor)
+                }) {
+                    return true;
+                }
+                spec.succ_ranges.iter().any(|r| {
+                    if let Some(end) = r.end {
+                        if r.start >= end {
+                            return false;
+                        }
+                    }
+                    let upper = match (r.end, r.end_inclusive) {
+                        (Some(e), true) => std::ops::Bound::Included(e),
+                        (Some(e), false) => std::ops::Bound::Excluded(e),
+                        (None, _) => std::ops::Bound::Unbounded,
+                    };
+                    last_write_cursor
+                        .range((std::ops::Bound::Excluded(r.start), upper))
+                        .any(|(_, &w)| w >= spec.base_cursor)
+                })
             }
 
             fn is_block_stm_barrier(tx_obj: &STObject) -> bool {
@@ -323,11 +336,26 @@ impl CloseLedgerJob {
 
             let mut applied_txs = Vec::new();
             let mut failed_txs = Vec::new();
+            let mut deferred_tx_metas: Vec<(Hash256, &[u8], xrpl_tx_engine::TransactionMetaData, u32)> =
+                Vec::new();
 
             let prep_rules = view.rules().clone();
+            let rules_fp = prep_rules.fingerprint();
+            let preverified_ids: HashSet<Hash256> = verified_sigs
+                .lock()
+                .map(|cache| {
+                    req.ordered_txs
+                        .iter()
+                        .filter(|otx| cache.contains(otx.tx_id, rules_fp))
+                        .map(|otx| otx.tx_id)
+                        .collect()
+                })
+                .unwrap_or_default();
+
             fn prepare_one<'a>(
                 otx: &'a OrderedTx,
                 prep_rules: &xrpl_tx_engine::Rules,
+                preverified_ids: &HashSet<Hash256>,
             ) -> Result<PreparedTx<'a>, Hash256> {
                 let tx_obj = match otx.decoded_tx.as_deref() {
                     Some(decoded) => std::borrow::Cow::Borrowed(decoded),
@@ -339,13 +367,19 @@ impl CloseLedgerJob {
                         std::borrow::Cow::Owned(obj)
                     }
                 };
-                let sig_preverified = !xrpl_tx_engine::is_pseudo_tx(&tx_obj)
-                    && xrpl_tx_engine::check_preflight_signatures(
+                let is_pseudo = xrpl_tx_engine::is_pseudo_tx(&tx_obj);
+                let sig_preverified = if is_pseudo {
+                    false
+                } else if preverified_ids.contains(&otx.tx_id) {
+                    true
+                } else {
+                    xrpl_tx_engine::check_preflight_signatures(
                         &tx_obj,
                         ApplyFlags::NONE,
                         prep_rules,
                     )
-                    .is_tes_success();
+                    .is_tes_success()
+                };
                 Ok(PreparedTx {
                     tx_id: otx.tx_id,
                     raw_tx: &otx.raw_tx,
@@ -360,12 +394,12 @@ impl CloseLedgerJob {
                     use rayon::prelude::*;
                     req.ordered_txs
                         .par_iter()
-                        .map(|otx| prepare_one(otx, &prep_rules))
+                        .map(|otx| prepare_one(otx, &prep_rules, &preverified_ids))
                         .collect()
                 } else {
                     req.ordered_txs
                         .iter()
-                        .map(|otx| prepare_one(otx, &prep_rules))
+                        .map(|otx| prepare_one(otx, &prep_rules, &preverified_ids))
                         .collect()
                 };
 
@@ -374,6 +408,13 @@ impl CloseLedgerJob {
                 match res {
                     Ok(p) => remaining.push(p),
                     Err(id) => failed_txs.push(id),
+                }
+            }
+            if let Ok(mut cache) = verified_sigs.lock() {
+                for ptx in &remaining {
+                    if ptx.sig_preverified && !preverified_ids.contains(&ptx.tx_id) {
+                        cache.insert(ptx.tx_id, rules_fp);
+                    }
                 }
             }
 
@@ -414,11 +455,7 @@ impl CloseLedgerJob {
                 let mut changes = 0usize;
                 let mut next_remaining = Vec::with_capacity(remaining.len());
 
-                if allow_parallel
-                    && pass == 0
-                    && certain_retry
-                    && remaining.len() >= PARALLEL_BLOCK_STM_THRESHOLD
-                {
+                if allow_parallel && remaining.len() >= PARALLEL_BLOCK_STM_THRESHOLD {
                     let mut remaining_slots: Vec<Option<PreparedTx>> =
                         remaining.into_iter().map(Some).collect();
                     let mut idx = 0usize;
@@ -472,31 +509,26 @@ impl CloseLedgerJob {
                         let win_len = win_end - win_start;
                         let mut cursor = 0usize;
                         let mut waves_run = 0usize;
-                        let mut last_write_cursor: HashMap<Hash256, usize> = HashMap::new();
-                        // Pre-mark orderbook-scanning txs (OfferCreate, path/SendMax Payment)
-                        // as ForceSequential so they execute once instead of running speculatively
-                        // in parallel, tripping `succ_tracker`, getting discarded, and re-running.
-                        let mut spec_slots: Vec<SpecSlot> = remaining_slots[win_start..win_end]
-                            .iter()
-                            .map(|slot| {
-                                if slot
-                                    .as_ref()
-                                    .is_some_and(|ptx| uses_orderbook_succ(&ptx.tx_obj))
-                                {
-                                    SpecSlot::ForceSequential
-                                } else {
-                                    SpecSlot::Pending
-                                }
-                            })
-                            .collect();
-                        let tx_senders: Vec<Option<AccountId>> = remaining_slots
-                            [win_start..win_end]
-                            .iter()
-                            .map(|slot| {
-                                slot.as_ref()
-                                    .and_then(|ptx| ptx.tx_obj.get_account(&sf::ACCOUNT))
-                            })
-                            .collect();
+                        let mut last_write_cursor: BTreeMap<Hash256, usize> = BTreeMap::new();
+                        let mut spec_slots: Vec<SpecSlot> =
+                            (0..win_len).map(|_| SpecSlot::Pending).collect();
+                        let tx_accounts: Vec<(Option<AccountId>, Option<AccountId>)> =
+                            remaining_slots[win_start..win_end]
+                                .iter()
+                                .map(|slot| {
+                                    let Some(ptx) = slot.as_ref() else {
+                                        return (None, None);
+                                    };
+                                    let acct = ptx.tx_obj.get_account(&sf::ACCOUNT);
+                                    let dest = ptx
+                                        .tx_obj
+                                        .get_account(&sf::DESTINATION)
+                                        .filter(|d| Some(*d) != acct);
+                                    (acct, dest)
+                                })
+                                .collect();
+                        let mut last_wave_size = 0usize;
+                        let mut last_wave_commits = 0usize;
 
                         view.set_write_tracking(true);
 
@@ -510,13 +542,24 @@ impl CloseLedgerJob {
                             };
 
                             if cursor_needs_exec && waves_run < BLOCK_STM_MAX_WAVES {
+                                // Adaptive wave backoff: if the previous wave suffered severe
+                                // contention (<2 commits out of >=4 speculative txs), stop
+                                // launching further waves in this window and finish sequentially.
+                                if waves_run > 0 && last_wave_size >= 4 && last_wave_commits < 2 {
+                                    waves_run = BLOCK_STM_MAX_WAVES;
+                                }
+                            }
+
+                            if cursor_needs_exec && waves_run < BLOCK_STM_MAX_WAVES {
                                 // Selectively schedule only pending or invalidated suffix txs
-                                // whose sender is not already claimed by an earlier uncommitted
-                                // tx in this window, preserving all still-valid speculative results.
+                                // whose sender/destination accounts are not already claimed by an
+                                // earlier uncommitted tx in this window, preserving all still-valid
+                                // speculative results.
                                 let mut wave_indices: Vec<usize> =
                                     Vec::with_capacity(win_len - cursor);
-                                let mut wave_senders: HashSet<AccountId> = HashSet::new();
+                                let mut wave_accounts: HashSet<AccountId> = HashSet::new();
                                 for j in cursor..win_len {
+                                    let (acct, dest) = tx_accounts[j];
                                     let needs_exec = match &spec_slots[j] {
                                         SpecSlot::Pending => true,
                                         SpecSlot::Executed(spec) => {
@@ -525,23 +568,35 @@ impl CloseLedgerJob {
                                         SpecSlot::ForceSequential => false,
                                     };
                                     if !needs_exec {
-                                        if let Some(acct) = tx_senders[j] {
-                                            wave_senders.insert(acct);
+                                        if let Some(a) = acct {
+                                            wave_accounts.insert(a);
+                                        }
+                                        if let Some(d) = dest {
+                                            wave_accounts.insert(d);
                                         }
                                         continue;
                                     }
-                                    if let Some(acct) = tx_senders[j] {
-                                        if !wave_senders.insert(acct) {
-                                            spec_slots[j] = SpecSlot::Pending;
-                                            continue;
-                                        }
+                                    let conflicts = acct
+                                        .is_some_and(|a| wave_accounts.contains(&a))
+                                        || dest.is_some_and(|d| wave_accounts.contains(&d));
+                                    if conflicts {
+                                        spec_slots[j] = SpecSlot::Pending;
+                                        continue;
+                                    }
+                                    if let Some(a) = acct {
+                                        wave_accounts.insert(a);
+                                    }
+                                    if let Some(d) = dest {
+                                        wave_accounts.insert(d);
                                     }
                                     wave_indices.push(j);
                                 }
 
-                                if wave_indices.len() >= 2 {
+                                if wave_indices.len() >= BLOCK_STM_MIN_WAVE_SIZE {
                                     waves_run += 1;
-                                    let base_overlay = view.snapshot_overlay();
+                                    last_wave_size = wave_indices.len();
+                                    last_wave_commits = 0;
+                                    let (frozen_overlay, active_overlay) = view.snapshot_overlays();
                                     let base_drops = view.header().drops;
                                     let base_cursor = cursor;
 
@@ -555,13 +610,15 @@ impl CloseLedgerJob {
                                                 else {
                                                     return (j, SpecSlot::ForceSequential);
                                                 };
-                                                let read_tracker =
-                                                    Arc::new(Mutex::new(BTreeSet::new()));
-                                                let succ_tracker = Arc::new(AtomicBool::new(false));
-                                                let mut spec_view = view.fork_speculative(
-                                                    Arc::clone(&base_overlay),
-                                                    Arc::clone(&read_tracker),
-                                                    Arc::clone(&succ_tracker),
+                                                let spec_tracker = Arc::new(Mutex::new(
+                                                    xrpl_tx_engine::SpeculativeTracker::with_capacity(
+                                                        32, 8,
+                                                    ),
+                                                ));
+                                                let mut spec_view = view.fork_speculative_layered(
+                                                    frozen_overlay.clone(),
+                                                    active_overlay.clone(),
+                                                    Arc::clone(&spec_tracker),
                                                 );
                                                 let flags = if ptx.sig_preverified {
                                                     base_flags | ApplyFlags::PREVERIFIED_SIG
@@ -577,14 +634,18 @@ impl CloseLedgerJob {
                                                 ) else {
                                                     return (j, SpecSlot::ForceSequential);
                                                 };
-                                                if succ_tracker.load(Ordering::Relaxed) {
-                                                    return (j, SpecSlot::ForceSequential);
-                                                }
-                                                let Ok(read_keys) =
-                                                    read_tracker.lock().map(|g| g.clone())
+                                                let Ok((mut read_keys, succ_ranges)) =
+                                                    spec_tracker.lock().map(|mut g| {
+                                                        (
+                                                            std::mem::take(&mut g.read_keys),
+                                                            std::mem::take(&mut g.succ_ranges),
+                                                        )
+                                                    })
                                                 else {
                                                     return (j, SpecSlot::ForceSequential);
                                                 };
+                                                read_keys.sort_unstable();
+                                                read_keys.dedup();
                                                 let delta = spec_view.take_speculative_delta();
                                                 let drops_burned = base_drops
                                                     .saturating_sub(spec_view.header().drops);
@@ -600,8 +661,10 @@ impl CloseLedgerJob {
                                                     j,
                                                     SpecSlot::Executed(SpeculativeExec {
                                                         base_cursor,
+                                                        wave_id: waves_run,
                                                         res,
                                                         read_keys,
+                                                        succ_ranges,
                                                         delta,
                                                         drops_burned,
                                                     }),
@@ -634,18 +697,21 @@ impl CloseLedgerJob {
                                     unreachable!("can_commit implies Executed");
                                 };
                                 if spec.res.applied {
+                                    if spec.wave_id == waves_run {
+                                        last_wave_commits += 1;
+                                    }
                                     for (k, _) in &spec.delta {
                                         last_write_cursor.insert(*k, cursor);
                                     }
                                     let meta = spec.res.meta.expect("checked is_some");
-                                    view.commit_speculative_tx(
-                                        ptx.tx_id,
-                                        ptx.raw_tx,
-                                        meta,
-                                        spec.delta,
-                                        spec.drops_burned,
-                                    )
-                                    .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+                                    let tx_index = view
+                                        .commit_speculative_tx_deferred(
+                                            ptx.tx_id,
+                                            spec.delta,
+                                            spec.drops_burned,
+                                        )
+                                        .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+                                    deferred_tx_metas.push((ptx.tx_id, ptx.raw_tx, meta, tx_index));
                                     let _ = view.drain_tracked_writes();
                                     applied_txs.push(ptx.tx_id);
                                     changes += 1;
@@ -702,6 +768,47 @@ impl CloseLedgerJob {
                     certain_retry = false;
                 }
             }
+            if !deferred_tx_metas.is_empty() {
+                let with_meta = view.tx_map().kind() == SHAMapKind::TransactionWithMeta;
+                let encode_one = |(tx_id, raw_tx, mut meta, tx_index): (
+                    Hash256,
+                    &[u8],
+                    xrpl_tx_engine::TransactionMetaData,
+                    u32,
+                )|
+                 -> Result<([u8; 32], Vec<u8>), ConsensusError> {
+                    let payload = if with_meta {
+                        meta.object
+                            .set_u32(sf::TRANSACTION_INDEX, tx_index)
+                            .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+                        let meta_bytes = meta
+                            .to_bytes()
+                            .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+                        xrpl_tx_engine::encode_tx_node_data(raw_tx, &meta_bytes)
+                            .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?
+                    } else {
+                        raw_tx.to_vec()
+                    };
+                    Ok((*tx_id.as_bytes(), payload))
+                };
+                let encoded: Vec<([u8; 32], Vec<u8>)> = if allow_parallel
+                    && deferred_tx_metas.len() >= PARALLEL_ENCODE_THRESHOLD
+                {
+                    use rayon::prelude::*;
+                    deferred_tx_metas
+                        .into_par_iter()
+                        .map(encode_one)
+                        .collect::<Result<Vec<_>, ConsensusError>>()?
+                } else {
+                    deferred_tx_metas
+                        .into_iter()
+                        .map(encode_one)
+                        .collect::<Result<Vec<_>, ConsensusError>>()?
+                };
+                view.raw_tx_insert_preencoded_batch(encoded)
+                    .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+            }
+
             let retried_txs: Vec<Hash256> = remaining.into_iter().map(|otx| otx.tx_id).collect();
             let tx_exec_ms = u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX);
             store_metrics
@@ -730,9 +837,30 @@ impl CloseLedgerJob {
 
             let (header, tx_map, shamap_state) = if view.is_externally_backed() {
                 let encode_started = Instant::now();
-                let changes = view
-                    .take_dirty_changes()
-                    .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+                let dirty_entries = view.take_dirty_entries();
+                let changes: Vec<([u8; 32], Option<Vec<u8>>)> =
+                    if allow_parallel && dirty_entries.len() >= PARALLEL_ENCODE_THRESHOLD {
+                        use rayon::prelude::*;
+                        dirty_entries
+                            .into_par_iter()
+                            .map(|(key, val)| match val {
+                                Some(sle) => xrpl_codec::serialize(&sle)
+                                    .map(|bytes| (key, Some(bytes)))
+                                    .map_err(|e| ConsensusError::ExecutionFailed(e.to_string())),
+                                None => Ok((key, None)),
+                            })
+                            .collect::<Result<Vec<_>, ConsensusError>>()?
+                    } else {
+                        dirty_entries
+                            .into_iter()
+                            .map(|(key, val)| match val {
+                                Some(sle) => xrpl_codec::serialize(&sle)
+                                    .map(|bytes| (key, Some(bytes)))
+                                    .map_err(|e| ConsensusError::ExecutionFailed(e.to_string())),
+                                None => Ok((key, None)),
+                            })
+                            .collect::<Result<Vec<_>, ConsensusError>>()?
+                    };
                 let encode_ms =
                     u64::try_from(encode_started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 store_metrics
@@ -914,6 +1042,7 @@ impl LedgerManager {
             flat_snap,
             flat: self.flat.as_ref().map(Arc::clone),
             store_metrics: Arc::clone(&self.store_metrics),
+            verified_sigs: Arc::clone(&self.verified_sigs),
             amendment_table: self.amendment_table.clone(),
             network_id: self.network_id,
             allow_parallel,

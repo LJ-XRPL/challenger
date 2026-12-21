@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -537,6 +537,35 @@ pub fn genesis_account_id() -> AccountId {
     pk.account_id()
 }
 
+const MAX_VERIFIED_SIG_CACHE: usize = 16_384;
+
+/// Bounded FIFO cache of `(tx_id, rules_fingerprint)` pairs whose stateless cryptographic
+/// signatures were already verified during P2P/RPC ingest, avoiding redundant verification
+/// at consensus ledger close.
+#[derive(Default)]
+pub(crate) struct VerifiedSigCache {
+    set: HashSet<(Hash256, u64)>,
+    order: VecDeque<(Hash256, u64)>,
+}
+
+impl VerifiedSigCache {
+    pub(crate) fn insert(&mut self, tx_id: Hash256, rules_fp: u64) {
+        let key = (tx_id, rules_fp);
+        if self.set.insert(key) {
+            self.order.push_back(key);
+            while self.order.len() > MAX_VERIFIED_SIG_CACHE {
+                if let Some(old) = self.order.pop_front() {
+                    self.set.remove(&old);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn contains(&self, tx_id: Hash256, rules_fp: u64) -> bool {
+        self.set.contains(&(tx_id, rules_fp))
+    }
+}
+
 /// Manages closed/validated ledger snapshots, `NodeStore` persistence, `AmendmentTable`,
 /// and `FeeSettings`, implementing `LedgerExecutor` and `ConsensusAdaptor`.
 pub struct LedgerManager {
@@ -578,6 +607,7 @@ pub struct LedgerManager {
     tx_set_node_cache: SHAMapNodeCache,
     validated_meta_path: Option<PathBuf>,
     store_metrics: Arc<StorageMetrics>,
+    verified_sigs: Arc<Mutex<VerifiedSigCache>>,
 }
 
 impl std::fmt::Debug for LedgerManager {
@@ -685,6 +715,7 @@ impl LedgerManager {
                     tx_set_node_cache: SHAMapNodeCache::new(SHAMapKind::TransactionNoMeta, 8_192),
                     validated_meta_path,
                     store_metrics: Arc::new(StorageMetrics::default()),
+                    verified_sigs: Arc::new(Mutex::new(VerifiedSigCache::default())),
                 });
             }
             Self::load_existing_from_store(
@@ -813,6 +844,7 @@ impl LedgerManager {
             tx_set_node_cache: SHAMapNodeCache::new(SHAMapKind::TransactionNoMeta, 8_192),
             validated_meta_path,
             store_metrics,
+            verified_sigs: Arc::new(Mutex::new(VerifiedSigCache::default())),
         };
         mgr.seq_to_hash.insert(1, lcl_hash);
         mgr.validated_seqs.insert(1);
@@ -1162,6 +1194,7 @@ impl LedgerManager {
             tx_set_node_cache: SHAMapNodeCache::new(SHAMapKind::TransactionNoMeta, 8_192),
             validated_meta_path,
             store_metrics,
+            verified_sigs: Arc::new(Mutex::new(VerifiedSigCache::default())),
         };
         if let Some(snap) = full_snap {
             mgr.cache_snapshot(max_hash, snap);
@@ -1169,6 +1202,15 @@ impl LedgerManager {
             mgr.cache_flat_tx(max_hash, header, tx_map);
         }
         Ok(mgr)
+    }
+
+    /// Records that `tx_id`'s stateless cryptographic signature has already been verified
+    /// under `rules` (e.g., during P2P or RPC open-ledger admission), allowing consensus
+    /// ledger close to skip redundant re-verification for the same `(tx_id, rules)`.
+    pub(crate) fn record_verified_sig(&self, tx_id: Hash256, rules: &Rules) {
+        if let Ok(mut cache) = self.verified_sigs.lock() {
+            cache.insert(tx_id, rules.fingerprint());
+        }
     }
 
     fn cache_snapshot(&mut self, hash: Hash256, snap: LedgerSnapshot) {
