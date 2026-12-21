@@ -1651,7 +1651,7 @@ fn decode_hex_32(label: &str, raw: &str) -> Result<[u8; 32], String> {
 
 /// Implements `xrpl_verify_proof`: cryptographically verifies a 16-way XRPL SHAMap Merkle
 /// proof in-process using `xrpl_shamap::verify_proof_extract` (zero trust).
-pub fn tool_verify_proof(args: &Value) -> Result<Value, String> {
+pub async fn tool_verify_proof(args: &Value) -> Result<Value, String> {
     let root_hex = args
         .get("root_hash")
         .and_then(Value::as_str)
@@ -1698,6 +1698,10 @@ pub fn tool_verify_proof(args: &Value) -> Result<Value, String> {
         }
     };
 
+    const MAX_PROOF_NODES: usize = 64;
+    const MAX_PROOF_NODE_BYTES: usize = 16 * 1024;
+    const MAX_PROOF_TOTAL_BYTES: usize = 256 * 1024;
+
     if proof_arr.is_empty() {
         return Ok(json!({
             "verified": false,
@@ -1707,8 +1711,18 @@ pub fn tool_verify_proof(args: &Value) -> Result<Value, String> {
             "error": "proof_nodes must not be empty",
         }));
     }
+    if proof_arr.len() > MAX_PROOF_NODES {
+        return Ok(json!({
+            "verified": false,
+            "root_hash": root_norm,
+            "key": key_norm,
+            "leaf_hex": Value::Null,
+            "error": format!("proof_nodes length {} exceeds maximum {MAX_PROOF_NODES}", proof_arr.len()),
+        }));
+    }
 
     let mut nodes = Vec::with_capacity(proof_arr.len());
+    let mut total_bytes: usize = 0;
     for (idx, item) in proof_arr.iter().enumerate() {
         let Some(h) = item.as_str() else {
             return Ok(json!({
@@ -1719,7 +1733,17 @@ pub fn tool_verify_proof(args: &Value) -> Result<Value, String> {
                 "error": format!("proof_nodes[{idx}] must be a hex string"),
             }));
         };
-        let bytes = match hex::decode(h.trim()) {
+        let trimmed = h.trim();
+        if trimmed.len() > MAX_PROOF_NODE_BYTES * 2 {
+            return Ok(json!({
+                "verified": false,
+                "root_hash": root_norm,
+                "key": key_norm,
+                "leaf_hex": Value::Null,
+                "error": format!("proof_nodes[{idx}] exceeds maximum node size ({MAX_PROOF_NODE_BYTES} bytes)"),
+            }));
+        }
+        let bytes = match hex::decode(trimmed) {
             Ok(b) => b,
             Err(_) => {
                 return Ok(json!({
@@ -1731,17 +1755,34 @@ pub fn tool_verify_proof(args: &Value) -> Result<Value, String> {
                 }));
             }
         };
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        if total_bytes > MAX_PROOF_TOTAL_BYTES {
+            return Ok(json!({
+                "verified": false,
+                "root_hash": root_norm,
+                "key": key_norm,
+                "leaf_hex": Value::Null,
+                "error": format!("total proof_nodes size exceeds maximum ({MAX_PROOF_TOTAL_BYTES} bytes)"),
+            }));
+        }
         nodes.push(bytes);
     }
 
-    match xrpl_shamap::verify_proof_extract(&root_bytes, &key_bytes, &nodes) {
+    let proof_depth = nodes.len();
+    let verify_res = tokio::task::spawn_blocking(move || {
+        xrpl_shamap::verify_proof_extract(&root_bytes, &key_bytes, &nodes)
+    })
+    .await
+    .map_err(|e| format!("proof verification task failed: {e}"))?;
+
+    match verify_res {
         Ok(leaf) => Ok(json!({
             "verified": true,
             "root_hash": root_norm,
             "key": key_norm,
             "leaf_hex": hex::encode_upper(&leaf),
             "leaf_bytes": leaf.len(),
-            "proof_depth": nodes.len(),
+            "proof_depth": proof_depth,
             "error": Value::Null,
         })),
         Err(e) => Ok(json!({

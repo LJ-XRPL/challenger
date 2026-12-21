@@ -162,8 +162,8 @@ export function verifyShamapProofStructure(result, opts = {}) {
         });
       }
     }
-    if (requireQuorum && rawProof.quorum_validated === false) {
-      throw new AgentVerificationError("UNVALIDATED_QUORUM", "SHAMap proof quorum_validated is false");
+    if (requireQuorum && rawProof.quorum_validated !== true) {
+      throw new AgentVerificationError("UNVALIDATED_QUORUM", "SHAMap proof must have quorum_validated: true");
     }
 
     return {
@@ -312,8 +312,11 @@ export function evaluateTxPolicy(txJson, policy = {}) {
     }
   }
 
-  // 5. Partial payment flag check
-  if (txType === "Payment" && effective.denyPartialPayment !== false) {
+  // 5. Partial payment flag check (reject non-integer Flags fail-closed)
+  if (txJson.Flags !== undefined && (!Number.isSafeInteger(txJson.Flags) || txJson.Flags < 0)) {
+    checks.partialPaymentDenied = false;
+    reasons.push("Transaction Flags must be a non-negative safe integer");
+  } else if (txType === "Payment" && effective.denyPartialPayment !== false) {
     const flags = typeof txJson.Flags === "number" ? txJson.Flags : 0;
     const isPartial = (flags & TF_PARTIAL_PAYMENT) !== 0;
     checks.partialPaymentDenied = !isPartial;
@@ -322,61 +325,69 @@ export function evaluateTxPolicy(txJson, policy = {}) {
     }
   }
 
-  // 6. Spend ceiling check (fail-closed for XRP Payments unless allowUnlimitedSpend is explicitly true)
+  // 6. Spend ceiling check (fail-closed for XRP Payments & spend-bearing txs unless allowUnlimitedSpend is explicitly true)
+  const checkXrpSpend = (rawVal, fieldName) => {
+    try {
+      const spendDrops = parseDrops(rawVal, fieldName);
+      checks.spendDrops = spendDrops.toString();
+      if (effective.maxSpendDrops === undefined || effective.maxSpendDrops === null) {
+        if (effective.allowUnlimitedSpend !== true) {
+          checks.spendWithinLimit = false;
+          reasons.push(`policy.maxSpendDrops must be configured for ${fieldName} (fail-closed)`);
+        }
+      } else {
+        const maxSpend = parseDrops(effective.maxSpendDrops, "policy.maxSpendDrops");
+        if (spendDrops > maxSpend) {
+          checks.spendWithinLimit = false;
+          reasons.push(`${fieldName} ${spendDrops} drops exceeds policy.maxSpendDrops ${maxSpend} drops`);
+        } else if (checks.spendWithinLimit !== false) {
+          checks.spendWithinLimit = true;
+        }
+      }
+    } catch (err) {
+      checks.spendWithinLimit = false;
+      reasons.push(`Invalid ${fieldName}: ${err.message}`);
+    }
+  };
+
   if (txType === "Payment") {
-    const amountField = txJson.Amount;
+    if (txJson.Amount !== undefined && txJson.DeliverMax !== undefined && JSON.stringify(txJson.Amount) !== JSON.stringify(txJson.DeliverMax)) {
+      checks.spendWithinLimit = false;
+      reasons.push("Payment specifies conflicting Amount and DeliverMax");
+    }
+    const amountField = txJson.Amount !== undefined ? txJson.Amount : txJson.DeliverMax;
     const sendMaxField = txJson.SendMax;
 
     if (typeof amountField === "string") {
-      try {
-        const spendDrops = parseDrops(amountField, "txJson.Amount");
-        checks.spendDrops = spendDrops.toString();
-
-        if (effective.maxSpendDrops === undefined || effective.maxSpendDrops === null) {
-          if (effective.allowUnlimitedSpend !== true) {
-            checks.spendWithinLimit = false;
-            reasons.push("policy.maxSpendDrops must be configured for XRP Payments (fail-closed)");
-          }
-        } else {
-          const maxSpend = parseDrops(effective.maxSpendDrops, "policy.maxSpendDrops");
-          if (spendDrops > maxSpend) {
-            checks.spendWithinLimit = false;
-            reasons.push(`Payment Amount ${spendDrops} drops exceeds policy.maxSpendDrops ${maxSpend} drops`);
-          } else {
-            checks.spendWithinLimit = true;
-          }
-        }
-      } catch (err) {
-        checks.spendWithinLimit = false;
-        reasons.push(`Invalid Payment Amount: ${err.message}`);
-      }
-    } else if (typeof sendMaxField === "string" && effective.maxSpendDrops !== undefined && effective.maxSpendDrops !== null) {
-      try {
-        const sendMaxDrops = parseDrops(sendMaxField, "txJson.SendMax");
-        const maxSpend = parseDrops(effective.maxSpendDrops, "policy.maxSpendDrops");
-        checks.sendMaxDrops = sendMaxDrops.toString();
-        if (sendMaxDrops > maxSpend) {
-          checks.spendWithinLimit = false;
-          reasons.push(`Payment SendMax ${sendMaxDrops} drops exceeds policy.maxSpendDrops ${maxSpend} drops`);
-        } else {
-          checks.spendWithinLimit = true;
-        }
-      } catch (err) {
-        checks.spendWithinLimit = false;
-        reasons.push(`Invalid Payment SendMax: ${err.message}`);
-      }
+      checkXrpSpend(amountField, "txJson.Amount");
     } else if (amountField && typeof amountField === "object") {
-      // IOU / MPT payment: if policy restricts currencies, enforce it; otherwise deny if maxSpendDrops only allows XRP unless allowIouPayments is set
       const allowedCurrencies = normalizeSet(effective.allowedCurrencies);
       const currency = amountField.currency;
-      if (allowedCurrencies !== null && !allowedCurrencies.has(currency)) {
+      if (allowedCurrencies !== null) {
+        if (!allowedCurrencies.has(currency)) {
+          checks.currencyAllowed = false;
+          reasons.push(`Issued currency "${String(currency)}" is not in policy.allowedCurrencies`);
+        } else {
+          checks.currencyAllowed = true;
+        }
+      } else if (effective.allowIouPayments !== true) {
         checks.currencyAllowed = false;
-        reasons.push(`Issued currency "${String(currency)}" is not in policy.allowedCurrencies`);
+        reasons.push("Issued currency Payment denied by policy unless allowIouPayments or allowedCurrencies is set");
       }
     } else {
       checks.spendWithinLimit = false;
       reasons.push("Payment missing valid Amount");
     }
+
+    // Always enforce SendMax spend cap if SendMax is XRP drops (even when Amount is also set)
+    if (typeof sendMaxField === "string") {
+      checkXrpSpend(sendMaxField, "txJson.SendMax");
+    }
+  } else if (
+    (txType === "EscrowCreate" || txType === "PaymentChannelCreate" || txType === "PaymentChannelFund") &&
+    txJson.Amount !== undefined
+  ) {
+    checkXrpSpend(txJson.Amount, `txJson.Amount (${txType})`);
   }
 
   return {
@@ -450,16 +461,71 @@ export function createAgentClient(options = {}) {
     return impl;
   }
 
-  function buildHeaders() {
+  const primaryOrigin = (() => {
+    try {
+      return endpoints[0] ? new URL(endpoints[0]).origin : null;
+    } catch {
+      return null;
+    }
+  })();
+
+  const mcpOrigin = (() => {
+    try {
+      return mcpUrl ? new URL(mcpUrl).origin : null;
+    } catch {
+      return null;
+    }
+  })();
+
+  function buildHeaders(targetUrl, allowedOrigin = primaryOrigin) {
     const headers = {
       "content-type": "application/json",
       accept: "application/json",
       ...extraHeaders,
     };
     if (authToken) {
-      headers.authorization = `Bearer ${authToken}`;
+      let sameOrigin = false;
+      try {
+        sameOrigin = allowedOrigin !== null && new URL(targetUrl).origin === allowedOrigin;
+      } catch {
+        sameOrigin = false;
+      }
+      if (sameOrigin) {
+        headers.authorization = `Bearer ${authToken}`;
+      }
     }
     return headers;
+  }
+
+  async function readBoundedJson(resp, url, method) {
+    const MAX_RESP_BYTES = 8 * 1024 * 1024;
+    if (resp.body && typeof resp.body.getReader === "function") {
+      const reader = resp.body.getReader();
+      const chunks = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > MAX_RESP_BYTES) {
+            await reader.cancel();
+            throw new AgentVerificationError("RESPONSE_TOO_LARGE", `RPC ${method} response exceeded 8 MiB limit`, { url });
+          }
+          chunks.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      const merged = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        merged.set(c, off);
+        off += c.byteLength;
+      }
+      return JSON.parse(new TextDecoder("utf-8").decode(merged));
+    }
+    return resp.json();
   }
 
   async function rpcCallUrl(url, method, paramsObj) {
@@ -467,7 +533,9 @@ export function createAgentClient(options = {}) {
     const signal = createTimeoutSignal(timeoutMs);
     const resp = await fetchImpl(url, {
       method: "POST",
-      headers: buildHeaders(),
+      credentials: "omit",
+      redirect: "error",
+      headers: buildHeaders(url),
       body: JSON.stringify({
         method,
         params: [paramsObj],
@@ -481,7 +549,7 @@ export function createAgentClient(options = {}) {
         status: resp.status,
       });
     }
-    const payload = await resp.json();
+    const payload = await readBoundedJson(resp, url, method);
     const result = payload?.result ?? payload;
     if (!result || typeof result !== "object") {
       throw new AgentVerificationError("INVALID_RPC_RESPONSE", `RPC ${method} returned non-object payload`, { url });
@@ -544,7 +612,9 @@ export function createAgentClient(options = {}) {
     const signal = createTimeoutSignal(timeoutMs);
     const resp = await fetchImpl(mcpUrl, {
       method: "POST",
-      headers: buildHeaders(),
+      credentials: "omit",
+      redirect: "error",
+      headers: buildHeaders(mcpUrl, mcpOrigin),
       body: JSON.stringify({
         jsonrpc: "2.0",
         id: mcpReqId++,
@@ -564,7 +634,7 @@ export function createAgentClient(options = {}) {
       });
     }
 
-    const payload = await resp.json();
+    const payload = await readBoundedJson(resp, mcpUrl, toolName);
     if (payload?.error) {
       throw new AgentVerificationError(
         "MCP_ERROR",
@@ -713,7 +783,7 @@ export function createAgentClient(options = {}) {
       );
     }
 
-    const mustVerifyProof = expectations.requireProof !== undefined ? expectations.requireProof : false;
+    const mustVerifyProof = expectations.requireProof !== undefined ? expectations.requireProof : requireProof;
     const mustVerifyQuorum = expectations.requireQuorum !== undefined ? expectations.requireQuorum : requireQuorum;
     let proof = null;
     if (mustVerifyProof || result.challenger_proof || result.shamap_proof || result.proof) {

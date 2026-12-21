@@ -55,7 +55,14 @@ pub async fn serve_http(bind_addr: SocketAddr, server: McpServer) -> std::io::Re
     let bound_ip = local_addr.ip();
     let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     loop {
-        let (stream, _peer) = listener.accept().await?;
+        let (stream, _peer) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(err) => {
+                tracing::warn!(error = %err, "challenger-mcp HTTP accept error; retrying");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                continue;
+            }
+        };
         let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
             tracing::warn!(
                 limit = MAX_CONCURRENT_CONNS,

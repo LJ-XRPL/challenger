@@ -540,10 +540,14 @@ pub async fn run_pay_cli(args: &[String]) -> Result<(), String> {
                             .and_then(Value::as_bool)
                             == Some(true)
                     {
+                        let tx_result_str = tx_res
+                            .pointer("/result/meta/TransactionResult")
+                            .and_then(Value::as_str);
+                        let succeeded = tx_result_str == Some("tesSUCCESS");
                         println!(
                             "{}",
                             json!({
-                                "ok": true,
+                                "ok": succeeded,
                                 "to_handle": recipient.handle,
                                 "destination": recipient.address,
                                 "amount_xrp": format_drops(amount_drops),
@@ -552,7 +556,13 @@ pub async fn run_pay_cli(args: &[String]) -> Result<(), String> {
                                 "tx_result": tx_res.pointer("/result/meta/TransactionResult"),
                             })
                         );
-                        return Ok(());
+                        if succeeded {
+                            return Ok(());
+                        }
+                        return Err(format!(
+                            "payment validated with non-success result: {}",
+                            tx_result_str.unwrap_or("unknown")
+                        ));
                     }
                 }
                 let tip_now =

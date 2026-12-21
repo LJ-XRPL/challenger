@@ -161,7 +161,7 @@ impl McpServer {
             "xrpl_account_history" => self.tool_account_history(args).await,
             "xrpl_amm_info" => self.tool_amm_info(args).await,
             "xrpl_validator_perf" => crate::mesh::tool_validator_perf(args).await,
-            "xrpl_verify_proof" => crate::mesh::tool_verify_proof(args),
+            "xrpl_verify_proof" => crate::mesh::tool_verify_proof(args).await,
             "xrpl_path_find" => self.tool_path_find(args).await,
             "xrpl_account_nfts" => self.tool_account_nfts(args).await,
             "xrpl_nft_offers" => self.tool_nft_offers(args).await,

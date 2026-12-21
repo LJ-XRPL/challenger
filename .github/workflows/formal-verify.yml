@@ -27,12 +27,17 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   conformance-and-proptest:
     name: Conformance & Proptest Suite
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run xrpl-formal conformance and proptest suites
@@ -43,16 +48,23 @@ jobs:
     name: TLA+ / TLC Model Checking (10 specs)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "21"
-      - name: Download tla2tools.jar
+      - name: Download and verify pinned tla2tools.jar
+        env:
+          TLA_VERSION: v1.8.0
+          TLA_SHA256: b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7
         run: |
+          set -euo pipefail
           mkdir -p "$HOME/.local/share/tla"
           curl -fsSL -o "$HOME/.local/share/tla/tla2tools.jar" \
-            https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
+            "https://github.com/tlaplus/tlaplus/releases/download/${TLA_VERSION}/tla2tools.jar"
+          echo "${TLA_SHA256}  $HOME/.local/share/tla/tla2tools.jar" | sha256sum -c -
       - name: Run all 10 TLA+ specs
         working-directory: crates/xrpl-formal
         run: make tla
@@ -61,7 +73,9 @@ jobs:
     name: Miri UB Verification
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri, rust-src
@@ -74,7 +88,9 @@ jobs:
     name: Kani Symbolic Proofs (36 harnesses)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install Kani
@@ -89,7 +105,9 @@ jobs:
     name: Supply-Chain Advisory Audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -106,7 +124,9 @@ jobs:
       - kani-symbolic-proofs
       - cargo-audit
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:

@@ -402,7 +402,7 @@ fn decode_chalstate_all_with_limit(
                 max_total_decompressed,
                 "CHALSTATE",
             )?;
-            let mut items = Vec::with_capacity(STATE_BLOCK_ENTRIES);
+            let mut items = Vec::with_capacity((raw.len() / 36).min(STATE_BLOCK_ENTRIES));
             let mut p = 0usize;
             while p + 36 <= raw.len() {
                 let mut k = [0u8; 32];

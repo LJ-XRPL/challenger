@@ -9,7 +9,7 @@
  * - Bounded stdin (2 MiB), response (8 MiB), error body (4 KiB), and 30s request deadline
  * - Compact single-line JSON-RPC stdout framing (per MCP 2025-03-26 stdio transport spec)
  */
-import readline from "node:readline";
+// Bounded stdin reader (no unbounded readline buffering before newline)
 
 const MAX_STDIN_BYTES = 2 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
@@ -236,18 +236,82 @@ async function forward(line) {
   }
 }
 
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-let chain = Promise.resolve();
-rl.on("line", (line) => {
-  rl.pause();
-  chain = chain
-    .then(() => forward(line))
-    .finally(() => {
-      rl.resume();
-    });
+let stdinBuf = Buffer.alloc(0);
+let oversizedLine = false;
+const lineQueue = [];
+let processing = false;
+let stdinEnded = false;
+
+async function drainQueue() {
+  if (processing) return;
+  processing = true;
+  try {
+    while (lineQueue.length > 0) {
+      const next = lineQueue.shift();
+      if (next === null) {
+        writeMessage({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32600, message: "Request exceeds 2 MiB maximum size." },
+        });
+      } else {
+        await forward(next);
+      }
+    }
+  } finally {
+    processing = false;
+    if (!stdinEnded && lineQueue.length < 4) {
+      process.stdin.resume();
+    }
+    if (stdinEnded && lineQueue.length === 0) {
+      process.exitCode = 0;
+    }
+  }
+}
+
+process.stdin.on("data", (chunk) => {
+  let buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+  while (buf.length > 0) {
+    const nl = buf.indexOf(0x0a);
+    if (oversizedLine) {
+      if (nl === -1) return;
+      oversizedLine = false;
+      stdinBuf = Buffer.alloc(0);
+      buf = buf.subarray(nl + 1);
+      continue;
+    }
+    if (nl === -1) {
+      if (stdinBuf.length + buf.length > MAX_STDIN_BYTES) {
+        oversizedLine = true;
+        stdinBuf = Buffer.alloc(0);
+        lineQueue.push(null);
+      } else {
+        stdinBuf = Buffer.concat([stdinBuf, buf]);
+      }
+      break;
+    }
+    const piece = buf.subarray(0, nl);
+    buf = buf.subarray(nl + 1);
+    if (stdinBuf.length + piece.length > MAX_STDIN_BYTES) {
+      stdinBuf = Buffer.alloc(0);
+      lineQueue.push(null);
+    } else {
+      const full = stdinBuf.length > 0 ? Buffer.concat([stdinBuf, piece]) : piece;
+      stdinBuf = Buffer.alloc(0);
+      lineQueue.push(full.toString("utf8"));
+    }
+  }
+  if (lineQueue.length >= 4) {
+    process.stdin.pause();
+  }
+  void drainQueue();
 });
-rl.on("close", () => {
-  chain.finally(() => {
-    process.exitCode = 0;
-  });
+
+process.stdin.on("end", () => {
+  stdinEnded = true;
+  if (!oversizedLine && stdinBuf.length > 0) {
+    lineQueue.push(stdinBuf.toString("utf8"));
+    stdinBuf = Buffer.alloc(0);
+  }
+  void drainQueue();
 });

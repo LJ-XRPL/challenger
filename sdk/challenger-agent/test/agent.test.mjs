@@ -295,6 +295,7 @@ describe("@challenger-xrpl/agent", () => {
           Destination: CAROL,
           Amount: "5000000",
           meta: { TransactionResult: "tesSUCCESS", delivered_amount: "5000000" },
+          challenger_proof: { verified_locally: true, quorum_validated: true, root_hash: ROOT_HASH },
         },
       });
 
@@ -318,6 +319,7 @@ describe("@challenger-xrpl/agent", () => {
           Flags: 0x00020000, // tfPartialPayment
           Amount: "10000000", // Spoofed max amount
           meta: { TransactionResult: "tesSUCCESS", delivered_amount: "500" }, // Actual delivered drops!
+          challenger_proof: { verified_locally: true, quorum_validated: true, root_hash: ROOT_HASH },
         },
       });
 
@@ -361,6 +363,7 @@ describe("@challenger-xrpl/agent", () => {
           Destination: BOB,
           Amount: "5000000",
           meta: { TransactionResult: "tecPATH_DRY" },
+          challenger_proof: { verified_locally: true, quorum_validated: true, root_hash: ROOT_HASH },
         },
       });
 
@@ -368,6 +371,28 @@ describe("@challenger-xrpl/agent", () => {
       await assert.rejects(
         () => agent.verifyPaymentFinality(HASH_A, { expectedDestination: BOB, minDrops: 1_000_000n }),
         (err) => err instanceof AgentVerificationError && err.code === "TX_NOT_SUCCESS"
+      );
+    });
+
+    it("rejects finalized payment missing proof when client requireProof defaults to true", async () => {
+      rpcBehavior = () => ({
+        result: {
+          status: "success",
+          validated: true,
+          hash: HASH_A,
+          ledger_index: 95_000_204,
+          TransactionType: "Payment",
+          Account: ALICE,
+          Destination: BOB,
+          Amount: "5000000",
+          meta: { TransactionResult: "tesSUCCESS", delivered_amount: "5000000" },
+        },
+      });
+
+      const agent = createAgentClient({ meshUrl: mockRpc.url });
+      await assert.rejects(
+        () => agent.verifyPaymentFinality(HASH_A, { expectedDestination: BOB, minDrops: 1_000_000n }),
+        (err) => err instanceof AgentVerificationError && err.code === "MISSING_PROOF"
       );
     });
   });

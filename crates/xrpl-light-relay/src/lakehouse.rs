@@ -2469,24 +2469,21 @@ impl LakehouseReader {
 
             let dir_bytes = match self.get_checkpoint_entry(cp_seq, dir_keylet).await {
                 Ok(Some(bytes)) => bytes,
-                _ => {
+                Ok(None) => {
                     if step == 0 && start_marker.is_some() {
                         return Err("invalidParams".to_owned());
                     }
                     break;
                 }
+                Err(e) => {
+                    return Err(format!("lakehouse directory read failed: {e}"));
+                }
             };
             let Ok(dir_obj) = decode_stobject(&dir_bytes) else {
-                if step == 0 && start_marker.is_some() {
-                    return Err("invalidParams".to_owned());
-                }
-                break;
+                return Err("corrupt owner directory entry in lakehouse".to_owned());
             };
             let Ok(dir_json) = stobject_to_json(&dir_obj) else {
-                if step == 0 && start_marker.is_some() {
-                    return Err("invalidParams".to_owned());
-                }
-                break;
+                return Err("failed to serialize owner directory entry in lakehouse".to_owned());
             };
 
             let mut page_keylets: Vec<[u8; 32]> = Vec::new();

@@ -151,6 +151,12 @@ pub fn compute_tx_tree_root(txs: &[(Vec<u8>, Vec<u8>)]) -> Result<[u8; 32], Stri
         let leaf_hash = compute_tx_leaf_hash(tx_blob, meta_blob, &tx_hash)?;
         leaves.push((tx_hash, leaf_hash));
     }
+    // Reject duplicate transaction hashes up front before SHAMap recursion to prevent
+    // 64-level memory amplification OOM DoS on crafted inputs.
+    leaves.sort_unstable_by_key(|(tx_hash, _)| *tx_hash);
+    if leaves.windows(2).any(|w| w[0].0 == w[1].0) {
+        return Err("duplicate transaction hash in ledger SHAMap".into());
+    }
     // Root node in XRPL SHAMap is always an InnerNode at depth 0 (MIN\0).
     compute_shamap_subtree(&leaves, 0)
 }

@@ -93,9 +93,14 @@ def _write_compact_json(raw_text: str, fallback_id: object) -> None:
 def _read_bounded(resp, max_bytes: int, deadline: float) -> bytes:  # noqa: ANN001
     chunks: list[bytes] = []
     total = 0
+    raw_sock = getattr(getattr(resp, "fp", None), "raw", None)
+    sock = getattr(raw_sock, "_sock", None)
     while True:
-        if time.monotonic() > deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise TimeoutError("Request deadline exceeded.")
+        if sock is not None and hasattr(sock, "settimeout"):
+            sock.settimeout(max(0.05, remaining))
         chunk = resp.read(65536)
         if not chunk:
             break
@@ -222,6 +227,11 @@ def main() -> None:
                 exc.read(MAX_ERROR_BYTES)
             except Exception:  # noqa: BLE001
                 pass
+            finally:
+                try:
+                    exc.close()
+                except Exception:  # noqa: BLE001
+                    pass
             if req_id is not None:
                 _write_message(
                     {
