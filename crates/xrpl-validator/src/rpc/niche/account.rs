@@ -84,6 +84,7 @@ pub(super) fn account_channels(view: &OpenView, params: &Value) -> Result<Value,
     let mut out = serde_json::Map::new();
     out.insert("account".to_owned(), Value::String(account.to_base58()));
     out.insert("channels".to_owned(), Value::Array(channels));
+    out.insert("limit".to_owned(), json!(limit));
     if let Some((m_key, m_page)) = next_marker {
         out.insert(
             "marker".to_owned(),
@@ -771,6 +772,9 @@ pub(super) fn noripple_check(view: &OpenView, params: &Value) -> Result<Value, R
     out.insert("problems".to_owned(), json!(problems));
     if include_txs {
         out.insert("transactions".to_owned(), json!(txs));
+        if params.get("limit").and_then(Value::as_u64).is_some() {
+            out.insert("limit".to_owned(), json!(limit));
+        }
     }
     Ok(Value::Object(out))
 }

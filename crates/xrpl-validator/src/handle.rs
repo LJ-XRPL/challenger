@@ -610,6 +610,109 @@ impl ValidatorHandle {
             }
         }
 
+        // Off-loop `transaction_entry` directly against `RecentTxCache` and `TxLedgerStore`.
+        if method == "transaction_entry" {
+            if self.cmd_tx.is_closed() {
+                return Err(RpcError::bad_syntax("validator node has shut down"));
+            }
+            let tx_hash = history_rpc::parse_transaction_entry_tx_hash(&params)?;
+            let has_hash = params.get("ledger_hash").is_some();
+            let has_index = params.get("ledger_index").is_some();
+            if has_hash && has_index {
+                return Err(RpcError::invalid_params(
+                    "Specify at most one of 'ledger_hash' or 'ledger_index'.",
+                ));
+            }
+            let tip = self.validated_tip_rx.borrow().clone();
+            let (target_hash, is_validated) = if let Some(h_val) = params.get("ledger_hash") {
+                let h_str = h_val
+                    .as_str()
+                    .ok_or_else(|| RpcError::invalid_params("Invalid field 'ledger_hash'."))?;
+                if h_str.len() != 64 {
+                    return Err(RpcError::invalid_params("Malformed 'ledger_hash'."));
+                }
+                let parsed = h_str
+                    .parse::<Hash256>()
+                    .map_err(|_| RpcError::invalid_params("Malformed 'ledger_hash'."))?;
+                let validated = parsed == tip.validated_hash
+                    || tip.recent_validated.iter().any(|(_, rh)| *rh == parsed);
+                (Some(parsed), validated)
+            } else if let Some(li_val) = params.get("ledger_index") {
+                match li_val {
+                    Value::String(s) if s == "validated" => {
+                        if tip.validated_seq == 0 {
+                            (None, false)
+                        } else {
+                            (Some(tip.validated_hash), true)
+                        }
+                    }
+                    Value::String(s) if s == "closed" => {
+                        if tip.lcl_seq == 0 {
+                            (None, false)
+                        } else {
+                            (Some(tip.lcl_hash), tip.lcl_hash == tip.validated_hash)
+                        }
+                    }
+                    Value::String(s) if s == "current" => (None, false),
+                    Value::String(s) => {
+                        let seq = s
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|&v| v > 0)
+                            .ok_or_else(|| RpcError::invalid_params("Invalid 'ledger_index'."))?;
+                        let hash = if seq == tip.validated_seq {
+                            Some(tip.validated_hash)
+                        } else {
+                            tip.recent_validated
+                                .iter()
+                                .find(|(rseq, _)| *rseq == seq)
+                                .map(|(_, h)| *h)
+                        };
+                        (hash, hash.is_some())
+                    }
+                    Value::Number(n) => {
+                        let seq = n
+                            .as_u64()
+                            .and_then(|v| u32::try_from(v).ok())
+                            .filter(|&v| v > 0)
+                            .ok_or_else(|| RpcError::invalid_params("Invalid 'ledger_index'."))?;
+                        let hash = if seq == tip.validated_seq {
+                            Some(tip.validated_hash)
+                        } else {
+                            tip.recent_validated
+                                .iter()
+                                .find(|(rseq, _)| *rseq == seq)
+                                .map(|(_, h)| *h)
+                        };
+                        (hash, hash.is_some())
+                    }
+                    _ => return Err(RpcError::invalid_params("Invalid 'ledger_index'.")),
+                }
+            } else if tip.validated_seq == 0 {
+                (None, false)
+            } else {
+                (Some(tip.validated_hash), true)
+            };
+            let Some(ledger_hash) = target_hash else {
+                return Err(RpcError::lgr_not_found("Ledger not found."));
+            };
+            let store = Arc::clone(&tip.tx_store);
+            let tx_cache = Arc::clone(&self.recent_tx_cache);
+            let params_owned = params;
+            return tokio::task::spawn_blocking(move || {
+                history_rpc::transaction_entry_from_store(
+                    store.as_ref(),
+                    tx_cache.as_ref(),
+                    ledger_hash,
+                    tx_hash,
+                    is_validated,
+                    &params_owned,
+                )
+            })
+            .await
+            .map_err(|_| RpcError::bad_syntax("RPC read worker panicked"))?;
+        }
+
         // Off-loop `book_changes` directly against `RecentTxCache` and `TxLedgerStore`.
         if method == "book_changes" {
             if self.cmd_tx.is_closed() {
@@ -752,10 +855,12 @@ impl ValidatorHandle {
                     None
                 };
                 if let Some(ledger_hash) = target_hash {
+                    let net_id = tip.network_id.unwrap_or(0);
                     if let Some(res) = history_rpc::try_ledger_with_txs_cached(
                         &self.recent_tx_cache,
                         &ledger_hash,
                         true,
+                        net_id,
                         &params,
                     ) {
                         return res;
@@ -769,6 +874,7 @@ impl ValidatorHandle {
                             ledger_hash,
                             tx_cache.as_ref(),
                             true,
+                            net_id,
                             &params_owned,
                         )
                     })
@@ -830,7 +936,12 @@ impl ValidatorHandle {
                 return Err(RpcError::bad_syntax("validator node has shut down"));
             }
             let tip = self.validated_tip_rx.borrow().clone();
-            if let Some((header, snap)) = resolve_published_snapshot(&params, &tip) {
+            let account_info_defaults_current_for_queue = method == "account_info"
+                && params.get("queue").and_then(Value::as_bool) == Some(true)
+                && params.get("ledger_hash").is_none()
+                && params.get("ledger_index").is_none_or(Value::is_null);
+            if !account_info_defaults_current_for_queue {
+                if let Some((header, snap)) = resolve_published_snapshot(&params, &tip) {
                 let inline_hit = match method {
                     "account_info" => {
                         history_rpc::try_account_info_cached(&header, &snap, true, &params)
@@ -911,6 +1022,7 @@ impl ValidatorHandle {
                 })
                 .await
                 .map_err(|_| RpcError::bad_syntax("RPC read worker panicked"))?;
+                }
             }
         }
         let (tx, rx) = oneshot::channel();
@@ -932,7 +1044,6 @@ impl ValidatorHandle {
             "simulate" => NodeCommand::Simulate { params, reply: tx },
             "ripple_path_find" => NodeCommand::RipplePathFind { params, reply: tx },
             "submit_multisigned" => NodeCommand::SubmitMultisigned { params, reply: tx },
-            "transaction_entry" => NodeCommand::Tx { params, reply: tx },
             "submit" => NodeCommand::Submit { params, reply: tx },
             "feature" => NodeCommand::Feature { params, reply: tx },
             "manifest" => NodeCommand::Manifest { params, reply: tx },

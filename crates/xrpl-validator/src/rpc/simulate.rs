@@ -111,7 +111,7 @@ pub(crate) fn simulate_on_view(
 
     // XLS-69: refuse signed transactions so callers cannot accidentally pass live signed payloads.
     if is_signed_tx(&tx_obj) {
-        return Err(RpcError::invalid_params(
+        return Err(RpcError::transaction_signed(
             "Can't simulate a signed transaction.",
         ));
     }
@@ -199,7 +199,7 @@ pub(crate) fn simulate_on_view(
 }
 
 /// Returns true if the transaction carries a non-empty `TxnSignature` or any
-/// multisigner carries a non-empty `TxnSignature`.
+/// multisigner carries a non-empty `TxnSignature` (XLS-69).
 fn is_signed_tx(tx: &STObject) -> bool {
     if let Some(sig) = tx.get_vl(&sf::TXN_SIGNATURE) {
         if !sig.is_empty() {
@@ -337,7 +337,42 @@ mod tests {
             }
         });
         let err = simulate_on_view(&mut view, &header, false, true, None, &params).unwrap_err();
+        assert_eq!(err.error, "transactionSigned");
+        assert_eq!(err.code, Some(96));
         assert!(err.message.contains("signed"));
+
+        let multisigned = json!({
+            "tx_json": {
+                "TransactionType": "Payment",
+                "Account": alice.to_base58(),
+                "Destination": bob.to_base58(),
+                "Amount": "1000000",
+                "Signers": [{
+                    "Signer": {
+                        "Account": bob.to_base58(),
+                        "SigningPubKey": "03AABB",
+                        "TxnSignature": "30440220CCDD"
+                    }
+                }]
+            }
+        });
+        let err_ms =
+            simulate_on_view(&mut view, &header, false, true, None, &multisigned).unwrap_err();
+        assert_eq!(err_ms.error, "transactionSigned");
+        assert_eq!(err_ms.code, Some(96));
+
+        // Empty TxnSignature is allowed (unsigned template).
+        let empty_sig = json!({
+            "tx_json": {
+                "TransactionType": "Payment",
+                "Account": alice.to_base58(),
+                "Destination": bob.to_base58(),
+                "Amount": "1000000",
+                "TxnSignature": ""
+            }
+        });
+        let ok = simulate_on_view(&mut view, &header, false, true, None, &empty_sig).unwrap();
+        assert_eq!(ok["status"], "success");
     }
 
     #[test]

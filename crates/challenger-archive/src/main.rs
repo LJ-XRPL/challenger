@@ -372,20 +372,81 @@ fn verify_binary_header_chain(ledgers: &[BinaryLedger]) -> Result<(), String> {
     Ok(())
 }
 
-fn collect_accounts_stobject(obj: &STObject, out: &mut BTreeSet<[u8; 20]>) {
-    for (_, val) in obj.iter() {
-        match val {
-            STValue::Account(Some(acc)) => {
-                out.insert(*acc.as_bytes());
-            }
-            STValue::Object(inner) => collect_accounts_stobject(inner, out),
-            STValue::Array(arr) => {
-                for (_, item) in arr.iter() {
-                    collect_accounts_stobject(item, out);
+/// Matches rippled `TxMeta::getAffectedAccounts` (`TxMeta.cpp:89-147`) — collects
+/// accounts from `AffectedNodes` (`NewFields` / `FinalFields`), including issuers in
+/// `LowLimit`, `HighLimit`, `TakerPays`, `TakerGets`, and `MPTokenIssuanceID`, while
+/// excluding `PreviousFields` and untouched `tx.Destination` fields from failed txs.
+fn collect_affected_accounts_from_meta(meta: &STObject, out: &mut BTreeSet<[u8; 20]>) {
+    use xrpl_codec::{sf, STAmount};
+    let Some(nodes) = meta.get_array(&sf::AFFECTED_NODES) else {
+        return;
+    };
+    for (kind, node) in nodes.iter() {
+        let field = if *kind == sf::CREATED_NODE {
+            sf::NEW_FIELDS
+        } else {
+            sf::FINAL_FIELDS
+        };
+        let Some(fields) = node.get_object(&field) else {
+            continue;
+        };
+        for (f, val) in fields.iter() {
+            match val {
+                STValue::Account(Some(id)) => {
+                    out.insert(*id.as_bytes());
                 }
+                STValue::Amount(amount)
+                    if [
+                        sf::LOW_LIMIT,
+                        sf::HIGH_LIMIT,
+                        sf::TAKER_PAYS,
+                        sf::TAKER_GETS,
+                    ]
+                    .contains(f) =>
+                {
+                    match amount {
+                        STAmount::Iou { issuer, .. } => {
+                            if !issuer.is_zero() {
+                                out.insert(*issuer.as_bytes());
+                            }
+                        }
+                        STAmount::Mpt { mpt_id, .. } => {
+                            let mut raw = [0u8; 20];
+                            raw.copy_from_slice(&mpt_id[4..]);
+                            if raw != [0u8; 20] {
+                                out.insert(raw);
+                            }
+                        }
+                        STAmount::Xrp { .. } => {}
+                    }
+                }
+                STValue::Hash192(id) if *f == sf::MPTOKEN_ISSUANCE_ID => {
+                    let mut raw = [0u8; 20];
+                    raw.copy_from_slice(&id.as_bytes()[4..]);
+                    if raw != [0u8; 20] {
+                        out.insert(raw);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
+    }
+}
+
+/// Collects accounts affected by a transaction: `tx.Account` plus
+/// `TxMeta::getAffectedAccounts` (`AffectedNodes` `NewFields`/`FinalFields`).
+fn collect_tx_affected_accounts(
+    tx_bytes: &[u8],
+    meta_bytes: &[u8],
+    out: &mut BTreeSet<[u8; 20]>,
+) {
+    if let Ok(obj) = decode_stobject(tx_bytes) {
+        if let Some(acct) = obj.get_account(&xrpl_codec::sf::ACCOUNT) {
+            out.insert(*acct.as_bytes());
+        }
+    }
+    if let Ok(obj) = decode_stobject(meta_bytes) {
+        collect_affected_accounts_from_meta(&obj, out);
     }
 }
 
@@ -408,12 +469,7 @@ fn ledger_json_to_binary(
             let meta_hex = tx.get("meta").and_then(|s| s.as_str()).unwrap_or("");
             let tx_bytes = hex::decode(tx_hex).unwrap_or_default();
             let meta_bytes = hex::decode(meta_hex).unwrap_or_default();
-            if let Ok(obj) = decode_stobject(&tx_bytes) {
-                collect_accounts_stobject(&obj, &mut seen);
-            }
-            if let Ok(obj) = decode_stobject(&meta_bytes) {
-                collect_accounts_stobject(&obj, &mut seen);
-            }
+            collect_tx_affected_accounts(&tx_bytes, &meta_bytes, &mut seen);
             txs.push((tx_bytes, meta_bytes));
         }
     }
@@ -421,6 +477,17 @@ fn ledger_json_to_binary(
         roar_idx.entry(acct).or_default().insert(seq);
     }
     Ok(encode_binary_ledger(&BinaryLedger { seq, header, txs }))
+}
+
+fn parse_mpt_issuer_b58(hex_id: &str) -> Option<String> {
+    if hex_id.len() != 48 {
+        return None;
+    }
+    let bytes = hex::decode(hex_id).ok()?;
+    let mut raw = [0u8; 20];
+    raw.copy_from_slice(&bytes[4..24]);
+    let acct = xrpl_crypto::AccountId(raw);
+    (!acct.is_zero()).then(|| acct.to_base58())
 }
 
 fn extract_accounts_from_ledger(
@@ -431,29 +498,67 @@ fn extract_accounts_from_ledger(
     let Some(txs) = ledger.get("transactions").and_then(|t| t.as_array()) else {
         return;
     };
-    let mut seen_in_ledger: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_in_ledger: BTreeSet<String> = BTreeSet::new();
+    let is_valid_account = |s: &str| {
+        s.starts_with('r')
+            && s.len() >= 25
+            && s.len() <= 35
+            && xrpl_crypto::AccountId::from_base58(s).is_ok()
+    };
     for tx in txs {
-        for field in ["Account", "Destination", "Owner", "Issuer"] {
-            if let Some(a) = tx.get(field).and_then(|v| v.as_str()) {
-                if a.starts_with('r') && a.len() >= 25 && a.len() <= 35 {
-                    seen_in_ledger.insert(a);
-                }
+        if let Some(a) = tx.get("Account").and_then(|v| v.as_str()) {
+            if is_valid_account(a) {
+                seen_in_ledger.insert(a.to_owned());
             }
         }
-        if let Some(nodes) = tx
+        let nodes = tx
             .pointer("/metaData/AffectedNodes")
-            .and_then(|n| n.as_array())
-        {
+            .or_else(|| tx.pointer("/meta/AffectedNodes"))
+            .and_then(|n| n.as_array());
+        if let Some(nodes) = nodes {
             for node in nodes {
-                for kind in ["CreatedNode", "ModifiedNode", "DeletedNode"] {
-                    if let Some(obj) = node.get(kind) {
-                        for sub in ["NewFields", "FinalFields"] {
-                            if let Some(a) = obj
-                                .pointer(&format!("/{sub}/Account"))
-                                .and_then(|v| v.as_str())
-                            {
-                                if a.starts_with('r') {
-                                    seen_in_ledger.insert(a);
+                let fields = node
+                    .get("CreatedNode")
+                    .and_then(|o| o.get("NewFields"))
+                    .or_else(|| {
+                        node.get("ModifiedNode")
+                            .or_else(|| node.get("DeletedNode"))
+                            .and_then(|o| o.get("FinalFields"))
+                    })
+                    .and_then(|f| f.as_object());
+                let Some(fields) = fields else {
+                    continue;
+                };
+                for (k, v) in fields {
+                    match k.as_str() {
+                        "LowLimit" | "HighLimit" | "TakerPays" | "TakerGets" => {
+                            if let Some(obj) = v.as_object() {
+                                if let Some(issuer) = obj.get("issuer").and_then(|s| s.as_str()) {
+                                    if let Ok(acct) = xrpl_crypto::AccountId::from_base58(issuer) {
+                                        if !acct.is_zero() {
+                                            seen_in_ledger.insert(issuer.to_owned());
+                                        }
+                                    }
+                                } else if let Some(mpt_id) =
+                                    obj.get("mpt_issuance_id").and_then(|s| s.as_str())
+                                {
+                                    if let Some(issuer_b58) = parse_mpt_issuer_b58(mpt_id) {
+                                        seen_in_ledger.insert(issuer_b58);
+                                    }
+                                }
+                            }
+                        }
+                        "MPTokenIssuanceID" => {
+                            if let Some(mpt_id) = v.as_str() {
+                                if let Some(issuer_b58) = parse_mpt_issuer_b58(mpt_id) {
+                                    seen_in_ledger.insert(issuer_b58);
+                                }
+                            }
+                        }
+                        _ => {
+                            if let Some(s) = v.as_str() {
+                                if is_valid_account(s) {
+                                    seen_in_ledger.insert(s.to_owned());
                                 }
                             }
                         }
@@ -463,7 +568,7 @@ fn extract_accounts_from_ledger(
         }
     }
     for acct in seen_in_ledger {
-        acct_idx.entry(acct.to_owned()).or_default().push(seq);
+        acct_idx.entry(acct).or_default().push(seq);
     }
 }
 
@@ -1054,12 +1159,7 @@ async fn run_xrpla_bootstrap(
                                             let mut p8 = [0u8; 8];
                                             p8.copy_from_slice(&txh[..8]);
                                             fps.push((p8, bl.seq));
-                                            if let Ok(obj) = decode_stobject(tx_b) {
-                                                collect_accounts_stobject(&obj, &mut seen);
-                                            }
-                                            if let Ok(obj) = decode_stobject(meta_b) {
-                                                collect_accounts_stobject(&obj, &mut seen);
-                                            }
+                                            collect_tx_affected_accounts(tx_b, meta_b, &mut seen);
                                         }
                                         let encoded = encode_binary_ledger(bl);
                                         let len = encoded.len() as u64;
@@ -1432,12 +1532,7 @@ async fn run_live_tail(
                                         let mut p8 = [0u8; 8];
                                         p8.copy_from_slice(&txh[..8]);
                                         all_fps.push((p8, bl.seq));
-                                        if let Ok(obj) = decode_stobject(tx_b) {
-                                            collect_accounts_stobject(&obj, &mut seen);
-                                        }
-                                        if let Ok(obj) = decode_stobject(meta_b) {
-                                            collect_accounts_stobject(&obj, &mut seen);
-                                        }
+                                        collect_tx_affected_accounts(tx_b, meta_b, &mut seen);
                                     }
                                     for acct in seen {
                                         roar_idx.entry(acct).or_default().insert(bl.seq);
@@ -1519,5 +1614,258 @@ async fn run_live_tail(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xrpl_codec::{serialize, sf, Currency, Hash192, IouValue, STAmount, STArray};
+    use xrpl_crypto::AccountId;
+
+    fn acct(tag: u8) -> AccountId {
+        AccountId([tag; 20])
+    }
+
+    fn iou_amount(issuer: AccountId) -> STAmount {
+        STAmount::Iou {
+            value: IouValue {
+                mantissa: 1_000_000_000_000_000,
+                exponent: -10,
+                negative: false,
+            },
+            currency: Currency::from_iso("USD").unwrap(),
+            issuer,
+        }
+    }
+
+    #[test]
+    fn trustset_indexes_low_and_high_limit_issuers_not_previous_fields() {
+        let holder = acct(0x11);
+        let high_issuer = acct(0x22);
+        let low_issuer = acct(0x33);
+        let stale_prev = acct(0x44);
+
+        let mut tx = STObject::new();
+        tx.insert(sf::TRANSACTION_TYPE, STValue::UInt16(20))
+            .unwrap(); // TrustSet
+        tx.insert(sf::ACCOUNT, STValue::Account(Some(holder)))
+            .unwrap();
+        let tx_bytes = serialize(&tx).unwrap();
+
+        let mut new_fields = STObject::new();
+        new_fields
+            .insert(sf::LOW_LIMIT, STValue::Amount(iou_amount(holder)))
+            .unwrap();
+        new_fields
+            .insert(sf::HIGH_LIMIT, STValue::Amount(iou_amount(high_issuer)))
+            .unwrap();
+
+        let mut created_node = STObject::new();
+        created_node
+            .insert(sf::NEW_FIELDS, STValue::Object(new_fields))
+            .unwrap();
+
+        let mut final_fields = STObject::new();
+        final_fields
+            .insert(sf::LOW_LIMIT, STValue::Amount(iou_amount(low_issuer)))
+            .unwrap();
+
+        let mut prev_fields = STObject::new();
+        prev_fields
+            .insert(sf::ACCOUNT, STValue::Account(Some(stale_prev)))
+            .unwrap();
+
+        let mut modified_node = STObject::new();
+        modified_node
+            .insert(sf::FINAL_FIELDS, STValue::Object(final_fields))
+            .unwrap();
+        modified_node
+            .insert(sf::PREVIOUS_FIELDS, STValue::Object(prev_fields))
+            .unwrap();
+
+        let mut nodes = STArray::new();
+        nodes.push(sf::CREATED_NODE, created_node).unwrap();
+        nodes.push(sf::MODIFIED_NODE, modified_node).unwrap();
+
+        let mut meta = STObject::new();
+        meta.insert(sf::AFFECTED_NODES, STValue::Array(nodes))
+            .unwrap();
+        let meta_bytes = serialize(&meta).unwrap();
+
+        let mut seen = BTreeSet::new();
+        collect_tx_affected_accounts(&tx_bytes, &meta_bytes, &mut seen);
+
+        assert!(seen.contains(holder.as_bytes()));
+        assert!(
+            seen.contains(high_issuer.as_bytes()),
+            "HighLimit issuer in CreatedNode.NewFields must be indexed"
+        );
+        assert!(
+            seen.contains(low_issuer.as_bytes()),
+            "LowLimit issuer in ModifiedNode.FinalFields must be indexed"
+        );
+        assert!(
+            !seen.contains(stale_prev.as_bytes()),
+            "PreviousFields account must NOT be indexed"
+        );
+
+        // Verify JSON path matches the same semantics.
+        let ledger_json = json!({
+            "transactions": [{
+                "TransactionType": "TrustSet",
+                "Account": holder.to_base58(),
+                "metaData": {
+                    "AffectedNodes": [
+                        {
+                            "CreatedNode": {
+                                "NewFields": {
+                                    "LowLimit": { "currency": "USD", "issuer": holder.to_base58(), "value": "100" },
+                                    "HighLimit": { "currency": "USD", "issuer": high_issuer.to_base58(), "value": "0" }
+                                }
+                            }
+                        },
+                        {
+                            "ModifiedNode": {
+                                "FinalFields": {
+                                    "LowLimit": { "currency": "USD", "issuer": low_issuer.to_base58(), "value": "50" }
+                                },
+                                "PreviousFields": {
+                                    "Account": stale_prev.to_base58()
+                                }
+                            }
+                        }
+                    ]
+                }
+            }]
+        });
+        let mut json_idx = BTreeMap::new();
+        extract_accounts_from_ledger(&ledger_json, 100, &mut json_idx);
+        assert!(json_idx.contains_key(&holder.to_base58()));
+        assert!(json_idx.contains_key(&high_issuer.to_base58()));
+        assert!(json_idx.contains_key(&low_issuer.to_base58()));
+        assert!(!json_idx.contains_key(&stale_prev.to_base58()));
+    }
+
+    #[test]
+    fn failed_tec_dst_tag_needed_does_not_index_untouched_destination() {
+        let sender = acct(0x55);
+        let dest = acct(0x66);
+
+        let mut tx = STObject::new();
+        tx.insert(sf::TRANSACTION_TYPE, STValue::UInt16(0)).unwrap(); // Payment
+        tx.insert(sf::ACCOUNT, STValue::Account(Some(sender)))
+            .unwrap();
+        tx.insert(sf::DESTINATION, STValue::Account(Some(dest)))
+            .unwrap();
+        let tx_bytes = serialize(&tx).unwrap();
+
+        // Only sender's AccountRoot is modified (for fee deduction); Destination is untouched.
+        let mut final_fields = STObject::new();
+        final_fields
+            .insert(sf::ACCOUNT, STValue::Account(Some(sender)))
+            .unwrap();
+
+        let mut modified_node = STObject::new();
+        modified_node
+            .insert(sf::FINAL_FIELDS, STValue::Object(final_fields))
+            .unwrap();
+
+        let mut nodes = STArray::new();
+        nodes.push(sf::MODIFIED_NODE, modified_node).unwrap();
+
+        let mut meta = STObject::new();
+        meta.insert(sf::TRANSACTION_RESULT, STValue::UInt8(143))
+            .unwrap(); // tecDST_TAG_NEEDED
+        meta.insert(sf::AFFECTED_NODES, STValue::Array(nodes))
+            .unwrap();
+        let meta_bytes = serialize(&meta).unwrap();
+
+        let mut seen = BTreeSet::new();
+        collect_tx_affected_accounts(&tx_bytes, &meta_bytes, &mut seen);
+
+        assert!(seen.contains(sender.as_bytes()));
+        assert!(
+            !seen.contains(dest.as_bytes()),
+            "untouched tx.Destination in failed tecDST_TAG_NEEDED tx must NOT be indexed"
+        );
+
+        // Verify JSON path matches the same semantics.
+        let ledger_json = json!({
+            "transactions": [{
+                "TransactionType": "Payment",
+                "Account": sender.to_base58(),
+                "Destination": dest.to_base58(),
+                "metaData": {
+                    "TransactionResult": "tecDST_TAG_NEEDED",
+                    "AffectedNodes": [{
+                        "ModifiedNode": {
+                            "FinalFields": {
+                                "Account": sender.to_base58()
+                            }
+                        }
+                    }]
+                }
+            }]
+        });
+        let mut json_idx = BTreeMap::new();
+        extract_accounts_from_ledger(&ledger_json, 200, &mut json_idx);
+        assert!(json_idx.contains_key(&sender.to_base58()));
+        assert!(!json_idx.contains_key(&dest.to_base58()));
+    }
+
+    #[test]
+    fn affected_accounts_indexes_offer_and_mpt_issuers() {
+        let taker_pays_issuer = acct(0x77);
+        let taker_gets_mpt_issuer = acct(0x88);
+        let mpt_issuance_issuer = acct(0x99);
+
+        let mut mpt_gets_id = [0u8; 24];
+        mpt_gets_id[4..24].copy_from_slice(taker_gets_mpt_issuer.as_bytes());
+        let mut mpt_issuance_id = [0u8; 24];
+        mpt_issuance_id[4..24].copy_from_slice(mpt_issuance_issuer.as_bytes());
+
+        let mut new_fields = STObject::new();
+        new_fields
+            .insert(
+                sf::TAKER_PAYS,
+                STValue::Amount(iou_amount(taker_pays_issuer)),
+            )
+            .unwrap();
+        new_fields
+            .insert(
+                sf::TAKER_GETS,
+                STValue::Amount(STAmount::Mpt {
+                    negative: false,
+                    value: 42,
+                    mpt_id: mpt_gets_id,
+                }),
+            )
+            .unwrap();
+        new_fields
+            .insert(
+                sf::MPTOKEN_ISSUANCE_ID,
+                STValue::Hash192(Hash192::from_bytes(mpt_issuance_id)),
+            )
+            .unwrap();
+
+        let mut created_node = STObject::new();
+        created_node
+            .insert(sf::NEW_FIELDS, STValue::Object(new_fields))
+            .unwrap();
+
+        let mut nodes = STArray::new();
+        nodes.push(sf::CREATED_NODE, created_node).unwrap();
+
+        let mut meta = STObject::new();
+        meta.insert(sf::AFFECTED_NODES, STValue::Array(nodes))
+            .unwrap();
+
+        let mut seen = BTreeSet::new();
+        collect_affected_accounts_from_meta(&meta, &mut seen);
+
+        assert!(seen.contains(taker_pays_issuer.as_bytes()));
+        assert!(seen.contains(taker_gets_mpt_issuer.as_bytes()));
+        assert!(seen.contains(mpt_issuance_issuer.as_bytes()));
     }
 }

@@ -1527,7 +1527,25 @@ where
     Ok((out, None))
 }
 
+fn validate_account_info_queue(params: &Value) -> Result<bool, RpcError> {
+    let include_queue = flag(params, "queue")?;
+    if !include_queue {
+        return Ok(false);
+    }
+    let explicit_non_current = params.get("ledger_hash").is_some()
+        || params
+            .get("ledger_index")
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some("current"));
+    if explicit_non_current {
+        return Err(RpcError::invalid_params(
+            "Option 'queue' is only valid for the current ledger.",
+        ));
+    }
+    Ok(true)
+}
+
 fn account_info_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, ReadErr> {
+    let include_queue = validate_account_info_queue(params)?;
     let account = parse_account(params.get("account"), "account")?;
     let keylet = Keylet::account(&account);
     let sle = state
@@ -1567,6 +1585,9 @@ fn account_info_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, R
     });
     if let Some(list) = top_signer_lists {
         res["signer_lists"] = Value::Array(list);
+    }
+    if include_queue {
+        res["queue_data"] = json!({ "txn_count": 0 });
     }
     Ok(res)
 }
@@ -2752,6 +2773,11 @@ pub(crate) fn try_account_info_raw_cached(
     if params.get("signer_lists").is_some() {
         return None;
     }
+    match validate_account_info_queue(params) {
+        Ok(true) => return None,
+        Err(e) => return Some(Err(e)),
+        Ok(false) => {}
+    }
     let keylet = match parse_account_info_key(params) {
         Ok(k) => k,
         Err(e) => return Some(Err(e)),
@@ -2891,10 +2917,10 @@ pub(crate) use sign::sign_rpc;
 #[allow(unused_imports)]
 use sign::{ripple_path_find, ripple_path_find_from_snapshot, ED25519_SEED_PREFIX};
 pub(crate) use tx::{
-    account_tx, account_tx_from_store, apply_v2_payment_deliver_max,
-    book_changes_from_store, format_ledger_tx_entry_versioned, ledger_with_txs_from_store,
-    nft_history_from_store,
-    parse_api_version, ripple_epoch_to_iso, try_ledger_header_from_tip, try_ledger_with_txs_cached,
+    account_tx, account_tx_from_store, apply_v2_payment_deliver_max, book_changes_from_store,
+    format_ledger_tx_entry_versioned, ledger_with_txs_from_store, nft_history_from_store,
+    parse_api_version, parse_transaction_entry_tx_hash, ripple_epoch_to_human, ripple_epoch_to_iso,
+    transaction_entry_from_store, try_ledger_header_from_tip, try_ledger_with_txs_cached,
     try_tx_lookup_cached, tx_lookup, tx_lookup_from_store, unix_secs_to_iso, RecentTxCache,
 };
 #[cfg(test)]

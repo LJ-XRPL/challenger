@@ -2223,6 +2223,15 @@ impl LakehouseReader {
         out
     }
 
+    async fn fetch_ledger_hash_hex(&self, seq: u32) -> Option<String> {
+        self.get_ledger(seq)
+            .await
+            .ok()
+            .flatten()
+            .filter(|bl| bl.header.len() == 118)
+            .map(|bl| hex::encode_upper(sha512_half_prefixed(b"LWR\0", &bl.header)))
+    }
+
     /// Serves a historical XRPL `account_objects` RPC request at `target_seq`
     /// directly from the nearest `CHALSTATE v1` checkpoint `OwnerDirectory`.
     pub async fn handle_account_objects_rpc(
@@ -2287,7 +2296,8 @@ impl LakehouseReader {
             .take(cap)
             .collect();
 
-        Ok(Some(json!({
+        let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
+        let mut resp = json!({
             "status": "success",
             "account": account_str,
             "account_objects": objects,
@@ -2295,7 +2305,9 @@ impl LakehouseReader {
             "checkpoint_ledger": cp_seq,
             "validated": true,
             "lakehouse": true,
-        })))
+        });
+        attach_historical_state_fields(&mut resp, ledger_hash, cap);
+        Ok(Some(resp))
     }
 
     /// Serves a historical XRPL `account_offers` RPC request at `target_seq`
@@ -2368,7 +2380,8 @@ impl LakehouseReader {
             .take(cap)
             .collect();
 
-        Ok(Some(json!({
+        let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
+        let mut resp = json!({
             "status": "success",
             "account": account_str,
             "offers": offers,
@@ -2376,7 +2389,9 @@ impl LakehouseReader {
             "checkpoint_ledger": cp_seq,
             "validated": true,
             "lakehouse": true,
-        })))
+        });
+        attach_historical_state_fields(&mut resp, ledger_hash, cap);
+        Ok(Some(resp))
     }
 
     /// Fetches an AMM pool's balance for one asset from the checkpoint `AccountRoot` (XRP)
@@ -2701,7 +2716,8 @@ impl LakehouseReader {
                 break;
             }
         }
-        Ok(Some(json!({
+        let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
+        let mut resp = json!({
             "status": "success",
             "account": account_str,
             "channels": channels,
@@ -2709,7 +2725,9 @@ impl LakehouseReader {
             "checkpoint_ledger": cp_seq,
             "validated": true,
             "lakehouse": true,
-        })))
+        });
+        attach_historical_state_fields(&mut resp, ledger_hash, cap);
+        Ok(Some(resp))
     }
 
     /// Serves a historical XRPL `account_currencies` RPC request at `target_seq` from `CHALSTATE v1`.
@@ -2862,7 +2880,8 @@ impl LakehouseReader {
                 break;
             }
         }
-        Ok(Some(json!({
+        let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
+        let mut resp = json!({
             "status": "success",
             "account": account_str,
             "account_nfts": nfts,
@@ -2870,7 +2889,9 @@ impl LakehouseReader {
             "checkpoint_ledger": cp_seq,
             "validated": true,
             "lakehouse": true,
-        })))
+        });
+        attach_historical_state_fields(&mut resp, ledger_hash, cap);
+        Ok(Some(resp))
     }
 
     /// Serves a historical XRPL `gateway_balances` RPC request at `target_seq` from `CHALSTATE v1`.
@@ -3070,14 +3091,17 @@ impl LakehouseReader {
             .into_iter()
             .flatten()
             .collect();
-        Ok(Some(json!({
+        let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
+        let mut resp = json!({
             "status": "success",
             "offers": offers,
             "ledger_index": hi,
             "checkpoint_ledger": cp_seq,
             "validated": true,
             "lakehouse": true,
-        })))
+        });
+        attach_historical_state_fields(&mut resp, ledger_hash, cap);
+        Ok(Some(resp))
     }
 
     /// Serves a historical XRPL `account_lines` RPC request at `target_seq`:
@@ -3226,8 +3250,8 @@ impl LakehouseReader {
         }
 
         let lines: Vec<Value> = lines_map.into_values().flatten().take(cap).collect();
-
-        Ok(Some(json!({
+        let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
+        let mut resp = json!({
             "status": "success",
             "account": account_str,
             "ledger_index": hi,
@@ -3236,7 +3260,22 @@ impl LakehouseReader {
             "ledgers_scanned": scanned_ledgers,
             "validated": true,
             "lakehouse": true,
-        })))
+        });
+        attach_historical_state_fields(&mut resp, ledger_hash, cap);
+        Ok(Some(resp))
+    }
+}
+
+fn attach_historical_state_fields(
+    resp: &mut Value,
+    ledger_hash: Option<String>,
+    limit: usize,
+) {
+    if let Some(obj) = resp.as_object_mut() {
+        if let Some(lh) = ledger_hash {
+            obj.insert("ledger_hash".to_owned(), Value::String(lh));
+        }
+        obj.insert("limit".to_owned(), json!(limit));
     }
 }
 
@@ -4752,5 +4791,30 @@ mod local_tests {
                 .unwrap_err();
             assert_eq!(err, "invalidParams", "expected invalidParams for {bad}");
         }
+    }
+
+    #[test]
+    fn attach_historical_state_fields_sets_ledger_hash_and_limit() {
+        let mut header = vec![0u8; 118];
+        header[0..4].copy_from_slice(&50_000_000u32.to_be_bytes());
+        let expected_hash = hex::encode_upper(sha512_half_prefixed(b"LWR\0", &header));
+
+        let mut resp = json!({
+            "status": "success",
+            "ledger_index": 50_000_000,
+            "validated": true,
+        });
+        attach_historical_state_fields(&mut resp, Some(expected_hash.clone()), 200);
+        assert_eq!(resp["ledger_hash"], expected_hash);
+        assert_eq!(resp["limit"], 200);
+
+        let mut resp_no_hash = json!({
+            "status": "success",
+            "ledger_index": 50_000_000,
+            "validated": true,
+        });
+        attach_historical_state_fields(&mut resp_no_hash, None, 50);
+        assert!(resp_no_hash.get("ledger_hash").is_none());
+        assert_eq!(resp_no_hash["limit"], 50);
     }
 }

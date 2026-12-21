@@ -92,9 +92,17 @@ fn parse_account_tx_params(
             _ => Err(RpcError::invalid_params("invalid ledger range")),
         }
     };
+    let api_version = parse_api_version(params)?;
     let end = bound("ledger_index_max", latest)?;
     let start = bound("ledger_index_min", oldest.max(end.saturating_sub(1023)))?;
-    if start > end || end - start >= 1024 {
+    if start > end {
+        return Err(if api_version >= 2 {
+            RpcError::invalid_lgr_range("Ledger indexes invalid.")
+        } else {
+            RpcError::lgr_idxs_invalid("Ledger indexes invalid.")
+        });
+    }
+    if end - start >= 1024 {
         return Err(RpcError::invalid_params(
             "account_tx requires a range of at most 1024 ledgers",
         ));
@@ -117,7 +125,7 @@ fn parse_account_tx_params(
         None
     };
     Ok(AccountTxParams {
-        api_version: parse_api_version(params)?,
+        api_version,
         address,
         account,
         binary,
@@ -1080,10 +1088,7 @@ pub(crate) fn inject_delivered_amount(
     };
 
     if let Some(m) = meta_json.as_object_mut() {
-        m.insert("delivered_amount".to_owned(), delivered.clone());
-    }
-    if let Some(t) = tx_json.as_object_mut() {
-        t.insert("delivered_amount".to_owned(), delivered);
+        m.insert("delivered_amount".to_owned(), delivered);
     }
 }
 
@@ -1106,15 +1111,10 @@ pub(crate) fn parse_api_version(params: &Value) -> Result<u32, RpcError> {
     }
 }
 
-/// Converts a Ripple-epoch timestamp (seconds since `2000-01-01T00:00:00Z`) to UTC ISO-8601
-/// (`YYYY-MM-DDTHH:MM:SSZ`) for RPC `close_time_iso` and `server_info.time`.
-pub(crate) fn ripple_epoch_to_iso(ripple_secs: u32) -> String {
-    const RIPPLE_EPOCH_OFFSET: i64 = 946_684_800;
-    unix_secs_to_iso(RIPPLE_EPOCH_OFFSET + i64::from(ripple_secs))
-}
+const RIPPLE_EPOCH_OFFSET: i64 = 946_684_800;
 
-/// Converts Unix epoch seconds to UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
-pub(crate) fn unix_secs_to_iso(unix_secs: i64) -> String {
+/// Converts Unix epoch seconds into `(year, month 1..=12, day 1..=31, hour, minute, second)`.
+fn unix_secs_to_utc_parts(unix_secs: i64) -> (i64, u64, u64, i64, i64, i64) {
     let days = unix_secs.div_euclid(86_400);
     let secs_of_day = unix_secs.rem_euclid(86_400);
     let hour = secs_of_day / 3_600;
@@ -1131,6 +1131,30 @@ pub(crate) fn unix_secs_to_iso(unix_secs: i64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(m <= 2);
+    (year, m, d, hour, minute, second)
+}
+
+/// Converts a Ripple-epoch timestamp (seconds since `2000-01-01T00:00:00Z`) to UTC ISO-8601
+/// (`YYYY-MM-DDTHH:MM:SSZ`) for RPC `close_time_iso` and `server_info.time`.
+pub(crate) fn ripple_epoch_to_iso(ripple_secs: u32) -> String {
+    unix_secs_to_iso(RIPPLE_EPOCH_OFFSET + i64::from(ripple_secs))
+}
+
+/// Converts a Ripple-epoch timestamp to `rippled`'s `close_time_human` UTC format
+/// (`YYYY-Mon-DD HH:MM:SS.000000000 UTC`).
+pub(crate) fn ripple_epoch_to_human(ripple_secs: u32) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (year, m, d, hour, minute, second) =
+        unix_secs_to_utc_parts(RIPPLE_EPOCH_OFFSET + i64::from(ripple_secs));
+    let mon = MONTHS[(m as usize).saturating_sub(1).min(11)];
+    format!("{year:04}-{mon}-{d:02} {hour:02}:{minute:02}:{second:02}.000000000 UTC")
+}
+
+/// Converts Unix epoch seconds to UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
+pub(crate) fn unix_secs_to_iso(unix_secs: i64) -> String {
+    let (year, m, d, hour, minute, second) = unix_secs_to_utc_parts(unix_secs);
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
@@ -1207,6 +1231,7 @@ pub(super) fn format_tx_entry_versioned(
         let mut out = json!({
             "status": "success",
             "hash": hash_str,
+            "inLedger": seq,
             "ledger_index": seq,
             "date": header.close_time,
             "tx": hex::encode_upper(raw_tx),
@@ -1432,6 +1457,7 @@ pub(crate) fn try_ledger_header_from_tip(
         })
     } else {
         let close_iso = ripple_epoch_to_iso(header.close_time);
+        let close_human = ripple_epoch_to_human(header.close_time);
         let ledger_index_val = if api_version >= 2 {
             json!(header.ledger_seq)
         } else {
@@ -1442,6 +1468,7 @@ pub(crate) fn try_ledger_header_from_tip(
             "account_hash": hex::encode_upper(header.account_hash),
             "close_flags": header.close_flags,
             "close_time": header.close_time,
+            "close_time_human": close_human,
             "close_time_iso": close_iso,
             "close_time_resolution": header.close_time_resolution,
             "closed": true,
@@ -1842,6 +1869,15 @@ pub(crate) fn format_ledger_tx_entry_versioned(
             "tx_blob".to_owned(),
             Value::String(hex::encode_upper(tx_bytes)),
         );
+        if let Some(mb) = meta_bytes_opt {
+            if let Ok(meta_obj) = deserialize(mb) {
+                if let Some(tx_idx) = meta_obj.get_u32(&sf::TRANSACTION_INDEX) {
+                    if let Some(c) = format_ctid(ledger_seq, tx_idx, network_id) {
+                        item.insert("ctid".to_owned(), Value::String(c));
+                    }
+                }
+            }
+        }
         if api_version >= 2 {
             if let Some(mb) = meta_bytes_opt {
                 item.insert("meta_blob".to_owned(), Value::String(hex::encode_upper(mb)));
@@ -1909,6 +1945,7 @@ fn format_ledger_with_txs(
     header: &LedgerHeader,
     tx_map: &SHAMap,
     validated: bool,
+    network_id: u32,
     params: &Value,
 ) -> Result<Value, RpcError> {
     let api_version = parse_api_version(params)?;
@@ -1941,6 +1978,10 @@ fn format_ledger_with_txs(
         );
         ledger_map.insert("close_flags".to_owned(), json!(header.close_flags));
         ledger_map.insert("close_time".to_owned(), json!(header.close_time));
+        ledger_map.insert(
+            "close_time_human".to_owned(),
+            Value::String(ripple_epoch_to_human(header.close_time)),
+        );
         ledger_map.insert(
             "close_time_iso".to_owned(),
             Value::String(ripple_epoch_to_iso(header.close_time)),
@@ -1990,7 +2031,7 @@ fn format_ledger_with_txs(
                 expand,
                 binary,
                 api_version,
-                0,
+                network_id,
             )?);
         }
         ledger_map.insert("transactions".to_owned(), Value::Array(txs_json));
@@ -2010,6 +2051,7 @@ pub(crate) fn try_ledger_with_txs_cached(
     cache: &RecentTxCache,
     ledger_hash: &Hash256,
     validated: bool,
+    network_id: u32,
     params: &Value,
 ) -> Option<Result<Value, RpcError>> {
     let cached = cache.get_ledger(ledger_hash)?;
@@ -2017,6 +2059,7 @@ pub(crate) fn try_ledger_with_txs_cached(
         &cached.header,
         &cached.tx_map,
         validated,
+        network_id,
         params,
     ))
 }
@@ -2028,6 +2071,7 @@ pub(crate) fn ledger_with_txs_from_store(
     ledger_hash: Hash256,
     cache: &RecentTxCache,
     validated: bool,
+    network_id: u32,
     params: &Value,
 ) -> Result<Option<Value>, RpcError> {
     let cached = if let Some(entry) = cache.get_ledger(&ledger_hash) {
@@ -2040,5 +2084,113 @@ pub(crate) fn ledger_with_txs_from_store(
         };
         cache.insert(ledger_hash, header, tx_map)
     };
-    format_ledger_with_txs(&cached.header, &cached.tx_map, validated, params).map(Some)
+    format_ledger_with_txs(&cached.header, &cached.tx_map, validated, network_id, params).map(Some)
+}
+
+/// Parses and validates the required 64-hex `tx_hash` parameter for `transaction_entry`.
+pub(crate) fn parse_transaction_entry_tx_hash(params: &Value) -> Result<Hash256, RpcError> {
+    let tx_str = params
+        .get("tx_hash")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::invalid_params("Missing or invalid field 'tx_hash'."))?;
+    if tx_str.len() != 64 {
+        return Err(RpcError::invalid_params(
+            "Field 'tx_hash' must be a 64-character hex string.",
+        ));
+    }
+    tx_str
+        .parse::<Hash256>()
+        .map_err(|_| RpcError::invalid_params("Malformed field 'tx_hash'."))
+}
+
+/// Formats `rippled`'s exact `transaction_entry` response for a transaction inside a specific ledger
+/// (supporting both API v1 and API v2 envelopes).
+pub(crate) fn format_transaction_entry(
+    header: &LedgerHeader,
+    tx_map: &SHAMap,
+    tx_hash: &Hash256,
+    validated: bool,
+    api_version: u32,
+) -> Result<Value, RpcError> {
+    let Some(bytes) = tx_map.try_get(tx_hash.as_bytes()).map_err(syntax)? else {
+        return Err(RpcError::txn_not_found("Transaction not found."));
+    };
+    let hash_str = hex::encode_upper(tx_hash.as_bytes());
+    let (mut tx_json, meta_json) = if tx_map.kind() == SHAMapKind::TransactionWithMeta {
+        let mut cursor = bytes;
+        let raw_tx = read_vl(&mut cursor).map_err(syntax)?;
+        let raw_meta = read_vl(&mut cursor).map_err(syntax)?;
+        let tx_obj = deserialize(raw_tx).map_err(syntax)?;
+        let meta_obj = deserialize(raw_meta).map_err(syntax)?;
+        let mut tx_json = stobject_to_json(&tx_obj).map_err(syntax)?;
+        let mut meta_json = stobject_to_json(&meta_obj).map_err(syntax)?;
+        inject_delivered_amount(
+            &tx_obj,
+            &meta_obj,
+            &mut tx_json,
+            &mut meta_json,
+            header.ledger_seq,
+            header.close_time,
+        );
+        (tx_json, meta_json)
+    } else {
+        let tx_obj = deserialize(bytes).map_err(syntax)?;
+        let tx_json = stobject_to_json(&tx_obj).map_err(syntax)?;
+        (tx_json, Value::Null)
+    };
+
+    if api_version >= 2 {
+        apply_v2_payment_deliver_max(&mut tx_json);
+        return Ok(json!({
+            "status": "success",
+            "hash": hash_str,
+            "tx_json": tx_json,
+            "meta": meta_json,
+            "ledger_index": header.ledger_seq,
+            "ledger_hash": hex::encode_upper(header.hash),
+            "close_time_iso": ripple_epoch_to_iso(header.close_time),
+            "validated": validated,
+        }));
+    }
+
+    if let Some(m) = tx_json.as_object_mut() {
+        m.insert("hash".to_owned(), Value::String(hash_str));
+    }
+    Ok(json!({
+        "status": "success",
+        "tx_json": tx_json,
+        "metadata": meta_json,
+        "ledger_index": header.ledger_seq,
+        "ledger_hash": hex::encode_upper(header.hash),
+        "validated": validated,
+    }))
+}
+
+/// Off-loop `transaction_entry` served directly from [`RecentTxCache`] and `TxLedgerStore`.
+pub(crate) fn transaction_entry_from_store(
+    store: &dyn NodeStore,
+    cache: &RecentTxCache,
+    ledger_hash: Hash256,
+    tx_hash: Hash256,
+    validated: bool,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    let api_version = parse_api_version(params)?;
+    let cached = if let Some(entry) = cache.get_ledger(&ledger_hash) {
+        entry
+    } else {
+        let Some((header, tx_map)) =
+            load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
+        else {
+            return Err(RpcError::lgr_not_found("Ledger not found."));
+        };
+        cache.insert(ledger_hash, header, tx_map)
+    };
+    format_transaction_entry(
+        &cached.header,
+        &cached.tx_map,
+        &tx_hash,
+        validated,
+        api_version,
+    )
 }

@@ -88,7 +88,7 @@ async fn handle_rippled_rpc_inner(
                         "ledger_hash": hex::encode_upper(h.as_bytes()),
                         "ledger_time": ledger_time,
                         "fee_base": fees.fee_base,
-                        "fee_ref": fees.fee_ref,
+                        "network_id": state.config.network.network_id().unwrap_or(0),
                         "reserve_base": fees.reserve_base,
                         "reserve_inc": fees.reserve_inc,
                         "validated_ledgers": format_complete_ledgers(state, seq),
@@ -321,6 +321,9 @@ async fn handle_rippled_rpc_inner(
             if !state.check_per_ip_proof_rate_limit(client_ip).await {
                 return err("slowDown", "rate limit exceeded");
             }
+            if let Err(msg) = validate_account_info_queue_params(&req) {
+                return err("invalidParams", msg);
+            }
             // Historical, open-ledger ("current"), signer_lists, or queue account_info queries
             // must route via parity fallback so open-ledger state, SignerList objects, and
             // validated=false semantics match rippled.
@@ -499,6 +502,9 @@ async fn handle_rippled_rpc_inner(
             if !state.check_submit_rate_limit(client_ip).await {
                 return err("slowDown", "submit rate limit exceeded");
             }
+            if let Err(msg) = validate_submit_multisigned_params(&req) {
+                return err("invalidParams", msg);
+            }
             proxy_rippled_rpc_inner(state, cmd, &req, &id, already_holds_hub_permit).await
         }
         _ => {
@@ -512,6 +518,81 @@ async fn handle_rippled_rpc_inner(
             }
         }
     }
+}
+
+/// Validates `account_info` `queue` parameter: requires boolean if present, and
+/// when `queue: true`, rippled only allows the open `"current"` ledger (or no
+/// ledger specifier, which defaults to `"current"`).
+fn validate_account_info_queue_params(req: &serde_json::Value) -> Result<(), &'static str> {
+    let Some(queue_val) = req.get("queue") else {
+        return Ok(());
+    };
+    let Some(queue) = queue_val.as_bool() else {
+        return Err("Invalid field 'queue', not boolean.");
+    };
+    if !queue {
+        return Ok(());
+    }
+    if req.get("ledger_hash").is_some() {
+        return Err("Invalid parameters: 'queue' is only valid for the current ledger.");
+    }
+    if let Some(li) = req.get("ledger_index") {
+        if li.as_str() != Some("current") {
+            return Err("Invalid parameters: 'queue' is only valid for the current ledger.");
+        }
+    }
+    Ok(())
+}
+
+/// Validates `submit_multisigned` requests before forwarding: requires a JSON object
+/// `tx_json` with explicit empty `SigningPubKey` (`""`) and a non-empty `Signers` array
+/// of `{ "Signer": { "Account", "SigningPubKey", "TxnSignature" } }` entries.
+fn validate_submit_multisigned_params(req: &serde_json::Value) -> Result<(), &'static str> {
+    let Some(tx_json_val) = req.get("tx_json") else {
+        return Err("Missing field 'tx_json'.");
+    };
+    let Some(tx_json) = tx_json_val.as_object() else {
+        return Err("Invalid field 'tx_json', not object.");
+    };
+    match tx_json.get("SigningPubKey").and_then(|v| v.as_str()) {
+        Some("") => {}
+        Some(_) => {
+            return Err(
+                "Invalid field 'tx_json.SigningPubKey', must be empty for multisigned transactions.",
+            );
+        }
+        None => {
+            return Err(
+                "Missing or invalid field 'tx_json.SigningPubKey', must be empty string for multisigned transactions.",
+            );
+        }
+    }
+    let Some(signers) = tx_json.get("Signers").and_then(|v| v.as_array()) else {
+        return Err("Missing or invalid field 'tx_json.Signers'.");
+    };
+    if signers.is_empty() {
+        return Err("Invalid field 'tx_json.Signers', must be non-empty.");
+    }
+    for entry in signers {
+        let Some(signer) = entry.get("Signer").and_then(|v| v.as_object()) else {
+            return Err("Invalid entry in 'tx_json.Signers', missing 'Signer' object.");
+        };
+        let has_non_empty_str = |k: &str| {
+            signer
+                .get(k)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty())
+        };
+        if !has_non_empty_str("Account")
+            || !has_non_empty_str("SigningPubKey")
+            || !has_non_empty_str("TxnSignature")
+        {
+            return Err(
+                "Invalid 'Signer' in 'tx_json.Signers', requires non-empty Account, SigningPubKey, and TxnSignature.",
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Formats the 15 canonical XRPL `AccountRoot` ledger entry flags into the `account_flags` object.
@@ -3000,5 +3081,119 @@ mod tests {
         assert_eq!(f["allowTrustLineClawback"], true);
         assert_eq!(f["disallowIncomingXRP"], false);
         assert_eq!(f["allowTrustLineLocking"], false);
+    }
+
+    #[test]
+    fn submit_multisigned_validation_rejects_missing_signers_and_non_empty_pubkey() {
+        // Missing tx_json
+        assert!(validate_submit_multisigned_params(&serde_json::json!({
+            "command": "submit_multisigned"
+        }))
+        .is_err());
+
+        // Missing Signers (the exact mesh regression case)
+        assert!(validate_submit_multisigned_params(&serde_json::json!({
+            "command": "submit_multisigned",
+            "tx_json": {
+                "TransactionType": "AccountSet",
+                "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+            }
+        }))
+        .is_err());
+
+        // Empty Signers array
+        assert!(validate_submit_multisigned_params(&serde_json::json!({
+            "command": "submit_multisigned",
+            "tx_json": {
+                "TransactionType": "AccountSet",
+                "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+                "SigningPubKey": "",
+                "Signers": []
+            }
+        }))
+        .is_err());
+
+        // Missing SigningPubKey rejected even with valid Signers
+        assert!(validate_submit_multisigned_params(&serde_json::json!({
+            "command": "submit_multisigned",
+            "tx_json": {
+                "TransactionType": "AccountSet",
+                "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+                "Signers": [{
+                    "Signer": {
+                        "Account": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+                        "SigningPubKey": "02DDEEFF",
+                        "TxnSignature": "30440220"
+                    }
+                }]
+            }
+        }))
+        .is_err());
+
+        // Non-empty SigningPubKey rejected even with valid Signers
+        assert!(validate_submit_multisigned_params(&serde_json::json!({
+            "command": "submit_multisigned",
+            "tx_json": {
+                "TransactionType": "AccountSet",
+                "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+                "SigningPubKey": "02AABBCC",
+                "Signers": [{
+                    "Signer": {
+                        "Account": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+                        "SigningPubKey": "02DDEEFF",
+                        "TxnSignature": "30440220"
+                    }
+                }]
+            }
+        }))
+        .is_err());
+
+        // Valid multisigned payload passes validation
+        assert!(validate_submit_multisigned_params(&serde_json::json!({
+            "command": "submit_multisigned",
+            "tx_json": {
+                "TransactionType": "AccountSet",
+                "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+                "SigningPubKey": "",
+                "Signers": [{
+                    "Signer": {
+                        "Account": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+                        "SigningPubKey": "02DDEEFF",
+                        "TxnSignature": "30440220"
+                    }
+                }]
+            }
+        }))
+        .is_ok());
+    }
+
+    #[test]
+    fn account_info_queue_validation_rejects_non_current_ledgers() {
+        for bad in [
+            serde_json::json!({"account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "queue": "true", "ledger_index": "current"}),
+            serde_json::json!({"account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "queue": 1, "ledger_index": "current"}),
+            serde_json::json!({"account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "queue": null}),
+            serde_json::json!({"account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "queue": true, "ledger_index": "validated"}),
+            serde_json::json!({"account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "queue": true, "ledger_index": "closed"}),
+            serde_json::json!({"account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "queue": true, "ledger_index": 50_000_000}),
+            serde_json::json!({"account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "queue": true, "ledger_hash": "AA".repeat(32)}),
+        ] {
+            assert!(
+                validate_account_info_queue_params(&bad).is_err(),
+                "expected invalidParams for {bad}"
+            );
+        }
+
+        for good in [
+            serde_json::json!({"account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "queue": true, "ledger_index": "current"}),
+            serde_json::json!({"account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "queue": true}),
+            serde_json::json!({"account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "queue": false, "ledger_index": "validated"}),
+            serde_json::json!({"account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "ledger_index": "validated"}),
+        ] {
+            assert!(
+                validate_account_info_queue_params(&good).is_ok(),
+                "expected Ok for {good}"
+            );
+        }
     }
 }

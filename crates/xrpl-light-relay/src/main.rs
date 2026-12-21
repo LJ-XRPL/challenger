@@ -750,6 +750,7 @@ fn default_map_type() -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct VerifiedFeeSettings {
     fee_base: u64,
+    #[allow(dead_code)]
     fee_ref: u64,
     reserve_base: u64,
     reserve_inc: u64,
@@ -823,8 +824,10 @@ struct ValidatedTxBroadcastItem {
     tx_hash: Option<String>,
     /// Normalized `meta` object with `delivered_amount` injected per rippled rules.
     meta: serde_json::Value,
+    ctid: Option<String>,
     engine_result: String,
     engine_result_code: i32,
+    engine_result_message: String,
     /// All XRPL classic r-addresses affected by this transaction (tx fields + AffectedNodes).
     affected_accounts: HashSet<String>,
 }
@@ -946,10 +949,136 @@ fn inject_ws_delivered_amount(
     }
 }
 
+fn format_ctid(ledger_seq: u32, tx_index: u32, network_id: u32) -> Option<String> {
+    if ledger_seq > 0x0FFF_FFFF || tx_index > 0xFFFF || network_id > 0xFFFF {
+        return None;
+    }
+    let val: u64 = 0xC000_0000_0000_0000
+        | (u64::from(ledger_seq) << 32)
+        | (u64::from(tx_index) << 16)
+        | u64::from(network_id);
+    Some(format!("{val:016X}"))
+}
+
+fn ter_engine_result_message(ter: &str) -> String {
+    let msg = match ter {
+        "tesSUCCESS" => "The transaction was applied. Only final in a validated ledger.",
+        "tecCLAIM" => "Fee claimed. Sequence used. No action.",
+        "tecPATH_PARTIAL" => "Path could not send full amount.",
+        "tecUNFUNDED_ADD" => "DEPRECATED.",
+        "tecUNFUNDED_OFFER" => "Insufficient balance to fund created offer.",
+        "tecUNFUNDED_PAYMENT" => "Insufficient XRP balance to send.",
+        "tecFAILED_PROCESSING" => "Failed to correctly process transaction.",
+        "tecDIR_FULL" => "Can not add entry to full directory.",
+        "tecINSUF_RESERVE_LINE" => "Insufficient reserve to add trust line.",
+        "tecINSUF_RESERVE_OFFER" => "Insufficient reserve to create offer.",
+        "tecNO_DST" => "Destination does not exist. Send XRP to create it.",
+        "tecNO_DST_INSUF_XRP" => "Destination does not exist. Too little XRP sent to create it.",
+        "tecNO_LINE_INSUF_RESERVE" => "No such line. Too little reserve to create it.",
+        "tecNO_LINE_REDUNDANT" => "Can't set non-existent line to default.",
+        "tecPATH_DRY" => "Path could not send partial amount.",
+        "tecUNFUNDED" => "Not enough XRP to satisfy the reserve requirement.",
+        "tecNO_ALTERNATIVE_KEY" => {
+            "The operation would remove the ability to sign transactions with the account."
+        }
+        "tecNO_REGULAR_KEY" => "Regular key is not set.",
+        "tecOWNERS" => "Non-zero owner count.",
+        "tecNO_ISSUER" => "Issuer account does not exist.",
+        "tecNO_AUTH" => "Not authorized to hold asset.",
+        "tecNO_LINE" => "No such line.",
+        "tecINSUFF_FEE" => "Insufficient balance to pay fee.",
+        "tecFROZEN" => "Asset is frozen.",
+        "tecNO_TARGET" => "Target account does not exist.",
+        "tecNO_PERMISSION" => "No permission to perform requested operation.",
+        "tecNO_ENTRY" => "No matching entry found.",
+        "tecINSUFFICIENT_RESERVE" => "Insufficient reserve to complete requested operation.",
+        "tecNEED_MASTER_KEY" => "The operation requires the use of the Master Key.",
+        "tecDST_TAG_NEEDED" => "A destination tag is required.",
+        "tecINTERNAL" => "An internal error has occurred during processing.",
+        "tecOVERSIZE" => "Object exceeded serialization limits.",
+        "tecCRYPTOCONDITION_ERROR" => {
+            "Malformed, invalid, or mismatched conditional or fulfillment."
+        }
+        "tecINVARIANT_FAILED" => "One or more invariants for the transaction were not satisfied.",
+        "tecEXPIRED" => "Expiration time is passed.",
+        "tecDUPLICATE" => "Ledger object already exists.",
+        "tecKILLED" => "No funds transferred and no offer created.",
+        "tecHAS_OBLIGATIONS" => "The account cannot be deleted since it has obligations.",
+        "tecTOO_SOON" => "It is too early to attempt the requested operation. Please wait.",
+        "tecHOOK_REJECTED" => "Hook rejected.",
+        "tecMAX_SEQUENCE_REACHED" => "The maximum sequence number was reached.",
+        "tecNO_SUITABLE_NFTOKEN_PAGE" => "A suitable NFToken page could not be located.",
+        "tecNFTOKEN_BUY_SELL_MISMATCH" => "The 'Buy' and 'Sell' NFToken offers are mismatched.",
+        "tecNFTOKEN_OFFER_TYPE_MISMATCH" => "The type of NFToken offer is incorrect.",
+        "tecCANT_ACCEPT_OWN_NFTOKEN_OFFER" => "An NFToken offer cannot be claimed by its owner.",
+        "tecINSUFFICIENT_FUNDS" => "Not enough funds available to complete requested transaction.",
+        "tecOBJECT_NOT_FOUND" => "A requested object could not be located.",
+        "tecINSUFFICIENT_PAYMENT" => "The payment is not sufficient.",
+        "tecUNFUNDED_AMM" => "Insufficient balance to fund AMM.",
+        "tecAMM_BALANCE" => "AMM has invalid balance.",
+        "tecAMM_FAILED" => "AMM transaction failed.",
+        "tecAMM_INVALID_TOKENS" => "AMM invalid LP tokens.",
+        "tecAMM_EMPTY" => "AMM is in empty state.",
+        "tecAMM_NOT_EMPTY" => "AMM is not in empty state.",
+        "tecAMM_ACCOUNT" => "This operation is not allowed on an AMM Account.",
+        "tecINCOMPLETE" => "Some work was completed, but more submissions required to finish.",
+        "tecXCHAIN_BAD_TRANSFER_ISSUE" => "Bad xchain transfer issue.",
+        "tecXCHAIN_NO_CLAIM_ID" => "No such xchain claim id.",
+        "tecXCHAIN_BAD_CLAIM_ID" => "Bad xchain claim id.",
+        "tecXCHAIN_CLAIM_NO_QUORUM" => "Quorum was not reached on the xchain claim.",
+        "tecXCHAIN_PROOF_UNKNOWN_KEY" => "Unknown key for the xchain proof.",
+        "tecXCHAIN_CREATE_ACCOUNT_NONXRP_ISSUE" => {
+            "Only XRP may be used for xchain create account."
+        }
+        "tecXCHAIN_WRONG_CHAIN" => "XChain Transaction was submitted to the wrong chain.",
+        "tecXCHAIN_REWARD_MISMATCH" => {
+            "The reward amount must match the reward specified in the xchain bridge."
+        }
+        "tecXCHAIN_NO_SIGNERS_LIST" => "The account did not have a signers list.",
+        "tecXCHAIN_SENDING_ACCOUNT_MISMATCH" => {
+            "The sending account did not match the expected sending account."
+        }
+        "tecXCHAIN_INSUFF_CREATE_AMOUNT" => "Insufficient amount to create an account.",
+        "tecXCHAIN_ACCOUNT_CREATE_PAST" => "The account create count has already passed.",
+        "tecXCHAIN_ACCOUNT_CREATE_TOO_MANY" => {
+            "There are too many pending account create transactions to submit a new one."
+        }
+        "tecXCHAIN_PAYMENT_FAILED" => "Failed to transfer funds in a xchain transaction.",
+        "tecXCHAIN_SELF_COMMIT" => "Account cannot commit funds to itself.",
+        "tecXCHAIN_BAD_PUBLIC_KEY_ACCOUNT_PAIR" => {
+            "Bad public key account pair in an xchain transaction."
+        }
+        "tecXCHAIN_CREATE_ACCOUNT_DISABLED" => "This bridge does not support account creation.",
+        "tecEMPTY_DID" => "The DID object did not have a URI or DIDDocument field.",
+        "tecINVALID_UPDATE_TIME" => "The Oracle object has invalid LastUpdateTime field.",
+        "tecTOKEN_PAIR_NOT_FOUND" => "Token pair is not found in Oracle object.",
+        "tecARRAY_EMPTY" => "Array is empty.",
+        "tecARRAY_TOO_LARGE" => "Array is too large.",
+        "tecLOCKED" => "Fund is locked.",
+        "tecBAD_CREDENTIALS" => "Bad credentials.",
+        "tecWRONG_ASSET" => "Wrong asset given.",
+        "tecLIMIT_EXCEEDED" => "Limit exceeded.",
+        "tecPSEUDO_ACCOUNT" => "This operation is not allowed against a pseudo-account.",
+        "tecPRECISION_LOSS" => "The amounts used by the transaction cannot interact.",
+        "tecNO_DELEGATE_PERMISSION" => {
+            "Delegated account lacks permission to perform this transaction."
+        }
+        "tecBAD_PROOF" => "Proof cannot be verified",
+        "tecNO_SPONSOR_PERMISSION" => "Sponsor has not authorized this transaction.",
+        "tecOUT_OF_GAS" => "The WASM code ran out of gas during execution.",
+        "tecBYTECODE_REJECTED" => {
+            "The custom WASM code that was run rejected your transaction."
+        }
+        _ => ter,
+    };
+    msg.to_owned()
+}
+
 fn parse_validated_ledger_txs(
     ledger_index: u32,
     ledger_hash: String,
     close_time: u32,
+    network_id: u32,
     raw_txs: &[serde_json::Value],
 ) -> ValidatedLedgerTxs {
     let mut txs = Vec::with_capacity(raw_txs.len());
@@ -998,6 +1127,18 @@ fn parse_validated_ledger_txs(
             continue;
         };
         let engine_result_code = i32::from(code_u8);
+        let engine_result_message = ter_engine_result_message(&engine_result);
+        let ctid = meta_val
+            .get("TransactionIndex")
+            .and_then(|v| v.as_u64())
+            .and_then(|idx| u32::try_from(idx).ok())
+            .and_then(|idx| format_ctid(ledger_index, idx, network_id))
+            .or_else(|| {
+                tx_obj
+                    .get("ctid")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            });
 
         let tx_v1 = serde_json::Value::Object(tx_obj.clone());
         inject_ws_delivered_amount(&tx_v1, &mut meta_val, ledger_index, close_time);
@@ -1016,8 +1157,10 @@ fn parse_validated_ledger_txs(
             tx_v2,
             tx_hash,
             meta: meta_val,
+            ctid,
             engine_result,
             engine_result_code,
+            engine_result_message,
             affected_accounts,
         });
     }
@@ -1088,6 +1231,7 @@ async fn fetch_closed_ledger_txs(
                 seq,
                 ledger_hash.to_owned(),
                 close_time,
+                state.config.network.network_id().unwrap_or(0),
                 raw_txs,
             ));
         }
@@ -1100,12 +1244,13 @@ fn build_tx_stream_event(
     item: &ValidatedTxBroadcastItem,
     api_version: u32,
 ) -> serde_json::Value {
-    if api_version >= 2 {
+    let mut ev = if api_version >= 2 {
         let mut ev = serde_json::json!({
             "type": "transaction",
             "close_time_iso": batch.close_time_iso,
             "engine_result": item.engine_result,
             "engine_result_code": item.engine_result_code,
+            "engine_result_message": item.engine_result_message,
             "ledger_hash": batch.ledger_hash,
             "ledger_index": batch.ledger_index,
             "meta": item.meta,
@@ -1120,8 +1265,10 @@ fn build_tx_stream_event(
     } else {
         serde_json::json!({
             "type": "transaction",
+            "close_time_iso": batch.close_time_iso,
             "engine_result": item.engine_result,
             "engine_result_code": item.engine_result_code,
+            "engine_result_message": item.engine_result_message,
             "ledger_hash": batch.ledger_hash,
             "ledger_index": batch.ledger_index,
             "meta": item.meta,
@@ -1129,7 +1276,34 @@ fn build_tx_stream_event(
             "transaction": item.tx_v1,
             "validated": true,
         })
+    };
+    if let (Some(obj), Some(ctid)) = (ev.as_object_mut(), &item.ctid) {
+        obj.insert("ctid".to_owned(), serde_json::Value::String(ctid.clone()));
     }
+    ev
+}
+
+fn build_ledger_closed_event(
+    ledger_index: u32,
+    ledger_hash_upper: String,
+    ledger_time: u32,
+    fees: VerifiedFeeSettings,
+    txn_count: u64,
+    network_id: u32,
+    validated_ledgers: String,
+) -> serde_json::Value {
+    serde_json::json!({
+        "type": "ledgerClosed",
+        "ledger_index": ledger_index,
+        "ledger_hash": ledger_hash_upper,
+        "ledger_time": ledger_time,
+        "fee_base": fees.fee_base,
+        "network_id": network_id,
+        "reserve_base": fees.reserve_base,
+        "reserve_inc": fees.reserve_inc,
+        "txn_count": txn_count,
+        "validated_ledgers": validated_ledgers,
+    })
 }
 
 fn pack_binary_frame(tag: u8, payload: &[u8]) -> Arc<Vec<u8>> {
@@ -3578,18 +3752,15 @@ async fn handle_ws_client(
                                             .ok()
                                             .and_then(|g| g.map(|(_, f)| f))
                                             .unwrap_or_default();
-                                        let ev = serde_json::json!({
-                                            "type": "ledgerClosed",
-                                            "ledger_index": hdr.ledger_seq,
-                                            "ledger_hash": hex::encode_upper(hdr.hash),
-                                            "ledger_time": hdr.close_time,
-                                            "fee_base": fees.fee_base,
-                                            "fee_ref": fees.fee_ref,
-                                            "reserve_base": fees.reserve_base,
-                                            "reserve_inc": fees.reserve_inc,
-                                            "txn_count": txn_count,
-                                            "validated_ledgers": rpc::format_complete_ledgers(&state, hdr.ledger_seq),
-                                        });
+                                        let ev = build_ledger_closed_event(
+                                            hdr.ledger_seq,
+                                            hex::encode_upper(hdr.hash),
+                                            hdr.close_time,
+                                            fees,
+                                            txn_count,
+                                            state.config.network.network_id().unwrap_or(0),
+                                            rpc::format_complete_ledgers(&state, hdr.ledger_seq),
+                                        );
                                         if !ws_send_timeout(&state, &mut ws_tx, Message::Text(ev.to_string())).await {
                                             break;
                                         }
@@ -5330,5 +5501,103 @@ mod tests {
             }
             other => panic!("expected no-peers error on retry, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn tx_stream_event_includes_close_time_iso_ctid_and_engine_result_message() {
+        let raw_txs = vec![
+            serde_json::json!({
+                "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+                "Destination": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+                "TransactionType": "Payment",
+                "Amount": "1000000",
+                "hash": "AA".repeat(32),
+                "metaData": {
+                    "TransactionIndex": 5,
+                    "TransactionResult": "tesSUCCESS"
+                }
+            }),
+            serde_json::json!({
+                "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+                "TransactionType": "Payment",
+                "Amount": "999999999999",
+                "hash": "BB".repeat(32),
+                "metaData": {
+                    "TransactionIndex": 12,
+                    "TransactionResult": "tecUNFUNDED_PAYMENT"
+                }
+            }),
+        ];
+        // Mainnet (network_id = 0)
+        let batch = parse_validated_ledger_txs(
+            0x05F5_E100,
+            "11".repeat(32),
+            850_181_025, // 2026-12-10T01:23:45Z
+            0,
+            &raw_txs,
+        );
+        assert_eq!(batch.txs.len(), 2);
+
+        let ev_v1 = build_tx_stream_event(&batch, &batch.txs[0], 1);
+        assert_eq!(ev_v1["type"], "transaction");
+        assert_eq!(ev_v1["close_time_iso"], "2026-12-10T01:23:45Z");
+        assert_eq!(ev_v1["ctid"], "C5F5E10000050000");
+        assert_eq!(ev_v1["engine_result"], "tesSUCCESS");
+        assert_eq!(ev_v1["engine_result_code"], 0);
+        assert_eq!(
+            ev_v1["engine_result_message"],
+            "The transaction was applied. Only final in a validated ledger."
+        );
+
+        let ev_v2 = build_tx_stream_event(&batch, &batch.txs[1], 2);
+        assert_eq!(ev_v2["type"], "transaction");
+        assert_eq!(ev_v2["close_time_iso"], "2026-12-10T01:23:45Z");
+        assert_eq!(ev_v2["ctid"], "C5F5E100000C0000");
+        assert_eq!(ev_v2["engine_result"], "tecUNFUNDED_PAYMENT");
+        assert_eq!(ev_v2["engine_result_code"], 104);
+        assert_eq!(
+            ev_v2["engine_result_message"],
+            "Insufficient XRP balance to send."
+        );
+
+        // Non-zero network_id (testnet = 1)
+        let testnet_batch = parse_validated_ledger_txs(
+            0x0012_3456,
+            "22".repeat(32),
+            850_181_025,
+            1,
+            &raw_txs[..1],
+        );
+        let ev_testnet = build_tx_stream_event(&testnet_batch, &testnet_batch.txs[0], 1);
+        assert_eq!(ev_testnet["ctid"], "C012345600050001");
+    }
+
+    #[test]
+    fn ledger_closed_event_includes_network_id_and_omits_fee_ref() {
+        let ev_main = build_ledger_closed_event(
+            95_000_000,
+            "AB".repeat(32),
+            850_181_025,
+            VerifiedFeeSettings::default(),
+            42,
+            0,
+            "32570-95000000".to_owned(),
+        );
+        assert_eq!(ev_main["type"], "ledgerClosed");
+        assert_eq!(ev_main["network_id"], 0);
+        assert_eq!(ev_main["fee_base"], 10);
+        assert!(ev_main.get("fee_ref").is_none());
+
+        let ev_test = build_ledger_closed_event(
+            1_000,
+            "CD".repeat(32),
+            850_181_025,
+            VerifiedFeeSettings::default(),
+            7,
+            1,
+            "1-1000".to_owned(),
+        );
+        assert_eq!(ev_test["network_id"], 1);
+        assert!(ev_test.get("fee_ref").is_none());
     }
 }

@@ -94,6 +94,39 @@ fn deposit_authorized_and_noripple_check_work() {
     )
     .unwrap();
     assert!(!nr["problems"].as_array().unwrap().is_empty());
+    assert!(nr.get("limit").is_none());
+
+    let nr_txs = run_niche_on_view(
+        "noripple_check",
+        &view,
+        &header,
+        false,
+        true,
+        &json!({
+            "account": alice.to_base58(),
+            "role": "gateway",
+            "transactions": true,
+            "limit": 25,
+        }),
+    )
+    .unwrap();
+    assert_eq!(nr_txs["limit"], 25);
+    assert!(!nr_txs["transactions"].as_array().unwrap().is_empty());
+
+    let ch = run_niche_on_view(
+        "account_channels",
+        &view,
+        &header,
+        false,
+        true,
+        &json!({
+            "account": alice.to_base58(),
+            "limit": 50,
+        }),
+    )
+    .unwrap();
+    assert_eq!(ch["limit"], 50);
+    assert_eq!(ch["channels"], json!([]));
 }
 
 #[test]

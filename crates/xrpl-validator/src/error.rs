@@ -221,12 +221,42 @@ impl RpcError {
         }
     }
 
+    /// `rpcLGR_IDXS_INVALID` (`57`).
+    #[must_use]
+    pub fn lgr_idxs_invalid(message: impl Into<String>) -> Self {
+        Self {
+            error: "lgrIdxsInvalid",
+            code: Some(57),
+            message: message.into(),
+        }
+    }
+
+    /// `rpcINVALID_LGR_RANGE` (`79`, API v2 `account_tx` invalid ledger range).
+    #[must_use]
+    pub fn invalid_lgr_range(message: impl Into<String>) -> Self {
+        Self {
+            error: "invalidLgrRange",
+            code: Some(79),
+            message: message.into(),
+        }
+    }
+
     /// `rpcLGR_IDXS_INVALID` / `lgrIdxMalformed` (`58`).
     #[must_use]
     pub fn lgr_idx_malformed(message: impl Into<String>) -> Self {
         Self {
             error: "lgrIdxMalformed",
             code: Some(58),
+            message: message.into(),
+        }
+    }
+
+    /// `rpcTXN_SIGNED` (`96` — XLS-69 `simulate` rejects signed transactions).
+    #[must_use]
+    pub fn transaction_signed(message: impl Into<String>) -> Self {
+        Self {
+            error: "transactionSigned",
+            code: Some(96),
             message: message.into(),
         }
     }

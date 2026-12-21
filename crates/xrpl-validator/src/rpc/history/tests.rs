@@ -698,7 +698,7 @@ fn delivered_amount_follows_rippled_insert_delivered_amount_rules() {
         .unwrap();
     let p_full = encode_pair(&base_payment, &meta_ok);
     let out_full = format_tx_entry(&header, &Hash256([1u8; 32]), &p_full, false).unwrap();
-    assert_eq!(out_full["delivered_amount"], "50000000");
+    assert!(out_full.get("delivered_amount").is_none());
     assert_eq!(out_full["meta"]["delivered_amount"], "50000000");
 
     let lgr_full = format_ledger_tx_entry(
@@ -712,7 +712,7 @@ fn delivered_amount_follows_rippled_insert_delivered_amount_rules() {
         false,
     )
     .unwrap();
-    assert_eq!(lgr_full["delivered_amount"], "50000000");
+    assert!(lgr_full.get("delivered_amount").is_none());
     assert_eq!(lgr_full["metaData"]["delivered_amount"], "50000000");
 
     // 2. Partial Payment WITH DeliveredAmount -> delivered_amount == DeliveredAmount (not Amount!)
@@ -724,13 +724,13 @@ fn delivered_amount_follows_rippled_insert_delivered_amount_rules() {
         .unwrap();
     let p_partial = encode_pair(&partial_tx, &meta_partial);
     let out_partial = format_tx_entry(&header, &Hash256([2u8; 32]), &p_partial, false).unwrap();
-    assert_eq!(out_partial["delivered_amount"], "12345");
+    assert!(out_partial.get("delivered_amount").is_none());
     assert_eq!(out_partial["meta"]["delivered_amount"], "12345");
 
     // 3. Partial Payment WITHOUT DeliveredAmount pre-cutoff -> "unavailable"
     let p_unavail = encode_pair(&partial_tx, &meta_ok);
     let out_unavail = format_tx_entry(&header, &Hash256([3u8; 32]), &p_unavail, false).unwrap();
-    assert_eq!(out_unavail["delivered_amount"], "unavailable");
+    assert!(out_unavail.get("delivered_amount").is_none());
     assert_eq!(out_unavail["meta"]["delivered_amount"], "unavailable");
 
     // 3b. Partial Payment WITHOUT DeliveredAmount at ledger_seq >= 4_594_095 -> tx.Amount
@@ -742,7 +742,8 @@ fn delivered_amount_follows_rippled_insert_delivered_amount_rules() {
     };
     let out_post_seq =
         format_tx_entry(&post_seq_header, &Hash256([4u8; 32]), &p_unavail, false).unwrap();
-    assert_eq!(out_post_seq["delivered_amount"], "50000000");
+    assert!(out_post_seq.get("delivered_amount").is_none());
+    assert_eq!(out_post_seq["meta"]["delivered_amount"], "50000000");
 
     // 3c. Partial Payment WITHOUT DeliveredAmount at close_time > 446_000_000 -> tx.Amount
     let post_time_header = LedgerHeader {
@@ -753,7 +754,8 @@ fn delivered_amount_follows_rippled_insert_delivered_amount_rules() {
     };
     let out_post_time =
         format_tx_entry(&post_time_header, &Hash256([5u8; 32]), &p_unavail, false).unwrap();
-    assert_eq!(out_post_time["delivered_amount"], "50000000");
+    assert!(out_post_time.get("delivered_amount").is_none());
+    assert_eq!(out_post_time["meta"]["delivered_amount"], "50000000");
 
     // 3d. AccountDelete without DeliveredAmount -> "unavailable"
     let mut acct_del = STObject::new();
@@ -768,7 +770,8 @@ fn delivered_amount_follows_rippled_insert_delivered_amount_rules() {
         .unwrap();
     let p_del = encode_pair(&acct_del, &meta_ok);
     let out_del = format_tx_entry(&post_seq_header, &Hash256([6u8; 32]), &p_del, false).unwrap();
-    assert_eq!(out_del["delivered_amount"], "unavailable");
+    assert!(out_del.get("delivered_amount").is_none());
+    assert_eq!(out_del["meta"]["delivered_amount"], "unavailable");
 
     // 4. Failed Payment (tecPATH_PARTIAL = 101 != 0) -> delivered_amount MUST be absent!
     let mut meta_tec = meta_ok.clone();
@@ -1355,4 +1358,242 @@ fn fast_format_ripple_state_matches_full_codec() {
     let mut dup = raw.clone();
     dup.extend_from_slice(&[0x22, 0x00, 0x00, 0x00, 0x00]); // duplicate FLAGS (type 2, field 2)
     assert_eq!(fast_format_ripple_state(&dup, low, None), None);
+}
+
+#[test]
+fn rippled_parity_fixes_transaction_entry_ledger_tx_account_tx_and_account_info_queue() {
+    // 1. close_time_human formatting
+    assert_eq!(
+        ripple_epoch_to_human(0),
+        "2000-Jan-01 00:00:00.000000000 UTC"
+    );
+    assert_eq!(
+        ripple_epoch_to_human(851_147_890),
+        "2026-Dec-21 05:58:10.000000000 UTC"
+    );
+
+    // 2. Build a validated ledger with one Payment tx
+    let src = AccountId([0x11; 20]);
+    let dst = AccountId([0x22; 20]);
+    let mut tx = STObject::new();
+    tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+        .unwrap();
+    tx.set_account(sf::ACCOUNT, src).unwrap();
+    tx.set_account(sf::DESTINATION, dst).unwrap();
+    tx.set_amount(sf::AMOUNT, STAmount::xrp(500_000).unwrap())
+        .unwrap();
+    tx.set_u32(sf::SEQUENCE, 1).unwrap();
+    tx.set_amount(sf::FEE, STAmount::xrp(12).unwrap()).unwrap();
+
+    let mut meta = STObject::new();
+    meta.set_u8(sf::TRANSACTION_RESULT, 0).unwrap();
+    meta.set_u32(sf::TRANSACTION_INDEX, 3).unwrap();
+    meta.set_array(sf::AFFECTED_NODES, STArray::new()).unwrap();
+
+    let mut payload = Vec::new();
+    write_vl(&serialize(&tx).unwrap(), &mut payload).unwrap();
+    write_vl(&serialize(&meta).unwrap(), &mut payload).unwrap();
+
+    let tx_hash = Hash256([0x55; 32]);
+    let mut tx_map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+    tx_map.put(*tx_hash.as_bytes(), payload.clone()).unwrap();
+
+    let header = LedgerHeader {
+        ledger_seq: 120,
+        close_time: 851_147_890,
+        hash: [0xAB; 32],
+        accepted: true,
+        validated: true,
+        ..LedgerHeader::default()
+    };
+    let ledger_hash = Hash256(header.hash);
+
+    // 3. ledger header includes close_time_human
+    let tip_hdr = try_ledger_header_from_tip(&header, true, &json!({}))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tip_hdr["ledger"]["close_time_human"],
+        "2026-Dec-21 05:58:10.000000000 UTC"
+    );
+
+    // 4. ledger(transactions: true, expand: true, binary: true) includes ctid
+    let expected_ctid = format_ctid(120, 3, 0).unwrap();
+    let lgr_bin_v1 = format_ledger_tx_entry_versioned(
+        tx_hash.as_bytes(),
+        &payload,
+        SHAMapKind::TransactionWithMeta,
+        120,
+        851_147_890,
+        true,
+        true,
+        true,
+        1,
+        0,
+    )
+    .unwrap();
+    assert_eq!(lgr_bin_v1["ctid"], expected_ctid);
+    assert!(lgr_bin_v1.get("tx_blob").is_some());
+    assert!(lgr_bin_v1.get("meta").is_some());
+
+    let lgr_bin_v2 = format_ledger_tx_entry_versioned(
+        tx_hash.as_bytes(),
+        &payload,
+        SHAMapKind::TransactionWithMeta,
+        120,
+        851_147_890,
+        true,
+        true,
+        true,
+        2,
+        0,
+    )
+    .unwrap();
+    assert_eq!(lgr_bin_v2["ctid"], expected_ctid);
+    assert!(lgr_bin_v2.get("meta_blob").is_some());
+
+    // 5. tx v1 binary: true includes inLedger alongside ledger_index
+    let tx_v1_bin = format_tx_entry(&header, &tx_hash, &payload, true).unwrap();
+    assert_eq!(tx_v1_bin["inLedger"], 120);
+    assert_eq!(tx_v1_bin["ledger_index"], 120);
+
+    // 6. transaction_entry_from_store + parse_transaction_entry_tx_hash
+    assert_eq!(
+        parse_transaction_entry_tx_hash(&json!({ "tx_hash": tx_hash.to_string() })).unwrap(),
+        tx_hash
+    );
+    assert_eq!(
+        parse_transaction_entry_tx_hash(&json!({ "tx_hash": "short" }))
+            .unwrap_err()
+            .error,
+        "invalidParams"
+    );
+    assert_eq!(
+        parse_transaction_entry_tx_hash(&json!({}))
+            .unwrap_err()
+            .error,
+        "invalidParams"
+    );
+
+    let store = xrpl_nodestore::MemoryNodeStore::default();
+    let cache = RecentTxCache::default();
+    cache.insert(ledger_hash, header.clone(), tx_map);
+
+    let te =
+        transaction_entry_from_store(&store, &cache, ledger_hash, tx_hash, true, &json!({}))
+            .unwrap();
+    assert_eq!(te["status"], "success");
+    assert_eq!(te["ledger_index"], 120);
+    assert_eq!(te["ledger_hash"], hex::encode_upper(header.hash));
+    assert_eq!(te["validated"], true);
+    assert_eq!(te["tx_json"]["TransactionType"], "Payment");
+    assert_eq!(te["tx_json"]["hash"], tx_hash.to_string());
+    assert!(te["tx_json"].get("delivered_amount").is_none());
+    assert_eq!(te["metadata"]["delivered_amount"], "500000");
+
+    // API v2 transaction_entry emits meta, hash, close_time_iso, and DeliverMax
+    let te_v2 = transaction_entry_from_store(
+        &store,
+        &cache,
+        ledger_hash,
+        tx_hash,
+        true,
+        &json!({ "api_version": 2 }),
+    )
+    .unwrap();
+    assert_eq!(te_v2["status"], "success");
+    assert_eq!(te_v2["hash"], tx_hash.to_string());
+    assert_eq!(te_v2["close_time_iso"], "2026-12-21T05:58:10Z");
+    assert_eq!(te_v2["tx_json"]["DeliverMax"], "500000");
+    assert!(te_v2["tx_json"].get("Amount").is_none());
+    assert_eq!(te_v2["meta"]["delivered_amount"], "500000");
+    assert!(te_v2.get("metadata").is_none());
+
+    let missing_tx = transaction_entry_from_store(
+        &store,
+        &cache,
+        ledger_hash,
+        Hash256([0x99; 32]),
+        true,
+        &json!({}),
+    )
+    .unwrap_err();
+    assert_eq!(missing_tx.error, "txnNotFound");
+
+    let missing_lgr = transaction_entry_from_store(
+        &store,
+        &cache,
+        Hash256([0xEE; 32]),
+        tx_hash,
+        true,
+        &json!({}),
+    )
+    .unwrap_err();
+    assert_eq!(missing_lgr.error, "lgrNotFound");
+
+    // 7. account_tx with ledger_index_min > ledger_index_max returns lgrIdxsInvalid (57) in v1
+    //    and invalidLgrRange (79) in v2.
+    let bad_range_v1 = account_tx_from_store(
+        0,
+        &store,
+        &cache,
+        &[(120, ledger_hash)],
+        &json!({
+            "account": src.to_base58(),
+            "ledger_index_min": 200,
+            "ledger_index_max": 100
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(bad_range_v1.error, "lgrIdxsInvalid");
+    assert_eq!(bad_range_v1.code, Some(57));
+
+    let bad_range_v2 = account_tx_from_store(
+        0,
+        &store,
+        &cache,
+        &[(120, ledger_hash)],
+        &json!({
+            "account": src.to_base58(),
+            "ledger_index_min": 200,
+            "ledger_index_max": 100,
+            "api_version": 2
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(bad_range_v2.error, "invalidLgrRange");
+    assert_eq!(bad_range_v2.code, Some(79));
+
+    // 8. account_info with queue: true rejects explicit non-current ledger, allows omitted ledger
+    let mut state_map = SHAMap::new(SHAMapKind::State);
+    let mut acct_sle = STObject::new();
+    acct_sle
+        .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+        .unwrap();
+    acct_sle.set_account(sf::ACCOUNT, src).unwrap();
+    acct_sle
+        .set_amount(sf::BALANCE, STAmount::xrp(10_000_000).unwrap())
+        .unwrap();
+    acct_sle.set_u32(sf::SEQUENCE, 1).unwrap();
+    state_map
+        .put(*Keylet::account(&src).key.as_bytes(), serialize(&acct_sle).unwrap())
+        .unwrap();
+    let snap = xrpl_nodestore::LedgerSnapshot {
+        header,
+        state_map,
+        tx_map: SHAMap::new(SHAMapKind::TransactionWithMeta),
+    };
+    let q_err = unwrap_no_miss(account_info_read(
+        &snap,
+        &json!({ "account": src.to_base58(), "queue": true, "ledger_index": "validated" }),
+    ))
+    .unwrap_err();
+    assert_eq!(q_err.error, "invalidParams");
+
+    let q_ok = unwrap_no_miss(account_info_read(
+        &snap,
+        &json!({ "account": src.to_base58(), "queue": true }),
+    ))
+    .unwrap();
+    assert_eq!(q_ok["queue_data"]["txn_count"], 0);
 }

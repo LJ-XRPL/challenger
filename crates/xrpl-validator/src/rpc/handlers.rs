@@ -104,17 +104,23 @@ impl NodeRuntime {
                 ));
             }
             NodeCommand::AccountInfo { params, reply } => {
-                if let Some((header, snap, validated)) =
-                    self.try_resolve_bonneville_snapshot(&params, "validated")
-                {
-                    tokio::task::spawn_blocking(move || {
-                        let _ = reply.send(crate::rpc::history::account_info_from_snapshot(
-                            &header, &snap, validated, &params,
-                        ));
-                    });
-                } else {
-                    let _ = reply.send(self.handle_account_info_rpc(&params));
+                let defaults_current_for_queue = params.get("queue").and_then(Value::as_bool)
+                    == Some(true)
+                    && params.get("ledger_hash").is_none()
+                    && params.get("ledger_index").is_none_or(Value::is_null);
+                if !defaults_current_for_queue {
+                    if let Some((header, snap, validated)) =
+                        self.try_resolve_bonneville_snapshot(&params, "validated")
+                    {
+                        tokio::task::spawn_blocking(move || {
+                            let _ = reply.send(crate::rpc::history::account_info_from_snapshot(
+                                &header, &snap, validated, &params,
+                            ));
+                        });
+                        return;
+                    }
                 }
+                let _ = reply.send(self.handle_account_info_rpc(&params));
             }
             NodeCommand::AccountObjects { params, reply } => {
                 if let Some((header, snap, validated)) =
@@ -319,23 +325,27 @@ impl NodeRuntime {
                 } else {
                     match params.get("tx_json") {
                         Some(tx_val) if tx_val.is_object() => {
-                            match xrpl_codec::stobject_from_json(tx_val)
-                                .and_then(|o| xrpl_codec::serialize(&o))
-                            {
-                                Ok(raw) => {
-                                    let mut fwd = serde_json::Map::new();
-                                    fwd.insert(
-                                        "tx_blob".to_owned(),
-                                        Value::String(hex::encode_upper(raw)),
-                                    );
-                                    if let Some(fh) = params.get("fail_hard") {
-                                        fwd.insert("fail_hard".to_owned(), fh.clone());
+                            if let Err(e) = validate_submit_multisigned_tx_json(tx_val) {
+                                Err(e)
+                            } else {
+                                match xrpl_codec::stobject_from_json(tx_val)
+                                    .and_then(|o| xrpl_codec::serialize(&o))
+                                {
+                                    Ok(raw) => {
+                                        let mut fwd = serde_json::Map::new();
+                                        fwd.insert(
+                                            "tx_blob".to_owned(),
+                                            Value::String(hex::encode_upper(raw)),
+                                        );
+                                        if let Some(fh) = params.get("fail_hard") {
+                                            fwd.insert("fail_hard".to_owned(), fh.clone());
+                                        }
+                                        self.handle_submit_rpc(&Value::Object(fwd)).await
                                     }
-                                    self.handle_submit_rpc(&Value::Object(fwd)).await
+                                    Err(e) => Err(RpcError::invalid_transaction(format!(
+                                        "Invalid tx_json: {e}"
+                                    ))),
                                 }
-                                Err(e) => Err(RpcError::invalid_transaction(format!(
-                                    "Invalid tx_json: {e}"
-                                ))),
                             }
                         }
                         _ => Err(RpcError::invalid_params("Missing field 'tx_json'.")),
@@ -980,6 +990,12 @@ impl NodeRuntime {
                 ledger_map.insert("close_flags".to_owned(), json!(header.close_flags));
                 ledger_map.insert("close_time".to_owned(), json!(header.close_time));
                 ledger_map.insert(
+                    "close_time_human".to_owned(),
+                    Value::String(crate::rpc::history::ripple_epoch_to_human(
+                        header.close_time,
+                    )),
+                );
+                ledger_map.insert(
                     "close_time_iso".to_owned(),
                     Value::String(crate::rpc::history::ripple_epoch_to_iso(header.close_time)),
                 );
@@ -1095,11 +1111,26 @@ impl NodeRuntime {
             .and_then(Value::as_u64)
             .unwrap_or(1);
 
-        let is_current = params.get("ledger_hash").is_none()
+        let has_explicit_ledger = params.get("ledger_hash").is_some()
+            || params.get("ledger_index").is_some_and(|v| !v.is_null());
+        let is_explicit_current = params.get("ledger_hash").is_none()
             && params
                 .get("ledger_index")
                 .and_then(Value::as_str)
                 .is_some_and(|s| s == "current");
+
+        let include_queue = match params.get("queue") {
+            None | Some(Value::Null) => false,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| RpcError::invalid_params("queue must be boolean"))?,
+        };
+        if include_queue && has_explicit_ledger && !is_explicit_current {
+            return Err(RpcError::invalid_params(
+                "Option 'queue' is only valid for the current ledger.",
+            ));
+        }
+        let is_current = is_explicit_current || (include_queue && !has_explicit_ledger);
 
         let keylet = Keylet::account(&account_id);
         let (header, is_open, validated, sle, signer_list_sle) = if is_current {
@@ -1188,6 +1219,9 @@ impl NodeRuntime {
         }
         if let Some(list) = top_signer_lists {
             res.insert("signer_lists".to_owned(), Value::Array(list));
+        }
+        if include_queue {
+            res.insert("queue_data".to_owned(), json!({ "txn_count": 0 }));
         }
 
         Ok(Value::Object(res))
@@ -1430,5 +1464,111 @@ impl NodeRuntime {
             "requested": pk_str,
             "status": "success",
         }))
+    }
+}
+
+/// Validates `tx_json` for `submit_multisigned` matching `rippled`:
+/// requires `"SigningPubKey": ""` and a non-empty `"Signers"` array where every entry is
+/// `{"Signer": {"Account": ..., "SigningPubKey": ..., "TxnSignature": ...}}` with non-empty strings.
+pub(crate) fn validate_submit_multisigned_tx_json(tx_val: &Value) -> Result<(), RpcError> {
+    if tx_val.get("SigningPubKey").and_then(Value::as_str) != Some("") {
+        return Err(RpcError::invalid_params(
+            "Field 'SigningPubKey' must be present and empty for multisigned transactions.",
+        ));
+    }
+    let Some(signers) = tx_val
+        .get("Signers")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+    else {
+        return Err(RpcError::invalid_params(
+            "Field 'Signers' must be a non-empty array.",
+        ));
+    };
+    for entry in signers {
+        let Some(signer) = entry.get("Signer").and_then(Value::as_object) else {
+            return Err(RpcError::invalid_params(
+                "Each entry in 'Signers' must be an object containing 'Signer'.",
+            ));
+        };
+        for field in ["Account", "SigningPubKey", "TxnSignature"] {
+            if !signer
+                .get(field)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            {
+                return Err(RpcError::invalid_params(format!(
+                    "Signer entry missing non-empty string field '{field}'."
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod submit_multisigned_tests {
+    use super::*;
+
+    #[test]
+    fn validate_submit_multisigned_rejects_missing_signers_or_non_empty_pub_key() {
+        let valid_signer = json!({
+            "Signer": {
+                "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+                "SigningPubKey": "03AABB",
+                "TxnSignature": "30440220CCDD"
+            }
+        });
+
+        // Missing SigningPubKey
+        let err = validate_submit_multisigned_tx_json(&json!({
+            "TransactionType": "Payment",
+            "Signers": [valid_signer.clone()]
+        }))
+        .unwrap_err();
+        assert_eq!(err.error, "invalidParams");
+
+        // Missing Signers
+        let err = validate_submit_multisigned_tx_json(&json!({
+            "TransactionType": "Payment",
+            "SigningPubKey": ""
+        }))
+        .unwrap_err();
+        assert_eq!(err.error, "invalidParams");
+
+        // Empty Signers array
+        let err = validate_submit_multisigned_tx_json(&json!({
+            "TransactionType": "Payment",
+            "SigningPubKey": "",
+            "Signers": []
+        }))
+        .unwrap_err();
+        assert_eq!(err.error, "invalidParams");
+
+        // Non-empty SigningPubKey
+        let err = validate_submit_multisigned_tx_json(&json!({
+            "TransactionType": "Payment",
+            "SigningPubKey": "03AABB",
+            "Signers": [valid_signer.clone()]
+        }))
+        .unwrap_err();
+        assert_eq!(err.error, "invalidParams");
+
+        // Malformed Signer entry (missing TxnSignature)
+        let err = validate_submit_multisigned_tx_json(&json!({
+            "TransactionType": "Payment",
+            "SigningPubKey": "",
+            "Signers": [{"Signer": {"Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "SigningPubKey": "03AABB"}}]
+        }))
+        .unwrap_err();
+        assert_eq!(err.error, "invalidParams");
+
+        // Valid multisigned tx_json
+        assert!(validate_submit_multisigned_tx_json(&json!({
+            "TransactionType": "Payment",
+            "SigningPubKey": "",
+            "Signers": [valid_signer]
+        }))
+        .is_ok());
     }
 }
