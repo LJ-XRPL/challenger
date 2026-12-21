@@ -1,0 +1,38 @@
+{
+  "name": "@challenger-xrpl/mcp",
+  "version": "0.1.0",
+  "description": "Zero-dependency stdio MCP bridge for Challenger XRPL Mainnet (31 tools: verified reads, DEX/AMM/NFTs, Rust tx simulation, Mainnet-fork sandboxes).",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "challenger-xrpl-mcp": "./bin/cli.mjs"
+  },
+  "files": [
+    "bin/cli.mjs",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "xrpl",
+    "xrp",
+    "xrp-ledger",
+    "mcp",
+    "model-context-protocol",
+    "challenger",
+    "ai-agent",
+    "blockchain",
+    "defi",
+    "sandbox"
+  ],
+  "homepage": "https://challenger.sh/ai",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LJ-XRPL/challenger.git",
+    "directory": "sdk/mcp-npm"
+  }
+}

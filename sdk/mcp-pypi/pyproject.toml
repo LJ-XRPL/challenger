@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "challenger-xrpl-mcp"
+version = "0.1.0"
+description = "Zero-dependency stdio MCP bridge for Challenger XRPL Mainnet (31 tools: verified reads, DEX/AMM/NFTs, Rust tx simulation, Mainnet-fork sandboxes)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "Luke Judges", email = "hello@challenger.sh"}]
+keywords = ["xrpl", "xrp", "mcp", "model-context-protocol", "challenger", "ai-agent"]
+urls = {Homepage = "https://challenger.sh/ai", Repository = "https://github.com/LJ-XRPL/challenger"}
+
+[project.scripts]
+challenger-xrpl-mcp = "challenger_xrpl_mcp.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

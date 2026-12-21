@@ -8,11 +8,11 @@
     "url": "https://github.com/LJ-XRPL/challenger",
     "source": "github"
   },
-  "websiteUrl": "https://challenger.lukejudges.com/ai",
+  "websiteUrl": "https://challenger.sh/ai",
   "remotes": [
     {
       "type": "streamable-http",
-      "url": "https://challenger.lukejudges.com/mcp"
+      "url": "https://challenger.sh/mcp"
     }
   ]
 }
