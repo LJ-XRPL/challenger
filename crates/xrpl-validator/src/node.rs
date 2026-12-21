@@ -2827,6 +2827,14 @@ impl NodeRuntime {
     }
 
     fn record_validation_arrival(&mut self, val: &SignedValidation, is_self: bool) {
+        // Known Challenger Mainnet validator master + ephemeral signing keys so independent
+        // observer hubs (non-proposing) can measure Challenger's real public P2P arrival rank
+        // against the 35 UNL validators with zero self-loopback bias.
+        const CHALLENGER_TRACKED_KEYS: [&str; 2] = [
+            "nHU4DKb6wu2yR3qBWLHLQQ1h2BGXBxmP4aHy9LLiji4ZF3h6hmy2",
+            "n9K87xnf5HfhuZSheKohs3yGifz3qnXd5ytye9CcgbgVqapDPStT",
+        ];
+
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
@@ -2834,7 +2842,21 @@ impl NodeRuntime {
             .engine
             .resolve_validator_master(&val.signer_pub_key)
             .copied();
+        let display_pk = master_pk.unwrap_or(val.signer_pub_key).to_base58();
+        let signer_b58 = val.signer_pub_key.to_base58();
+        let matches_challenger_builtin = CHALLENGER_TRACKED_KEYS.contains(&display_pk.as_str())
+            || CHALLENGER_TRACKED_KEYS.contains(&signer_b58.as_str());
+        let matches_custom_track =
+            std::env::var("CHALLENGER_RACE_TRACK_KEY")
+                .ok()
+                .is_some_and(|k| {
+                    let t = k.trim();
+                    !t.is_empty() && (t == display_pk || t == signer_b58)
+                });
+        let is_tracked_observer =
+            !self.proposing && (matches_challenger_builtin || matches_custom_track);
         let is_self = is_self
+            || is_tracked_observer
             || self.cfg.validator_keys.as_ref().is_some_and(|vk| {
                 vk.public_key == val.signer_pub_key || master_pk.is_some_and(|m| m == vk.public_key)
             });
@@ -2843,7 +2865,7 @@ impl NodeRuntime {
             .engine
             .validation_tracker()
             .is_trusted(&resolved_node_id);
-        // Gate telemetry admission to the live ledger window (and trusted/self validators when
+        // Gate telemetry admission to the live ledger window (and trusted/tracked validators when
         // a UNL is configured) so stale or untrusted spam cannot evict live UNL race data.
         let (lcl_seq, _) = self.ledger_mgr.lcl();
         let in_window = val.ledger_seq >= lcl_seq.saturating_sub(4)
@@ -2852,11 +2874,15 @@ impl NodeRuntime {
         if !in_window || (!is_self && has_unl && !is_unl) {
             return;
         }
-        let display_pk = master_pk.unwrap_or(val.signer_pub_key).to_base58();
+        let label_pk = if matches_challenger_builtin {
+            CHALLENGER_TRACKED_KEYS[0].to_owned()
+        } else {
+            display_pk
+        };
         self.validation_race.record_arrival(
             val.ledger_seq,
             val.ledger_hash.to_string(),
-            display_pk,
+            label_pk,
             now_ms,
             is_self,
             is_unl,
