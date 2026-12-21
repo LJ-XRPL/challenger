@@ -994,6 +994,14 @@ impl ConsensusEngine {
         Ok(self.peer_validation_verified(now_s, val))
     }
 
+    /// Resolves an ephemeral validator signing key to its manifest master public key, if known.
+    #[must_use]
+    pub fn resolve_validator_master(&self, signer: &NodePublicKey) -> Option<&NodePublicKey> {
+        self.validator_signers
+            .as_ref()
+            .and_then(|signers| signers.get(signer))
+    }
+
     /// Processes an already-verified [`SignedValidation`] (e.g. parsed via
     /// [`SignedValidation::from_bytes`]), avoiding duplicate cryptographic verification.
     pub fn peer_validation_verified(

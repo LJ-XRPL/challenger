@@ -2830,16 +2830,19 @@ impl NodeRuntime {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let master_pk = self
+            .engine
+            .resolve_validator_master(&val.signer_pub_key)
+            .copied();
         let is_self = is_self
-            || self
-                .cfg
-                .validator_keys
-                .as_ref()
-                .is_some_and(|vk| vk.public_key == val.signer_pub_key);
+            || self.cfg.validator_keys.as_ref().is_some_and(|vk| {
+                vk.public_key == val.signer_pub_key || master_pk.is_some_and(|m| m == vk.public_key)
+            });
+        let resolved_node_id = master_pk.map_or(val.node_id, |m| m.node_id());
         let is_unl = self
             .engine
             .validation_tracker()
-            .is_trusted(&val.node_id);
+            .is_trusted(&resolved_node_id);
         // Gate telemetry admission to the live ledger window (and trusted/self validators when
         // a UNL is configured) so stale or untrusted spam cannot evict live UNL race data.
         let (lcl_seq, _) = self.ledger_mgr.lcl();
@@ -2849,10 +2852,11 @@ impl NodeRuntime {
         if !in_window || (!is_self && has_unl && !is_unl) {
             return;
         }
+        let display_pk = master_pk.unwrap_or(val.signer_pub_key).to_base58();
         self.validation_race.record_arrival(
             val.ledger_seq,
             val.ledger_hash.to_string(),
-            val.signer_pub_key.to_base58(),
+            display_pk,
             now_ms,
             is_self,
             is_unl,
@@ -4785,14 +4789,10 @@ mod tests {
         let (peer_pk, peer_sk) = Seed::from_passphrase("val-before-persist-peer")
             .derive_node_keypair(KeyType::Secp256k1)
             .unwrap();
-        let mut peer_cfg =
-            OverlayConfig::new(peer_pk, peer_sk, "127.0.0.1:0".parse().unwrap());
+        let mut peer_cfg = OverlayConfig::new(peer_pk, peer_sk, "127.0.0.1:0".parse().unwrap());
         peer_cfg.shared_cookie = Some(Hash256(sha512_half(b"XRPL-PLAIN-TCP")));
         let (peer_overlay, mut peer_rx) = OverlayManager::start(peer_cfg).await.unwrap();
-        peer_overlay
-            .connect(rt.overlay.local_addr())
-            .await
-            .unwrap();
+        peer_overlay.connect(rt.overlay.local_addr()).await.unwrap();
         let _connected = tokio::time::timeout(Duration::from_secs(3), async {
             while let Some(ev) = rt.overlay_rx.recv().await {
                 if let OverlayEvent::PeerConnected(info) = ev {
