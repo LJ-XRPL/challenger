@@ -231,6 +231,92 @@ fn get_aggregate_price_computes_entire_trimmed_and_median() {
 }
 
 #[test]
+fn get_aggregate_price_formats_exact_decimals_without_float_tail() {
+    assert_eq!(
+        nft_oracle::format_scaled_u64(4_543_115_308_277, 8),
+        "45431.15308277"
+    );
+    assert_eq!(nft_oracle::format_scaled_u64(500, 2), "5");
+    assert_eq!(nft_oracle::format_scaled_u64(5, 4), "0.0005");
+    assert_eq!(nft_oracle::format_scaled_u64(0, 8), "0");
+    assert_eq!(nft_oracle::format_agg_number(0.1 + 0.2), "0.3");
+    assert_eq!(
+        nft_oracle::format_agg_number(4_543_115_308_277.0 / 1e8),
+        "45431.15308277"
+    );
+    // Exact integer precision & order-independent sorting beyond f64's 2^53 mantissa.
+    let p_a = nft_oracle::OraclePrice {
+        raw: 9_007_199_254_740_992,
+        scale: 0,
+        value: 9_007_199_254_740_992.0,
+    };
+    let p_b = nft_oracle::OraclePrice {
+        raw: 9_007_199_254_740_993,
+        scale: 0,
+        value: 9_007_199_254_740_993.0,
+    };
+    let p_c = nft_oracle::OraclePrice {
+        raw: 9_007_199_254_740_994,
+        scale: 0,
+        value: 9_007_199_254_740_994.0,
+    };
+    let mut perm1 = [p_c, p_a, p_b];
+    let mut perm2 = [p_b, p_c, p_a];
+    perm1.sort_by(nft_oracle::OraclePrice::cmp_exact);
+    perm2.sort_by(nft_oracle::OraclePrice::cmp_exact);
+    assert_eq!(nft_oracle::compute_median_str(&perm1), "9007199254740993");
+    assert_eq!(nft_oracle::compute_median_str(&perm2), "9007199254740993");
+    let big_pair = [
+        nft_oracle::OraclePrice {
+            raw: 1_000_000_000_000_001,
+            scale: 0,
+            value: 1_000_000_000_000_001.0,
+        },
+        nft_oracle::OraclePrice {
+            raw: 1_000_000_000_000_001,
+            scale: 0,
+            value: 1_000_000_000_000_001.0,
+        },
+    ];
+    assert_eq!(nft_oracle::compute_median_str(&big_pair), "1000000000000001");
+    // Exact mean & median for large integer + tiny scaled price (no q * 10^15 overflow).
+    let mixed = [
+        nft_oracle::OraclePrice {
+            raw: 1,
+            scale: 8,
+            value: 1e-8,
+        },
+        p_b,
+    ];
+    let mixed_stats = nft_oracle::compute_price_stats(&mixed);
+    assert_eq!(mixed_stats["mean"], "4503599627370496.500000005");
+    assert_eq!(
+        nft_oracle::compute_median_str(&mixed),
+        "4503599627370496.500000005"
+    );
+    // Exact centered differences preserve non-zero SD above 2^53.
+    let close_pair = [p_a, p_b];
+    let close_stats = nft_oracle::compute_price_stats(&close_pair);
+    assert_eq!(close_stats["mean"], "9007199254740992.5");
+    assert_eq!(close_stats["standard_deviation"], "0.707106781186548");
+    // Scale-20 protocol max fits in u128 via checked_pow + checked_mul.
+    let scale20 = [
+        nft_oracle::OraclePrice {
+            raw: 1,
+            scale: 20,
+            value: 1e-20,
+        },
+        p_b,
+    ];
+    let s20_stats = nft_oracle::compute_price_stats(&scale20);
+    assert_eq!(s20_stats["mean"], "4503599627370496.500000000000000000005");
+    assert_eq!(
+        nft_oracle::compute_median_str(&scale20),
+        "4503599627370496.500000000000000000005"
+    );
+}
+
+#[test]
 fn nft_info_resolves_owned_nft_and_returns_object_not_found_when_missing() {
     let issuer = AccountId::from_bytes([0x22; 20]);
     let serial = 7u32;

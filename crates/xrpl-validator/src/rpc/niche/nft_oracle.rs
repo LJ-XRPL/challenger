@@ -149,24 +149,192 @@ fn parse_currency_str(raw: &str) -> Result<Currency, RpcError> {
     }
 }
 
-fn format_agg_number(val: f64) -> String {
-    if !val.is_finite() || val == 0.0 {
-        return "0".to_owned();
-    }
-    let s = format!("{val:.15}");
-    if let Some((int_part, frac_part)) = s.split_once('.') {
-        let trimmed = frac_part.trim_end_matches('0');
-        if trimmed.is_empty() {
-            int_part.to_owned()
-        } else {
-            format!("{int_part}.{trimmed}")
+#[derive(Clone, Copy)]
+pub(super) struct OraclePrice {
+    pub(super) raw: u64,
+    pub(super) scale: u8,
+    pub(super) value: f64,
+}
+
+impl OraclePrice {
+    /// Exact total ordering on `raw * 10^(-scale)` without `f64` precision loss.
+    pub(super) fn cmp_exact(&self, other: &Self) -> std::cmp::Ordering {
+        let max_scale = self.scale.max(other.scale);
+        let da = u32::from(max_scale - self.scale);
+        let db = u32::from(max_scale - other.scale);
+        let lhs = 10u128
+            .checked_pow(da)
+            .and_then(|f| u128::from(self.raw).checked_mul(f));
+        let rhs = 10u128
+            .checked_pow(db)
+            .and_then(|f| u128::from(other.raw).checked_mul(f));
+        if let (Some(l), Some(r)) = (lhs, rhs) {
+            return l.cmp(&r);
         }
-    } else {
-        s
+        self.value.total_cmp(&other.value)
     }
 }
 
-fn compute_price_stats(sorted: &[f64]) -> Value {
+/// Formats `raw * 10^(-scale)` as an exact plain decimal string without floating-point rounding.
+pub(super) fn format_scaled_u128(raw: u128, scale: usize) -> String {
+    if raw == 0 {
+        return "0".to_owned();
+    }
+    let digits = raw.to_string();
+    if scale == 0 {
+        return digits;
+    }
+    let (int_part, frac_part) = if digits.len() > scale {
+        let split = digits.len() - scale;
+        (digits[..split].to_owned(), digits[split..].to_owned())
+    } else {
+        let mut frac = "0".repeat(scale - digits.len());
+        frac.push_str(&digits);
+        ("0".to_owned(), frac)
+    };
+    let trimmed = frac_part.trim_end_matches('0');
+    if trimmed.is_empty() {
+        int_part
+    } else {
+        format!("{int_part}.{trimmed}")
+    }
+}
+
+pub(super) fn format_scaled_u64(raw: u64, scale: u8) -> String {
+    format_scaled_u128(u128::from(raw), usize::from(scale))
+}
+
+/// Formats `(q * 10^(-scale)) + (frac_digits * 10^(-(scale + extra)))` without rescaling `q`
+/// into a larger integer, avoiding `u128` overflow for large quotients.
+fn format_scaled_u128_with_extra_frac(
+    q: u128,
+    scale: usize,
+    extra_frac: u128,
+    extra_digits: usize,
+) -> String {
+    if q == 0 && extra_frac == 0 {
+        return "0".to_owned();
+    }
+    let mut digits = q.to_string();
+    let total_scale = scale + extra_digits;
+    if extra_digits > 0 {
+        digits.push_str(&format!("{extra_frac:0>width$}", width = extra_digits));
+    }
+    if total_scale == 0 {
+        return digits;
+    }
+    let (int_part, frac_part) = if digits.len() > total_scale {
+        let split = digits.len() - total_scale;
+        (digits[..split].to_owned(), digits[split..].to_owned())
+    } else {
+        let mut frac = "0".repeat(total_scale - digits.len());
+        frac.push_str(&digits);
+        ("0".to_owned(), frac)
+    };
+    let trimmed = frac_part.trim_end_matches('0');
+    if trimmed.is_empty() {
+        int_part
+    } else {
+        format!("{int_part}.{trimmed}")
+    }
+}
+
+/// Scales all prices to `max_scale` in `u128` if possible, returning `(scaled_values, max_scale, sum)`.
+fn scale_prices_u128(sorted: &[OraclePrice]) -> Option<(Vec<u128>, u8, u128)> {
+    let max_scale = sorted.iter().map(|p| p.scale).max().unwrap_or(0);
+    let mut scaled = Vec::with_capacity(sorted.len());
+    let mut sum: u128 = 0;
+    for p in sorted {
+        let diff = u32::from(max_scale - p.scale);
+        let factor = 10u128.checked_pow(diff)?;
+        let v = u128::from(p.raw).checked_mul(factor)?;
+        sum = sum.checked_add(v)?;
+        scaled.push(v);
+    }
+    Some((scaled, max_scale, sum))
+}
+
+/// Exact integer/decimal division of `sum * 10^(-scale) / n` in `u128` without rescaling `q`.
+fn exact_mean_u128(sorted: &[OraclePrice]) -> Option<String> {
+    let n = u128::try_from(sorted.len()).ok()?;
+    if n == 0 {
+        return Some("0".to_owned());
+    }
+    let (_, max_scale, sum) = scale_prices_u128(sorted)?;
+    let mut q = sum / n;
+    let r = sum % n;
+    if r == 0 {
+        return Some(format_scaled_u128(q, usize::from(max_scale)));
+    }
+    let extra: usize = 15;
+    let factor = 10u128.pow(extra as u32);
+    let mut rem = r;
+    let mut frac_val: u128 = 0;
+    for _ in 0..extra {
+        rem = rem.checked_mul(10)?;
+        let digit = rem / n;
+        rem %= n;
+        frac_val = frac_val * 10 + digit;
+    }
+    if rem.saturating_mul(2) >= n {
+        frac_val += 1;
+        if frac_val >= factor {
+            frac_val -= factor;
+            q = q.checked_add(1)?;
+        }
+    }
+    Some(format_scaled_u128_with_extra_frac(
+        q,
+        usize::from(max_scale),
+        frac_val,
+        extra,
+    ))
+}
+
+/// Formats an aggregated `f64` to 15 significant digits in plain decimal form (no trailing
+/// IEEE-754 binary noise such as `...0004403` or `0.30000000000000004`).
+pub(super) fn format_agg_number(val: f64) -> String {
+    if !val.is_finite() || val == 0.0 {
+        return "0".to_owned();
+    }
+    let negative = val.is_sign_negative();
+    let abs = val.abs();
+    let sci = format!("{abs:.14e}");
+    let Some((mantissa, exp_str)) = sci.split_once('e') else {
+        return sci;
+    };
+    let Ok(exp) = exp_str.parse::<i32>() else {
+        return sci;
+    };
+    let digits: String = mantissa.chars().filter(|&c| c != '.').collect();
+    let plain = if exp >= 0 {
+        let int_len = (exp as usize) + 1;
+        if int_len >= digits.len() {
+            let pad = int_len - digits.len();
+            let mut out = digits;
+            out.push_str(&"0".repeat(pad));
+            out
+        } else {
+            let frac = digits[int_len..].trim_end_matches('0');
+            if frac.is_empty() {
+                digits[..int_len].to_owned()
+            } else {
+                format!("{}.{}", &digits[..int_len], frac)
+            }
+        }
+    } else {
+        let leading_zeros = (-exp - 1) as usize;
+        let trimmed = digits.trim_end_matches('0');
+        format!("0.{}{}", "0".repeat(leading_zeros), trimmed)
+    };
+    if negative && plain != "0" {
+        format!("-{plain}")
+    } else {
+        plain
+    }
+}
+
+pub(super) fn compute_price_stats(sorted: &[OraclePrice]) -> Value {
     let n = sorted.len();
     if n == 0 {
         return json!({
@@ -175,29 +343,62 @@ fn compute_price_stats(sorted: &[f64]) -> Value {
             "standard_deviation": "0",
         });
     }
-    let mean = sorted.iter().sum::<f64>() / (n as f64);
-    let sd = if n > 1 {
-        let var = sorted.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / ((n - 1) as f64);
+    if n == 1 {
+        return json!({
+            "mean": format_scaled_u64(sorted[0].raw, sorted[0].scale),
+            "size": 1,
+            "standard_deviation": "0",
+        });
+    }
+    let mean_f64 = sorted.iter().map(|p| p.value).sum::<f64>() / (n as f64);
+    let mean_str = exact_mean_u128(sorted).unwrap_or_else(|| format_agg_number(mean_f64));
+    // Compute exact centered differences in scaled u128 before converting to f64 so closely
+    // spaced prices above 2^53 (e.g. 9007199254740992 vs 9007199254740993) keep non-zero SD.
+    let sd = if let Some((scaled, max_scale, sum)) = scale_prices_u128(sorted) {
+        let n_u128 = n as u128;
+        let mean_q = sum / n_u128;
+        let mean_rem = (sum % n_u128) as f64 / (n as f64);
+        let inv_scale = 10f64.powi(i32::from(max_scale));
+        let var = scaled
+            .iter()
+            .map(|&v| {
+                let delta = if v >= mean_q {
+                    (v - mean_q) as f64 - mean_rem
+                } else {
+                    -((mean_q - v) as f64) - mean_rem
+                };
+                (delta / inv_scale).powi(2)
+            })
+            .sum::<f64>()
+            / ((n - 1) as f64);
         var.sqrt()
     } else {
-        0.0
+        let var = sorted
+            .iter()
+            .map(|p| (p.value - mean_f64).powi(2))
+            .sum::<f64>()
+            / ((n - 1) as f64);
+        var.sqrt()
     };
     json!({
-        "mean": format_agg_number(mean),
+        "mean": mean_str,
         "size": n,
         "standard_deviation": format_agg_number(sd),
     })
 }
 
-fn compute_median(sorted: &[f64]) -> f64 {
+pub(super) fn compute_median_str(sorted: &[OraclePrice]) -> String {
     let n = sorted.len();
     if n == 0 {
-        return 0.0;
+        return "0".to_owned();
     }
     if n % 2 == 1 {
-        sorted[n / 2]
+        format_scaled_u64(sorted[n / 2].raw, sorted[n / 2].scale)
     } else {
-        (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+        let pair = [sorted[n / 2 - 1], sorted[n / 2]];
+        exact_mean_u128(&pair).unwrap_or_else(|| {
+            format_agg_number((sorted[n / 2 - 1].value + sorted[n / 2].value) / 2.0)
+        })
     }
 }
 
@@ -249,7 +450,7 @@ pub(super) fn get_aggregate_price(view: &OpenView, params: &Value) -> Result<Val
         ),
     };
 
-    let mut raw_prices: Vec<(u32, f64)> = Vec::with_capacity(oracles.len());
+    let mut raw_prices: Vec<(u32, OraclePrice)> = Vec::with_capacity(oracles.len());
     let mut seen_oracles: HashSet<(AccountId, u32)> = HashSet::with_capacity(oracles.len());
     let mut max_time: u32 = 0;
 
@@ -282,10 +483,17 @@ pub(super) fn get_aggregate_price(view: &OpenView, params: &Value) -> Result<Val
                 continue;
             }
             if let Some(raw_price) = pd.get_u64(&sf::ASSET_PRICE) {
-                let scale = pd.get_u8(&sf::SCALE).unwrap_or(0) as i32;
-                let price = (raw_price as f64) * 10f64.powi(-scale);
-                if price.is_finite() {
-                    raw_prices.push((last_update, price));
+                let scale = pd.get_u8(&sf::SCALE).unwrap_or(0);
+                let value = (raw_price as f64) / 10f64.powi(scale as i32);
+                if value.is_finite() {
+                    raw_prices.push((
+                        last_update,
+                        OraclePrice {
+                            raw: raw_price,
+                            scale,
+                            value,
+                        },
+                    ));
                     if last_update > max_time {
                         max_time = last_update;
                     }
@@ -297,7 +505,7 @@ pub(super) fn get_aggregate_price(view: &OpenView, params: &Value) -> Result<Val
     let cutoff = time_threshold
         .map(|thresh| max_time.saturating_sub(thresh))
         .unwrap_or(0);
-    let mut prices: Vec<f64> = raw_prices
+    let mut prices: Vec<OraclePrice> = raw_prices
         .into_iter()
         .filter(|(t, _)| *t >= cutoff)
         .map(|(_, p)| p)
@@ -309,7 +517,7 @@ pub(super) fn get_aggregate_price(view: &OpenView, params: &Value) -> Result<Val
         ));
     }
 
-    prices.sort_by(|a, b| a.total_cmp(b));
+    prices.sort_by(OraclePrice::cmp_exact);
     let entire_set = compute_price_stats(&prices);
 
     let mut out = serde_json::Map::new();
@@ -324,12 +532,12 @@ pub(super) fn get_aggregate_price(view: &OpenView, params: &Value) -> Result<Val
         out.insert("trimmed_set".to_owned(), compute_price_stats(trimmed));
         out.insert(
             "median".to_owned(),
-            Value::String(format_agg_number(compute_median(trimmed))),
+            Value::String(compute_median_str(trimmed)),
         );
     } else {
         out.insert(
             "median".to_owned(),
-            Value::String(format_agg_number(compute_median(&prices))),
+            Value::String(compute_median_str(&prices)),
         );
     }
     out.insert("time".to_owned(), json!(max_time));

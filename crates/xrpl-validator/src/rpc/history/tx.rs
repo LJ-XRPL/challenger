@@ -324,6 +324,89 @@ pub(crate) fn account_tx_from_store(
     })
 }
 
+/// Returns `Some(uri_opt)` if `nft_id` appears in `fields.NFTokens`.
+fn find_nft_in_page_fields<'a>(fields: &'a STObject, nft_id: &Hash256) -> Option<Option<&'a [u8]>> {
+    let arr = fields.get_array(&sf::NFTOKENS)?;
+    for (_f, tok) in arr.iter() {
+        if tok.get_h256(&sf::NFTOKEN_ID) == Some(*nft_id) {
+            return Some(tok.get_vl(&sf::URI));
+        }
+    }
+    None
+}
+
+/// Returns true iff `tx` or its `meta` structurally references `nft_id` (matching Clio's
+/// `nft_history` semantics rather than raw 32-byte substring matching, which false-positives
+/// on zero-filled fields, untouched neighbor NFTs, and page split/merge relocations).
+fn tx_or_meta_references_nft(tx: &STObject, meta: Option<&STObject>, nft_id: &Hash256) -> bool {
+    if tx.get_h256(&sf::NFTOKEN_ID) == Some(*nft_id) {
+        return true;
+    }
+    let Some(nodes) = meta.and_then(|m| m.get_array(&sf::AFFECTED_NODES)) else {
+        return false;
+    };
+    let page_type = LedgerEntryType::NFTokenPage.as_u16();
+    let offer_type = LedgerEntryType::NFTokenOffer.as_u16();
+    // Track transaction-wide (owner_prefix, uri) across all affected NFTokenPage nodes so
+    // page splits and merges that merely relocate an unchanged NFT within the same owner's
+    // pages cancel out (`before == after`).
+    let mut page_before: Option<([u8; 20], Option<&[u8]>)> = None;
+    let mut page_after: Option<([u8; 20], Option<&[u8]>)> = None;
+    for (kind, node) in nodes.iter() {
+        let Some(let_type) = node.get_u16(&sf::LEDGER_ENTRY_TYPE) else {
+            continue;
+        };
+        if let_type == offer_type {
+            for field in [&sf::NEW_FIELDS, &sf::FINAL_FIELDS, &sf::PREVIOUS_FIELDS] {
+                if node
+                    .get_object(field)
+                    .and_then(|f| f.get_h256(&sf::NFTOKEN_ID))
+                    == Some(*nft_id)
+                {
+                    return true;
+                }
+            }
+        } else if let_type == page_type {
+            // In XRPL, an NFTokenPage's LedgerIndex is `owner_account_id[0..20] || page_min[20..32]`.
+            let mut owner_prefix = [0u8; 20];
+            if let Some(idx) = node.get_h256(&sf::LEDGER_INDEX) {
+                owner_prefix.copy_from_slice(&idx.as_bytes()[..20]);
+            }
+            if *kind == sf::CREATED_NODE {
+                if let Some(uri) = node
+                    .get_object(&sf::NEW_FIELDS)
+                    .and_then(|f| find_nft_in_page_fields(f, nft_id))
+                {
+                    page_after = Some((owner_prefix, uri));
+                }
+            } else if *kind == sf::DELETED_NODE {
+                let del_fields = node
+                    .get_object(&sf::PREVIOUS_FIELDS)
+                    .filter(|f| f.get_array(&sf::NFTOKENS).is_some())
+                    .or_else(|| node.get_object(&sf::FINAL_FIELDS));
+                if let Some(uri) = del_fields.and_then(|f| find_nft_in_page_fields(f, nft_id)) {
+                    page_before = Some((owner_prefix, uri));
+                }
+            } else if *kind == sf::MODIFIED_NODE {
+                let prev_fields = node.get_object(&sf::PREVIOUS_FIELDS);
+                // Only inspect ModifiedNode when NFTokens itself changed on this page.
+                if prev_fields.and_then(|f| f.get_array(&sf::NFTOKENS)).is_some() {
+                    if let Some(uri) = prev_fields.and_then(|f| find_nft_in_page_fields(f, nft_id)) {
+                        page_before = Some((owner_prefix, uri));
+                    }
+                    if let Some(uri) = node
+                        .get_object(&sf::FINAL_FIELDS)
+                        .and_then(|f| find_nft_in_page_fields(f, nft_id))
+                    {
+                        page_after = Some((owner_prefix, uri));
+                    }
+                }
+            }
+        }
+    }
+    page_before != page_after
+}
+
 /// Clio-compatible `nft_history` — scans locally validated ledgers for transactions referencing
 /// `nft_id` (in transaction fields or metadata `AffectedNodes`), supporting `limit`, `forward`,
 /// `binary`, `ledger_index_min`, `ledger_index_max`, and `api_version` (1 or 2).
@@ -441,8 +524,10 @@ pub(crate) fn nft_history_from_store(
             (&loaded.0, &loaded.1)
         };
 
-        // Borrow the wire slices until this ledger has been emitted. Only JSON
-        // responses need to retain the decoded metadata after reading its index.
+        // Borrow the wire slices until this ledger has been emitted. Keep the fast
+        // 32-byte window pre-filter, then verify the decoded tx/meta structurally
+        // references `nft_id` (avoiding false positives on zero-filled fields or
+        // untouched neighbor NFTs on the same NFTokenPage).
         let mut matching = Vec::new();
         for (tx_key, payload) in tx_map.iter() {
             if !payload.windows(32).any(|w| w == needle) {
@@ -455,7 +540,13 @@ pub(crate) fn nft_history_from_store(
             let Ok(meta_bytes) = read_vl(&mut cursor) else {
                 continue;
             };
+            let Ok(tx_obj) = deserialize(tx_bytes) else {
+                continue;
+            };
             let meta = deserialize(meta_bytes).ok();
+            if !tx_or_meta_references_nft(&tx_obj, meta.as_ref(), &nft_id) {
+                continue;
+            }
             let idx = meta
                 .as_ref()
                 .and_then(|m| m.get_u32(&sf::TRANSACTION_INDEX))
@@ -465,12 +556,13 @@ pub(crate) fn nft_history_from_store(
                 Hash256(*tx_key),
                 tx_bytes,
                 meta_bytes,
+                if binary { None } else { Some(tx_obj) },
                 if binary { None } else { meta },
             ));
         }
         matching.sort_by_key(|row| if forward { row.0 } else { !row.0 });
 
-        for (_, tx_hash, tx_bytes, meta_bytes, meta) in matching {
+        for (_, tx_hash, tx_bytes, meta_bytes, tx_obj, meta) in matching {
             if txs.len() >= limit {
                 break;
             }
@@ -493,7 +585,7 @@ pub(crate) fn nft_history_from_store(
                     })
                 }
             } else {
-                let Ok(tx_obj) = deserialize(tx_bytes) else {
+                let Some(tx_obj) = tx_obj else {
                     continue;
                 };
                 let Some(meta_obj) = meta else {

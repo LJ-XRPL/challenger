@@ -55,6 +55,230 @@ fn nft_history_orders_borrowed_entries_on_cold_and_cached_reads() {
     );
 }
 
+#[test]
+fn nft_history_rejects_zero_hash_false_positives_and_untouched_page_neighbors() {
+    let store = MemoryNodeStore::new();
+    let cache = RecentTxCache::default();
+    let zero_id = Hash256([0u8; 32]);
+    let minted_id = Hash256([0x11; 32]);
+    let neighbor_id = Hash256([0x22; 32]);
+    let offer_nft_id = Hash256([0x33; 32]);
+
+    let mut map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+
+    // Tx 0: unrelated AccountSet whose metadata has a 32-byte zero PreviousTxnID.
+    {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, AccountId([1; 20])).unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        let mut node = STObject::new();
+        node.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        node.set_h256(sf::PREVIOUS_TXN_ID, zero_id).unwrap();
+        let mut meta = STObject::new();
+        meta.set_u32(sf::TRANSACTION_INDEX, 0).unwrap();
+        meta.set_array(sf::AFFECTED_NODES, STArray(vec![(sf::MODIFIED_NODE, node)]))
+            .unwrap();
+        let mut data = Vec::new();
+        write_vl(&serialize(&tx).unwrap(), &mut data).unwrap();
+        write_vl(&serialize(&meta).unwrap(), &mut data).unwrap();
+        map.put([0xA0; 32], data).unwrap();
+    }
+
+    // Tx 1: Modified NFTokenPage where `minted_id` is added alongside untouched `neighbor_id`.
+    {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::NFTokenMint as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, AccountId([2; 20])).unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        let mut tok_neighbor = STObject::new();
+        tok_neighbor.set_h256(sf::NFTOKEN_ID, neighbor_id).unwrap();
+        let mut tok_minted = STObject::new();
+        tok_minted.set_h256(sf::NFTOKEN_ID, minted_id).unwrap();
+        let mut prev_fields = STObject::new();
+        prev_fields
+            .set_array(
+                sf::NFTOKENS,
+                STArray(vec![(sf::NFTOKEN, tok_neighbor.clone())]),
+            )
+            .unwrap();
+        let mut final_fields = STObject::new();
+        final_fields
+            .set_array(
+                sf::NFTOKENS,
+                STArray(vec![(sf::NFTOKEN, tok_neighbor), (sf::NFTOKEN, tok_minted)]),
+            )
+            .unwrap();
+        let mut node = STObject::new();
+        node.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::NFTokenPage.as_u16())
+            .unwrap();
+        node.set_object(sf::PREVIOUS_FIELDS, prev_fields).unwrap();
+        node.set_object(sf::FINAL_FIELDS, final_fields).unwrap();
+        let mut meta = STObject::new();
+        meta.set_u32(sf::TRANSACTION_INDEX, 1).unwrap();
+        meta.set_array(sf::AFFECTED_NODES, STArray(vec![(sf::MODIFIED_NODE, node)]))
+            .unwrap();
+        let mut data = Vec::new();
+        write_vl(&serialize(&tx).unwrap(), &mut data).unwrap();
+        write_vl(&serialize(&meta).unwrap(), &mut data).unwrap();
+        map.put([0xA1; 32], data).unwrap();
+    }
+
+    // Tx 2: Deleted NFTokenOffer referencing `offer_nft_id` only in metadata.
+    {
+        let mut tx = STObject::new();
+        tx.set_u16(
+            sf::TRANSACTION_TYPE,
+            TransactionType::NFTokenCancelOffer as u16,
+        )
+        .unwrap();
+        tx.set_account(sf::ACCOUNT, AccountId([3; 20])).unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        let mut final_fields = STObject::new();
+        final_fields
+            .set_h256(sf::NFTOKEN_ID, offer_nft_id)
+            .unwrap();
+        let mut node = STObject::new();
+        node.set_u16(
+            sf::LEDGER_ENTRY_TYPE,
+            LedgerEntryType::NFTokenOffer.as_u16(),
+        )
+        .unwrap();
+        node.set_object(sf::FINAL_FIELDS, final_fields).unwrap();
+        let mut meta = STObject::new();
+        meta.set_u32(sf::TRANSACTION_INDEX, 2).unwrap();
+        meta.set_array(sf::AFFECTED_NODES, STArray(vec![(sf::DELETED_NODE, node)]))
+            .unwrap();
+        let mut data = Vec::new();
+        write_vl(&serialize(&tx).unwrap(), &mut data).unwrap();
+        write_vl(&serialize(&meta).unwrap(), &mut data).unwrap();
+        map.put([0xA2; 32], data).unwrap();
+    }
+
+    let mut header = LedgerHeader {
+        ledger_seq: 20,
+        tx_hash: map.root_hash(),
+        validated: true,
+        ..Default::default()
+    };
+    header.hash = compute_ledger_header_hash(&header);
+    let hash = Hash256(header.hash);
+    save_ledger_header_and_tx_map(&store, &header, &map).unwrap();
+
+    let query = |id: Hash256| {
+        nft_history_from_store(
+            &store,
+            &cache,
+            &[(20, hash)],
+            &json!({ "nft_id": id.to_string(), "limit": 10 }),
+        )
+        .unwrap()["transactions"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(query(zero_id), 0, "zero hash must not match unrelated AccountSet");
+    assert_eq!(
+        query(neighbor_id),
+        0,
+        "untouched neighbor on same NFTokenPage must not match"
+    );
+    assert_eq!(query(minted_id), 1, "newly minted NFT on ModifiedNode page must match");
+    assert_eq!(query(offer_nft_id), 1, "deleted NFTokenOffer must match its NFTokenID");
+
+    // Tx 3 (ledger 21): NFTokenPage split relocating `relocated_id` to a new page of the same owner.
+    let relocated_id = Hash256([0x44; 32]);
+    let mut split_map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+    {
+        let owner = [0x99u8; 20];
+        let mut page_a_idx = [0u8; 32];
+        page_a_idx[..20].copy_from_slice(&owner);
+        page_a_idx[31] = 1;
+        let mut page_b_idx = [0u8; 32];
+        page_b_idx[..20].copy_from_slice(&owner);
+        page_b_idx[31] = 2;
+
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::NFTokenMint as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, AccountId(owner)).unwrap();
+        tx.set_u32(sf::SEQUENCE, 2).unwrap();
+
+        let mut tok = STObject::new();
+        tok.set_h256(sf::NFTOKEN_ID, relocated_id).unwrap();
+        tok.set_vl(sf::URI, b"ipfs://unchanged".to_vec()).unwrap();
+
+        // Page A loses `relocated_id`
+        let mut prev_a = STObject::new();
+        prev_a
+            .set_array(sf::NFTOKENS, STArray(vec![(sf::NFTOKEN, tok.clone())]))
+            .unwrap();
+        let mut fin_a = STObject::new();
+        fin_a.set_array(sf::NFTOKENS, STArray::new()).unwrap();
+        let mut node_a = STObject::new();
+        node_a
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::NFTokenPage.as_u16())
+            .unwrap();
+        node_a
+            .set_h256(sf::LEDGER_INDEX, Hash256(page_a_idx))
+            .unwrap();
+        node_a.set_object(sf::PREVIOUS_FIELDS, prev_a).unwrap();
+        node_a.set_object(sf::FINAL_FIELDS, fin_a).unwrap();
+
+        // Page B (same owner) receives `relocated_id` with identical URI
+        let mut new_b = STObject::new();
+        new_b
+            .set_array(sf::NFTOKENS, STArray(vec![(sf::NFTOKEN, tok)]))
+            .unwrap();
+        let mut node_b = STObject::new();
+        node_b
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::NFTokenPage.as_u16())
+            .unwrap();
+        node_b
+            .set_h256(sf::LEDGER_INDEX, Hash256(page_b_idx))
+            .unwrap();
+        node_b.set_object(sf::NEW_FIELDS, new_b).unwrap();
+
+        let mut meta = STObject::new();
+        meta.set_u32(sf::TRANSACTION_INDEX, 0).unwrap();
+        meta.set_array(
+            sf::AFFECTED_NODES,
+            STArray(vec![(sf::MODIFIED_NODE, node_a), (sf::CREATED_NODE, node_b)]),
+        )
+        .unwrap();
+        let mut data = Vec::new();
+        write_vl(&serialize(&tx).unwrap(), &mut data).unwrap();
+        write_vl(&serialize(&meta).unwrap(), &mut data).unwrap();
+        split_map.put([0xB0; 32], data).unwrap();
+    }
+    let mut split_header = LedgerHeader {
+        ledger_seq: 21,
+        tx_hash: split_map.root_hash(),
+        validated: true,
+        ..Default::default()
+    };
+    split_header.hash = compute_ledger_header_hash(&split_header);
+    let split_hash = Hash256(split_header.hash);
+    save_ledger_header_and_tx_map(&store, &split_header, &split_map).unwrap();
+    let split_hits = nft_history_from_store(
+        &store,
+        &cache,
+        &[(21, split_hash)],
+        &json!({ "nft_id": relocated_id.to_string(), "limit": 10 }),
+    )
+    .unwrap()["transactions"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(
+        split_hits, 0,
+        "page split relocating an unchanged NFT within the same owner must not match"
+    );
+}
+
 fn make_tx_with_meta(account: AccountId, tx_index: u32, seq: u32) -> ([u8; 32], Vec<u8>) {
     let mut tx = STObject::new();
     tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet as u16)
