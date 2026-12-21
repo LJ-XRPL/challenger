@@ -315,9 +315,13 @@ pub(crate) fn gateway_scan_pool() -> Result<&'static rayon::ThreadPool, RpcError
     }
 }
 
-const MAX_CONCURRENT_GATEWAY_SCANS: usize = 4;
+const MAX_CONCURRENT_GATEWAY_SCANS: usize = 8;
+const MAX_QUEUED_GATEWAY_SCANS: usize = 64;
+const GATEWAY_SCAN_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const MAX_AGGREGATE_DIR_PAGES: usize = 262_144;
 const GATEWAY_BALANCES_CACHE_CAP: usize = 16;
+const ACCOUNT_CURRENCIES_CACHE_CAP: usize = 128;
+const MAX_CACHED_CURRENCIES_BYTES: usize = 32_768;
 const MAX_CACHED_HOTWALLETS: usize = 64;
 const MAX_CACHED_GATEWAY_JSON_BYTES: usize = 262_144;
 const MAX_GATEWAY_DELTA_RING: usize = 256;
@@ -328,7 +332,14 @@ const MAX_INCREMENTAL_TOTAL_LINES: usize = 400_000;
 
 type GatewayCacheKey = ([u8; 32], AccountId, Vec<AccountId>);
 type GatewayCache = RwLock<VecDeque<(GatewayCacheKey, Arc<Value>)>>;
+type AccountCurrenciesCacheKey = ([u8; 32], AccountId);
+type AccountCurrenciesCache = RwLock<VecDeque<(AccountCurrenciesCacheKey, Arc<Value>)>>;
 type DeltaChangeList = Arc<Vec<(Hash256, Option<ParsedDeltaEntry>)>>;
+
+fn account_currencies_cache() -> &'static AccountCurrenciesCache {
+    static CACHE: OnceLock<AccountCurrenciesCache> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(VecDeque::with_capacity(ACCOUNT_CURRENCIES_CACHE_CAP)))
+}
 
 #[derive(Clone, Copy, Debug)]
 struct ParsedRippleLine {
@@ -773,7 +784,7 @@ pub(super) fn try_incremental_gateway_balances(
             return None;
         }
         let old_len = guard.entries[pos].items.len();
-        let mut dir_order_invalidated = false;
+        let dir_order_invalidated = false;
         let new_len = {
             let entry = &mut guard.entries[pos];
             for delta_changes in &pending_deltas {
@@ -1041,9 +1052,12 @@ fn fast_parse_ripple_line(raw: &[u8]) -> Option<Option<ParsedRippleLine>> {
 
 /// Fast parallel `account_currencies` against an immutable Bonneville [`StateSnapshot`],
 /// using the same 128-page speculative directory prefetch + zero-alloc `RippleState` scanner
-/// as `gateway_balances_from_snapshot` (cuts mega-issuer latency from >12s to ~150ms).
+/// as `gateway_balances_from_snapshot` (cuts mega-issuer latency from >12s to ~150ms),
+/// backed by a per-ledger validated cache and bounded permit queue.
 pub(super) fn account_currencies_from_snapshot(
+    header: &LedgerHeader,
     snap: &StateSnapshot,
+    validated: bool,
     params: &Value,
 ) -> Result<Value, RpcError> {
     let account = parse_account_field(params, "account")?;
@@ -1055,7 +1069,39 @@ pub(super) fn account_currencies_from_snapshot(
         return Err(RpcError::act_not_found("Account not found."));
     }
 
-    let _permit = try_acquire_gateway_scan_permit()?;
+    let cache_key: Option<AccountCurrenciesCacheKey> = if validated {
+        Some((header.hash, account))
+    } else {
+        None
+    };
+
+    if let Some(ck) = cache_key {
+        let hit = account_currencies_cache().read().ok().and_then(|guard| {
+            guard
+                .iter()
+                .find(|(k, _)| *k == ck)
+                .map(|(_, v)| Arc::clone(v))
+        });
+        if let Some(cached) = hit {
+            return Ok((*cached).clone());
+        }
+    }
+
+    let _permit = acquire_gateway_scan_permit()?;
+
+    // Re-check in case a prior permit holder populated the cache while we waited.
+    if let Some(ck) = cache_key {
+        let hit = account_currencies_cache().read().ok().and_then(|guard| {
+            guard
+                .iter()
+                .find(|(k, _)| *k == ck)
+                .map(|(_, v)| Arc::clone(v))
+        });
+        if let Some(cached) = hit {
+            return Ok((*cached).clone());
+        }
+    }
+
     let pool = gateway_scan_pool()?;
 
     const DIR_PREFETCH_BATCH: u64 = 128;
@@ -1065,12 +1111,14 @@ pub(super) fn account_currencies_from_snapshot(
     let mut keys: Vec<Hash256> = Vec::new();
     type PrefetchedDirMap = std::collections::HashMap<u64, Result<Option<Arc<[u8]>>, RpcError>>;
     let mut prefetched: PrefetchedDirMap = std::collections::HashMap::new();
+    let mut completed = false;
     for _ in 0..MAX_AGGREGATE_DIR_PAGES {
         if !visited.insert(page_idx) {
             break;
         }
         let raw_dir = if let Some(hit) = prefetched.remove(&page_idx) {
             let Some(raw) = hit? else {
+                completed = page_idx == 0;
                 break;
             };
             raw
@@ -1097,6 +1145,7 @@ pub(super) fn account_currencies_from_snapshot(
                 }
             }
             if batch.is_empty() {
+                completed = page_idx == 0;
                 break;
             }
             batch.sort_unstable_by_key(|&(_, _, loc)| loc);
@@ -1116,38 +1165,48 @@ pub(super) fn account_currencies_from_snapshot(
                 prefetched.insert(p, res);
             }
             let Some(hit) = prefetched.remove(&page_idx) else {
+                completed = page_idx == 0;
                 break;
             };
             let Some(raw) = hit? else {
+                completed = page_idx == 0;
                 break;
             };
             raw
         };
         if let Some((next_opt, indexes_raw)) = fast_parse_directory_node(&raw_dir) {
             let remaining = MAX_AGGREGATE_SCAN_ENTRIES.saturating_sub(keys.len());
+            let total_in_page = indexes_raw.len() / 32;
             for &chunk in indexes_raw.as_chunks::<32>().0.iter().take(remaining) {
                 keys.push(Hash256::from_bytes(chunk));
             }
-            if keys.len() >= MAX_AGGREGATE_SCAN_ENTRIES {
+            if total_in_page > remaining || keys.len() >= MAX_AGGREGATE_SCAN_ENTRIES {
                 break;
             }
             match next_opt {
                 Some(next) if next != 0 => page_idx = next,
-                _ => break,
+                _ => {
+                    completed = true;
+                    break;
+                }
             }
         } else {
             let dir = deserialize(&raw_dir)
                 .map_err(|e| RpcError::internal(format!("directory decode failed: {e}")))?;
             if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
                 let remaining = MAX_AGGREGATE_SCAN_ENTRIES.saturating_sub(keys.len());
+                let total_in_page = indexes.len();
                 keys.extend(indexes.iter().copied().take(remaining));
-            }
-            if keys.len() >= MAX_AGGREGATE_SCAN_ENTRIES {
-                break;
+                if total_in_page > remaining || keys.len() >= MAX_AGGREGATE_SCAN_ENTRIES {
+                    break;
+                }
             }
             match dir.get_u64(&sf::INDEX_NEXT) {
                 Some(next) if next != 0 => page_idx = next,
-                _ => break,
+                _ => {
+                    completed = true;
+                    break;
+                }
             }
         }
     }
@@ -1255,10 +1314,34 @@ pub(super) fn account_currencies_from_snapshot(
     recv_strs.sort();
     let mut send_strs: Vec<String> = send.into_iter().map(|c| c.to_string()).collect();
     send_strs.sort();
+    let approx_bytes: usize = recv_strs
+        .iter()
+        .chain(send_strs.iter())
+        .map(|s| s.len() + 3)
+        .sum::<usize>()
+        + 64;
     let mut out = serde_json::Map::new();
     out.insert("receive_currencies".to_owned(), json!(recv_strs));
     out.insert("send_currencies".to_owned(), json!(send_strs));
-    Ok(Value::Object(out))
+    let result = Value::Object(out);
+
+    if completed {
+        if let Some(ck) = cache_key {
+            if approx_bytes <= MAX_CACHED_CURRENCIES_BYTES {
+                let arc_res = Arc::new(result.clone());
+                if let Ok(mut guard) = account_currencies_cache().write() {
+                    if !guard.iter().any(|(k, _)| *k == ck) {
+                        if guard.len() >= ACCOUNT_CURRENCIES_CACHE_CAP {
+                            guard.pop_front();
+                        }
+                        guard.push_back((ck, arc_res));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -1299,28 +1382,102 @@ fn fast_extract_gateway_snapshot_item(
     Some(None)
 }
 
-struct GatewayScanPermit(&'static AtomicUsize);
+struct GatewayScanState {
+    in_flight: usize,
+    next_ticket: u64,
+    queue: VecDeque<u64>,
+}
 
-impl Drop for GatewayScanPermit {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+struct GatewayScanGate {
+    state: std::sync::Mutex<GatewayScanState>,
+    cvar: std::sync::Condvar,
+}
+
+impl GatewayScanGate {
+    const fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(GatewayScanState {
+                in_flight: 0,
+                next_ticket: 0,
+                queue: VecDeque::new(),
+            }),
+            cvar: std::sync::Condvar::new(),
+        }
+    }
+
+    fn acquire(
+        &'static self,
+        max_concurrent: usize,
+        max_queued: usize,
+        timeout: std::time::Duration,
+    ) -> Result<GatewayScanPermit, RpcError> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.in_flight < max_concurrent && guard.queue.is_empty() {
+            guard.in_flight += 1;
+            return Ok(GatewayScanPermit(self));
+        }
+        if guard.queue.len() >= max_queued {
+            return Err(RpcError::internal(
+                "gateway_balances concurrency queue full; retry shortly.",
+            ));
+        }
+        let ticket = guard.next_ticket;
+        guard.next_ticket = guard.next_ticket.wrapping_add(1);
+        guard.queue.push_back(ticket);
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if guard.in_flight < max_concurrent && guard.queue.front() == Some(&ticket) {
+                guard.queue.pop_front();
+                guard.in_flight += 1;
+                if guard.in_flight < max_concurrent && !guard.queue.is_empty() {
+                    self.cvar.notify_all();
+                }
+                return Ok(GatewayScanPermit(self));
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                if let Some(pos) = guard.queue.iter().position(|&t| t == ticket) {
+                    guard.queue.remove(pos);
+                }
+                self.cvar.notify_all();
+                return Err(RpcError::internal(
+                    "gateway_balances concurrency limit reached; retry shortly.",
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (new_guard, _) = self
+                .cvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = new_guard;
+        }
     }
 }
 
-fn try_acquire_gateway_scan_permit() -> Result<GatewayScanPermit, RpcError> {
-    static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
-    let mut cur = IN_FLIGHT.load(Ordering::Acquire);
-    loop {
-        if cur >= MAX_CONCURRENT_GATEWAY_SCANS {
-            return Err(RpcError::internal(
-                "gateway_balances concurrency limit reached; retry shortly.",
-            ));
-        }
-        match IN_FLIGHT.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return Ok(GatewayScanPermit(&IN_FLIGHT)),
-            Err(observed) => cur = observed,
-        }
+struct GatewayScanPermit(&'static GatewayScanGate);
+
+impl Drop for GatewayScanPermit {
+    fn drop(&mut self) {
+        let mut guard = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.in_flight = guard.in_flight.saturating_sub(1);
+        self.0.cvar.notify_all();
     }
+}
+
+fn acquire_gateway_scan_permit() -> Result<GatewayScanPermit, RpcError> {
+    static GATE: GatewayScanGate = GatewayScanGate::new();
+    GATE.acquire(
+        MAX_CONCURRENT_GATEWAY_SCANS,
+        MAX_QUEUED_GATEWAY_SCANS,
+        GATEWAY_SCAN_WAIT_TIMEOUT,
+    )
 }
 
 /// High-throughput parallel `gateway_balances` directly over a lock-free Bonneville
@@ -1388,7 +1545,19 @@ pub(super) fn gateway_balances_from_snapshot(
         }
     }
 
-    let _permit = try_acquire_gateway_scan_permit()?;
+    let _permit = acquire_gateway_scan_permit()?;
+    // Re-check in case a prior permit holder populated the cache while we waited.
+    if let Some(ref ck) = cache_key {
+        let hit = gateway_balances_cache().read().ok().and_then(|guard| {
+            guard
+                .iter()
+                .find(|(k, _)| k == ck)
+                .map(|(_, v)| Arc::clone(v))
+        });
+        if let Some(cached) = hit {
+            return Ok((*cached).clone());
+        }
+    }
     let pool = gateway_scan_pool()?;
 
     // Phase 1: Collect item keys across owner-directory pages using speculative 128-page
@@ -1848,5 +2017,54 @@ mod tests {
             .expect("incremental cache should include mixed XRP + IOU escrows");
         assert_eq!(res_h1["locked"]["XRP"], "4000000");
         assert_eq!(res_h1["locked"]["USD"], "42.5");
+    }
+
+    #[test]
+    fn gateway_scan_gate_queues_burst_without_rejections() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static TEST_GATE: GatewayScanGate = GatewayScanGate::new();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..32 {
+            let active = Arc::clone(&active);
+            let max_seen = Arc::clone(&max_seen);
+            let completed = Arc::clone(&completed);
+            handles.push(std::thread::spawn(move || {
+                let _permit = TEST_GATE
+                    .acquire(4, 64, std::time::Duration::from_secs(5))
+                    .expect("burst caller should queue and succeed");
+                let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
+                max_seen.fetch_max(cur, Ordering::AcqRel);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                active.fetch_sub(1, Ordering::AcqRel);
+                completed.fetch_add(1, Ordering::AcqRel);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(completed.load(Ordering::Acquire), 32);
+        assert!(max_seen.load(Ordering::Acquire) <= 4);
+    }
+
+    #[test]
+    fn gateway_scan_gate_rejects_when_queue_full_or_timed_out() {
+        static TEST_GATE_FULL: GatewayScanGate = GatewayScanGate::new();
+        let _p1 = TEST_GATE_FULL
+            .acquire(1, 0, std::time::Duration::from_millis(50))
+            .expect("first permit");
+        let err = TEST_GATE_FULL
+            .acquire(1, 0, std::time::Duration::from_millis(50))
+            .err()
+            .expect("queue cap 0 must fail immediately when saturated");
+        assert!(err.message.contains("queue full"));
+
+        let err_timeout = TEST_GATE_FULL
+            .acquire(1, 1, std::time::Duration::from_millis(20))
+            .err()
+            .expect("waiter must time out when permit is held");
+        assert!(err_timeout.message.contains("concurrency limit"));
     }
 }

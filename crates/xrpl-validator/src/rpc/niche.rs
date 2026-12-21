@@ -7,7 +7,6 @@
 //! (or resolved [`OpenView`]) with zero consensus event-loop hop.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use rayon::prelude::*;
@@ -69,7 +68,7 @@ pub(crate) fn run_niche_from_snapshot(
         return Ok(res);
     }
     if method == "account_currencies" {
-        let mut res = account_currencies_from_snapshot(&snap, params)?;
+        let mut res = account_currencies_from_snapshot(header, &snap, validated, params)?;
         attach_ledger_meta(&mut res, header, false, validated);
         return Ok(res);
     }
