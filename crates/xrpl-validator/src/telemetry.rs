@@ -1,10 +1,11 @@
 //! Ground-level runtime telemetry snapshot structures and Prometheus `0.0.4` exporter.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 
 use serde::Serialize;
 use xrpl_overlay::framing::MessageType;
+use xrpl_overlay::GossipStatsSnapshot;
 
 /// Core overlay message type names pre-seeded in [`OverlayMessageCounters`].
 pub const CORE_OVERLAY_MESSAGE_TYPES: [&str; 7] = [
@@ -306,6 +307,8 @@ pub struct ConsensusTelemetry {
     pub validations_received: Vec<ValidationEntry>,
     /// Unacquired ledgers currently being validated by UNL peers.
     pub acquiring_ledgers: Vec<AcquiringLedgerEntry>,
+    /// Live validation arrival race telemetry across recent ledger sequences.
+    pub validation_race: ValidationRaceTelemetry,
 }
 
 /// RCPA avalanche progression thresholds (`50% -> 65% -> 75% -> 85%`).
@@ -433,6 +436,217 @@ pub struct AcquiringLedgerEntry {
     pub ledger_hash: String,
     /// Number of peers validating this ledger.
     pub peer_count: usize,
+}
+
+/// Maximum number of recent ledger sequences retained in [`ValidationRaceTracker`].
+pub const VALIDATION_RACE_MAX_LEDGERS: usize = 20;
+/// Maximum number of validator arrivals retained per ledger sequence.
+pub const VALIDATION_RACE_MAX_ARRIVALS_PER_LEDGER: usize = 64;
+
+/// Single validator's arrival timing within a ledger's validation race.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ValidationArrivalEntry {
+    /// Validator `n9...` public key.
+    pub pubkey: String,
+    /// Milliseconds elapsed since the first validation for this ledger was observed.
+    pub delta_ms: u64,
+    /// True if this validation was emitted by our own local validator.
+    pub is_self: bool,
+    /// True if the signer is in our trusted UNL.
+    pub is_unl: bool,
+}
+
+/// Arrival-order race breakdown for a single ledger sequence.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LedgerValidationRace {
+    /// Ledger sequence number.
+    pub ledger_seq: u32,
+    /// Canonical `LWR\0` ledger hash from the first validation seen for this sequence.
+    pub ledger_hash: String,
+    /// Unix timestamp in milliseconds when the first validation for this ledger arrived.
+    pub first_seen_ms: u64,
+    /// Validator arrivals sorted by `delta_ms` ascending (capped at 64 per ledger).
+    pub arrivals: Vec<ValidationArrivalEntry>,
+    /// 1-indexed rank of our own validator in `arrivals`, if present.
+    pub self_rank: Option<usize>,
+    /// Elapsed milliseconds for our own validator relative to `first_seen_ms`, if present.
+    pub self_delta_ms: Option<u64>,
+}
+
+/// Rolling summary statistics and latest ledger breakdown for validation arrival races.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct ValidationRaceTelemetry {
+    /// Number of ledger sequences currently retained in the bounded ring buffer.
+    pub tracked_ledgers: usize,
+    /// 50th percentile (median) `self_delta_ms` across tracked ledgers where self participated.
+    pub self_p50_delta_ms: Option<u64>,
+    /// 90th percentile `self_delta_ms` across tracked ledgers where self participated.
+    pub self_p90_delta_ms: Option<u64>,
+    /// Percentage of self-participated ledgers where `self_rank <= 3` (`0.0..=100.0`).
+    pub self_top3_pct: Option<f64>,
+    /// Average 1-indexed `self_rank` across tracked ledgers where self participated.
+    pub self_rank_avg: Option<f64>,
+    /// Most recent (highest `ledger_seq`) ledger's arrival race, if any.
+    pub latest: Option<LedgerValidationRace>,
+}
+
+#[derive(Debug, Clone)]
+struct LedgerRaceRecord {
+    ledger_seq: u32,
+    ledger_hash: String,
+    first_seen_ms: u64,
+    arrivals: Vec<ValidationArrivalEntry>,
+}
+
+impl LedgerRaceRecord {
+    fn self_stats(&self) -> (Option<usize>, Option<u64>) {
+        self.arrivals
+            .iter()
+            .enumerate()
+            .find(|(_, a)| a.is_self)
+            .map_or((None, None), |(idx, a)| (Some(idx + 1), Some(a.delta_ms)))
+    }
+
+    fn to_telemetry(&self) -> LedgerValidationRace {
+        let (self_rank, self_delta_ms) = self.self_stats();
+        LedgerValidationRace {
+            ledger_seq: self.ledger_seq,
+            ledger_hash: self.ledger_hash.clone(),
+            first_seen_ms: self.first_seen_ms,
+            arrivals: self.arrivals.clone(),
+            self_rank,
+            self_delta_ms,
+        }
+    }
+}
+
+/// Strictly bounded ring buffer tracking per-ledger `TMValidation` arrival races.
+#[derive(Debug, Clone)]
+pub struct ValidationRaceTracker {
+    ledgers: VecDeque<LedgerRaceRecord>,
+    max_ledgers: usize,
+    max_arrivals_per_ledger: usize,
+}
+
+impl Default for ValidationRaceTracker {
+    fn default() -> Self {
+        Self::new(
+            VALIDATION_RACE_MAX_LEDGERS,
+            VALIDATION_RACE_MAX_ARRIVALS_PER_LEDGER,
+        )
+    }
+}
+
+impl ValidationRaceTracker {
+    /// Creates a new bounded tracker retaining at most `max_ledgers` sequences
+    /// and `max_arrivals_per_ledger` unique validators per sequence.
+    #[must_use]
+    pub fn new(max_ledgers: usize, max_arrivals_per_ledger: usize) -> Self {
+        Self {
+            ledgers: VecDeque::with_capacity(max_ledgers),
+            max_ledgers: max_ledgers.max(1),
+            max_arrivals_per_ledger: max_arrivals_per_ledger.max(1),
+        }
+    }
+
+    /// Records a single validator's arrival for `ledger_seq` at `arrival_ms` (Unix epoch ms).
+    pub fn record_arrival(
+        &mut self,
+        ledger_seq: u32,
+        ledger_hash: String,
+        pubkey: String,
+        arrival_ms: u64,
+        is_self: bool,
+        is_unl: bool,
+    ) {
+        let idx = if let Some(pos) = self.ledgers.iter().position(|r| r.ledger_seq == ledger_seq) {
+            pos
+        } else {
+            if self.ledgers.len() >= self.max_ledgers {
+                if let Some(oldest) = self.ledgers.front() {
+                    if ledger_seq <= oldest.ledger_seq {
+                        return;
+                    }
+                }
+                self.ledgers.pop_front();
+            }
+            let insert_pos = self
+                .ledgers
+                .iter()
+                .position(|r| r.ledger_seq > ledger_seq)
+                .unwrap_or(self.ledgers.len());
+            self.ledgers.insert(
+                insert_pos,
+                LedgerRaceRecord {
+                    ledger_seq,
+                    ledger_hash,
+                    first_seen_ms: arrival_ms,
+                    arrivals: Vec::new(),
+                },
+            );
+            insert_pos
+        };
+
+        let record = &mut self.ledgers[idx];
+        if record.arrivals.iter().any(|a| a.pubkey == pubkey) {
+            return;
+        }
+        if record.arrivals.len() >= self.max_arrivals_per_ledger {
+            return;
+        }
+        let delta_ms = arrival_ms.saturating_sub(record.first_seen_ms);
+        record.arrivals.push(ValidationArrivalEntry {
+            pubkey,
+            delta_ms,
+            is_self,
+            is_unl,
+        });
+        record.arrivals.sort_by_key(|a| a.delta_ms);
+    }
+
+    /// Builds a [`ValidationRaceTelemetry`] snapshot with rolling summary stats and the latest ledger.
+    #[must_use]
+    pub fn snapshot(&self) -> ValidationRaceTelemetry {
+        let tracked_ledgers = self.ledgers.len();
+        let mut self_deltas = Vec::new();
+        let mut self_ranks = Vec::new();
+
+        for rec in &self.ledgers {
+            if let (Some(rank), Some(delta)) = rec.self_stats() {
+                self_ranks.push(rank);
+                self_deltas.push(delta);
+            }
+        }
+
+        self_deltas.sort_unstable();
+        let self_p50_delta_ms = percentile_u64(&self_deltas, 50);
+        let self_p90_delta_ms = percentile_u64(&self_deltas, 90);
+        let (self_top3_pct, self_rank_avg) = if self_ranks.is_empty() {
+            (None, None)
+        } else {
+            let count = self_ranks.len() as f64;
+            let top3 = self_ranks.iter().filter(|&&r| r <= 3).count() as f64;
+            let sum_rank: usize = self_ranks.iter().sum();
+            (Some((top3 / count) * 100.0), Some(sum_rank as f64 / count))
+        };
+
+        ValidationRaceTelemetry {
+            tracked_ledgers,
+            self_p50_delta_ms,
+            self_p90_delta_ms,
+            self_top3_pct,
+            self_rank_avg,
+            latest: self.ledgers.back().map(LedgerRaceRecord::to_telemetry),
+        }
+    }
+}
+
+fn percentile_u64(sorted: &[u64], pct: usize) -> Option<u64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let rank = (sorted.len() * pct).div_ceil(100).saturating_sub(1);
+    sorted.get(rank.min(sorted.len() - 1)).copied()
 }
 
 /// Ledger, 16-way SHAMap root hashes, XRP conservation, and open-ledger telemetry.
@@ -567,8 +781,53 @@ pub struct OverlayTelemetry {
     pub peers: Vec<PeerTelemetry>,
     /// Per-message-type RX and TX counters.
     pub message_counters: OverlayMessageCounters,
+    /// Live duplicate-gossip waste and outbound transaction batching metrics.
+    pub gossip_efficiency: GossipEfficiencyTelemetry,
     /// Sync engine pending acquisition counts.
     pub sync: SyncTelemetry,
+}
+
+/// Live duplicate-gossip waste and outbound transaction batching metrics.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct GossipEfficiencyTelemetry {
+    /// Total unique inbound transactions admitted at the peer edge.
+    pub tx_rx_unique_total: u64,
+    /// Total duplicate inbound transactions dropped at the peer edge.
+    pub tx_rx_duplicate_total: u64,
+    /// Total raw transaction bytes for unique inbound transactions.
+    pub tx_rx_unique_bytes: u64,
+    /// Total raw transaction bytes for duplicate inbound transactions.
+    pub tx_rx_duplicate_bytes: u64,
+    /// Percentage of inbound transactions that were duplicates (`0.0..=100.0`).
+    pub duplicate_ratio_pct: f64,
+    /// Total outbound `TMTransactions` batch frames written to peers.
+    pub tx_batch_frames_tx_total: u64,
+    /// Total outbound coalesced multi-transaction writes flushed to peers.
+    pub tx_coalesced_writes_total: u64,
+}
+
+impl GossipEfficiencyTelemetry {
+    /// Builds a telemetry snapshot from lock-free [`GossipStatsSnapshot`] counters.
+    #[must_use]
+    pub fn from_overlay_stats(stats: GossipStatsSnapshot) -> Self {
+        let total = stats
+            .tx_rx_unique_total
+            .saturating_add(stats.tx_rx_duplicate_total);
+        let duplicate_ratio_pct = if total == 0 {
+            0.0
+        } else {
+            (stats.tx_rx_duplicate_total as f64 / total as f64) * 100.0
+        };
+        Self {
+            tx_rx_unique_total: stats.tx_rx_unique_total,
+            tx_rx_duplicate_total: stats.tx_rx_duplicate_total,
+            tx_rx_unique_bytes: stats.tx_rx_unique_bytes,
+            tx_rx_duplicate_bytes: stats.tx_rx_duplicate_bytes,
+            duplicate_ratio_pct,
+            tx_batch_frames_tx_total: stats.tx_batch_frames_tx_total,
+            tx_coalesced_writes_total: stats.tx_coalesced_writes_total,
+        }
+    }
 }
 
 /// Connected peer telemetry row.
@@ -1302,6 +1561,49 @@ pub fn render_prometheus_metrics(snap: &TelemetrySnapshot) -> String {
         snap.overlay.sync.local_neg_cache_hits_total,
     );
 
+    write_metric_u64(
+        &mut out,
+        "xrpl_overlay_gossip_tx_rx_unique_total",
+        "Total unique inbound transactions admitted at the peer edge.",
+        "counter",
+        snap.overlay.gossip_efficiency.tx_rx_unique_total,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_overlay_gossip_tx_rx_duplicate_total",
+        "Total duplicate inbound transactions dropped at the peer edge.",
+        "counter",
+        snap.overlay.gossip_efficiency.tx_rx_duplicate_total,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_overlay_gossip_tx_rx_unique_bytes",
+        "Total raw transaction bytes for unique inbound transactions.",
+        "counter",
+        snap.overlay.gossip_efficiency.tx_rx_unique_bytes,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_overlay_gossip_tx_rx_duplicate_bytes",
+        "Total raw transaction bytes for duplicate inbound transactions.",
+        "counter",
+        snap.overlay.gossip_efficiency.tx_rx_duplicate_bytes,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_overlay_gossip_tx_batch_frames_tx_total",
+        "Total outbound TMTransactions batch frames written to peers.",
+        "counter",
+        snap.overlay.gossip_efficiency.tx_batch_frames_tx_total,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_overlay_gossip_tx_coalesced_writes_total",
+        "Total outbound coalesced multi-transaction writes flushed to peers.",
+        "counter",
+        snap.overlay.gossip_efficiency.tx_coalesced_writes_total,
+    );
+
     if !snap.runtime.event_loop_stalls.is_empty() {
         let _ = writeln!(
             out,
@@ -1390,5 +1692,140 @@ mod tests {
         );
         assert_eq!(parse_ps_rss_vsz_kib(""), None);
         assert_eq!(parse_ps_rss_vsz_kib("invalid 123"), None);
+    }
+
+    #[test]
+    fn gossip_efficiency_ratio_and_byte_accounting() {
+        let empty = GossipEfficiencyTelemetry::from_overlay_stats(GossipStatsSnapshot::default());
+        assert_eq!(empty.tx_rx_unique_total, 0);
+        assert_eq!(empty.tx_rx_duplicate_total, 0);
+        assert_eq!(empty.duplicate_ratio_pct, 0.0);
+
+        let snap = GossipEfficiencyTelemetry::from_overlay_stats(GossipStatsSnapshot {
+            tx_rx_unique_total: 25,
+            tx_rx_duplicate_total: 75,
+            tx_rx_unique_bytes: 5_000,
+            tx_rx_duplicate_bytes: 15_000,
+            tx_batch_frames_tx_total: 12,
+            tx_coalesced_writes_total: 18,
+        });
+        assert_eq!(snap.tx_rx_unique_total, 25);
+        assert_eq!(snap.tx_rx_duplicate_total, 75);
+        assert_eq!(snap.tx_rx_unique_bytes, 5_000);
+        assert_eq!(snap.tx_rx_duplicate_bytes, 15_000);
+        assert!((snap.duplicate_ratio_pct - 75.0).abs() < 1e-9);
+        assert_eq!(snap.tx_batch_frames_tx_total, 12);
+        assert_eq!(snap.tx_coalesced_writes_total, 18);
+    }
+
+    #[test]
+    fn validation_race_ring_buffer_eviction_and_per_ledger_bounds() {
+        let mut tracker = ValidationRaceTracker::default();
+
+        // Push 25 ledger sequences; only the latest 20 (seqs 6..=25) may be retained.
+        for seq in 1..=25u32 {
+            tracker.record_arrival(
+                seq,
+                format!("HASH_{seq}"),
+                "n9peerA".to_owned(),
+                1_000_000 + u64::from(seq) * 1_000,
+                false,
+                true,
+            );
+        }
+        assert_eq!(tracker.ledgers.len(), VALIDATION_RACE_MAX_LEDGERS);
+        assert_eq!(tracker.ledgers.front().unwrap().ledger_seq, 6);
+        assert_eq!(tracker.ledgers.back().unwrap().ledger_seq, 25);
+
+        // A stale ledger older than the oldest retained (seq 3 < 6) must be ignored.
+        tracker.record_arrival(3, "HASH_3".to_owned(), "n9stale".to_owned(), 999, false, true);
+        assert_eq!(tracker.ledgers.len(), VALIDATION_RACE_MAX_LEDGERS);
+        assert_eq!(tracker.ledgers.front().unwrap().ledger_seq, 6);
+
+        // Duplicate pubkey for the same ledger sequence must be ignored.
+        tracker.record_arrival(
+            25,
+            "HASH_25".to_owned(),
+            "n9peerA".to_owned(),
+            1_025_500,
+            false,
+            true,
+        );
+        assert_eq!(tracker.ledgers.back().unwrap().arrivals.len(), 1);
+
+        // Push 80 distinct validators for seq 25; must cap strictly at 64.
+        for i in 0..80usize {
+            tracker.record_arrival(
+                25,
+                "HASH_25".to_owned(),
+                format!("n9val_{i:03}"),
+                1_025_000 + i as u64,
+                false,
+                true,
+            );
+        }
+        assert_eq!(
+            tracker.ledgers.back().unwrap().arrivals.len(),
+            VALIDATION_RACE_MAX_ARRIVALS_PER_LEDGER
+        );
+    }
+
+    #[test]
+    fn validation_race_rank_percentiles_and_summary() {
+        let mut tracker = ValidationRaceTracker::default();
+
+        // Observer-only ledger (no self arrival) -> self stats remain None.
+        tracker.record_arrival(100, "H100".to_owned(), "n9peer1".to_owned(), 10_000, false, true);
+        let obs = tracker.snapshot();
+        assert_eq!(obs.tracked_ledgers, 1);
+        assert_eq!(obs.self_p50_delta_ms, None);
+        assert_eq!(obs.self_p90_delta_ms, None);
+        assert_eq!(obs.self_top3_pct, None);
+        assert_eq!(obs.self_rank_avg, None);
+        let latest_obs = obs.latest.expect("latest should be present");
+        assert_eq!(latest_obs.ledger_seq, 100);
+        assert_eq!(latest_obs.self_rank, None);
+        assert_eq!(latest_obs.self_delta_ms, None);
+
+        // Add 4 ledgers where self participates with known ranks and deltas:
+        // seq 101: self is 1st (delta 0ms)
+        tracker.record_arrival(101, "H101".to_owned(), "n9self".to_owned(), 20_000, true, true);
+        tracker.record_arrival(101, "H101".to_owned(), "n9p1".to_owned(), 20_040, false, true);
+
+        // seq 102: self is 2nd (delta 15ms)
+        tracker.record_arrival(102, "H102".to_owned(), "n9p1".to_owned(), 30_000, false, true);
+        tracker.record_arrival(102, "H102".to_owned(), "n9self".to_owned(), 30_015, true, true);
+        tracker.record_arrival(102, "H102".to_owned(), "n9p2".to_owned(), 30_030, false, false);
+
+        // seq 103: self is 3rd (delta 50ms)
+        tracker.record_arrival(103, "H103".to_owned(), "n9p1".to_owned(), 40_000, false, true);
+        tracker.record_arrival(103, "H103".to_owned(), "n9p2".to_owned(), 40_020, false, true);
+        tracker.record_arrival(103, "H103".to_owned(), "n9self".to_owned(), 40_050, true, true);
+
+        // seq 104: self is 4th (delta 120ms)
+        tracker.record_arrival(104, "H104".to_owned(), "n9p1".to_owned(), 50_000, false, true);
+        tracker.record_arrival(104, "H104".to_owned(), "n9p2".to_owned(), 50_030, false, true);
+        tracker.record_arrival(104, "H104".to_owned(), "n9p3".to_owned(), 50_080, false, true);
+        tracker.record_arrival(104, "H104".to_owned(), "n9self".to_owned(), 50_120, true, true);
+
+        let snap = tracker.snapshot();
+        assert_eq!(snap.tracked_ledgers, 5);
+        // Sorted self deltas: [0, 15, 50, 120] -> p50 = index 1 (15), p90 = index 3 (120)
+        assert_eq!(snap.self_p50_delta_ms, Some(15));
+        assert_eq!(snap.self_p90_delta_ms, Some(120));
+        // Ranks: [1, 2, 3, 4] -> top3 = 3/4 = 75.0%, avg = 10/4 = 2.5
+        assert!((snap.self_top3_pct.unwrap() - 75.0).abs() < 1e-9);
+        assert!((snap.self_rank_avg.unwrap() - 2.5).abs() < 1e-9);
+
+        let latest = snap.latest.expect("latest should be seq 104");
+        assert_eq!(latest.ledger_seq, 104);
+        assert_eq!(latest.ledger_hash, "H104");
+        assert_eq!(latest.first_seen_ms, 50_000);
+        assert_eq!(latest.self_rank, Some(4));
+        assert_eq!(latest.self_delta_ms, Some(120));
+        assert_eq!(latest.arrivals.len(), 4);
+        assert_eq!(latest.arrivals[0].delta_ms, 0);
+        assert_eq!(latest.arrivals[3].pubkey, "n9self");
+        assert!(latest.arrivals[3].is_self);
     }
 }

@@ -885,6 +885,73 @@ impl TxDedupFilter {
     }
 }
 
+/// Lock-free wire-level transaction gossip efficiency snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GossipStatsSnapshot {
+    /// Total unique inbound transactions admitted at the peer edge.
+    pub tx_rx_unique_total: u64,
+    /// Total duplicate inbound transactions dropped at the peer edge.
+    pub tx_rx_duplicate_total: u64,
+    /// Total raw transaction bytes for unique inbound transactions.
+    pub tx_rx_unique_bytes: u64,
+    /// Total raw transaction bytes for duplicate inbound transactions.
+    pub tx_rx_duplicate_bytes: u64,
+    /// Total outbound `TMTransactions` batch frames written to peers.
+    pub tx_batch_frames_tx_total: u64,
+    /// Total outbound coalesced multi-transaction writes flushed to peers.
+    pub tx_coalesced_writes_total: u64,
+}
+
+/// Shared lock-free atomic counters for inbound duplicate-gossip waste and outbound tx batching.
+#[derive(Debug, Default)]
+pub(crate) struct GossipStats {
+    tx_rx_unique_total: AtomicU64,
+    tx_rx_duplicate_total: AtomicU64,
+    tx_rx_unique_bytes: AtomicU64,
+    tx_rx_duplicate_bytes: AtomicU64,
+    tx_batch_frames_tx_total: AtomicU64,
+    tx_coalesced_writes_total: AtomicU64,
+}
+
+impl GossipStats {
+    #[inline]
+    pub(crate) fn record_rx_unique(&self, raw_bytes: u64) {
+        self.tx_rx_unique_total.fetch_add(1, Ordering::Relaxed);
+        self.tx_rx_unique_bytes
+            .fetch_add(raw_bytes, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_rx_duplicate(&self, raw_bytes: u64) {
+        self.tx_rx_duplicate_total.fetch_add(1, Ordering::Relaxed);
+        self.tx_rx_duplicate_bytes
+            .fetch_add(raw_bytes, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_tx_batch_frame(&self) {
+        self.tx_batch_frames_tx_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_tx_coalesced_write(&self) {
+        self.tx_coalesced_writes_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot(&self) -> GossipStatsSnapshot {
+        GossipStatsSnapshot {
+            tx_rx_unique_total: self.tx_rx_unique_total.load(Ordering::Relaxed),
+            tx_rx_duplicate_total: self.tx_rx_duplicate_total.load(Ordering::Relaxed),
+            tx_rx_unique_bytes: self.tx_rx_unique_bytes.load(Ordering::Relaxed),
+            tx_rx_duplicate_bytes: self.tx_rx_duplicate_bytes.load(Ordering::Relaxed),
+            tx_batch_frames_tx_total: self.tx_batch_frames_tx_total.load(Ordering::Relaxed),
+            tx_coalesced_writes_total: self.tx_coalesced_writes_total.load(Ordering::Relaxed),
+        }
+    }
+}
+
 pub(crate) struct PeerSessionArgs<S> {
     pub(crate) peer_id: PeerId,
     pub(crate) addr: SocketAddr,
@@ -901,6 +968,7 @@ pub(crate) struct PeerSessionArgs<S> {
     pub(crate) event_tx: OverlayEventSender,
     pub(crate) table: Arc<RwLock<PeerTable>>,
     pub(crate) pings_sent: Arc<AtomicU64>,
+    pub(crate) gossip_stats: Arc<GossipStats>,
     pub(crate) manager_shutdown_rx: watch::Receiver<bool>,
     pub(crate) verify_consensus_signatures: bool,
     pub(crate) tx_dedup: Option<Arc<TxDedupFilter>>,
@@ -982,6 +1050,7 @@ where
         args.tx_dedup,
         args.trusted_signers,
         args.pings_sent,
+        args.gossip_stats,
     ));
 
     (handle, initial_info, ready_tx, join)
@@ -1015,6 +1084,7 @@ async fn run_peer_session<S>(
     tx_dedup: Option<Arc<TxDedupFilter>>,
     trusted_signers: Arc<std::sync::RwLock<Option<std::collections::HashSet<Vec<u8>>>>>,
     pings_sent: Arc<AtomicU64>,
+    gossip_stats: Arc<GossipStats>,
 ) where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -1053,6 +1123,7 @@ async fn run_peer_session<S>(
     let mut writer_mgr_shutdown_rx = manager_shutdown_rx.clone();
     let (writer_done_tx, mut writer_done_rx) = oneshot::channel::<&'static str>();
 
+    let writer_gossip_stats = Arc::clone(&gossip_stats);
     let writer_task = tokio::spawn(async move {
         const MAX_COALESCED_FRAMES: usize = 64;
         const MAX_COALESCED_BYTES: usize = 512 * 1024;
@@ -1061,6 +1132,7 @@ async fn run_peer_session<S>(
         let mut pending_tx_bytes: usize = 0;
         let mut tx_linger_deadline: Option<tokio::time::Instant> = None;
 
+        #[allow(clippy::too_many_arguments)]
         async fn flush_tx_batch<W: AsyncWrite + Unpin>(
             peer_id: PeerId,
             writer: &mut W,
@@ -1069,6 +1141,7 @@ async fn run_peer_session<S>(
             tx_linger_deadline: &mut Option<tokio::time::Instant>,
             use_tm_transactions: bool,
             timeout: Duration,
+            gossip_stats: &GossipStats,
         ) -> Result<(), &'static str> {
             *tx_linger_deadline = None;
             *pending_tx_bytes = 0;
@@ -1076,8 +1149,10 @@ async fn run_peer_session<S>(
                 return Ok(());
             }
             let batch = std::mem::take(pending_txs);
+            let batch_len = batch.len();
+            let mut sent_tm_transactions_frame = false;
             let mut frame = BytesMut::new();
-            if use_tm_transactions && batch.len() > 1 {
+            if use_tm_transactions && batch_len > 1 {
                 let batch_msg = PeerMessage::Transactions(TMTransactions {
                     transactions: batch,
                 });
@@ -1099,6 +1174,8 @@ async fn run_peer_session<S>(
                             }
                         }
                     }
+                } else {
+                    sent_tm_transactions_frame = true;
                 }
             } else {
                 // Coalesce individual TMTransaction frames into a single contiguous write buffer
@@ -1124,7 +1201,15 @@ async fn run_peer_session<S>(
             })
             .await
             {
-                Ok(Ok(())) => Ok(()),
+                Ok(Ok(())) => {
+                    if sent_tm_transactions_frame {
+                        gossip_stats.record_tx_batch_frame();
+                    }
+                    if batch_len > 1 {
+                        gossip_stats.record_tx_coalesced_write();
+                    }
+                    Ok(())
+                }
                 Ok(Err(_)) => Err("write error"),
                 Err(_) => Err("write timeout"),
             }
@@ -1187,6 +1272,7 @@ async fn run_peer_session<S>(
                             &mut tx_linger_deadline,
                             peer_supports_tx_batch && !tx_batch_linger.is_zero(),
                             WRITE_TIMEOUT,
+                            &writer_gossip_stats,
                         )
                         .await
                         {
@@ -1220,6 +1306,7 @@ async fn run_peer_session<S>(
                             &mut tx_linger_deadline,
                             peer_supports_tx_batch && !tx_batch_linger.is_zero(),
                             WRITE_TIMEOUT,
+                            &writer_gossip_stats,
                         )
                         .await
                         {
@@ -1253,6 +1340,7 @@ async fn run_peer_session<S>(
                         &mut tx_linger_deadline,
                         peer_supports_tx_batch && !tx_batch_linger.is_zero(),
                         WRITE_TIMEOUT,
+                        &writer_gossip_stats,
                     )
                     .await
                     {
@@ -1308,6 +1396,7 @@ async fn run_peer_session<S>(
                 &mut tx_linger_deadline,
                 peer_supports_tx_batch && !tx_batch_linger.is_zero(),
                 Duration::from_millis(250),
+                &writer_gossip_stats,
             )
             .await;
         }
@@ -1342,6 +1431,7 @@ async fn run_peer_session<S>(
         &event_tx,
         &table,
         &pings_sent,
+        &gossip_stats,
         &mut shutdown_rx,
         &mut manager_shutdown_rx,
         verify_consensus_signatures,
@@ -1438,6 +1528,7 @@ async fn run_peer_session<S>(
                             &event_tx,
                             &table,
                             &pings_sent,
+                            &gossip_stats,
                             &mut shutdown_rx,
                             &mut manager_shutdown_rx,
                             verify_consensus_signatures,
@@ -1662,6 +1753,7 @@ async fn process_buffered_frames(
     event_tx: &OverlayEventSender,
     table: &Arc<RwLock<PeerTable>>,
     pings_sent: &AtomicU64,
+    gossip_stats: &GossipStats,
     shutdown_rx: &mut watch::Receiver<bool>,
     manager_shutdown_rx: &mut watch::Receiver<bool>,
     verify_consensus_signatures: bool,
@@ -1778,9 +1870,11 @@ async fn process_buffered_frames(
                 }
             }
             PeerMessage::Transaction(tx) => {
+                let raw_bytes = tx.raw_transaction.len() as u64;
                 if let Some(dedup) = tx_dedup {
                     let tx_id = tx.transaction_id();
                     if !dedup.check_and_insert_from(tx_id.0, peer_id) {
+                        gossip_stats.record_rx_duplicate(raw_bytes);
                         tracing::trace!(
                             %peer_id,
                             %tx_id,
@@ -1789,13 +1883,21 @@ async fn process_buffered_frames(
                         continue;
                     }
                 }
+                gossip_stats.record_rx_unique(raw_bytes);
             }
             PeerMessage::Transactions(batch) => {
                 if let Some(dedup) = tx_dedup {
                     let before = batch.transactions.len();
-                    batch
-                        .transactions
-                        .retain(|tx| dedup.check_and_insert_from(tx.transaction_id().0, peer_id));
+                    batch.transactions.retain(|tx| {
+                        let raw_bytes = tx.raw_transaction.len() as u64;
+                        if dedup.check_and_insert_from(tx.transaction_id().0, peer_id) {
+                            gossip_stats.record_rx_unique(raw_bytes);
+                            true
+                        } else {
+                            gossip_stats.record_rx_duplicate(raw_bytes);
+                            false
+                        }
+                    });
                     let dropped = before - batch.transactions.len();
                     if dropped > 0 {
                         tracing::trace!(
@@ -1807,6 +1909,10 @@ async fn process_buffered_frames(
                     }
                     if before > 0 && batch.transactions.is_empty() {
                         continue;
+                    }
+                } else {
+                    for tx in &batch.transactions {
+                        gossip_stats.record_rx_unique(tx.raw_transaction.len() as u64);
                     }
                 }
             }
@@ -2326,6 +2432,7 @@ mod tests {
         }
 
         let pings_sent = AtomicU64::new(0);
+        let gossip_stats = GossipStats::default();
         let mut limiter = PeerControlLimiter::default();
         let mut oversized = false;
         process_buffered_frames(
@@ -2340,6 +2447,7 @@ mod tests {
             &event_tx,
             &table,
             &pings_sent,
+            &gossip_stats,
             &mut peer_sd_rx,
             &mut mgr_sd_rx,
             true,
@@ -2449,6 +2557,7 @@ mod tests {
             .unwrap();
         }
         let pings_sent = AtomicU64::new(0);
+        let gossip_stats = GossipStats::default();
         let mut limiter1 = PeerControlLimiter::default();
         let mut oversized1 = false;
         process_buffered_frames(
@@ -2463,6 +2572,7 @@ mod tests {
             &event_tx,
             &table,
             &pings_sent,
+            &gossip_stats,
             &mut psd1_rx,
             &mut msd_rx,
             true,
@@ -2550,6 +2660,7 @@ mod tests {
             &event_tx,
             &table,
             &pings_sent,
+            &gossip_stats,
             &mut psd2_rx,
             &mut msd_rx,
             true,
@@ -2596,6 +2707,11 @@ mod tests {
         );
         // Dropped: peer1 tx_a dup (1) + peer2 tx_a, tx_b dups (2) + mixed batch tx_b, tx_c (2) + all-dup batch tx_a, tx_d (2) = 7
         assert_eq!(dedup.dropped_duplicates(), 7);
+        let gstats = gossip_stats.snapshot();
+        assert_eq!(gstats.tx_rx_unique_total, 4);
+        assert_eq!(gstats.tx_rx_duplicate_total, 7);
+        assert_eq!(gstats.tx_rx_unique_bytes, 16);
+        assert_eq!(gstats.tx_rx_duplicate_bytes, 28);
     }
 
     #[test]

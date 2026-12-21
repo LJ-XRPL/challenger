@@ -49,9 +49,10 @@ use crate::telemetry::{
     message_type_wire_name, read_process_memory_bytes, render_prometheus_metrics,
     AcquiringLedgerEntry, AmendmentItem, AmendmentsSummary, AmendmentsTelemetry,
     AvalancheStageThreshold, AvalancheThresholds, ConsensusTelemetry, DisputeEntry, FeeTelemetry,
-    FlagLedgerCountdown, LedgerSummary, LedgerTelemetry, NodeTelemetry, OpenLedgerTelemetry,
-    OverlayMessageCounters, OverlayTelemetry, PeerTelemetry, ProposalEntry, RuntimeTelemetry,
-    TelemetrySnapshot, TrustedValidatorEntry, ValidationEntry, CORE_OVERLAY_MESSAGE_TYPES,
+    FlagLedgerCountdown, GossipEfficiencyTelemetry, LedgerSummary, LedgerTelemetry, NodeTelemetry,
+    OpenLedgerTelemetry, OverlayMessageCounters, OverlayTelemetry, PeerTelemetry, ProposalEntry,
+    RuntimeTelemetry, TelemetrySnapshot, TrustedValidatorEntry, ValidationEntry,
+    ValidationRaceTracker, CORE_OVERLAY_MESSAGE_TYPES,
 };
 use crate::tx_queue::TxQueue;
 use crate::validator_list::{fetch_periodically, ValidatorList};
@@ -448,6 +449,7 @@ impl ValidatorNode {
             relayed_proposals: RotatingSet::new(MAX_SEEN_CACHE),
             seen_validations: RotatingSet::new(MAX_SEEN_CACHE),
             last_self_validation: None,
+            validation_race: ValidationRaceTracker::default(),
             overlay_rx_counts: seeded_overlay_counters(),
             overlay_tx_counts: seeded_overlay_counters(),
             event_loop_max_stall_ms: 0,
@@ -541,6 +543,7 @@ pub(crate) struct NodeRuntime {
     relayed_proposals: RotatingSet<Hash256>,
     seen_validations: RotatingSet<Hash256>,
     last_self_validation: Option<SignedValidation>,
+    validation_race: ValidationRaceTracker,
     overlay_rx_counts: BTreeMap<String, u64>,
     overlay_tx_counts: BTreeMap<String, u64>,
     event_loop_max_stall_ms: u64,
@@ -1528,6 +1531,7 @@ impl NodeRuntime {
                     debug!(?peer_id, "ignoring malformed/invalid TMValidation");
                     return;
                 };
+                self.record_validation_arrival(&val, false);
                 let actions = self.engine.peer_validation_verified(now_s, val);
                 self.refresh_flag_pseudo_txs();
                 self.process_actions_from(actions, Some(peer_id)).await;
@@ -2326,6 +2330,7 @@ impl NodeRuntime {
             hops: Some(0),
             sig_preverified: false,
         };
+        self.record_validation_arrival(&val, true);
         self.seen_validations.insert(tm_val.key());
         self.last_self_validation = Some(val);
         let sent = self.overlay.broadcast_validation(tm_val).await;
@@ -2821,6 +2826,30 @@ impl NodeRuntime {
         }
     }
 
+    fn record_validation_arrival(&mut self, val: &SignedValidation, is_self: bool) {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let is_self = is_self
+            || self
+                .cfg
+                .validator_keys
+                .as_ref()
+                .is_some_and(|vk| vk.public_key == val.signer_pub_key);
+        let is_unl = self
+            .engine
+            .validation_tracker()
+            .is_trusted(&val.node_id);
+        self.validation_race.record_arrival(
+            val.ledger_seq,
+            val.ledger_hash.to_string(),
+            val.signer_pub_key.to_base58(),
+            now_ms,
+            is_self,
+            is_unl,
+        );
+    }
+
     pub(crate) async fn build_telemetry(&mut self) -> TelemetrySnapshot {
         let now_s = self.now_s();
         let peer_infos = self.overlay.peers().await;
@@ -3069,6 +3098,7 @@ impl NodeRuntime {
             trusted_validators,
             validations_received,
             acquiring_ledgers,
+            validation_race: self.validation_race.snapshot(),
         };
 
         let ledger = LedgerTelemetry {
@@ -3162,6 +3192,9 @@ impl NodeRuntime {
                 rx_total,
                 tx_total,
             },
+            gossip_efficiency: GossipEfficiencyTelemetry::from_overlay_stats(
+                self.overlay.gossip_stats(),
+            ),
             sync: sync_telemetry,
         };
 
@@ -3709,6 +3742,7 @@ mod tests {
             relayed_proposals: RotatingSet::new(MAX_SEEN_CACHE),
             seen_validations: RotatingSet::new(MAX_SEEN_CACHE),
             last_self_validation: None,
+            validation_race: ValidationRaceTracker::default(),
             overlay_rx_counts: seeded_overlay_counters(),
             overlay_tx_counts: seeded_overlay_counters(),
             event_loop_max_stall_ms: 0,

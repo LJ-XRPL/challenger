@@ -25,9 +25,10 @@ use crate::messages::{
     TMValidation,
 };
 use crate::peer::{
-    create_and_spawn_peer, is_priority_outbound, OverlayEventReceiver, OverlayEventSender,
-    PeerDirection, PeerHandle, PeerId, PeerInfo, PeerSessionArgs, PeerTable, SeenPeers,
-    TxDedupFilter, DEFAULT_TX_BATCH_LINGER, DEFAULT_TX_DEDUP_CAPACITY,
+    create_and_spawn_peer, is_priority_outbound, GossipStats, GossipStatsSnapshot,
+    OverlayEventReceiver, OverlayEventSender, PeerDirection, PeerHandle, PeerId, PeerInfo,
+    PeerSessionArgs, PeerTable, SeenPeers, TxDedupFilter, DEFAULT_TX_BATCH_LINGER,
+    DEFAULT_TX_DEDUP_CAPACITY,
 };
 use crate::tls::{
     accept_tls, connect_tls, looks_like_tls_client_hello, PeerStream, TlsMaterial, TransportMode,
@@ -200,6 +201,7 @@ struct OverlayInner {
     tls: Option<TlsMaterial>,
     table: Arc<RwLock<PeerTable>>,
     pings_sent: Arc<AtomicU64>,
+    gossip_stats: Arc<GossipStats>,
     inbound_sem: Arc<Semaphore>,
     pending_inbound_by_ip: PendingIpCounts,
     event_tx: OverlayEventSender,
@@ -252,6 +254,7 @@ impl OverlayManager {
             tls,
             table,
             pings_sent: Arc::new(AtomicU64::new(0)),
+            gossip_stats: Arc::new(GossipStats::default()),
             inbound_sem: Arc::new(Semaphore::new(max_pending_inbound)),
             pending_inbound_by_ip: Arc::new(StdMutex::new(HashMap::new())),
             event_tx,
@@ -617,6 +620,12 @@ impl OverlayHandle {
             .tx_dedup
             .as_ref()
             .map_or(0, |d| d.dropped_duplicates())
+    }
+
+    /// Returns a lock-free snapshot of wire-level transaction gossip efficiency counters.
+    #[must_use]
+    pub fn gossip_stats(&self) -> GossipStatsSnapshot {
+        self.inner.gossip_stats.snapshot()
     }
 
     /// Gracefully stops the listener and disconnects all active peers.
@@ -1226,6 +1235,7 @@ async fn register_authenticated_peer(
                 event_tx: inner.event_tx.clone(),
                 table: Arc::clone(&inner.table),
                 pings_sent: Arc::clone(&inner.pings_sent),
+                gossip_stats: Arc::clone(&inner.gossip_stats),
                 manager_shutdown_rx: inner.shutdown_tx.subscribe(),
                 verify_consensus_signatures: inner.config.verify_consensus_signatures,
                 tx_dedup: inner.tx_dedup.clone(),
