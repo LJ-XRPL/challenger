@@ -645,6 +645,7 @@ impl SyncEngine {
             pending.have_peers.retain(|&p| p != peer_id);
             pending.hint_peers.retain(|&p| p != peer_id);
             pending.asked_peers.remove(&peer_id);
+            pending.failed_peers.remove(&peer_id);
             pending.in_flight_requests.retain(|_, r| r.peer != peer_id);
         }
         self.have_set_peers.retain(|_, peers| {
@@ -1961,24 +1962,29 @@ impl SyncEngine {
                     None
                 }
             }
-            None => entry
-                .in_flight_requests
-                .iter()
-                .filter(|(_, r)| r.peer == peer_id)
-                .min_by_key(|(_, r)| (r.frontier_gen, r.sent_ms))
-                .map(|(&c, _)| c)
-                .and_then(|c| entry.in_flight_requests.remove(&c)),
+            None => {
+                let mut iter = entry
+                    .in_flight_requests
+                    .iter()
+                    .filter(|(_, r)| r.peer == peer_id)
+                    .map(|(&c, _)| c);
+                let first = iter.next();
+                // Only match a cookie-less reply when unambiguous (exactly 1 in-flight request).
+                if iter.next().is_none() {
+                    first.and_then(|c| entry.in_flight_requests.remove(&c))
+                } else {
+                    None
+                }
+            }
         };
         let Some(req) = matched_req else {
             debug!(%hash, ?peer_id, "ignoring unsolicited or duplicate TxSet reply");
             return Ok(None);
         };
         let is_stale_frontier = req.frontier_gen < entry.frontier_gen;
-        if let Some(err) = ldata.error {
+        if let Some(_err) = ldata.error {
             if is_stale_frontier {
-                if err == TMReplyError::ReNoLedger {
-                    entry.failed_peers.insert(peer_id);
-                }
+                // Never penalize a peer on the current frontier for a stale-generation reply.
                 return Ok(None);
             }
             // Immediate failover: mark this peer as lacking the TxSet and ask another

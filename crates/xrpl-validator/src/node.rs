@@ -1838,8 +1838,12 @@ impl NodeRuntime {
                     }
                 }
                 Err(e) => {
-                    warn!(hash = %done_hash, seq = done_seq, error = %e, "off-loop closed ledger storage failed");
-                    let _ = self.ledger_mgr.mark_closed_persisted(done_hash);
+                    warn!(
+                        hash = %done_hash,
+                        seq = done_seq,
+                        error = %e,
+                        "off-loop closed ledger storage failed; preserving durability barrier"
+                    );
                 }
             }
             self.flush_store_queue();
@@ -2357,18 +2361,16 @@ impl NodeRuntime {
                             warn!(
                                 hash = %closed_hash,
                                 seq = closed_seq,
-                                "pending store queue saturated; dropping closed persist job"
+                                "pending store queue saturated; dropping closed persist job without advancing durability barrier"
                             );
-                            let _ = self.ledger_mgr.mark_closed_persisted(closed_hash);
                         }
                     }
                     Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
                         warn!(
                             hash = %closed_hash,
                             seq = closed_seq,
-                            "ledger-writer channel disconnected"
+                            "ledger-writer channel disconnected; preserving durability barrier"
                         );
-                        let _ = self.ledger_mgr.mark_closed_persisted(closed_hash);
                     }
                 }
             } else if self.pending_store_queue.len() < MAX_PENDING_STORE_QUEUE {
@@ -2378,9 +2380,8 @@ impl NodeRuntime {
                 warn!(
                     hash = %closed_hash,
                     seq = closed_seq,
-                    "pending store queue saturated; dropping closed persist job"
+                    "pending store queue saturated; dropping closed persist job without advancing durability barrier"
                 );
-                let _ = self.ledger_mgr.mark_closed_persisted(closed_hash);
             }
         } else {
             match job.persist() {
@@ -2399,9 +2400,8 @@ impl NodeRuntime {
                         hash = %closed_hash,
                         seq = closed_seq,
                         error = %e,
-                        "synchronous closed ledger storage failed"
+                        "synchronous closed ledger storage failed; preserving durability barrier"
                     );
-                    let _ = self.ledger_mgr.mark_closed_persisted(closed_hash);
                 }
             }
         }
@@ -2476,7 +2476,7 @@ impl NodeRuntime {
                 }
                 self.sync.clear_pending_tx_sets();
 
-                // (b) Sign and immediately flush `TMValidation` on the high-priority `TCP_NODELAY`
+                // (b) Sign and immediately enqueue `TMValidation` on the high-priority `TCP_NODELAY`
                 // outbound lane BEFORE disk persistence (`PreparedLedgerStore::persist`) and
                 // BEFORE `TMStatusChange` / next-round bookkeeping.
                 let closed_ok = match self.engine.on_ledger_closed_with_amendments(
@@ -2502,8 +2502,8 @@ impl NodeRuntime {
                     }
                 };
 
-                // (c) Dispatch / execute disk persistence AFTER `TMValidation` is already on the
-                // wire; `complete_ledgers` / `validated_durable_lag_ledgers` only advance once
+                // (c) Dispatch / execute disk persistence AFTER `TMValidation` is enqueued;
+                // `durable_validated_seq` / `validated_durable_lag_ledgers` only advance once
                 // `mark_closed_persisted` runs after persistence succeeds.
                 if let Some(job) = prepared {
                     self.dispatch_closed_ledger_persist(closed_hash, closed_seq, job);
@@ -2840,6 +2840,15 @@ impl NodeRuntime {
             .engine
             .validation_tracker()
             .is_trusted(&val.node_id);
+        // Gate telemetry admission to the live ledger window (and trusted/self validators when
+        // a UNL is configured) so stale or untrusted spam cannot evict live UNL race data.
+        let (lcl_seq, _) = self.ledger_mgr.lcl();
+        let in_window = val.ledger_seq >= lcl_seq.saturating_sub(4)
+            && val.ledger_seq <= lcl_seq.saturating_add(4);
+        let has_unl = self.engine.validation_tracker().unl_size() > 0;
+        if !in_window || (!is_self && has_unl && !is_unl) {
+            return;
+        }
         self.validation_race.record_arrival(
             val.ledger_seq,
             val.ledger_hash.to_string(),
