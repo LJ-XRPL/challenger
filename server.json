@@ -3,7 +3,7 @@
   "name": "io.github.LJ-XRPL/challenger",
   "title": "Challenger XRPL Node",
   "description": "Rust XRPL Mainnet node: verified reads, tx simulation, Mainnet-fork sandboxes, key-free signing.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "repository": {
     "url": "https://github.com/LJ-XRPL/challenger",
     "source": "github"
