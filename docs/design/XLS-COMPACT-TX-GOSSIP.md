@@ -100,27 +100,29 @@ message TMGetShortTxs {
 
 ### 3.4 Hybrid Push-Pull Relay Behavior
 
-When a node validates and accepts a **new, previously unseen** transaction `T` (from local RPC `submit` or peer `P_origin`):
+When a node validates and accepts a **new, previously unseen** transaction `T` (passing the same structural, signature, and canonical-hash admission checks required for `TMTransaction` relay):
 
 1. **Origin Suppression**: Record `(P_origin, tx_hash)` so `T` is never pushed or announced back to `P_origin`.
 2. **Eager-Push Set ($k = 4$ peers)**:
    - Select up to `k = 4` active `txrr2=1` peers (excluding `P_origin` and peers already known to hold `T`):
      - 2 lowest-RTT active peers (minimizes propagation latency),
-     - 2 hash-rotated diverse active peers seeded from `tx_hash` (maintains low graph diameter and spreads load uniformly across all peers on every ledger).
+     - 2 hash-rotated diverse active peers seeded from `tx_hash` (maintains low graph diameter, spreads load uniformly across all peers, and prevents eclipse/delay even if an adversary occupies both lowest-RTT slots).
    - Send full `T` to these `k` peers using 5 ms micro-batched `TMTransactions (64)` (and standard coalesced `TMTransaction` to non-`txrr2` legacy peers) with `TCP_NODELAY`.
    - *(Optional future extension: dynamic Plumtree-style graft/prune adjusting `k` per peer based on pull vs duplicate ratios.)*
 3. **Lazy-Announce Set ($N - k$ `txrr2=1` peers)**:
    - For all remaining `txrr2=1` peers (excluding `P_origin` and known holders), compute `short_id = SipHash-2-4(K_link, tx_hash)`, record `(short_id -> tx_hash)` in that peer's bounded announced map (max `2,048` entries, FIFO eviction), and enqueue `short_id` into that peer's `TMHaveShortTxs` batch.
    - Flush each peer's `TMHaveShortTxs` batch every **`20 ms`** or when **`64` IDs** accumulate.
 4. **Receiver Deduplication & Pull**:
-   - On receiving `TMHaveShortTxs`, look up each `short_id` in the peer's bounded rotating short-ID dedup filter (e.g., `4,096` entries, ~32 KiB/peer).
+   - Receivers MUST deduplicate repeated short IDs within a single `TMHaveShortTxs` frame (matching `rippled`'s `RepeatFilter` in `PeerImp::handleHaveTransactions`) and MAY charge a malformed-request fee for intra-frame duplicates.
+   - Look up each unique `short_id` in the peer's bounded rotating `known_short_ids` filter (e.g., `4,096` entries, ~32 KiB/peer). Receivers MUST ONLY insert a `short_id` into `known_short_ids` after receiving the actual transaction — never upon receiving `TMHaveShortTxs`.
    - **Hit (~96.5%)**: drop silently (zero reply bytes).
-   - **Miss (~3.5%)**: if not already in-flight on this peer link (per-peer bounded in-flight dedup since short IDs are link-local), batch into `TMGetShortTxs` and send on the bulk outbound lane.
+   - **Miss (~3.5%)**: subject to a bounded per-peer `in_flight` map (max `1,024` entries, short TTL e.g. `2s`) and per-peer inbound announcement rate limit (charging resource fees on excessive fake/unfulfilled announcements), batch unseen IDs into `TMGetShortTxs` and send on the bulk outbound lane.
 5. **Sender Pull Fulfillment (Strict Anti-Amplification)**:
-   - On receiving `TMGetShortTxs`, for each requested `short_id`:
+   - On receiving `TMGetShortTxs`, deduplicate any repeated short IDs in the frame, and for each requested `short_id`:
      - Look up **and remove** `short_id` from that peer's `announced` map. If absent (never announced to this peer, or already pulled), ignore it.
-     - Fetch raw `TMTransaction` bytes from the shared bounded recent-tx cache (e.g. `4,096` txs, or `app_.getMasterTransaction().fetchFromCache(hash)` in `rippled`) subject to a per-peer pull rate limiter (`256 KiB` burst / `1 MiB/s` sustained of raw transaction payload bytes).
+     - Fetch raw `TMTransaction` bytes from the shared bounded recent-tx cache (e.g. `4,096` txs, or `app_.getMasterTransaction().fetchFromCache(hash)` in `rippled`) subject to a per-peer pull rate limiter (`256 KiB` burst / `1 MiB/s` sustained of raw transaction payload bytes). If fulfilling a batch would exceed the remaining token-bucket budget, truncate the response to fit the remaining budget so no single `TMTransactions` reply exceeds the burst cap.
      - Return all resolved transactions in a single `TMTransactions (64)` frame on the bulk outbound lane.
+   - Receivers MUST apply the exact same per-transaction validation and resource-manager fee penalties (`fee_`) to each entry in `TMTransactions (64)` as to individual `TMTransaction (30)` frames.
 
 ---
 
@@ -139,10 +141,11 @@ For a **50-peer hub** (`N = 50`), average XRPL tx size **`420 B`**, and **`k = 4
 
 ## 5. Security Considerations
 
-1. **Short-ID Collision Grinding**: Prevented by deriving `K_link` from the TLS 1.3 `sharedValue` (`SHA-512Half("TXRR2_SHORTID\0" || sharedValue)[0..16]`).
-2. **Pull Amplification (8 B request → ~420 B response)**: Mitigated by two independent defenses: (a) **remove-on-pull announced-set enforcement** (a peer can only pull IDs this node explicitly announced to it, at most once), and (b) a per-peer `256 KiB` burst / `1 MiB/s` sustained pull token bucket.
-3. **Malformed / Oversized Frames**: `mtHAVE_SHORT_TXS` (> 8 KiB or `len % 8 != 0` or > 512 IDs) and `mtGET_SHORT_TXS` (> 4 KiB or `len % 8 != 0` or > 256 IDs) are rejected at pre-parse `MessageLimits` / framing decode before touching application state.
-4. **Consensus Isolation**: All `txrr2` messages are classified strictly on the **bulk outbound lane**; `TMProposeSet`, `TMValidation`, `TMPing`, and `TMStatusChange` always preempt them. `txrr2` does not alter consensus rules, tx ordering, or ledger execution.
+1. **Short-ID Collision Grinding & Cross-Link Privacy**: Deriving `K_link` from the TLS 1.3 `sharedValue` (`SHA-512Half("TXRR2_SHORTID\0" || sharedValue)[0..16]`) prevents external attackers from grinding collisions and prevents passive correlation across peer links. Because `known_short_ids` is populated only upon actual transaction receipt (never from `TMHaveShortTxs`), a malicious peer cannot poison a receiver's dedup filter.
+2. **Pull Amplification (8 B request → ~420 B response)**: Mitigated by (a) **remove-on-pull announced-set enforcement** (each announced ID can be pulled at most once), and (b) a per-peer `256 KiB` burst / `1 MiB/s` sustained pull token bucket with response truncation.
+3. **Fake-Announcement Floods & Withholding**: Bounded per-peer `in_flight` state (`1,024` entries, short TTL), intra-frame duplicate filtering, and per-peer resource-fee accounting cap CPU/memory exposure to fake `TMHaveShortTxs` floods. Because `in_flight` is strictly link-local, a withholding peer can never block a node from pulling the same transaction from any other peer.
+4. **Malformed / Oversized Frames & Batch Validation**: `mtHAVE_SHORT_TXS` (> 8 KiB, `len % 8 != 0`, or > 512 IDs) and `mtGET_SHORT_TXS` (> 4 KiB, `len % 8 != 0`, or > 256 IDs) are rejected at pre-parse `MessageLimits` / framing decode. All transactions inside `TMTransactions (64)` undergo the same validation and resource-fee accounting as individual `TMTransaction (30)` frames.
+5. **Consensus Isolation**: All `txrr2` messages are classified strictly on the **bulk outbound lane**; `TMProposeSet`, `TMValidation`, `TMPing`, and `TMStatusChange` always preempt them. `txrr2` does not alter consensus rules, tx ordering, or ledger execution.
 
 ---
 
