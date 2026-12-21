@@ -635,12 +635,8 @@ impl ValidatorHandle {
                 (Some(parsed), validated)
             } else if let Some(li_val) = params.get("ledger_index") {
                 match li_val {
-                    Value::String(s) if s == "validated" => (Some(tip.validated_hash), true),
-                    Value::String(s) if s == "closed" => (Some(tip.validated_hash), true),
-                    Value::String(s) if s == "current" => {
-                        return Err(RpcError::invalid_params(
-                            "book_changes is only available for closed or validated ledgers.",
-                        ));
+                    Value::String(s) if s == "validated" || s == "closed" || s == "current" => {
+                        (Some(tip.validated_hash), true)
                     }
                     Value::String(s) => {
                         let seq = s

@@ -402,7 +402,10 @@ pub(super) struct IncrementalGatewayEntry {
 struct CachedGatewayState {
     account: AccountId,
     ledger_hash: [u8; 32],
-    items: BTreeMap<Hash256, CachedGatewayItem>,
+    /// Maps SLE key -> `(owner_dir_rank, current_item)`. Keeping `None` when a trustline's
+    /// balance hits zero preserves its original `owner_dir` rank if it becomes nonzero again.
+    items: BTreeMap<Hash256, (u64, Option<CachedGatewayItem>)>,
+    next_rank: u64,
 }
 
 pub(super) struct IncrementalGatewayCache {
@@ -420,19 +423,27 @@ impl IncrementalGatewayCache {
 
     #[cfg(test)]
     pub(super) fn upsert(&mut self, entry: IncrementalGatewayEntry) {
-        let items: BTreeMap<Hash256, CachedGatewayItem> = entry
+        let mut next_rank = 0u64;
+        let items: BTreeMap<Hash256, (u64, Option<CachedGatewayItem>)> = entry
             .lines
             .into_iter()
-            .filter_map(|(k, c)| c.to_exact().map(|ex| (k, CachedGatewayItem::Line(ex))))
+            .filter_map(|(k, c)| {
+                c.to_exact().map(|ex| {
+                    let r = next_rank;
+                    next_rank += 1;
+                    (k, (r, Some(CachedGatewayItem::Line(ex))))
+                })
+            })
             .collect();
-        self.upsert_exact(entry.account, entry.ledger_hash, items);
+        self.upsert_exact(entry.account, entry.ledger_hash, items, next_rank);
     }
 
     fn upsert_exact(
         &mut self,
         account: AccountId,
         ledger_hash: [u8; 32],
-        items: BTreeMap<Hash256, CachedGatewayItem>,
+        items: BTreeMap<Hash256, (u64, Option<CachedGatewayItem>)>,
+        next_rank: u64,
     ) {
         if items.len() > MAX_INCREMENTAL_TOTAL_LINES {
             return;
@@ -455,6 +466,7 @@ impl IncrementalGatewayCache {
             account,
             ledger_hash,
             items,
+            next_rank,
         });
     }
 }
@@ -745,7 +757,13 @@ pub(super) fn try_incremental_gateway_balances(
         if entry.ledger_hash != target_hash {
             return None;
         }
-        for &item in entry.items.values() {
+        let mut ranked: Vec<(u64, CachedGatewayItem)> = entry
+            .items
+            .values()
+            .filter_map(|&(r, item)| item.map(|it| (r, it)))
+            .collect();
+        ranked.sort_unstable_by_key(|(r, _)| *r);
+        for (_, item) in ranked {
             apply_gateway_item(item, hotwallets, &mut acc);
         }
     } else {
@@ -755,6 +773,7 @@ pub(super) fn try_incremental_gateway_balances(
             return None;
         }
         let old_len = guard.entries[pos].items.len();
+        let mut dir_order_invalidated = false;
         let new_len = {
             let entry = &mut guard.entries[pos];
             for delta_changes in &pending_deltas {
@@ -767,13 +786,24 @@ pub(super) fn try_incremental_gateway_balances(
                             if line.low_issuer == account || line.high_issuer == account {
                                 match line.exact_contribution_for(account) {
                                     Some(c) => {
-                                        entry.items.insert(*key, CachedGatewayItem::Line(c));
-                                        if entry.items.len() > MAX_INCREMENTAL_TOTAL_LINES {
-                                            break;
+                                        if let Some((_, slot)) = entry.items.get_mut(key) {
+                                            *slot = Some(CachedGatewayItem::Line(c));
+                                        } else {
+                                            let r = entry.next_rank;
+                                            entry.next_rank = entry.next_rank.saturating_add(1);
+                                            entry
+                                                .items
+                                                .insert(*key, (r, Some(CachedGatewayItem::Line(c))));
+                                            if entry.items.len() > MAX_INCREMENTAL_TOTAL_LINES {
+                                                break;
+                                            }
                                         }
                                     }
                                     None => {
-                                        entry.items.remove(key);
+                                        // Preserve original owner_dir rank when balance hits zero.
+                                        if let Some((_, slot)) = entry.items.get_mut(key) {
+                                            *slot = None;
+                                        }
                                     }
                                 }
                             }
@@ -783,12 +813,24 @@ pub(super) fn try_incremental_gateway_balances(
                                 || esc.account == account
                                 || esc.destination == account
                             {
+                                let rank = entry
+                                    .items
+                                    .get(key)
+                                    .map(|(r, _)| *r)
+                                    .unwrap_or_else(|| {
+                                        let r = entry.next_rank;
+                                        entry.next_rank = entry.next_rank.saturating_add(1);
+                                        r
+                                    });
                                 entry.items.insert(
                                     *key,
-                                    CachedGatewayItem::Locked {
-                                        currency: esc.currency,
-                                        amount: esc.amount,
-                                    },
+                                    (
+                                        rank,
+                                        Some(CachedGatewayItem::Locked {
+                                            currency: esc.currency,
+                                            amount: esc.amount,
+                                        }),
+                                    ),
                                 );
                                 if entry.items.len() > MAX_INCREMENTAL_TOTAL_LINES {
                                     break;
@@ -797,20 +839,21 @@ pub(super) fn try_incremental_gateway_balances(
                         }
                     }
                 }
-                if entry.items.len() > MAX_INCREMENTAL_TOTAL_LINES {
+                if dir_order_invalidated || entry.items.len() > MAX_INCREMENTAL_TOTAL_LINES {
                     break;
                 }
             }
             entry.ledger_hash = target_hash;
             entry.items.len()
         };
-        guard.total_lines = guard.total_lines.saturating_sub(old_len) + new_len;
-        if new_len > MAX_INCREMENTAL_TOTAL_LINES {
+        if dir_order_invalidated || new_len > MAX_INCREMENTAL_TOTAL_LINES {
             if let Some(evicted) = guard.entries.remove(pos) {
-                guard.total_lines = guard.total_lines.saturating_sub(evicted.items.len());
+                guard.total_lines = guard.total_lines.saturating_sub(old_len);
+                let _ = evicted;
             }
             return None;
         }
+        guard.total_lines = guard.total_lines.saturating_sub(old_len) + new_len;
         if let Some(updated) = guard.entries.remove(pos) {
             guard.entries.push_back(updated);
         }
@@ -822,7 +865,13 @@ pub(super) fn try_incremental_gateway_balances(
             }
         }
         let entry = guard.entries.back()?;
-        for &item in entry.items.values() {
+        let mut ranked: Vec<(u64, CachedGatewayItem)> = entry
+            .items
+            .values()
+            .filter_map(|&(r, item)| item.map(|it| (r, it)))
+            .collect();
+        ranked.sort_unstable_by_key(|(r, _)| *r);
+        for (_, item) in ranked {
             apply_gateway_item(item, hotwallets, &mut acc);
         }
     }
@@ -1505,30 +1554,33 @@ pub(super) fn gateway_balances_from_snapshot(
             .collect()
     });
 
-    // Sort by canonical Hash256 key order so cold scans and incremental BTreeMap folds
-    // accumulate exact STAmount sums and per-peer arrays in identical deterministic order.
+    // Sort by original owner-directory traversal index so cold scans and incremental folds
+    // accumulate STAmount sums in exact rippled/Clio `dir_for_each` order (zero ULP drift).
     let mut ordered: Vec<(usize, Hash256, CachedGatewayItem)> = Vec::new();
     for mut chunk in chunk_results? {
         ordered.append(&mut chunk);
     }
-    ordered.sort_unstable_by_key(|(_, key, _)| *key);
+    ordered.sort_unstable_by_key(|(orig_idx, _, _)| *orig_idx);
 
     let mut total = GatewayBalancesAcc::default();
-    let mut cached_items: Option<BTreeMap<Hash256, CachedGatewayItem>> =
+    let mut cached_items: Option<BTreeMap<Hash256, (u64, Option<CachedGatewayItem>)>> =
         if validated && ordered.len() <= MAX_INCREMENTAL_TOTAL_LINES {
             Some(BTreeMap::new())
         } else {
             None
         };
-    for (_, key, item) in ordered {
+    let mut next_rank = 0u64;
+    for (orig_idx, key, item) in ordered {
+        let rank = orig_idx as u64;
+        next_rank = next_rank.max(rank.saturating_add(1));
         if let Some(ref mut map) = cached_items {
-            map.insert(key, item);
+            map.insert(key, (rank, Some(item)));
         }
         apply_gateway_item(item, &hotwallets, &mut total);
     }
     if let Some(items) = cached_items {
         if let Ok(mut guard) = gateway_incremental_cache().write() {
-            guard.upsert_exact(account, header.hash, items);
+            guard.upsert_exact(account, header.hash, items, next_rank);
         }
     }
     let result = finish_gateway_balances(account, total);
@@ -1715,11 +1767,11 @@ mod tests {
         let k1 = Hash256::from_bytes([0xE1; 32]);
         let k2 = Hash256::from_bytes([0xE2; 32]);
         let mut initial = BTreeMap::new();
-        initial.insert(k1, item1);
+        initial.insert(k1, (0, Some(item1)));
         gateway_incremental_cache()
             .write()
             .unwrap()
-            .upsert_exact(issuer, h0, initial);
+            .upsert_exact(issuer, h0, initial, 1);
 
         record_gateway_ledger_delta(h0, h1, &[(*k2.as_bytes(), Some(raw2))]);
         let res_h1 = try_incremental_gateway_balances(issuer, h1, &hw)
@@ -1778,11 +1830,11 @@ mod tests {
         let k_xrp2 = Hash256::from_bytes([0xF2; 32]);
         let k_iou1 = Hash256::from_bytes([0xF3; 32]);
         let mut initial = BTreeMap::new();
-        initial.insert(k_xrp1, item_xrp1);
+        initial.insert(k_xrp1, (0, Some(item_xrp1)));
         gateway_incremental_cache()
             .write()
             .unwrap()
-            .upsert_exact(gateway, h0, initial);
+            .upsert_exact(gateway, h0, initial, 1);
 
         record_gateway_ledger_delta(
             h0,

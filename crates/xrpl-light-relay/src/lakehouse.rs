@@ -34,7 +34,7 @@ const MAX_CACHED_ACCT_IDX_SHARDS: usize = 512;
 const ACCT_IDX_NEG_CACHE_TTL_SECS: u64 = 60;
 const MAX_CACHED_ACCT_IDX_NEG: usize = 4096;
 const DEFAULT_MAX_CONCURRENT_LAKEHOUSE_OPS: usize = 24;
-const MAX_SHARD_SCAN: usize = 40;
+const MAX_SHARD_SCAN: usize = 100;
 const MAX_LAKEHOUSE_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_R2_BODY_BYTES: usize = 64 * 1024 * 1024;
 
@@ -4090,6 +4090,67 @@ fn collect_accounts_stobject(obj: &STObject, out: &mut BTreeSet<[u8; 20]>) {
     }
 }
 
+/// Matches rippled `TxMeta::getAffectedAccounts` (`TxMeta.cpp:89-147`) — collects
+/// accounts from `AffectedNodes` (`NewFields` / `FinalFields`), including issuers in
+/// `LowLimit`, `HighLimit`, `TakerPays`, `TakerGets`, and `MPTokenIssuanceID`, while
+/// excluding `PreviousFields` and untouched `tx.Destination` fields from failed txs.
+fn collect_affected_accounts_from_meta(meta: &STObject, out: &mut BTreeSet<[u8; 20]>) {
+    use xrpl_codec::{sf, STAmount, STValue};
+    let Some(nodes) = meta.get_array(&sf::AFFECTED_NODES) else {
+        return;
+    };
+    for (kind, node) in nodes.iter() {
+        let field = if *kind == sf::CREATED_NODE {
+            sf::NEW_FIELDS
+        } else {
+            sf::FINAL_FIELDS
+        };
+        let Some(fields) = node.get_object(&field) else {
+            continue;
+        };
+        for (f, val) in fields.iter() {
+            match val {
+                STValue::Account(Some(id)) => {
+                    out.insert(*id.as_bytes());
+                }
+                STValue::Amount(amount)
+                    if [
+                        sf::LOW_LIMIT,
+                        sf::HIGH_LIMIT,
+                        sf::TAKER_PAYS,
+                        sf::TAKER_GETS,
+                    ]
+                    .contains(f) =>
+                {
+                    match amount {
+                        STAmount::Iou { issuer, .. } => {
+                            if !issuer.is_zero() {
+                                out.insert(*issuer.as_bytes());
+                            }
+                        }
+                        STAmount::Mpt { mpt_id, .. } => {
+                            let mut raw = [0u8; 20];
+                            raw.copy_from_slice(&mpt_id[4..]);
+                            if raw != [0u8; 20] {
+                                out.insert(raw);
+                            }
+                        }
+                        STAmount::Xrp { .. } => {}
+                    }
+                }
+                STValue::Hash192(id) if *f == sf::MPTOKEN_ISSUANCE_ID => {
+                    let mut raw = [0u8; 20];
+                    raw.copy_from_slice(&id.as_bytes()[4..]);
+                    if raw != [0u8; 20] {
+                        out.insert(raw);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 fn extract_account_txs_from_ledger(
     bl: &BinaryLedger,
     acct_bytes: [u8; 20],
@@ -4118,11 +4179,16 @@ fn extract_account_txs_from_ledger(
         let mut seen = BTreeSet::new();
         let tx_obj = decode_stobject(tx_b).ok();
         let meta_obj = decode_stobject(meta_b).ok();
+        // Match rippled `TxMeta::getAffectedAccounts`: only accounts present in transaction
+        // metadata (plus `tx.Account` itself) belong in `account_tx`. Including `tx.Destination`
+        // from failed txs (e.g. `tecDST_TAG_NEEDED`) causes false hits not returned by rippled/Clio.
         if let Some(o) = &tx_obj {
-            collect_accounts_stobject(o, &mut seen);
+            if let Some(acct) = o.get_account(&xrpl_codec::sf::ACCOUNT) {
+                seen.insert(*acct.as_bytes());
+            }
         }
         if let Some(o) = &meta_obj {
-            collect_accounts_stobject(o, &mut seen);
+            collect_affected_accounts_from_meta(o, &mut seen);
         }
         if !seen.contains(&acct_bytes) {
             continue;
