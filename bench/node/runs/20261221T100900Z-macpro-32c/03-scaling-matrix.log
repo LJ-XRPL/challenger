@@ -1,0 +1,15 @@
+
+running 1 test
+MATRIX_JSON {"case":"scale_100","n_txs":100,"hot_pct":0,"seq_ms":18.22,"par_ms":15.92,"pre_ms":2,"exec_ms":3,"enc_ms":0,"bonn_ms":1,"seq_tps":5490,"par_tps":6282,"speedup":1.14}
+MATRIX_JSON {"case":"scale_500","n_txs":500,"hot_pct":0,"seq_ms":51.59,"par_ms":25.82,"pre_ms":4,"exec_ms":10,"enc_ms":1,"bonn_ms":4,"seq_tps":9693,"par_tps":19363,"speedup":2.00}
+MATRIX_JSON {"case":"scale_1000","n_txs":1000,"hot_pct":0,"seq_ms":91.89,"par_ms":40.54,"pre_ms":6,"exec_ms":21,"enc_ms":2,"bonn_ms":5,"seq_tps":10882,"par_tps":24666,"speedup":2.27}
+MATRIX_JSON {"case":"scale_2000","n_txs":2000,"hot_pct":0,"seq_ms":184.70,"par_ms":73.84,"pre_ms":11,"exec_ms":44,"enc_ms":2,"bonn_ms":8,"seq_tps":10829,"par_tps":27084,"speedup":2.50}
+MATRIX_JSON {"case":"hot_0pct","n_txs":500,"hot_pct":0,"seq_ms":49.57,"par_ms":26.15,"pre_ms":4,"exec_ms":10,"enc_ms":1,"bonn_ms":5,"seq_tps":10087,"par_tps":19119,"speedup":1.90}
+MATRIX_JSON {"case":"hot_25pct","n_txs":500,"hot_pct":25,"seq_ms":47.55,"par_ms":31.86,"pre_ms":4,"exec_ms":18,"enc_ms":1,"bonn_ms":3,"seq_tps":10516,"par_tps":15695,"speedup":1.49}
+MATRIX_JSON {"case":"hot_50pct","n_txs":500,"hot_pct":50,"seq_ms":49.51,"par_ms":35.95,"pre_ms":4,"exec_ms":22,"enc_ms":1,"bonn_ms":3,"seq_tps":10100,"par_tps":13908,"speedup":1.38}
+MATRIX_JSON {"case":"hot_80pct","n_txs":500,"hot_pct":80,"seq_ms":49.41,"par_ms":40.68,"pre_ms":3,"exec_ms":27,"enc_ms":0,"bonn_ms":4,"seq_tps":10119,"par_tps":12292,"speedup":1.21}
+MATRIX_JSON {"case":"hot_100pct","n_txs":500,"hot_pct":100,"seq_ms":48.13,"par_ms":34.07,"pre_ms":3,"exec_ms":19,"enc_ms":1,"bonn_ms":6,"seq_tps":10388,"par_tps":14678,"speedup":1.41}
+test ledger_store::tests::bench_block_stm_scaling_matrix ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 171 filtered out; finished in 11.09s
+

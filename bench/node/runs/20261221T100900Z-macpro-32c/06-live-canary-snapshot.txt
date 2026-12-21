@@ -1,0 +1,17 @@
+{"result":{"info":{"build_version":"challenger-0.1.0","complete_ledgers":"109136341,109136803-109137238","hostid":"xrpl-validator","io_latency_ms":0,"jq_trans_overflow":"0","last_close":{"converge_time_s":3.367,"proposers":35},"load_factor":1.0,"load_factor_server":1.0,"network_id":0,"peer_disconnects":"0","peer_disconnects_resources":"0","peers":48,"pubkey_node":"n943HB5DoTxz8AZHGnM2dPrf4YSREEdKQhxNSKWeqdXccxH6pLfq","pubkey_validator":"none","published_ledger":109137238,"server_state":"full","server_state_duration_us":"3443292942","time":"2026-12-21T10:08:44Z","uptime":3443,"validated_ledger":{"age":4,"base_fee_xrp":0.00001,"hash":"AE67C08614FBADC43CC2425179ECAEF92AF30A045593B422E9E7EEA83D5766B4","reserve_base_xrp":1.0,"reserve_inc_xrp":0.2,"seq":109137238},"validation_quorum":28},"status":"success"}}
+--- metrics ---
+# HELP xrpl_bonneville_last_apply_ms Wall-clock milliseconds for the most recent Bonneville apply_ledger.
+# TYPE xrpl_bonneville_last_apply_ms gauge
+xrpl_bonneville_last_apply_ms 121
+# HELP xrpl_bonneville_last_diff_entries Number of state entries changed in the most recent Bonneville apply_ledger.
+# TYPE xrpl_bonneville_last_diff_entries gauge
+xrpl_bonneville_last_diff_entries 222
+# HELP xrpl_close_last_preverify_ms Wall-clock milliseconds for parallel tx decode, sig preverify, and prefetch in the last ledger close.
+# TYPE xrpl_close_last_preverify_ms gauge
+xrpl_close_last_preverify_ms 1
+# HELP xrpl_close_last_tx_exec_ms Wall-clock milliseconds for transaction execution passes in the last ledger close.
+# TYPE xrpl_close_last_tx_exec_ms gauge
+xrpl_close_last_tx_exec_ms 9
+# HELP xrpl_close_last_encode_ms Wall-clock milliseconds for dirty SLE binary encoding in the last ledger close.
+# TYPE xrpl_close_last_encode_ms gauge
+xrpl_close_last_encode_ms 1

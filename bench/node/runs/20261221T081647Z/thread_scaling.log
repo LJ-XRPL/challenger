@@ -1,0 +1,52 @@
+--- RAYON_NUM_THREADS=1 ---
+    Finished `release` profile [optimized] target(s) in 0.18s
+     Running unittests src/lib.rs (target/release/build/xrpl-validator/83abc9c46d75cf1c/out/xrpl_validator-83abc9c46d75cf1c)
+
+running 1 test
+COMPLEX 344-TX BENCH (12 DEX books + crossing offers + SendMax + 80 NFT + 120 XRP pay):
+  sequential: total=66.22ms (5195 TPS) | exec=19ms | encode=0ms
+  parallel:   total=83.47ms (4121 TPS) | preverify=49ms | exec=28ms | encode=0ms
+  speedup:    0.79x (applied=344/344)
+test ledger_store::tests::bench_block_stm_complex_300_tx ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 170 filtered out; finished in 0.74s
+
+--- RAYON_NUM_THREADS=2 ---
+    Finished `release` profile [optimized] target(s) in 0.09s
+     Running unittests src/lib.rs (target/release/build/xrpl-validator/83abc9c46d75cf1c/out/xrpl_validator-83abc9c46d75cf1c)
+
+running 1 test
+COMPLEX 344-TX BENCH (12 DEX books + crossing offers + SendMax + 80 NFT + 120 XRP pay):
+  sequential: total=64.67ms (5320 TPS) | exec=20ms | encode=0ms
+  parallel:   total=49.34ms (6973 TPS) | preverify=20ms | exec=21ms | encode=0ms
+  speedup:    1.31x (applied=344/344)
+test ledger_store::tests::bench_block_stm_complex_300_tx ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 170 filtered out; finished in 0.60s
+
+--- RAYON_NUM_THREADS=4 ---
+    Finished `release` profile [optimized] target(s) in 0.08s
+     Running unittests src/lib.rs (target/release/build/xrpl-validator/83abc9c46d75cf1c/out/xrpl_validator-83abc9c46d75cf1c)
+
+running 1 test
+COMPLEX 344-TX BENCH (12 DEX books + crossing offers + SendMax + 80 NFT + 120 XRP pay):
+  sequential: total=58.89ms (5842 TPS) | exec=18ms | encode=0ms
+  parallel:   total=31.24ms (11010 TPS) | preverify=10ms | exec=15ms | encode=1ms
+  speedup:    1.88x (applied=344/344)
+test ledger_store::tests::bench_block_stm_complex_300_tx ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 170 filtered out; finished in 0.47s
+
+--- RAYON_NUM_THREADS=8 ---
+    Finished `release` profile [optimized] target(s) in 0.08s
+     Running unittests src/lib.rs (target/release/build/xrpl-validator/83abc9c46d75cf1c/out/xrpl_validator-83abc9c46d75cf1c)
+
+running 1 test
+COMPLEX 344-TX BENCH (12 DEX books + crossing offers + SendMax + 80 NFT + 120 XRP pay):
+  sequential: total=59.28ms (5803 TPS) | exec=18ms | encode=0ms
+  parallel:   total=36.37ms (9457 TPS) | preverify=13ms | exec=16ms | encode=0ms
+  speedup:    1.63x (applied=344/344)
+test ledger_store::tests::bench_block_stm_complex_300_tx ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 170 filtered out; finished in 0.48s
+

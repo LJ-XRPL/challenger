@@ -1,5 +1,4 @@
-runs/
 __pycache__/
 *.pyc
-
+runs/*/work-*/
 runs/*/head_to_head/*/

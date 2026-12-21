@@ -1,0 +1,21 @@
+git_head=5b5eb542f7b40c3b95697f6c3299cb7b7de6fc21
+Linux hermes 6.8.0-149-generic #149-Ubuntu SMP PREEMPT_DYNAMIC Fri Oct 23 13:21:10 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+CPU(s):                                  8
+Model name:                              AMD EPYC-Genoa Processor
+Thread(s) per core:                      1
+Core(s) per socket:                      8
+NUMA node0 CPU(s):                       0-7
+               total        used        free      shared  buff/cache   available
+Mem:            15Gi       8.5Gi       1.0Gi        15Mi       6.1Gi       6.8Gi
+Swap:          4.0Gi       4.0Gi       244Ki
+--- versions ---
+xrpld version 3.3.0
+Git commit hash: 00a178fb92ca49521b937ae1a99d863765ea8a90
+Git build branch: release-3.3
+xahaud version 2026.12.7-release+4453
+Git commit hash: 22678ca539b5771a90ee84e7278730dfcfa09ad4
+Git build branch: release
+--- sha256 ---
+741dfff22e1021105f070e8581fc23a7d9c51616c27173490caf9412f7783c72  target/release/challenger
+d3c9987c666549b55d0354f7017e56ef1c389282e34b30faed5b27ce2b6050b4  /tmp/bench-bins/xrpld-root/usr/bin/xrpld
+7a595793b3db47ca2406f69192085f7dd663e03f2781d5b9e3950c93432f3f1c  /tmp/bench-bins/xahaud

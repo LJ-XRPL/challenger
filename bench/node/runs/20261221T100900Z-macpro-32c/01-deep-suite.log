@@ -1,0 +1,75 @@
+   Compiling zeroize v1.9.2
+   Compiling subtle v2.6.1
+   Compiling serde_core v1.0.230
+   Compiling serde_json v1.0.157
+   Compiling cc v1.12.0
+   Compiling smallvec v1.16.6
+   Compiling memchr v2.8.3
+   Compiling xrpl-validator v0.1.0 (/Users/test/challenger-canary-src/crates/xrpl-validator)
+   Compiling syn v2.0.119
+   Compiling syn v3.0.10
+   Compiling ff v0.13.1
+   Compiling generic-array v0.14.9
+   Compiling der v0.7.10
+   Compiling parking_lot_core v0.9.12
+   Compiling group v0.13.0
+   Compiling parking_lot v0.12.5
+   Compiling crypto-common v0.1.6
+   Compiling block-buffer v0.10.4
+   Compiling crypto-bigint v0.5.5
+   Compiling digest v0.10.7
+   Compiling openssl-src v300.6.1+3.6.3
+   Compiling signature v2.2.0
+   Compiling hmac v0.12.1
+   Compiling ripemd v0.1.3
+   Compiling sha2-asm v0.6.4
+   Compiling secp256k1-sys v0.10.1
+   Compiling tikv-jemalloc-sys v0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7
+   Compiling openssl-sys v0.9.118
+   Compiling ed25519 v2.2.3
+   Compiling rfc6979 v0.4.0
+   Compiling spki v0.7.3
+   Compiling sec1 v0.7.3
+   Compiling pkcs8 v0.10.2
+   Compiling elliptic-curve v0.13.8
+   Compiling ecdsa v0.16.9
+   Compiling serde_derive v1.0.230
+   Compiling tokio-macros v2.7.2
+   Compiling sha2 v0.10.9
+   Compiling tokio v1.54.1
+   Compiling k256 v0.13.4
+   Compiling curve25519-dalek-derive v0.1.1
+   Compiling thiserror-impl v1.0.69
+   Compiling tracing-attributes v0.1.31
+   Compiling openssl-macros v0.1.1
+   Compiling curve25519-dalek v4.1.3
+   Compiling tracing v0.1.44
+   Compiling thiserror v1.0.69
+   Compiling serde v1.0.230
+   Compiling ed25519-dalek v2.2.0
+   Compiling tracing-subscriber v0.3.23
+   Compiling secp256k1 v0.29.100
+   Compiling xrpl-crypto v0.1.0 (/Users/test/challenger-canary-src/crates/xrpl-crypto)
+   Compiling xrpl-shamap v0.1.0 (/Users/test/challenger-canary-src/crates/xrpl-shamap)
+   Compiling xrpl-codec v0.1.0 (/Users/test/challenger-canary-src/crates/xrpl-codec)
+   Compiling xrpl-nodestore v0.1.0 (/Users/test/challenger-canary-src/crates/xrpl-nodestore)
+   Compiling xrpl-bonneville v0.1.0 (/Users/test/challenger-canary-src/crates/xrpl-bonneville)
+   Compiling xrpl-consensus v0.1.0 (/Users/test/challenger-canary-src/crates/xrpl-consensus)
+   Compiling xrpl-tx-engine v0.1.0 (/Users/test/challenger-canary-src/crates/xrpl-tx-engine)
+   Compiling tikv-jemallocator v0.6.1
+   Compiling openssl v0.10.82
+   Compiling tokio-openssl v0.6.5
+   Compiling xrpl-overlay v0.1.0 (/Users/test/challenger-canary-src/crates/xrpl-overlay)
+    Finished `release` profile [optimized] target(s) in 3m 02s
+     Running unittests src/lib.rs (target/release/build/xrpl-validator/d695a89e7ea6a09c/out/xrpl_validator-d695a89e7ea6a09c)
+
+running 1 test
+DEEP_SCALE_JSON {"n_txs":500,"seq_ms":61.87,"seq_tps":8082,"cold_ms":26.01,"cold_tps":19222,"cold_pre":4,"cold_exec":11,"cold_enc":1,"cold_bonn":4,"warm_ms":31.50,"warm_tps":15875,"warm_pre":2,"warm_exec":11,"warm_enc":1,"warm_bonn":11,"cold_speedup":2.38,"warm_speedup":1.96}
+DEEP_SCALE_JSON {"n_txs":1000,"seq_ms":91.60,"seq_tps":10917,"cold_ms":41.33,"cold_tps":24193,"cold_pre":6,"cold_exec":22,"cold_enc":1,"cold_bonn":5,"warm_ms":37.66,"warm_tps":26557,"warm_pre":3,"warm_exec":22,"warm_enc":1,"warm_bonn":6,"cold_speedup":2.22,"warm_speedup":2.43}
+DEEP_SCALE_JSON {"n_txs":2000,"seq_ms":177.58,"seq_tps":11262,"cold_ms":70.28,"cold_tps":28456,"cold_pre":11,"cold_exec":41,"cold_enc":3,"cold_bonn":7,"warm_ms":67.85,"warm_tps":29477,"warm_pre":5,"warm_exec":44,"warm_enc":3,"warm_bonn":8,"cold_speedup":2.53,"warm_speedup":2.62}
+DEEP_SCALE_JSON {"n_txs":5000,"seq_ms":441.17,"seq_tps":11334,"cold_ms":176.97,"cold_tps":28254,"cold_pre":26,"cold_exec":114,"cold_enc":6,"cold_bonn":18,"warm_ms":153.33,"warm_tps":32609,"warm_pre":10,"warm_exec":108,"warm_enc":5,"warm_bonn":15,"cold_speedup":2.49,"warm_speedup":2.88}
+DEEP_SOAK_JSON {"ledgers":20,"txs_per_ledger":500,"total_txs":10000,"p50_ms":28.99,"p95_ms":70.41,"max_ms":70.41,"sustained_tps":15261}
+test ledger_store::tests::bench_deep_suite ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 171 filtered out; finished in 14.87s
+

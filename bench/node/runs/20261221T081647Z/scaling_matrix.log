@@ -1,0 +1,18 @@
+   Compiling xrpl-validator v0.1.0 (/home/luke/xrpl-rs/crates/xrpl-validator)
+    Finished `release` profile [optimized] target(s) in 1m 15s
+     Running unittests src/lib.rs (target/release/build/xrpl-validator/83abc9c46d75cf1c/out/xrpl_validator-83abc9c46d75cf1c)
+
+running 1 test
+MATRIX_JSON {"case":"scale_100","n_txs":100,"hot_pct":0,"seq_ms":15.67,"par_ms":8.56,"seq_tps":6382,"par_tps":11684,"speedup":1.83}
+MATRIX_JSON {"case":"scale_500","n_txs":500,"hot_pct":0,"seq_ms":72.83,"par_ms":33.49,"seq_tps":6865,"par_tps":14928,"speedup":2.17}
+MATRIX_JSON {"case":"scale_1000","n_txs":1000,"hot_pct":0,"seq_ms":159.36,"par_ms":51.74,"seq_tps":6275,"par_tps":19327,"speedup":3.08}
+MATRIX_JSON {"case":"scale_2000","n_txs":2000,"hot_pct":0,"seq_ms":289.39,"par_ms":122.08,"seq_tps":6911,"par_tps":16383,"speedup":2.37}
+MATRIX_JSON {"case":"hot_0pct","n_txs":500,"hot_pct":0,"seq_ms":73.49,"par_ms":34.87,"seq_tps":6804,"par_tps":14339,"speedup":2.11}
+MATRIX_JSON {"case":"hot_25pct","n_txs":500,"hot_pct":25,"seq_ms":81.56,"par_ms":38.99,"seq_tps":6131,"par_tps":12825,"speedup":2.09}
+MATRIX_JSON {"case":"hot_50pct","n_txs":500,"hot_pct":50,"seq_ms":69.22,"par_ms":35.30,"seq_tps":7223,"par_tps":14163,"speedup":1.96}
+MATRIX_JSON {"case":"hot_80pct","n_txs":500,"hot_pct":80,"seq_ms":68.40,"par_ms":33.37,"seq_tps":7309,"par_tps":14981,"speedup":2.05}
+MATRIX_JSON {"case":"hot_100pct","n_txs":500,"hot_pct":100,"seq_ms":67.97,"par_ms":46.87,"seq_tps":7357,"par_tps":10667,"speedup":1.45}
+test ledger_store::tests::bench_block_stm_scaling_matrix ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 170 filtered out; finished in 6.82s
+

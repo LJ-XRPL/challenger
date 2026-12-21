@@ -1,0 +1,12 @@
+    Finished `release` profile [optimized] target(s) in 0.26s
+     Running unittests src/lib.rs (target/release/build/xrpl-validator/7eaaf43f111c9395/out/xrpl_validator-7eaaf43f111c9395)
+
+running 1 test
+COMPLEX 344-TX BENCH (12 DEX books + crossing offers + SendMax + 80 NFT + 120 XRP pay):
+  sequential: total=41.23ms (8344 TPS) | exec=17ms | encode=0ms
+  parallel:   total=23.87ms (14414 TPS) | preverify=5ms | exec=12ms | encode=0ms
+  speedup:    1.73x (applied=344/344)
+test ledger_store::tests::bench_block_stm_complex_300_tx ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 171 filtered out; finished in 0.48s
+

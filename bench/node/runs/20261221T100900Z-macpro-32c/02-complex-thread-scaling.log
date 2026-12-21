@@ -1,0 +1,71 @@
+--- RAYON_NUM_THREADS=1 ---
+
+running 1 test
+COMPLEX 344-TX BENCH (12 DEX books + crossing offers + SendMax + 80 NFT + 120 XRP pay):
+  sequential: total=48.17ms (7141 TPS) | exec=24ms | encode=0ms
+  parallel:   total=55.52ms (6196 TPS) | preverify=15ms | exec=30ms | encode=0ms
+  speedup:    0.87x (applied=344/344)
+test ledger_store::tests::bench_block_stm_complex_300_tx ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 171 filtered out; finished in 1.13s
+
+--- RAYON_NUM_THREADS=2 ---
+
+running 1 test
+COMPLEX 344-TX BENCH (12 DEX books + crossing offers + SendMax + 80 NFT + 120 XRP pay):
+  sequential: total=108.22ms (3179 TPS) | exec=43ms | encode=1ms
+  parallel:   total=88.98ms (3866 TPS) | preverify=20ms | exec=43ms | encode=1ms
+  speedup:    1.22x (applied=344/344)
+test ledger_store::tests::bench_block_stm_complex_300_tx ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 171 filtered out; finished in 1.18s
+
+--- RAYON_NUM_THREADS=4 ---
+
+running 1 test
+COMPLEX 344-TX BENCH (12 DEX books + crossing offers + SendMax + 80 NFT + 120 XRP pay):
+  sequential: total=51.74ms (6648 TPS) | exec=26ms | encode=0ms
+  parallel:   total=31.93ms (10772 TPS) | preverify=6ms | exec=16ms | encode=0ms
+  speedup:    1.62x (applied=344/344)
+test ledger_store::tests::bench_block_stm_complex_300_tx ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 171 filtered out; finished in 1.25s
+
+--- RAYON_NUM_THREADS=8 ---
+
+running 1 test
+COMPLEX 344-TX BENCH (12 DEX books + crossing offers + SendMax + 80 NFT + 120 XRP pay):
+  sequential: total=52.52ms (6550 TPS) | exec=27ms | encode=0ms
+  parallel:   total=25.19ms (13654 TPS) | preverify=3ms | exec=12ms | encode=0ms
+  speedup:    2.08x (applied=344/344)
+test ledger_store::tests::bench_block_stm_complex_300_tx ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 171 filtered out; finished in 1.10s
+
+--- RAYON_NUM_THREADS=16 ---
+
+running 1 test
+COMPLEX 344-TX BENCH (12 DEX books + crossing offers + SendMax + 80 NFT + 120 XRP pay):
+  sequential: total=55.59ms (6188 TPS) | exec=26ms | encode=0ms
+  parallel:   total=28.23ms (12184 TPS) | preverify=3ms | exec=10ms | encode=0ms
+  speedup:    1.97x (applied=344/344)
+test ledger_store::tests::bench_block_stm_complex_300_tx ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 171 filtered out; finished in 1.01s
+
+--- RAYON_NUM_THREADS=32 ---
+
+running 1 test
+COMPLEX 344-TX BENCH (12 DEX books + crossing offers + SendMax + 80 NFT + 120 XRP pay):
+  sequential: total=69.97ms (4917 TPS) | exec=24ms | encode=0ms
+  parallel:   total=48.69ms (7065 TPS) | preverify=4ms | exec=14ms | encode=1ms
+  speedup:    1.44x (applied=344/344)
+test ledger_store::tests::bench_block_stm_complex_300_tx ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 171 filtered out; finished in 1.15s
+
+    Finished `release` profile [optimized] target(s) in 2m 02s
+--- RAYON_NUM_THREADS=8 ---
+    Blocking waiting for file lock on build directory
+--- RAYON_NUM_THREADS=16 ---
+   Compiling xrpl-validator v0.1.0 (/Users/test/challenger-canary-src/crates/xrpl-validator)
