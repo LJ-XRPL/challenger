@@ -2144,6 +2144,145 @@ impl LakehouseReader {
         Ok(None)
     }
 
+    /// Streams an account's complete XRPL `OwnerDirectory` inside a `CHALSTATE v1` checkpoint
+    /// in 64-way parallel batches, invoking `visitor` on each decoded SLE and dropping each batch
+    /// immediately (O(1) peak memory).
+    /// Returns `None` (fail-closed) if `AccountRoot` cannot be confirmed in `cp_seq`, if the
+    /// directory exceeds `max_pages` or `max_objects`, or if any directory page, index entry,
+    /// `IndexNext` link, or referenced SLE is missing or malformed.
+    async fn visit_owner_directory_objects_complete<F>(
+        &self,
+        cp_seq: u32,
+        acct_bytes: [u8; 20],
+        max_pages: usize,
+        max_objects: usize,
+        mut visitor: F,
+    ) -> Option<()>
+    where
+        F: FnMut(&Value),
+    {
+        // Confirm the checkpoint is readable and the AccountRoot exists before treating
+        // an absent root OwnerDirectory as an empty directory.
+        let acct_root_keylet = {
+            let mut buf = [0u8; 22];
+            buf[0] = 0x00;
+            buf[1] = b'a';
+            buf[2..22].copy_from_slice(&acct_bytes);
+            let h = Sha512::digest(buf);
+            let mut k = [0u8; 32];
+            k.copy_from_slice(&h[..32]);
+            k
+        };
+        let acct_bytes_raw = self
+            .get_checkpoint_entry(cp_seq, acct_root_keylet)
+            .await
+            .ok()??;
+        let acct_obj = decode_stobject(&acct_bytes_raw).ok()?;
+        let acct_json = stobject_to_json(&acct_obj).ok()?;
+        let owner_count = acct_json
+            .get("OwnerCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+
+        let root_keylet = {
+            let mut buf = [0u8; 22];
+            buf[0] = 0x00;
+            buf[1] = b'O';
+            buf[2..22].copy_from_slice(&acct_bytes);
+            let h = Sha512::digest(buf);
+            let mut k = [0u8; 32];
+            k.copy_from_slice(&h[..32]);
+            k
+        };
+
+        let mut item_keylets: Vec<[u8; 32]> = Vec::new();
+        let mut page_num: u64 = 0;
+        let mut visited_pages: HashSet<u64> = HashSet::new();
+        let mut completed = false;
+
+        for _step in 0..max_pages {
+            if !visited_pages.insert(page_num) {
+                return None;
+            }
+            let dir_keylet = if page_num == 0 {
+                root_keylet
+            } else {
+                let mut buf = [0u8; 42];
+                buf[0] = 0x00;
+                buf[1] = b'd';
+                buf[2..34].copy_from_slice(&root_keylet);
+                buf[34..42].copy_from_slice(&page_num.to_be_bytes());
+                let h = Sha512::digest(buf);
+                let mut k = [0u8; 32];
+                k.copy_from_slice(&h[..32]);
+                k
+            };
+
+            let dir_bytes = match self.get_checkpoint_entry(cp_seq, dir_keylet).await {
+                Ok(Some(b)) => b,
+                Ok(None) if page_num == 0 && owner_count == 0 => {
+                    completed = true;
+                    break;
+                }
+                _ => return None,
+            };
+            let dir_obj = decode_stobject(&dir_bytes).ok()?;
+            let dir_json = stobject_to_json(&dir_obj).ok()?;
+
+            if let Some(indexes_val) = dir_json.get("Indexes") {
+                let arr = indexes_val.as_array()?;
+                for idx_val in arr {
+                    if item_keylets.len() >= max_objects {
+                        return None;
+                    }
+                    let hex_s = idx_val.as_str()?;
+                    let b = hex::decode(hex_s).ok()?;
+                    let k32 = <[u8; 32]>::try_from(b.as_slice()).ok()?;
+                    item_keylets.push(k32);
+                }
+            }
+            let next_page = match dir_json.get("IndexNext") {
+                None => 0u64,
+                Some(v) => v
+                    .as_u64()
+                    .or_else(|| v.as_str().and_then(|s| u64::from_str_radix(s, 16).ok()))?,
+            };
+            if next_page == 0 {
+                completed = true;
+                break;
+            }
+            if next_page == page_num {
+                return None;
+            }
+            page_num = next_page;
+        }
+
+        if !completed {
+            return None;
+        }
+        if item_keylets.is_empty() {
+            return Some(());
+        }
+
+        for chunk in item_keylets.chunks(64) {
+            let futs: Vec<_> = chunk
+                .iter()
+                .map(|&k| async move {
+                    let bytes = self.get_checkpoint_entry(cp_seq, k).await.ok().flatten()?;
+                    let obj = decode_stobject(&bytes).ok()?;
+                    stobject_to_json(&obj).ok()
+                })
+                .collect();
+            let batch = futures_util::future::join_all(futs).await;
+            for item in batch {
+                // Fail closed if any referenced SLE is missing/corrupt.
+                let obj = item?;
+                visitor(&obj);
+            }
+        }
+        Some(())
+    }
+
     /// Walks an account's XRPL `OwnerDirectory` pages inside a `CHALSTATE v1` checkpoint
     /// and fetches up to `max_objects` owned SLEs in parallel (all LRU-cached).
     async fn fetch_owner_directory_objects(
@@ -3002,54 +3141,62 @@ impl LakehouseReader {
         {
             return Ok(None);
         }
-        let all = self
-            .fetch_owner_directory_objects(cp_seq, *acct.as_bytes(), 8_192)
-            .await;
         let mut send_set: BTreeSet<String> = BTreeSet::new();
         let mut recv_set: BTreeSet<String> = BTreeSet::new();
-        for (_idx, obj) in all {
-            if obj.get("LedgerEntryType").and_then(|v| v.as_str()) != Some("RippleState") {
-                continue;
-            }
-            let cur = obj
-                .get("Balance")
-                .and_then(|b| b.get("currency"))
-                .and_then(|c| c.as_str())
-                .unwrap_or("");
-            if cur.is_empty() {
-                continue;
-            }
-            let bal_f: f64 = obj
-                .get("Balance")
-                .and_then(|b| b.get("value"))
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0.0);
-            let low_acc = obj
-                .get("LowLimit")
-                .and_then(|l| l.get("issuer"))
-                .and_then(|s| s.as_str())
-                .unwrap_or("");
-            let is_low = low_acc == account_str;
-            let my_bal = if is_low { bal_f } else { -bal_f };
-            let my_lim: f64 = obj
-                .get(if is_low { "LowLimit" } else { "HighLimit" })
-                .and_then(|l| l.get("value"))
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0.0);
-            let peer_lim: f64 = obj
-                .get(if is_low { "HighLimit" } else { "LowLimit" })
-                .and_then(|l| l.get("value"))
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0.0);
-            if (-my_bal) < peer_lim {
-                send_set.insert(cur.to_owned());
-            }
-            if my_bal < my_lim {
-                recv_set.insert(cur.to_owned());
-            }
+        let visited = self
+            .visit_owner_directory_objects_complete(
+                cp_seq,
+                *acct.as_bytes(),
+                8_192,
+                262_144,
+                |obj| {
+                    if obj.get("LedgerEntryType").and_then(|v| v.as_str()) != Some("RippleState") {
+                        return;
+                    }
+                    let cur = obj
+                        .get("Balance")
+                        .and_then(|b| b.get("currency"))
+                        .and_then(|c| c.as_str())
+                        .unwrap_or("");
+                    if cur.is_empty() {
+                        return;
+                    }
+                    let bal_f: f64 = obj
+                        .get("Balance")
+                        .and_then(|b| b.get("value"))
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0.0);
+                    let low_acc = obj
+                        .get("LowLimit")
+                        .and_then(|l| l.get("issuer"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("");
+                    let is_low = low_acc == account_str;
+                    let my_bal = if is_low { bal_f } else { -bal_f };
+                    let my_lim: f64 = obj
+                        .get(if is_low { "LowLimit" } else { "HighLimit" })
+                        .and_then(|l| l.get("value"))
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0.0);
+                    let peer_lim: f64 = obj
+                        .get(if is_low { "HighLimit" } else { "LowLimit" })
+                        .and_then(|l| l.get("value"))
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0.0);
+                    if (-my_bal) < peer_lim {
+                        send_set.insert(cur.to_owned());
+                    }
+                    if my_bal < my_lim {
+                        recv_set.insert(cur.to_owned());
+                    }
+                },
+            )
+            .await;
+        if visited.is_none() {
+            return Ok(None);
         }
         let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
         let mut resp = json!({
@@ -3176,68 +3323,76 @@ impl LakehouseReader {
         {
             return Ok(None);
         }
-        let all = self
-            .fetch_owner_directory_objects(cp_seq, *acct.as_bytes(), 8_192)
-            .await;
         let mut obligations: HashMap<String, f64> = HashMap::new();
         let mut balances: HashMap<String, Vec<Value>> = HashMap::new();
         let mut assets: HashMap<String, Vec<Value>> = HashMap::new();
         let mut frozen_balances: HashMap<String, Vec<Value>> = HashMap::new();
-        for (_idx, obj) in all {
-            if obj.get("LedgerEntryType").and_then(|v| v.as_str()) != Some("RippleState") {
-                continue;
-            }
-            let cur = obj
-                .get("Balance")
-                .and_then(|b| b.get("currency"))
-                .and_then(|c| c.as_str())
-                .unwrap_or("");
-            let bal_f: f64 = obj
-                .get("Balance")
-                .and_then(|b| b.get("value"))
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0.0);
-            if cur.is_empty() || bal_f == 0.0 {
-                continue;
-            }
-            let low_acc = obj
-                .get("LowLimit")
-                .and_then(|l| l.get("issuer"))
-                .and_then(|s| s.as_str())
-                .unwrap_or("");
-            let high_acc = obj
-                .get("HighLimit")
-                .and_then(|l| l.get("issuer"))
-                .and_then(|s| s.as_str())
-                .unwrap_or("");
-            let flags = obj.get("Flags").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let is_low = low_acc == account_str;
-            let peer = if is_low { high_acc } else { low_acc };
-            let my_bal = if is_low { bal_f } else { -bal_f };
-            let frozen = if is_low {
-                (flags & 0x0040_0000) != 0
-            } else {
-                (flags & 0x0080_0000) != 0
-            };
-            if hotwallets.iter().any(|h| h == peer) {
-                balances
-                    .entry(peer.to_owned())
-                    .or_default()
-                    .push(json!({ "currency": cur, "value": format!("{}", -my_bal) }));
-            } else if my_bal > 0.0 {
-                assets
-                    .entry(peer.to_owned())
-                    .or_default()
-                    .push(json!({ "currency": cur, "value": format!("{my_bal}") }));
-            } else if frozen {
-                frozen_balances
-                    .entry(peer.to_owned())
-                    .or_default()
-                    .push(json!({ "currency": cur, "value": format!("{}", -my_bal) }));
-            } else if my_bal < 0.0 {
-                *obligations.entry(cur.to_owned()).or_insert(0.0) += -my_bal;
-            }
+        let visited = self
+            .visit_owner_directory_objects_complete(
+                cp_seq,
+                *acct.as_bytes(),
+                8_192,
+                262_144,
+                |obj| {
+                    if obj.get("LedgerEntryType").and_then(|v| v.as_str()) != Some("RippleState") {
+                        return;
+                    }
+                    let cur = obj
+                        .get("Balance")
+                        .and_then(|b| b.get("currency"))
+                        .and_then(|c| c.as_str())
+                        .unwrap_or("");
+                    let bal_f: f64 = obj
+                        .get("Balance")
+                        .and_then(|b| b.get("value"))
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0.0);
+                    if cur.is_empty() || bal_f == 0.0 {
+                        return;
+                    }
+                    let low_acc = obj
+                        .get("LowLimit")
+                        .and_then(|l| l.get("issuer"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("");
+                    let high_acc = obj
+                        .get("HighLimit")
+                        .and_then(|l| l.get("issuer"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("");
+                    let flags = obj.get("Flags").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                    let is_low = low_acc == account_str;
+                    let peer = if is_low { high_acc } else { low_acc };
+                    let my_bal = if is_low { bal_f } else { -bal_f };
+                    let frozen = if is_low {
+                        (flags & 0x0040_0000) != 0
+                    } else {
+                        (flags & 0x0080_0000) != 0
+                    };
+                    if hotwallets.iter().any(|h| h == peer) {
+                        balances
+                            .entry(peer.to_owned())
+                            .or_default()
+                            .push(json!({ "currency": cur, "value": format!("{}", -my_bal) }));
+                    } else if my_bal > 0.0 {
+                        assets
+                            .entry(peer.to_owned())
+                            .or_default()
+                            .push(json!({ "currency": cur, "value": format!("{my_bal}") }));
+                    } else if frozen {
+                        frozen_balances
+                            .entry(peer.to_owned())
+                            .or_default()
+                            .push(json!({ "currency": cur, "value": format!("{}", -my_bal) }));
+                    } else if my_bal < 0.0 {
+                        *obligations.entry(cur.to_owned()).or_insert(0.0) += -my_bal;
+                    }
+                },
+            )
+            .await;
+        if visited.is_none() {
+            return Ok(None);
         }
         let ob_json: serde_json::Map<String, Value> = obligations
             .into_iter()
@@ -4640,11 +4795,24 @@ impl LakehouseReader {
         let mut bloom_skips = 0usize;
         let mut any_index_present = false;
         let mut exhausted_range = false;
-        const BATCH: usize = 8;
+        const BATCH: usize = 16;
+        const EMPTY_SCAN_BATCH: usize = 32;
         const BLOOM_WINDOW: u32 = 1_000_000;
         const MAX_BLOOM_SKIPS: usize = 160;
+        // `nft_idx_v1` shards are small (~10 KB compressed). Allow scanning up to 2,048 shards
+        // while `txs_out` is still empty so a reverse scan can traverse both the un-bloomed top
+        // 1M open window (<=1,000 shards) and a full bloom-matched 1M window (<=1,000 shards) to
+        // return page-1 hits even for NFTs at the bottom of a 1M window.
+        const MAX_NFT_EMPTY_SHARD_SCAN: usize = 2048;
+        let budget_remaining = |sc: usize, txs_empty: bool| -> bool {
+            if txs_empty {
+                sc < MAX_NFT_EMPTY_SHARD_SCAN
+            } else {
+                sc < MAX_SHARD_SCAN
+            }
+        };
 
-        'outer: while scanned < MAX_SHARD_SCAN
+        'outer: while budget_remaining(scanned, txs_out.is_empty())
             && if q.forward {
                 base <= hi_base
             } else {
@@ -4681,10 +4849,15 @@ impl LakehouseReader {
                 }
             }
 
-            let mut batch_bases = Vec::with_capacity(BATCH);
+            let wave_batch = if txs_out.is_empty() {
+                EMPTY_SCAN_BATCH
+            } else {
+                BATCH
+            };
+            let mut batch_bases = Vec::with_capacity(wave_batch);
             let cur_win = (base / BLOOM_WINDOW) * BLOOM_WINDOW;
-            for _ in 0..BATCH {
-                if scanned >= MAX_SHARD_SCAN
+            for _ in 0..wave_batch {
+                if !budget_remaining(scanned, txs_out.is_empty())
                     || (base / BLOOM_WINDOW) * BLOOM_WINDOW != cur_win
                     || if q.forward {
                         base > hi_base
