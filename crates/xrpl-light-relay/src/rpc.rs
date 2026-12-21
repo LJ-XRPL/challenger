@@ -1064,8 +1064,170 @@ async fn try_lakehouse_state_rpc(
                 .flatten()
                 .map(ok)
         }
+        "book_changes" => lh
+            .handle_book_changes_rpc(seq, tip_seq)
+            .await
+            .ok()
+            .flatten()
+            .map(ok),
+        "transaction_entry" => {
+            let tx_hash = ws_req.get("tx_hash").and_then(|v| v.as_str())?;
+            let api_ver = parse_api_version(ws_req);
+            match lh
+                .handle_transaction_entry_rpc(tx_hash, seq, api_ver, tip_seq)
+                .await
+            {
+                Ok(Some(res)) => Some(ok(res)),
+                Err(e) if e == "invalidParams" => Some((
+                    serde_json::json!({
+                        "id": id,
+                        "status": "error",
+                        "error": "invalidParams",
+                        "error_message": "Malformed 'tx_hash'.",
+                    }),
+                    RpcBackend::Relay,
+                )),
+                Err(e) if e == "txnNotFound" => Some((
+                    serde_json::json!({
+                        "id": id,
+                        "status": "error",
+                        "error": "txnNotFound",
+                        "error_message": "Transaction not found.",
+                    }),
+                    RpcBackend::Lakehouse,
+                )),
+                _ => None,
+            }
+        }
+        "oracle_get" => {
+            let acct = ws_req.get("account").and_then(|v| v.as_str())?;
+            let doc_id = ws_req
+                .get("oracle_document_id")
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                })
+                .and_then(|n| u32::try_from(n).ok())?;
+            lh.handle_oracle_get_rpc(acct, doc_id, seq, tip_seq)
+                .await
+                .ok()
+                .flatten()
+                .map(ok)
+        }
+        "get_aggregate_price" => lh
+            .handle_get_aggregate_price_rpc(ws_req, seq, tip_seq)
+            .await
+            .ok()
+            .flatten()
+            .map(ok),
+        "vault_info" => lh
+            .handle_vault_info_rpc(ws_req, seq, tip_seq)
+            .await
+            .ok()
+            .flatten()
+            .map(ok),
+        "deposit_authorized" => {
+            if ws_req.get("credentials").is_some() {
+                return None;
+            }
+            let src = ws_req.get("source_account").and_then(|v| v.as_str())?;
+            let dst = ws_req.get("destination_account").and_then(|v| v.as_str())?;
+            lh.handle_deposit_authorized_rpc(src, dst, seq, tip_seq)
+                .await
+                .ok()
+                .flatten()
+                .map(ok)
+        }
+        "nft_info" => {
+            let nft_id = ws_req.get("nft_id").and_then(|v| v.as_str())?;
+            let owner_hint = ws_req.get("owner").and_then(|v| v.as_str());
+            lh.handle_nft_info_rpc(nft_id, owner_hint, seq, tip_seq)
+                .await
+                .ok()
+                .flatten()
+                .map(ok)
+        }
+        "nft_buy_offers" | "nft_sell_offers" => {
+            if ws_req.get("marker").is_some() {
+                return None;
+            }
+            let nft_id = ws_req.get("nft_id").and_then(|v| v.as_str())?;
+            let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(250) as usize;
+            let is_buy = cmd == "nft_buy_offers";
+            lh.handle_nft_offers_rpc(nft_id, is_buy, limit, seq, tip_seq)
+                .await
+                .ok()
+                .flatten()
+                .map(ok)
+        }
+        "noripple_check" => {
+            let acct = ws_req.get("account").and_then(|v| v.as_str())?;
+            let role = ws_req.get("role").and_then(|v| v.as_str())?;
+            let include_txs = ws_req
+                .get("transactions")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(300) as usize;
+            lh.handle_noripple_check_rpc(acct, role, include_txs, limit, seq, tip_seq)
+                .await
+                .ok()
+                .flatten()
+                .map(ok)
+        }
         _ => None,
     }
+}
+
+fn parse_nft_history_params(
+    ws_req: &serde_json::Value,
+) -> Result<ParsedAccountTxParams, &'static str> {
+    let mut p = parse_account_tx_params(ws_req)?;
+    if ws_req.get("limit").is_none() {
+        p.limit = 200;
+    } else {
+        p.limit = p.limit.clamp(1, 400);
+    }
+    Ok(p)
+}
+
+/// Stitches a reverse-order Hub history response (`account_tx` or `nft_history`) with an older
+/// Lakehouse history response covering `[min, hub_min - 1]`, deduplicating by transaction hash
+/// and updating `ledger_index_min`, `marker`, and `stitched_lakehouse`.
+fn stitch_reverse_history_results(
+    hub_res: &serde_json::Value,
+    lh_res: &serde_json::Value,
+) -> serde_json::Value {
+    let mut stitched = hub_res.clone();
+    if let Some(obj) = stitched.as_object_mut() {
+        let mut seen: HashSet<String> = HashSet::new();
+        if let Some(arr) = obj.get("transactions").and_then(|t| t.as_array()) {
+            for entry in arr {
+                if let Some(h) = extract_account_tx_hash(entry) {
+                    seen.insert(h.to_ascii_uppercase());
+                }
+            }
+        }
+        if let (Some(dst), Some(src)) = (
+            obj.get_mut("transactions").and_then(|t| t.as_array_mut()),
+            lh_res.get("transactions").and_then(|t| t.as_array()),
+        ) {
+            for entry in src {
+                let is_dup = extract_account_tx_hash(entry)
+                    .is_some_and(|h| !seen.insert(h.to_ascii_uppercase()));
+                if !is_dup {
+                    dst.push(entry.clone());
+                }
+            }
+        }
+        if let Some(lh_min) = lh_res.get("ledger_index_min") {
+            obj.insert("ledger_index_min".to_owned(), lh_min.clone());
+        }
+        if let Some(lh_marker) = lh_res.get("marker") {
+            obj.insert("marker".to_owned(), lh_marker.clone());
+        }
+        obj.insert("stitched_lakehouse".to_owned(), serde_json::json!(true));
+    }
+    stitched
 }
 
 fn extract_account_tx_hash(entry: &serde_json::Value) -> Option<&str> {
@@ -2135,6 +2297,53 @@ async fn proxy_rippled_rpc_inner(
                     }
                 }
             }
+        } else if cmd == "nft_history" {
+            if let (Ok(p), Some(nft_id)) = (
+                parse_nft_history_params(ws_req),
+                ws_req.get("nft_id").and_then(|v| v.as_str()),
+            ) {
+                let open_pack_base = (tip_seq / 1000) * 1000;
+                let effective_lo = p
+                    .marker
+                    .map(|(l, _)| l)
+                    .unwrap_or(0)
+                    .max(p.ledger_min.unwrap_or(lakehouse::XLS20_ACTIVATION_LEDGER))
+                    .max(lakehouse::XLS20_ACTIVATION_LEDGER);
+                let route_to_lakehouse = if p.forward {
+                    effective_lo < open_pack_base
+                } else {
+                    p.ledger_max
+                        .is_some_and(|m| m < tip_seq.saturating_sub(1000))
+                        || p.marker
+                            .is_some_and(|(l, _)| l < tip_seq.saturating_sub(200))
+                };
+                if route_to_lakehouse {
+                    if let Ok(Some(res)) = lh
+                        .handle_nft_history_rpc(lakehouse::NftHistoryQuery {
+                            nft_id,
+                            ledger_min: p.ledger_min,
+                            ledger_max: p.ledger_max,
+                            limit: p.limit,
+                            tip_seq,
+                            binary: p.binary,
+                            forward: p.forward,
+                            api_version: p.api_version,
+                            marker: p.marker,
+                        })
+                        .await
+                    {
+                        return (
+                            serde_json::json!({
+                                "id": id,
+                                "status": "success",
+                                "type": "response",
+                                "result": res,
+                            }),
+                            RpcBackend::Lakehouse,
+                        );
+                    }
+                }
+            }
         } else if let Some(seq) = parse_numeric_ledger_index(ws_req) {
             if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
                 if let Some(resp) =
@@ -2581,6 +2790,70 @@ async fn proxy_rippled_rpc_inner(
                                 }
                             }
                         }
+                        // Seamless Hub + Lakehouse stitching for `nft_history` (reverse order):
+                        // if Lakehouse returns `Ok(None)` (e.g. `nft_idx_v1/` not yet uploaded),
+                        // fall through and return Hub result untouched.
+                        if cmd == "nft_history" {
+                            if let Some(lh) = &state.lakehouse {
+                                if let (Ok(p), Some(nft_id)) = (
+                                    parse_nft_history_params(ws_req),
+                                    ws_req.get("nft_id").and_then(|v| v.as_str()),
+                                ) {
+                                    let hub_txs =
+                                        result.get("transactions").and_then(|t| t.as_array());
+                                    let hub_len = hub_txs.map_or(0, Vec::len);
+                                    let hub_marker_none = result.get("marker").is_none();
+                                    let hub_min = result
+                                        .get("ledger_index_min")
+                                        .and_then(|v| v.as_u64())
+                                        .and_then(|v| u32::try_from(v).ok());
+                                    if hub_txs.is_some()
+                                        && hub_len < p.limit
+                                        && hub_marker_none
+                                        && !p.forward
+                                    {
+                                        if let Some(hm) = hub_min {
+                                            let effective_min = p
+                                                .ledger_min
+                                                .unwrap_or(lakehouse::XLS20_ACTIVATION_LEDGER)
+                                                .max(lakehouse::XLS20_ACTIVATION_LEDGER);
+                                            if hm > effective_min {
+                                                if let Ok(Some(lh_res)) = lh
+                                                    .handle_nft_history_rpc(
+                                                        lakehouse::NftHistoryQuery {
+                                                            nft_id,
+                                                            ledger_min: Some(effective_min),
+                                                            ledger_max: Some(hm.saturating_sub(1)),
+                                                            limit: p.limit.saturating_sub(hub_len),
+                                                            tip_seq,
+                                                            binary: p.binary,
+                                                            forward: false,
+                                                            api_version: p.api_version,
+                                                            marker: None,
+                                                        },
+                                                    )
+                                                    .await
+                                                {
+                                                    let stitched =
+                                                        stitch_reverse_history_results(
+                                                            result, &lh_res,
+                                                        );
+                                                    return (
+                                                        serde_json::json!({
+                                                            "id": id,
+                                                            "status": "success",
+                                                            "type": "response",
+                                                            "result": stitched,
+                                                        }),
+                                                        RpcBackend::Hub,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         // If hub returned empty `account_tx`, fall through to Lakehouse R2 below.
                         let empty_acct_tx = cmd == "account_tx"
                             && result
@@ -2729,6 +3002,37 @@ async fn proxy_rippled_rpc_inner(
                                     .await;
                                 }
                             }
+                            return (
+                                serde_json::json!({
+                                    "id": id,
+                                    "status": "success",
+                                    "type": "response",
+                                    "result": res,
+                                }),
+                                RpcBackend::Lakehouse,
+                            );
+                        }
+                    }
+                }
+                "nft_history" => {
+                    if let (Ok(p), Some(nft_id)) = (
+                        parse_nft_history_params(ws_req),
+                        ws_req.get("nft_id").and_then(|v| v.as_str()),
+                    ) {
+                        if let Ok(Some(res)) = lh
+                            .handle_nft_history_rpc(lakehouse::NftHistoryQuery {
+                                nft_id,
+                                ledger_min: p.ledger_min,
+                                ledger_max: p.ledger_max,
+                                limit: p.limit,
+                                tip_seq,
+                                binary: p.binary,
+                                forward: p.forward,
+                                api_version: p.api_version,
+                                marker: p.marker,
+                            })
+                            .await
+                        {
                             return (
                                 serde_json::json!({
                                     "id": id,
@@ -3195,5 +3499,47 @@ mod tests {
                 "expected Ok for {good}"
             );
         }
+    }
+
+    #[test]
+    fn nft_history_stitch_dedupes_updates_min_and_preserves_marker() {
+        let hub_res = serde_json::json!({
+            "status": "success",
+            "nft_id": "0008000000000000000000000000000000000000000000000000000000000001",
+            "ledger_index_min": 95_000_000,
+            "ledger_index_max": 95_001_000,
+            "limit": 10,
+            "transactions": [
+                { "hash": "AAAA", "ledger_index": 95_000_500, "validated": true },
+                { "hash": "BBBB", "ledger_index": 95_000_001, "validated": true }
+            ],
+            "validated": true
+        });
+        let lh_res = serde_json::json!({
+            "status": "success",
+            "nft_id": "0008000000000000000000000000000000000000000000000000000000000001",
+            "ledger_index_min": 75_443_458,
+            "ledger_index_max": 94_999_999,
+            "limit": 8,
+            "transactions": [
+                { "hash": "bbbb", "ledger_index": 94_999_999, "validated": true },
+                { "hash": "CCCC", "ledger_index": 80_000_000, "validated": true }
+            ],
+            "marker": { "ledger": 79_999_999, "seq": 0 },
+            "validated": true,
+            "lakehouse": true
+        });
+
+        let stitched = stitch_reverse_history_results(&hub_res, &lh_res);
+        assert_eq!(stitched["ledger_index_min"], 75_443_458);
+        assert_eq!(stitched["ledger_index_max"], 95_001_000);
+        assert_eq!(stitched["stitched_lakehouse"], true);
+        assert_eq!(stitched["marker"]["ledger"], 79_999_999);
+        assert_eq!(stitched["marker"]["seq"], 0);
+        let txs = stitched["transactions"].as_array().unwrap();
+        assert_eq!(txs.len(), 3);
+        assert_eq!(txs[0]["hash"], "AAAA");
+        assert_eq!(txs[1]["hash"], "BBBB");
+        assert_eq!(txs[2]["hash"], "CCCC");
     }
 }

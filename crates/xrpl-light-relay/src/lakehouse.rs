@@ -37,6 +37,7 @@ const DEFAULT_MAX_CONCURRENT_LAKEHOUSE_OPS: usize = 24;
 const MAX_SHARD_SCAN: usize = 100;
 const MAX_LAKEHOUSE_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_R2_BODY_BYTES: usize = 64 * 1024 * 1024;
+pub const XLS20_ACTIVATION_LEDGER: u32 = 75_443_458;
 
 /// Simple bounded LRU cache with monotonic access ticks (zero external dependencies).
 struct BoundedLru<K, V> {
@@ -83,6 +84,19 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedLru<K, V> {
 #[derive(Debug, Clone, Copy)]
 pub struct AccountTxQuery<'a> {
     pub account: &'a str,
+    pub ledger_min: Option<u32>,
+    pub ledger_max: Option<u32>,
+    pub limit: usize,
+    pub tip_seq: u32,
+    pub binary: bool,
+    pub forward: bool,
+    pub api_version: u32,
+    pub marker: Option<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct NftHistoryQuery<'a> {
+    pub nft_id: &'a str,
     pub ledger_min: Option<u32>,
     pub ledger_max: Option<u32>,
     pub limit: usize,
@@ -155,6 +169,10 @@ pub struct LakehouseReader {
     acct_idx_cache: RwLock<BoundedLru<u32, Arc<Vec<u8>>>>,
     acct_idx_neg_cache: RwLock<HashMap<u32, Instant>>,
     acct_idx_inflight: std::sync::Mutex<HashMap<u32, Vec<oneshot::Sender<Option<Arc<Vec<u8>>>>>>>,
+    nft_bloom_cache: RwLock<BoundedLru<u32, Arc<Vec<u8>>>>,
+    nft_idx_cache: RwLock<BoundedLru<u32, Arc<Vec<u8>>>>,
+    nft_idx_neg_cache: RwLock<HashMap<u32, Instant>>,
+    nft_idx_inflight: std::sync::Mutex<HashMap<u32, Vec<oneshot::Sender<Option<Arc<Vec<u8>>>>>>>,
     op_sem: Arc<Semaphore>,
     tx_global_headers: RwLock<HashMap<u8, Arc<Vec<u32>>>>,
     disk_cache_dir: Option<std::path::PathBuf>,
@@ -260,6 +278,10 @@ impl LakehouseReader {
             acct_idx_cache: RwLock::new(BoundedLru::new(acct_idx_cap)),
             acct_idx_neg_cache: RwLock::new(HashMap::new()),
             acct_idx_inflight: std::sync::Mutex::new(HashMap::new()),
+            nft_bloom_cache: RwLock::new(BoundedLru::new(64)),
+            nft_idx_cache: RwLock::new(BoundedLru::new(acct_idx_cap.min(256))),
+            nft_idx_neg_cache: RwLock::new(HashMap::new()),
+            nft_idx_inflight: std::sync::Mutex::new(HashMap::new()),
             op_sem: Arc::new(Semaphore::new(max_ops)),
             tx_global_headers: RwLock::new(HashMap::new()),
             disk_cache_dir: std::env::var("LAKEHOUSE_CACHE_DIR")
@@ -3264,6 +3286,2117 @@ impl LakehouseReader {
         attach_historical_state_fields(&mut resp, ledger_hash, cap);
         Ok(Some(resp))
     }
+
+    // -----------------------------------------------------------------------
+    // Part A: `ledgers_v3` historical RPCs (`book_changes`, `transaction_entry`)
+    // -----------------------------------------------------------------------
+
+    /// Serves a historical XRPL `book_changes` RPC request from `ledgers_v3/` using exact
+    /// `STAmount` decimal arithmetic (`rate = currency_a / currency_b`, matching rippled).
+    pub async fn handle_book_changes_rpc(
+        &self,
+        seq: u32,
+        tip_seq: u32,
+    ) -> Result<Option<Value>, String> {
+        if seq < 32_570 || (tip_seq > 0 && seq > tip_seq) {
+            return Ok(None);
+        }
+        let Some(bl) = self.get_ledger(seq).await? else {
+            return Ok(None);
+        };
+        Ok(Some(compute_book_changes_from_ledger(&bl)?))
+    }
+
+    /// Serves a historical XRPL `transaction_entry` RPC request from `ledgers_v3/` (API v1 & v2).
+    pub async fn handle_transaction_entry_rpc(
+        &self,
+        tx_hash: &str,
+        seq: u32,
+        api_version: u32,
+        tip_seq: u32,
+    ) -> Result<Option<Value>, String> {
+        let hash_upper = tx_hash.trim().to_ascii_uppercase();
+        if hash_upper.len() != 64 || !hash_upper.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalidParams".to_owned());
+        }
+        let hash_bytes = hex::decode(&hash_upper).map_err(|_| "invalidParams".to_owned())?;
+        if hash_bytes.len() != 32 {
+            return Err("invalidParams".to_owned());
+        }
+        if seq < 32_570 || (tip_seq > 0 && seq > tip_seq) {
+            return Ok(None);
+        }
+        let Some(bl) = self.get_ledger(seq).await? else {
+            return Ok(None);
+        };
+        let res = extract_transaction_entry_from_ledger(&bl, &hash_bytes, api_version)?;
+        Ok(Some(res))
+    }
+
+    // -----------------------------------------------------------------------
+    // Part B: `state_v3` point-in-time historical RPCs
+    // -----------------------------------------------------------------------
+
+    /// Serves a historical XRPL `oracle_get` RPC request at `target_seq` from `CHALSTATE v1`.
+    pub async fn handle_oracle_get_rpc(
+        &self,
+        account_str: &str,
+        doc_id: u32,
+        target_seq: u32,
+        tip_seq: u32,
+    ) -> Result<Option<Value>, String> {
+        let acct = AccountId::from_base58(account_str).map_err(|_| "actMalformed".to_owned())?;
+        let hi = if tip_seq > 0 {
+            target_seq.min(tip_seq)
+        } else {
+            target_seq
+        };
+        let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
+            return Ok(None);
+        };
+        if hi != cp_seq {
+            return Ok(None);
+        }
+        let keylet = keylet_oracle(&acct, doc_id);
+        let Some(sle_bytes) = self.get_checkpoint_entry(cp_seq, keylet).await? else {
+            return Ok(None);
+        };
+        let sle_obj = decode_stobject(&sle_bytes).map_err(|e| format!("decode Oracle: {e}"))?;
+        let oracle_json = stobject_to_json(&sle_obj).map_err(|e| format!("Oracle json: {e}"))?;
+        let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
+        let mut resp = json!({
+            "status": "success",
+            "oracle": oracle_json,
+            "ledger_index": hi,
+            "checkpoint_ledger": cp_seq,
+            "validated": true,
+            "lakehouse": true,
+        });
+        if let (Some(obj), Some(lh)) = (resp.as_object_mut(), ledger_hash) {
+            obj.insert("ledger_hash".to_owned(), Value::String(lh));
+        }
+        Ok(Some(resp))
+    }
+
+    /// Serves a historical XRPL `get_aggregate_price` RPC request at `target_seq` from `CHALSTATE v1`.
+    pub async fn handle_get_aggregate_price_rpc(
+        &self,
+        req: &Value,
+        target_seq: u32,
+        tip_seq: u32,
+    ) -> Result<Option<Value>, String> {
+        let _permit = self
+            .op_sem
+            .try_acquire()
+            .map_err(|_| "lakehouse concurrency limit".to_owned())?;
+        let base_str = req
+            .get("base_asset")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "invalidParams".to_owned())?;
+        let quote_str = req
+            .get("quote_asset")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "invalidParams".to_owned())?;
+        let base_asset = parse_currency_str_lh(base_str).ok_or_else(|| "invalidParams".to_owned())?;
+        let quote_asset =
+            parse_currency_str_lh(quote_str).ok_or_else(|| "invalidParams".to_owned())?;
+
+        let oracles = req
+            .get("oracles")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "invalidParams".to_owned())?;
+        if oracles.is_empty() || oracles.len() > 200 {
+            return Err("invalidParams".to_owned());
+        }
+
+        let trim = match req.get("trim") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let t = v
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| "invalidParams".to_owned())?;
+                if t == 0 || t > 25 {
+                    return Err("invalidParams".to_owned());
+                }
+                Some(t as usize)
+            }
+        };
+
+        let time_threshold = match req.get("time_threshold") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| "invalidParams".to_owned())?,
+            ),
+        };
+
+        let mut parsed_oracles: Vec<(AccountId, u32)> = Vec::with_capacity(oracles.len());
+        let mut seen_oracles: HashSet<(AccountId, u32)> = HashSet::with_capacity(oracles.len());
+        for entry in oracles {
+            let acct_s = entry
+                .get("account")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "invalidParams".to_owned())?;
+            let acct = AccountId::from_base58(acct_s).map_err(|_| "invalidParams".to_owned())?;
+            let doc_id = entry
+                .get("oracle_document_id")
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                })
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| "invalidParams".to_owned())?;
+            if seen_oracles.insert((acct, doc_id)) {
+                parsed_oracles.push((acct, doc_id));
+            }
+        }
+
+        let hi = if tip_seq > 0 {
+            target_seq.min(tip_seq)
+        } else {
+            target_seq
+        };
+        let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
+            return Ok(None);
+        };
+        if hi != cp_seq {
+            return Ok(None);
+        }
+
+        let mut raw_prices: Vec<(u32, LhOraclePrice)> = Vec::with_capacity(parsed_oracles.len());
+        let mut max_time: u32 = 0;
+
+        for chunk in parsed_oracles.chunks(32) {
+            let futs = chunk.iter().map(|&(acct, doc_id)| async move {
+                let keylet = keylet_oracle(&acct, doc_id);
+                self.get_checkpoint_entry(cp_seq, keylet)
+                    .await
+                    .ok()
+                    .flatten()
+            });
+            for sle_opt in futures_util::future::join_all(futs).await {
+                let Some(sle_bytes) = sle_opt else {
+                    continue;
+                };
+                let Ok(sle) = decode_stobject(&sle_bytes) else {
+                    continue;
+                };
+                let last_update = sle.get_u32(&xrpl_codec::sf::LAST_UPDATE_TIME).unwrap_or(0);
+                let Some(series) = sle.get_array(&xrpl_codec::sf::PRICE_DATA_SERIES) else {
+                    continue;
+                };
+                for (_f, pd) in series.iter() {
+                    let matches_pair = pd.get_currency(&xrpl_codec::sf::BASE_ASSET)
+                        == Some(base_asset)
+                        && pd.get_currency(&xrpl_codec::sf::QUOTE_ASSET) == Some(quote_asset);
+                    if !matches_pair {
+                        continue;
+                    }
+                    if let Some(raw_price) = pd.get_u64(&xrpl_codec::sf::ASSET_PRICE) {
+                        let scale = pd.get_u8(&xrpl_codec::sf::SCALE).unwrap_or(0);
+                        let value = (raw_price as f64) / 10f64.powi(i32::from(scale));
+                        if value.is_finite() {
+                            raw_prices.push((
+                                last_update,
+                                LhOraclePrice {
+                                    raw: raw_price,
+                                    scale,
+                                    value,
+                                },
+                            ));
+                            if last_update > max_time {
+                                max_time = last_update;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some(mut agg) =
+            aggregate_oracle_prices(&raw_prices, max_time, trim, time_threshold)
+        else {
+            return Ok(None);
+        };
+        let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
+        if let Some(obj) = agg.as_object_mut() {
+            obj.insert("status".to_owned(), json!("success"));
+            obj.insert("ledger_index".to_owned(), json!(hi));
+            obj.insert("checkpoint_ledger".to_owned(), json!(cp_seq));
+            if let Some(lh) = ledger_hash {
+                obj.insert("ledger_hash".to_owned(), Value::String(lh));
+            }
+            obj.insert("validated".to_owned(), json!(true));
+            obj.insert("lakehouse".to_owned(), json!(true));
+        }
+        Ok(Some(agg))
+    }
+
+    /// Serves a historical XRPL `vault_info` RPC request at `target_seq` from `CHALSTATE v1`.
+    pub async fn handle_vault_info_rpc(
+        &self,
+        req: &Value,
+        target_seq: u32,
+        tip_seq: u32,
+    ) -> Result<Option<Value>, String> {
+        let keylet = if let Some(vid) = req.get("vault_id").and_then(Value::as_str) {
+            let b = hex::decode(vid.trim()).map_err(|_| "invalidParams".to_owned())?;
+            <[u8; 32]>::try_from(b.as_slice()).map_err(|_| "invalidParams".to_owned())?
+        } else {
+            let owner_s = req
+                .get("owner")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "invalidParams".to_owned())?;
+            let owner = AccountId::from_base58(owner_s).map_err(|_| "invalidParams".to_owned())?;
+            let seq = req
+                .get("seq")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| "invalidParams".to_owned())?;
+            keylet_vault(&owner, seq)
+        };
+
+        let hi = if tip_seq > 0 {
+            target_seq.min(tip_seq)
+        } else {
+            target_seq
+        };
+        let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
+            return Ok(None);
+        };
+        if hi != cp_seq {
+            return Ok(None);
+        }
+        let Some(sle_bytes) = self.get_checkpoint_entry(cp_seq, keylet).await? else {
+            return Ok(None);
+        };
+        let sle_obj = decode_stobject(&sle_bytes).map_err(|e| format!("decode Vault: {e}"))?;
+        let vault_json = stobject_to_json(&sle_obj).map_err(|e| format!("Vault json: {e}"))?;
+        let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
+        let mut resp = json!({
+            "status": "success",
+            "vault": vault_json,
+            "ledger_index": hi,
+            "checkpoint_ledger": cp_seq,
+            "validated": true,
+            "lakehouse": true,
+        });
+        if let (Some(obj), Some(lh)) = (resp.as_object_mut(), ledger_hash) {
+            obj.insert("ledger_hash".to_owned(), Value::String(lh));
+        }
+        Ok(Some(resp))
+    }
+
+    /// Serves a historical XRPL `deposit_authorized` RPC request at `target_seq` from `CHALSTATE v1`.
+    pub async fn handle_deposit_authorized_rpc(
+        &self,
+        src_str: &str,
+        dst_str: &str,
+        target_seq: u32,
+        tip_seq: u32,
+    ) -> Result<Option<Value>, String> {
+        let src = AccountId::from_base58(src_str).map_err(|_| "actMalformed".to_owned())?;
+        let dst = AccountId::from_base58(dst_str).map_err(|_| "actMalformed".to_owned())?;
+        let hi = if tip_seq > 0 {
+            target_seq.min(tip_seq)
+        } else {
+            target_seq
+        };
+        let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
+            return Ok(None);
+        };
+        if hi != cp_seq {
+            return Ok(None);
+        }
+        let (src_opt, dst_opt) = tokio::try_join!(
+            self.get_checkpoint_entry(cp_seq, keylet_account(&src)),
+            self.get_checkpoint_entry(cp_seq, keylet_account(&dst)),
+        )?;
+        let Some(_src_bytes) = src_opt else {
+            return Ok(None);
+        };
+        let Some(dst_bytes) = dst_opt else {
+            return Ok(None);
+        };
+        let dst_sle =
+            decode_stobject(&dst_bytes).map_err(|e| format!("decode AccountRoot: {e}"))?;
+        const LSF_DEPOSIT_AUTH: u32 = 0x0100_0000;
+        let flags = dst_sle.get_u32(&xrpl_codec::sf::FLAGS).unwrap_or(0);
+        let authorized = if src == dst || (flags & LSF_DEPOSIT_AUTH) == 0 {
+            true
+        } else {
+            self.get_checkpoint_entry(cp_seq, keylet_deposit_preauth(&dst, &src))
+                .await?
+                .is_some()
+        };
+        let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
+        let mut resp = json!({
+            "status": "success",
+            "source_account": src.to_base58(),
+            "destination_account": dst.to_base58(),
+            "deposit_authorized": authorized,
+            "ledger_index": hi,
+            "checkpoint_ledger": cp_seq,
+            "validated": true,
+            "lakehouse": true,
+        });
+        if let (Some(obj), Some(lh)) = (resp.as_object_mut(), ledger_hash) {
+            obj.insert("ledger_hash".to_owned(), Value::String(lh));
+        }
+        Ok(Some(resp))
+    }
+
+    /// Serves a historical XRPL `nft_info` RPC request at `target_seq` from `CHALSTATE v1`.
+    pub async fn handle_nft_info_rpc(
+        &self,
+        nft_id_hex: &str,
+        owner_hint: Option<&str>,
+        target_seq: u32,
+        tip_seq: u32,
+    ) -> Result<Option<Value>, String> {
+        let nft_upper = nft_id_hex.trim().to_ascii_uppercase();
+        if nft_upper.len() != 64 || !nft_upper.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalidParams".to_owned());
+        }
+        let nft_vec = hex::decode(&nft_upper).map_err(|_| "invalidParams".to_owned())?;
+        let nft_bytes: [u8; 32] = nft_vec
+            .try_into()
+            .map_err(|_| "invalidParams".to_owned())?;
+        let flags = u16::from_be_bytes([nft_bytes[0], nft_bytes[1]]);
+        let transfer_fee = u16::from_be_bytes([nft_bytes[2], nft_bytes[3]]);
+        let issuer =
+            AccountId::from_slice(&nft_bytes[4..24]).map_err(|_| "invalidParams".to_owned())?;
+        let scrambled_taxon =
+            u32::from_be_bytes([nft_bytes[24], nft_bytes[25], nft_bytes[26], nft_bytes[27]]);
+        let serial =
+            u32::from_be_bytes([nft_bytes[28], nft_bytes[29], nft_bytes[30], nft_bytes[31]]);
+        let taxon = scrambled_taxon ^ (384_160_001u32.wrapping_mul(serial).wrapping_add(2459));
+
+        let hi = if tip_seq > 0 {
+            target_seq.min(tip_seq)
+        } else {
+            target_seq
+        };
+        let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
+            return Ok(None);
+        };
+        if hi != cp_seq {
+            return Ok(None);
+        }
+
+        let mut candidate_owners: Vec<AccountId> = Vec::with_capacity(3);
+        if let Some(hint_s) = owner_hint {
+            if let Ok(hint) = AccountId::from_base58(hint_s) {
+                candidate_owners.push(hint);
+            }
+        }
+        if !candidate_owners.contains(&issuer) {
+            candidate_owners.push(issuer);
+        }
+        // Check sell-offer directory for this NFTokenID — any open sell offer carries the current owner.
+        if let Ok(Some(dir_bytes)) = self
+            .get_checkpoint_entry(cp_seq, keylet_nft_sells(&nft_bytes))
+            .await
+        {
+            if let Ok(dir_obj) = decode_stobject(&dir_bytes) {
+                if let Some(indexes) = dir_obj.get_vector256(&xrpl_codec::sf::INDEXES) {
+                    if let Some(first_offer) = indexes.first() {
+                        if let Ok(Some(offer_bytes)) =
+                            self.get_checkpoint_entry(cp_seq, first_offer.0).await
+                        {
+                            if let Ok(offer_sle) = decode_stobject(&offer_bytes) {
+                                if let Some(sell_owner) =
+                                    offer_sle.get_account(&xrpl_codec::sf::OWNER)
+                                {
+                                    if !candidate_owners.contains(&sell_owner) {
+                                        candidate_owners.push(sell_owner);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let nft_h256 = xrpl_crypto::Hash256(nft_bytes);
+        for owner in &candidate_owners {
+            let mut lo_k = [0u8; 32];
+            lo_k[..20].copy_from_slice(owner.as_bytes());
+            let mut hi_k = [0xFFu8; 32];
+            hi_k[..20].copy_from_slice(owner.as_bytes());
+            let (pages, _) = self.scan_checkpoint_range(cp_seq, lo_k, hi_k, 64).await?;
+            for (_k, raw) in pages {
+                let Ok(obj) = decode_stobject(&raw) else {
+                    continue;
+                };
+                if obj.get_u16(&xrpl_codec::sf::LEDGER_ENTRY_TYPE)
+                    != Some(xrpl_codec::LedgerEntryType::NFTokenPage as u16)
+                {
+                    continue;
+                }
+                if let Some(arr) = obj.get_array(&xrpl_codec::sf::NFTOKENS) {
+                    for (_f, tok) in arr.iter() {
+                        if tok.get_h256(&xrpl_codec::sf::NFTOKEN_ID) == Some(nft_h256) {
+                            let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
+                            let mut out = serde_json::Map::new();
+                            out.insert("status".to_owned(), json!("success"));
+                            out.insert("nft_id".to_owned(), Value::String(nft_upper));
+                            out.insert("owner".to_owned(), Value::String(owner.to_base58()));
+                            out.insert("is_burned".to_owned(), json!(false));
+                            out.insert("flags".to_owned(), json!(flags));
+                            out.insert("transfer_fee".to_owned(), json!(transfer_fee));
+                            out.insert("issuer".to_owned(), Value::String(issuer.to_base58()));
+                            out.insert("nft_taxon".to_owned(), json!(taxon));
+                            out.insert("nft_serial".to_owned(), json!(serial));
+                            if let Some(uri) = tok.get_vl(&xrpl_codec::sf::URI) {
+                                out.insert(
+                                    "uri".to_owned(),
+                                    Value::String(hex::encode_upper(uri)),
+                                );
+                            }
+                            out.insert("ledger_index".to_owned(), json!(hi));
+                            out.insert("checkpoint_ledger".to_owned(), json!(cp_seq));
+                            if let Some(lh) = ledger_hash {
+                                out.insert("ledger_hash".to_owned(), Value::String(lh));
+                            }
+                            out.insert("validated".to_owned(), json!(true));
+                            out.insert("lakehouse".to_owned(), json!(true));
+                            return Ok(Some(Value::Object(out)));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Serves a historical XRPL `nft_buy_offers` or `nft_sell_offers` RPC request at `target_seq`
+    /// from `CHALSTATE v1`.
+    pub async fn handle_nft_offers_rpc(
+        &self,
+        nft_id_hex: &str,
+        is_buy: bool,
+        limit: usize,
+        target_seq: u32,
+        tip_seq: u32,
+    ) -> Result<Option<Value>, String> {
+        let _permit = self
+            .op_sem
+            .try_acquire()
+            .map_err(|_| "lakehouse concurrency limit".to_owned())?;
+        let nft_upper = nft_id_hex.trim().to_ascii_uppercase();
+        if nft_upper.len() != 64 || !nft_upper.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalidParams".to_owned());
+        }
+        let nft_vec = hex::decode(&nft_upper).map_err(|_| "invalidParams".to_owned())?;
+        let nft_bytes: [u8; 32] = nft_vec
+            .try_into()
+            .map_err(|_| "invalidParams".to_owned())?;
+        let hi = if tip_seq > 0 {
+            target_seq.min(tip_seq)
+        } else {
+            target_seq
+        };
+        let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
+            return Ok(None);
+        };
+        if hi != cp_seq {
+            return Ok(None);
+        }
+
+        let cap = limit.clamp(50, 500);
+        let dir_root = if is_buy {
+            keylet_nft_buys(&nft_bytes)
+        } else {
+            keylet_nft_sells(&nft_bytes)
+        };
+        let Some(first_dir_bytes) = self.get_checkpoint_entry(cp_seq, dir_root).await? else {
+            return Ok(None);
+        };
+
+        let mut offer_keys: Vec<[u8; 32]> = Vec::new();
+        let mut page_num: u64 = 0;
+        let mut visited_pages: HashSet<u64> = HashSet::new();
+        const MAX_DIR_PAGES: usize = 64;
+        let mut cur_bytes = Some(first_dir_bytes);
+
+        for _ in 0..MAX_DIR_PAGES {
+            if !visited_pages.insert(page_num) {
+                break;
+            }
+            let bytes = match cur_bytes.take() {
+                Some(b) => b,
+                None => {
+                    let dk = keylet_dir_page(&dir_root, page_num);
+                    match self.get_checkpoint_entry(cp_seq, dk).await? {
+                        Some(b) => b,
+                        None => break,
+                    }
+                }
+            };
+            let Ok(dir_obj) = decode_stobject(&bytes) else {
+                break;
+            };
+            if let Some(indexes) = dir_obj.get_vector256(&xrpl_codec::sf::INDEXES) {
+                for idx in indexes {
+                    offer_keys.push(idx.0);
+                    if offer_keys.len() > cap {
+                        break;
+                    }
+                }
+            }
+            if offer_keys.len() > cap {
+                break;
+            }
+            let next_page = dir_obj.get_u64(&xrpl_codec::sf::INDEX_NEXT).unwrap_or(0);
+            if next_page == 0 || next_page == page_num {
+                break;
+            }
+            page_num = next_page;
+        }
+
+        let next_marker = if offer_keys.len() > cap {
+            let mk = offer_keys[cap];
+            offer_keys.truncate(cap);
+            Some(hex::encode_upper(mk))
+        } else {
+            None
+        };
+
+        let mut offers: Vec<Value> = Vec::with_capacity(offer_keys.len());
+        for chunk in offer_keys.chunks(32) {
+            let futs = chunk.iter().map(|&k| async move {
+                let raw = self.get_checkpoint_entry(cp_seq, k).await.ok().flatten()?;
+                let sle = decode_stobject(&raw).ok()?;
+                let mut o = serde_json::Map::new();
+                if let Some(amt) = sle.get_amount(&xrpl_codec::sf::AMOUNT) {
+                    o.insert("amount".to_owned(), xrpl_codec::amount_to_json(&amt));
+                }
+                o.insert(
+                    "flags".to_owned(),
+                    json!(sle.get_u32(&xrpl_codec::sf::FLAGS).unwrap_or(0)),
+                );
+                o.insert(
+                    "nft_offer_index".to_owned(),
+                    Value::String(hex::encode_upper(k)),
+                );
+                if let Some(owner) = sle.get_account(&xrpl_codec::sf::OWNER) {
+                    o.insert("owner".to_owned(), Value::String(owner.to_base58()));
+                }
+                if let Some(dst) = sle.get_account(&xrpl_codec::sf::DESTINATION) {
+                    o.insert("destination".to_owned(), Value::String(dst.to_base58()));
+                }
+                if let Some(exp) = sle.get_u32(&xrpl_codec::sf::EXPIRATION) {
+                    o.insert("expiration".to_owned(), json!(exp));
+                }
+                Some(Value::Object(o))
+            });
+            offers.extend(futures_util::future::join_all(futs).await.into_iter().flatten());
+        }
+
+        let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
+        let mut resp = json!({
+            "status": "success",
+            "nft_id": nft_upper,
+            "offers": offers,
+            "limit": cap,
+            "ledger_index": hi,
+            "checkpoint_ledger": cp_seq,
+            "validated": true,
+            "lakehouse": true,
+        });
+        if let Some(obj) = resp.as_object_mut() {
+            if let Some(mk) = next_marker {
+                obj.insert("marker".to_owned(), Value::String(mk));
+            }
+            if let Some(lh) = ledger_hash {
+                obj.insert("ledger_hash".to_owned(), Value::String(lh));
+            }
+        }
+        Ok(Some(resp))
+    }
+
+    /// Serves a historical XRPL `noripple_check` RPC request at `target_seq` from `CHALSTATE v1`.
+    pub async fn handle_noripple_check_rpc(
+        &self,
+        account_str: &str,
+        role: &str,
+        include_txs: bool,
+        limit: usize,
+        target_seq: u32,
+        tip_seq: u32,
+    ) -> Result<Option<Value>, String> {
+        let _permit = self
+            .op_sem
+            .try_acquire()
+            .map_err(|_| "lakehouse concurrency limit".to_owned())?;
+        if role != "gateway" && role != "user" {
+            return Err("invalidParams".to_owned());
+        }
+        let acct = AccountId::from_base58(account_str).map_err(|_| "actMalformed".to_owned())?;
+        let hi = if tip_seq > 0 {
+            target_seq.min(tip_seq)
+        } else {
+            target_seq
+        };
+        let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
+            return Ok(None);
+        };
+        if hi != cp_seq {
+            return Ok(None);
+        }
+        let Some(acct_bytes) = self
+            .get_checkpoint_entry(cp_seq, keylet_account(&acct))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let acct_sle =
+            decode_stobject(&acct_bytes).map_err(|e| format!("decode AccountRoot: {e}"))?;
+
+        let base_fee = self
+            .get_checkpoint_entry(cp_seq, keylet_fees())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|b| decode_stobject(&b).ok())
+            .and_then(|o| {
+                o.get_amount(&xrpl_codec::sf::BASE_FEE_DROPS)
+                    .and_then(|a| match a {
+                        xrpl_codec::STAmount::Xrp { drops, .. } => Some(drops.to_string()),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        o.get_u64(&xrpl_codec::sf::BASE_FEE)
+                            .map(|f| f.to_string())
+                    })
+            })
+            .unwrap_or_else(|| "10".to_owned());
+
+        let is_gateway = role == "gateway";
+        const LSF_DEFAULT_RIPPLE: u32 = 0x0080_0000;
+        const LSF_LOW_NO_RIPPLE: u32 = 0x0010_0000;
+        const LSF_HIGH_NO_RIPPLE: u32 = 0x0020_0000;
+        let flags = acct_sle.get_u32(&xrpl_codec::sf::FLAGS).unwrap_or(0);
+        let has_default_ripple = (flags & LSF_DEFAULT_RIPPLE) != 0;
+        let mut acct_seq = acct_sle.get_u32(&xrpl_codec::sf::SEQUENCE).unwrap_or(0);
+        let mut problems: Vec<String> = Vec::new();
+        let mut txs: Vec<Value> = Vec::new();
+
+        if is_gateway && !has_default_ripple {
+            problems.push("You should immediately set your default ripple flag".to_owned());
+            if include_txs {
+                txs.push(json!({
+                    "Account": acct.to_base58(),
+                    "Fee": base_fee,
+                    "Sequence": acct_seq,
+                    "SetFlag": 8,
+                    "TransactionType": "AccountSet",
+                }));
+                acct_seq = acct_seq.saturating_add(1);
+            }
+        } else if !is_gateway && has_default_ripple {
+            problems.push(
+                "You appear to have set your default ripple flag even though you are not a gateway. This is not recommended unless you are experimenting"
+                    .to_owned(),
+            );
+        }
+
+        let cap = limit.clamp(10, 500);
+        let dir_objs = self
+            .fetch_owner_directory_objects(cp_seq, *acct.as_bytes(), 8_192)
+            .await;
+        for (_idx, v) in dir_objs {
+            if problems.len() >= cap {
+                break;
+            }
+            if v.get("LedgerEntryType").and_then(Value::as_str) != Some("RippleState") {
+                continue;
+            }
+            let Some(low_lim) = v.get("LowLimit") else {
+                continue;
+            };
+            let Some(high_lim) = v.get("HighLimit") else {
+                continue;
+            };
+            let Some(cur) = v
+                .get("Balance")
+                .and_then(|b| b.get("currency"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let Some(low_iss) = low_lim.get("issuer").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(high_iss) = high_lim.get("issuer").and_then(Value::as_str) else {
+                continue;
+            };
+            let line_flags = v.get("Flags").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let (no_ripple, peer, my_lim_val) = if low_iss == account_str {
+                (
+                    (line_flags & LSF_LOW_NO_RIPPLE) != 0,
+                    high_iss,
+                    low_lim.get("value").and_then(Value::as_str).unwrap_or("0"),
+                )
+            } else if high_iss == account_str {
+                (
+                    (line_flags & LSF_HIGH_NO_RIPPLE) != 0,
+                    low_iss,
+                    high_lim.get("value").and_then(Value::as_str).unwrap_or("0"),
+                )
+            } else {
+                continue;
+            };
+            if is_gateway && no_ripple {
+                problems.push(format!(
+                    "You should clear the no ripple flag on your {cur} line to {peer}"
+                ));
+                if include_txs {
+                    txs.push(json!({
+                        "Account": acct.to_base58(),
+                        "Fee": base_fee,
+                        "Flags": 0x0004_0000u32,
+                        "LimitAmount": {
+                            "currency": cur,
+                            "issuer": peer,
+                            "value": my_lim_val,
+                        },
+                        "Sequence": acct_seq,
+                        "TransactionType": "TrustSet",
+                    }));
+                    acct_seq = acct_seq.saturating_add(1);
+                }
+            } else if !is_gateway && !no_ripple {
+                problems.push(format!(
+                    "You should probably set the no ripple flag on your {cur} line to {peer}"
+                ));
+                if include_txs {
+                    txs.push(json!({
+                        "Account": acct.to_base58(),
+                        "Fee": base_fee,
+                        "Flags": 0x0002_0000u32,
+                        "LimitAmount": {
+                            "currency": cur,
+                            "issuer": peer,
+                            "value": my_lim_val,
+                        },
+                        "Sequence": acct_seq,
+                        "TransactionType": "TrustSet",
+                    }));
+                    acct_seq = acct_seq.saturating_add(1);
+                }
+            }
+        }
+
+        let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
+        let mut resp = json!({
+            "status": "success",
+            "problems": problems,
+            "ledger_index": hi,
+            "checkpoint_ledger": cp_seq,
+            "validated": true,
+            "lakehouse": true,
+        });
+        if let Some(obj) = resp.as_object_mut() {
+            if include_txs {
+                obj.insert("transactions".to_owned(), Value::Array(txs));
+            }
+            if let Some(lh) = ledger_hash {
+                obj.insert("ledger_hash".to_owned(), Value::String(lh));
+            }
+        }
+        Ok(Some(resp))
+    }
+
+    // -----------------------------------------------------------------------
+    // Part C: `nft_history` Lakehouse reader (`nft_idx_v1/` + `nft_bloom_v1/`)
+    // -----------------------------------------------------------------------
+
+    /// Fetches and caches an optional 1M-ledger `nft_bloom_v1/{win:09}.bloom` bitset.
+    async fn get_nft_bloom(&self, win_base: u32) -> Option<Arc<Vec<u8>>> {
+        if let Some(hit) = self.nft_bloom_cache.write().await.get(&win_base) {
+            return Some(hit);
+        }
+        let key = format!("nft_bloom_v1/{win_base:09}.bloom.zst");
+        let raw_or_comp = self.r2_get(&key, None).await.ok().flatten()?;
+        let bits = if raw_or_comp.len() >= 4 && raw_or_comp[0..4] == [0x28, 0xB5, 0x2F, 0xFD] {
+            tokio::task::spawn_blocking(move || {
+                zstd::bulk::decompress(&raw_or_comp, 4 * 1024 * 1024).ok()
+            })
+            .await
+            .ok()
+            .flatten()?
+        } else {
+            raw_or_comp
+        };
+        let arc = Arc::new(bits);
+        self.nft_bloom_cache
+            .write()
+            .await
+            .insert(win_base, Arc::clone(&arc));
+        Some(arc)
+    }
+
+    /// Fetches, decompresses, and caches an immutable `nft_idx_v1/{base:09}.roar.zst` shard
+    /// with singleflight coalescing.
+    async fn get_nft_idx_shard(&self, base: u32) -> Option<Arc<Vec<u8>>> {
+        {
+            let mut cache = self.nft_idx_cache.write().await;
+            if let Some(hit) = cache.get(&base) {
+                return Some(hit);
+            }
+        }
+        {
+            let neg = self.nft_idx_neg_cache.read().await;
+            if let Some(ts) = neg.get(&base) {
+                if ts.elapsed().as_secs() < ACCT_IDX_NEG_CACHE_TTL_SECS {
+                    return None;
+                }
+            }
+        }
+        let waiter_rx = {
+            let mut inflight = self
+                .nft_idx_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(waiters) = inflight.get_mut(&base) {
+                let (tx, rx) = oneshot::channel();
+                waiters.push(tx);
+                Some(rx)
+            } else {
+                inflight.insert(base, Vec::new());
+                None
+            }
+        };
+        if let Some(rx) = waiter_rx {
+            return rx.await.ok().flatten();
+        }
+        struct NftShardGuard<'a>(
+            &'a std::sync::Mutex<HashMap<u32, Vec<oneshot::Sender<Option<Arc<Vec<u8>>>>>>>,
+            u32,
+        );
+        impl Drop for NftShardGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut m) = self.0.lock() {
+                    m.remove(&self.1);
+                }
+            }
+        }
+        let _guard = NftShardGuard(&self.nft_idx_inflight, base);
+
+        let key = format!("nft_idx_v1/{base:09}.roar.zst");
+        let mut is_not_found = false;
+        let decoded = match self.r2_get(&key, None).await {
+            Ok(Some(comp)) => tokio::task::spawn_blocking(move || {
+                zstd_decode_bounded(&comp, MAX_LAKEHOUSE_DECOMPRESSED_BYTES)
+                    .ok()
+                    .map(Arc::new)
+            })
+            .await
+            .ok()
+            .flatten(),
+            Ok(None) => {
+                is_not_found = true;
+                None
+            }
+            Err(_) => None,
+        };
+        if let Some(ref raw) = decoded {
+            self.nft_idx_cache
+                .write()
+                .await
+                .insert(base, Arc::clone(raw));
+        } else if is_not_found {
+            let mut neg = self.nft_idx_neg_cache.write().await;
+            if neg.len() >= MAX_CACHED_ACCT_IDX_NEG {
+                neg.retain(|_, ts| ts.elapsed().as_secs() < ACCT_IDX_NEG_CACHE_TTL_SECS);
+                if neg.len() >= MAX_CACHED_ACCT_IDX_NEG {
+                    neg.clear();
+                }
+            }
+            neg.insert(base, Instant::now());
+        }
+        if let Some(waiters) = self
+            .nft_idx_inflight
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(&base))
+        {
+            for tx in waiters {
+                let _ = tx.send(decoded.clone());
+            }
+        }
+        decoded
+    }
+
+    /// Serves a historical XRPL `nft_history` RPC request from R2 `nft_idx_v1/` + `ledgers_v3/`
+    /// (for ledgers `>= XLS20_ACTIVATION_LEDGER`).
+    ///
+    /// Returns `Ok(None)` if no `nft_idx_v1` shards or `nft_bloom_v1` filters exist in R2 yet,
+    /// allowing `rpc.rs` to cleanly return the Hub's response without error or regression.
+    pub async fn handle_nft_history_rpc(
+        &self,
+        q: NftHistoryQuery<'_>,
+    ) -> Result<Option<Value>, String> {
+        let _op_permit = self
+            .op_sem
+            .acquire()
+            .await
+            .map_err(|_| "lakehouse closed".to_owned())?;
+        let nft_upper = q.nft_id.trim().to_ascii_uppercase();
+        if nft_upper.len() != 64 || !nft_upper.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalidParams".to_owned());
+        }
+        let nft_vec = hex::decode(&nft_upper).map_err(|_| "invalidParams".to_owned())?;
+        let nft_bytes: [u8; 32] = nft_vec
+            .try_into()
+            .map_err(|_| "invalidParams".to_owned())?;
+        let cap = q.limit.clamp(1, 400);
+
+        let hi_raw = q.ledger_max.unwrap_or(q.tip_seq).min(q.tip_seq);
+        let lo_raw = q
+            .ledger_min
+            .unwrap_or(XLS20_ACTIVATION_LEDGER)
+            .max(XLS20_ACTIVATION_LEDGER);
+        let (lo, hi) = if q.forward {
+            let lo_clamped = match q.marker {
+                Some((m_ledger, _)) => lo_raw.max(m_ledger),
+                None => lo_raw,
+            };
+            (lo_clamped, hi_raw)
+        } else {
+            let hi_clamped = match q.marker {
+                Some((m_ledger, _)) => hi_raw.min(m_ledger),
+                None => hi_raw,
+            };
+            (lo_raw, hi_clamped)
+        };
+        if hi < lo {
+            return Ok(Some(json!({
+                "status": "success",
+                "nft_id": nft_upper,
+                "ledger_index_min": lo_raw,
+                "ledger_index_max": hi_raw,
+                "limit": cap,
+                "transactions": [],
+                "validated": true,
+                "lakehouse": true,
+            })));
+        }
+
+        let open_pack_base = (q.tip_seq / PACK_SIZE) * PACK_SIZE;
+        let max_archived_base = open_pack_base.saturating_sub(PACK_SIZE);
+        let hi_base = ((hi / PACK_SIZE) * PACK_SIZE).min(max_archived_base);
+        let lo_base = (lo / PACK_SIZE) * PACK_SIZE;
+        if hi_base < lo_base {
+            return Ok(None);
+        }
+
+        let mut txs_out: Vec<Value> = Vec::new();
+        let mut next_marker: Option<(u32, u32)> = None;
+        let mut base = if q.forward { lo_base } else { hi_base };
+        let mut scanned = 0usize;
+        let mut bloom_skips = 0usize;
+        let mut any_index_present = false;
+        let mut exhausted_range = false;
+        const BATCH: usize = 8;
+        const BLOOM_WINDOW: u32 = 1_000_000;
+        const MAX_BLOOM_SKIPS: usize = 160;
+
+        'outer: while scanned < MAX_SHARD_SCAN
+            && if q.forward {
+                base <= hi_base
+            } else {
+                base >= lo_base
+            }
+        {
+            if bloom_skips < MAX_BLOOM_SKIPS {
+                let win_base = (base / BLOOM_WINDOW) * BLOOM_WINDOW;
+                if win_base.saturating_add(BLOOM_WINDOW) <= open_pack_base {
+                    if let Some(bits) = self.get_nft_bloom(win_base).await {
+                        any_index_present = true;
+                        if !bloom_bits_contain_bytes(&bits, &nft_bytes) {
+                            bloom_skips += 1;
+                            if q.forward {
+                                match win_base.checked_add(BLOOM_WINDOW) {
+                                    Some(next_b) => {
+                                        base = next_b;
+                                        continue 'outer;
+                                    }
+                                    None => {
+                                        exhausted_range = true;
+                                        break 'outer;
+                                    }
+                                }
+                            } else if win_base < PACK_SIZE {
+                                exhausted_range = true;
+                                break 'outer;
+                            } else {
+                                base = win_base - PACK_SIZE;
+                                continue 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut batch_bases = Vec::with_capacity(BATCH);
+            let cur_win = (base / BLOOM_WINDOW) * BLOOM_WINDOW;
+            for _ in 0..BATCH {
+                if scanned >= MAX_SHARD_SCAN
+                    || (base / BLOOM_WINDOW) * BLOOM_WINDOW != cur_win
+                    || if q.forward {
+                        base > hi_base
+                    } else {
+                        base < lo_base
+                    }
+                {
+                    break;
+                }
+                batch_bases.push(base);
+                scanned += 1;
+                if q.forward {
+                    match base.checked_add(PACK_SIZE) {
+                        Some(next_b) => base = next_b,
+                        None => {
+                            exhausted_range = true;
+                            break;
+                        }
+                    }
+                } else if base < PACK_SIZE {
+                    base = 0;
+                    exhausted_range = true;
+                    break;
+                } else {
+                    base -= PACK_SIZE;
+                }
+            }
+            if batch_bases.is_empty() {
+                break;
+            }
+
+            let forward = q.forward;
+            let shard_futs = batch_bases.iter().map(|&b| async move {
+                let raw = self.get_nft_idx_shard(b).await?;
+                let bm_opt = find_nft_bitmap_in_raw(&raw, nft_bytes).ok()?;
+                let seqs = match bm_opt {
+                    Some(bm) => {
+                        let mut s: Vec<u32> = bm.iter().filter(|&x| x >= lo && x <= hi).collect();
+                        if forward {
+                            s.sort_unstable();
+                        } else {
+                            s.sort_unstable_by(|a, b| b.cmp(a));
+                        }
+                        s
+                    }
+                    None => Vec::new(),
+                };
+                Some(seqs)
+            });
+            let shard_results = futures_util::future::join_all(shard_futs).await;
+
+            // Fail closed if ANY requested `nft_idx_v1` shard is missing or corrupt: the archiver
+            // emits every pack `>= 75_443_458` (even empty ones), so a missing shard indicates
+            // incomplete index coverage and we must let `rpc.rs` fall back to the Hub cleanly.
+            let mut cand_seqs: Vec<u32> = Vec::new();
+            for res_opt in shard_results {
+                let Some(seqs) = res_opt else {
+                    return Ok(None);
+                };
+                any_index_present = true;
+                cand_seqs.extend(seqs);
+            }
+
+            for seq_chunk in cand_seqs.chunks(8) {
+                let l_futs = seq_chunk.iter().map(|&s| self.get_ledger(s));
+                let ledgers = futures_util::future::join_all(l_futs).await;
+                for l_res in ledgers {
+                    let Ok(Some(bl)) = l_res else {
+                        return Ok(None);
+                    };
+                    let mut matched = extract_nft_txs_from_ledger(
+                        &bl,
+                        nft_bytes,
+                        q.binary,
+                        q.forward,
+                        q.api_version,
+                    )?;
+                    for (tx_seq, item) in matched.drain(..) {
+                        if let Some((m_ledger, m_seq)) = q.marker {
+                            if bl.seq == m_ledger {
+                                if q.forward && tx_seq < m_seq {
+                                    continue;
+                                }
+                                if !q.forward && tx_seq > m_seq {
+                                    continue;
+                                }
+                            }
+                        }
+                        if txs_out.len() < cap {
+                            txs_out.push(item);
+                        } else {
+                            next_marker = Some((bl.seq, tx_seq));
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            if exhausted_range
+                || if q.forward {
+                    base > hi_base
+                } else {
+                    base < lo_base
+                }
+            {
+                break;
+            }
+        }
+
+        if !any_index_present {
+            return Ok(None);
+        }
+
+        if next_marker.is_none() && !exhausted_range && scanned >= MAX_SHARD_SCAN {
+            if q.forward {
+                if base <= hi_base && base <= hi {
+                    next_marker = Some((base, 0));
+                }
+            } else if base >= lo_base {
+                let resume_ledger = base.saturating_add(PACK_SIZE.saturating_sub(1)).min(hi);
+                if resume_ledger >= lo {
+                    next_marker = Some((resume_ledger, u32::MAX));
+                }
+            }
+        }
+
+        // For `forward: true` queries whose requested `hi_raw` reaches the un-archived open pack,
+        // never advertise coverage past `open_pack_base - 1`; emit a continuation marker at
+        // `(open_pack_base, 0)` so the caller's next page resumes seamlessly on the live Hub.
+        let effective_hi_max = if q.forward && hi_raw >= open_pack_base && open_pack_base > 0 {
+            if next_marker.is_none() {
+                next_marker = Some((open_pack_base, 0));
+            }
+            open_pack_base.saturating_sub(1)
+        } else {
+            hi_raw
+        };
+
+        let mut resp = json!({
+            "status": "success",
+            "nft_id": nft_upper,
+            "ledger_index_min": lo_raw,
+            "ledger_index_max": effective_hi_max,
+            "limit": cap,
+            "transactions": txs_out,
+            "validated": true,
+            "lakehouse": true,
+        });
+        if let Some((m_ledger, m_seq)) = next_marker {
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert(
+                    "marker".to_owned(),
+                    json!({ "ledger": m_ledger, "seq": m_seq }),
+                );
+            }
+        }
+        Ok(Some(resp))
+    }
+}
+
+fn bloom_bits_contain_bytes(bits: &[u8], key: &[u8]) -> bool {
+    const BLOOM_BYTES: usize = 2 * 1024 * 1024;
+    const BLOOM_MASK: u32 = (BLOOM_BYTES as u32 * 8) - 1;
+    if bits.len() != BLOOM_BYTES {
+        return true;
+    }
+    let d = Sha256::digest(key);
+    for i in 0..5 {
+        let p = i * 4;
+        let h = u32::from_le_bytes([d[p], d[p + 1], d[p + 2], d[p + 3]]) & BLOOM_MASK;
+        if (bits[(h >> 3) as usize] & (1u8 << (h & 7))) == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn keylet_account(acct: &AccountId) -> [u8; 32] {
+    let mut buf = [0u8; 22];
+    buf[1] = b'a';
+    buf[2..22].copy_from_slice(acct.as_bytes());
+    let h = Sha512::digest(buf);
+    let mut k = [0u8; 32];
+    k.copy_from_slice(&h[..32]);
+    k
+}
+
+fn keylet_oracle(acct: &AccountId, doc_id: u32) -> [u8; 32] {
+    let mut buf = [0u8; 26];
+    buf[1] = b'R';
+    buf[2..22].copy_from_slice(acct.as_bytes());
+    buf[22..26].copy_from_slice(&doc_id.to_be_bytes());
+    let h = Sha512::digest(buf);
+    let mut k = [0u8; 32];
+    k.copy_from_slice(&h[..32]);
+    k
+}
+
+fn keylet_vault(owner: &AccountId, seq: u32) -> [u8; 32] {
+    let mut buf = [0u8; 26];
+    buf[1] = b'V';
+    buf[2..22].copy_from_slice(owner.as_bytes());
+    buf[22..26].copy_from_slice(&seq.to_be_bytes());
+    let h = Sha512::digest(buf);
+    let mut k = [0u8; 32];
+    k.copy_from_slice(&h[..32]);
+    k
+}
+
+fn keylet_deposit_preauth(owner: &AccountId, preauth: &AccountId) -> [u8; 32] {
+    let mut buf = [0u8; 42];
+    buf[1] = b'p';
+    buf[2..22].copy_from_slice(owner.as_bytes());
+    buf[22..42].copy_from_slice(preauth.as_bytes());
+    let h = Sha512::digest(buf);
+    let mut k = [0u8; 32];
+    k.copy_from_slice(&h[..32]);
+    k
+}
+
+fn keylet_nft_buys(nft_id: &[u8; 32]) -> [u8; 32] {
+    let mut buf = [0u8; 34];
+    buf[1] = b'h';
+    buf[2..34].copy_from_slice(nft_id);
+    let h = Sha512::digest(buf);
+    let mut k = [0u8; 32];
+    k.copy_from_slice(&h[..32]);
+    k
+}
+
+fn keylet_nft_sells(nft_id: &[u8; 32]) -> [u8; 32] {
+    let mut buf = [0u8; 34];
+    buf[1] = b'i';
+    buf[2..34].copy_from_slice(nft_id);
+    let h = Sha512::digest(buf);
+    let mut k = [0u8; 32];
+    k.copy_from_slice(&h[..32]);
+    k
+}
+
+fn keylet_dir_page(root: &[u8; 32], page: u64) -> [u8; 32] {
+    let mut buf = [0u8; 42];
+    buf[1] = b'd';
+    buf[2..34].copy_from_slice(root);
+    buf[34..42].copy_from_slice(&page.to_be_bytes());
+    let h = Sha512::digest(buf);
+    let mut k = [0u8; 32];
+    k.copy_from_slice(&h[..32]);
+    k
+}
+
+fn keylet_fees() -> [u8; 32] {
+    let h = Sha512::digest([0x00, b'e']);
+    let mut k = [0u8; 32];
+    k.copy_from_slice(&h[..32]);
+    k
+}
+
+fn book_change_currency_key(amt: &xrpl_codec::STAmount) -> Option<String> {
+    match amt.issue() {
+        xrpl_codec::Issue::Xrp => Some("XRP_drops".to_owned()),
+        xrpl_codec::Issue::Iou { currency, issuer } => {
+            Some(format!("{}/{}", issuer.to_base58(), currency))
+        }
+        xrpl_codec::Issue::Mpt { mpt_id } => Some(format!("MPT/{}", hex::encode_upper(mpt_id))),
+    }
+}
+
+#[inline]
+fn cmp_positive_iou(a: &xrpl_codec::STAmount, b: &xrpl_codec::STAmount) -> std::cmp::Ordering {
+    a.exponent()
+        .cmp(&b.exponent())
+        .then_with(|| a.mantissa().cmp(&b.mantissa()))
+}
+
+fn format_book_volume(amt: &xrpl_codec::STAmount) -> String {
+    match amt {
+        xrpl_codec::STAmount::Xrp { drops, .. } => drops.to_string(),
+        xrpl_codec::STAmount::Mpt { value, .. } => value.to_string(),
+        xrpl_codec::STAmount::Iou { .. } => {
+            let v = xrpl_codec::amount_to_json(amt);
+            v.get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("0")
+                .to_owned()
+        }
+    }
+}
+
+fn compute_book_changes_from_ledger(bl: &BinaryLedger) -> Result<Value, String> {
+    use xrpl_codec::{sf, Currency, Issue, LedgerEntryType, STAmount};
+
+    let close_time = if bl.header.len() == 118 {
+        u32::from_be_bytes(bl.header[112..116].try_into().unwrap())
+    } else {
+        0
+    };
+    let ledger_hash = if bl.header.len() == 118 {
+        hex::encode_upper(sha512_half_prefixed(b"LWR\0", &bl.header))
+    } else {
+        String::new()
+    };
+
+    let mut metas: Vec<(u32, STObject)> = Vec::new();
+    for (_tx_b, meta_b) in &bl.txs {
+        let Ok(meta) = decode_stobject(meta_b) else {
+            continue;
+        };
+        if meta.get_u8(&sf::TRANSACTION_RESULT) != Some(0) {
+            continue;
+        }
+        let idx = meta.get_u32(&sf::TRANSACTION_INDEX).unwrap_or(0);
+        metas.push((idx, meta));
+    }
+    metas.sort_by_key(|(idx, _)| *idx);
+
+    struct BookChangeAcc {
+        vol_a: STAmount,
+        vol_b: STAmount,
+        open: STAmount,
+        close: STAmount,
+        high: STAmount,
+        low: STAmount,
+    }
+
+    let offer_type = LedgerEntryType::Offer.as_u16();
+    let rate_issue = Issue::Iou {
+        currency: Currency::from_iso("USD").unwrap_or(Currency::XRP),
+        issuer: AccountId::ZERO,
+    };
+    let mut books: std::collections::BTreeMap<(String, String), BookChangeAcc> =
+        std::collections::BTreeMap::new();
+
+    for (_, meta) in &metas {
+        let Some(nodes) = meta.get_array(&sf::AFFECTED_NODES) else {
+            continue;
+        };
+        for (kind, node) in nodes.iter() {
+            if *kind != sf::MODIFIED_NODE && *kind != sf::DELETED_NODE {
+                continue;
+            }
+            if node.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(offer_type) {
+                continue;
+            }
+            let Some(prev) = node.get_object(&sf::PREVIOUS_FIELDS) else {
+                continue;
+            };
+            let Some(fin) = node.get_object(&sf::FINAL_FIELDS) else {
+                continue;
+            };
+            let (Some(p_gets), Some(p_pays), Some(f_gets), Some(f_pays)) = (
+                prev.get_amount(&sf::TAKER_GETS),
+                prev.get_amount(&sf::TAKER_PAYS),
+                fin.get_amount(&sf::TAKER_GETS),
+                fin.get_amount(&sf::TAKER_PAYS),
+            ) else {
+                continue;
+            };
+            let Ok(d_gets) = p_gets.sub(&f_gets) else {
+                continue;
+            };
+            let Ok(d_pays) = p_pays.sub(&f_pays) else {
+                continue;
+            };
+            if d_gets.is_zero() || d_gets.is_negative() || d_pays.is_zero() || d_pays.is_negative()
+            {
+                continue;
+            }
+            let (Some(k_gets), Some(k_pays)) = (
+                book_change_currency_key(&d_gets),
+                book_change_currency_key(&d_pays),
+            ) else {
+                continue;
+            };
+            let gets_first = if k_gets == "XRP_drops" {
+                true
+            } else if k_pays == "XRP_drops" {
+                false
+            } else {
+                k_gets < k_pays
+            };
+            let (key_a, key_b, vol_a, vol_b) = if gets_first {
+                (k_gets, k_pays, d_gets, d_pays)
+            } else {
+                (k_pays, k_gets, d_pays, d_gets)
+            };
+            let Ok(rate) = vol_a.div(&vol_b, Some(rate_issue)) else {
+                continue;
+            };
+            if rate.is_zero() || rate.is_negative() {
+                continue;
+            }
+            match books.entry((key_a, key_b)) {
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert(BookChangeAcc {
+                        vol_a,
+                        vol_b,
+                        open: rate,
+                        close: rate,
+                        high: rate,
+                        low: rate,
+                    });
+                }
+                std::collections::btree_map::Entry::Occupied(mut o) => {
+                    let acc = o.get_mut();
+                    let (Ok(sum_a), Ok(sum_b)) = (acc.vol_a.add(&vol_a), acc.vol_b.add(&vol_b))
+                    else {
+                        continue;
+                    };
+                    acc.vol_a = sum_a;
+                    acc.vol_b = sum_b;
+                    acc.close = rate;
+                    if cmp_positive_iou(&rate, &acc.high) == std::cmp::Ordering::Greater {
+                        acc.high = rate;
+                    }
+                    if cmp_positive_iou(&rate, &acc.low) == std::cmp::Ordering::Less {
+                        acc.low = rate;
+                    }
+                }
+            }
+        }
+    }
+
+    let changes: Vec<Value> = books
+        .into_iter()
+        .map(|((cur_a, cur_b), acc)| {
+            json!({
+                "currency_a": cur_a,
+                "currency_b": cur_b,
+                "volume_a": format_book_volume(&acc.vol_a),
+                "volume_b": format_book_volume(&acc.vol_b),
+                "high": format_book_volume(&acc.high),
+                "low": format_book_volume(&acc.low),
+                "open": format_book_volume(&acc.open),
+                "close": format_book_volume(&acc.close),
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "status": "success",
+        "type": "bookChanges",
+        "ledger_index": bl.seq,
+        "ledger_hash": ledger_hash,
+        "ledger_time": close_time,
+        "changes": changes,
+        "validated": true,
+        "lakehouse": true,
+    }))
+}
+
+fn extract_transaction_entry_from_ledger(
+    bl: &BinaryLedger,
+    target_hash: &[u8],
+    api_version: u32,
+) -> Result<Value, String> {
+    let close_time = if bl.header.len() == 118 {
+        u32::from_be_bytes(bl.header[112..116].try_into().unwrap())
+    } else {
+        0
+    };
+    let ledger_hash_hex = if bl.header.len() == 118 {
+        hex::encode_upper(sha512_half_prefixed(b"LWR\0", &bl.header))
+    } else {
+        String::new()
+    };
+    let close_iso = lh_ripple_epoch_to_iso(close_time);
+
+    for (tx_b, meta_b) in &bl.txs {
+        let txh = sha512_half_prefixed(b"TXN\0", tx_b);
+        if txh.as_slice() != target_hash {
+            continue;
+        }
+        let txh_hex = hex::encode_upper(txh);
+        let mut tx_j = decode_stobject(tx_b)
+            .and_then(|o| stobject_to_json(&o))
+            .map_err(|e| e.to_string())?;
+        let mut meta_j = decode_stobject(meta_b)
+            .and_then(|o| stobject_to_json(&o))
+            .map_err(|e| e.to_string())?;
+        lh_inject_delivered_amount(&tx_j, &mut meta_j, bl.seq, close_time);
+        if api_version >= 2 {
+            lh_apply_v2_deliver_max(&mut tx_j);
+            return Ok(json!({
+                "status": "success",
+                "tx_json": tx_j,
+                "meta": meta_j,
+                "hash": txh_hex,
+                "ledger_index": bl.seq,
+                "ledger_hash": ledger_hash_hex,
+                "close_time_iso": close_iso,
+                "validated": true,
+                "lakehouse": true,
+            }));
+        }
+        if let Some(m) = tx_j.as_object_mut() {
+            m.insert("hash".to_owned(), Value::String(txh_hex));
+        }
+        return Ok(json!({
+            "status": "success",
+            "tx_json": tx_j,
+            "metadata": meta_j,
+            "ledger_index": bl.seq,
+            "ledger_hash": ledger_hash_hex,
+            "validated": true,
+            "lakehouse": true,
+        }));
+    }
+    Err("txnNotFound".to_owned())
+}
+
+fn parse_currency_str_lh(raw: &str) -> Option<xrpl_codec::Currency> {
+    if raw == "XRP" {
+        Some(xrpl_codec::Currency::XRP)
+    } else if raw.len() == 40 {
+        xrpl_codec::Currency::from_hex(raw).ok()
+    } else {
+        xrpl_codec::Currency::from_iso(raw).ok()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LhOraclePrice {
+    raw: u64,
+    scale: u8,
+    value: f64,
+}
+
+impl LhOraclePrice {
+    fn cmp_exact(&self, other: &Self) -> std::cmp::Ordering {
+        let max_scale = self.scale.max(other.scale);
+        let da = u32::from(max_scale - self.scale);
+        let db = u32::from(max_scale - other.scale);
+        let lhs = 10u128
+            .checked_pow(da)
+            .and_then(|f| u128::from(self.raw).checked_mul(f));
+        let rhs = 10u128
+            .checked_pow(db)
+            .and_then(|f| u128::from(other.raw).checked_mul(f));
+        if let (Some(l), Some(r)) = (lhs, rhs) {
+            return l.cmp(&r);
+        }
+        self.value.total_cmp(&other.value)
+    }
+}
+
+fn lh_format_scaled_u128(raw: u128, scale: usize) -> String {
+    if raw == 0 {
+        return "0".to_owned();
+    }
+    let digits = raw.to_string();
+    if scale == 0 {
+        return digits;
+    }
+    let (int_part, frac_part) = if digits.len() > scale {
+        let split = digits.len() - scale;
+        (digits[..split].to_owned(), digits[split..].to_owned())
+    } else {
+        let mut frac = "0".repeat(scale - digits.len());
+        frac.push_str(&digits);
+        ("0".to_owned(), frac)
+    };
+    let trimmed = frac_part.trim_end_matches('0');
+    if trimmed.is_empty() {
+        int_part
+    } else {
+        format!("{int_part}.{trimmed}")
+    }
+}
+
+fn lh_format_scaled_u64(raw: u64, scale: u8) -> String {
+    lh_format_scaled_u128(u128::from(raw), usize::from(scale))
+}
+
+fn lh_format_scaled_u128_with_extra_frac(
+    q: u128,
+    scale: usize,
+    extra_frac: u128,
+    extra_digits: usize,
+) -> String {
+    if q == 0 && extra_frac == 0 {
+        return "0".to_owned();
+    }
+    let mut digits = q.to_string();
+    let total_scale = scale + extra_digits;
+    if extra_digits > 0 {
+        digits.push_str(&format!("{extra_frac:0>width$}", width = extra_digits));
+    }
+    if total_scale == 0 {
+        return digits;
+    }
+    let (int_part, frac_part) = if digits.len() > total_scale {
+        let split = digits.len() - total_scale;
+        (digits[..split].to_owned(), digits[split..].to_owned())
+    } else {
+        let mut frac = "0".repeat(total_scale - digits.len());
+        frac.push_str(&digits);
+        ("0".to_owned(), frac)
+    };
+    let trimmed = frac_part.trim_end_matches('0');
+    if trimmed.is_empty() {
+        int_part
+    } else {
+        format!("{int_part}.{trimmed}")
+    }
+}
+
+fn lh_scale_prices_u128(sorted: &[LhOraclePrice]) -> Option<(Vec<u128>, u8, u128)> {
+    let max_scale = sorted.iter().map(|p| p.scale).max().unwrap_or(0);
+    let mut scaled = Vec::with_capacity(sorted.len());
+    let mut sum: u128 = 0;
+    for p in sorted {
+        let diff = u32::from(max_scale - p.scale);
+        let factor = 10u128.checked_pow(diff)?;
+        let v = u128::from(p.raw).checked_mul(factor)?;
+        sum = sum.checked_add(v)?;
+        scaled.push(v);
+    }
+    Some((scaled, max_scale, sum))
+}
+
+fn lh_exact_mean_u128(sorted: &[LhOraclePrice]) -> Option<String> {
+    let n = u128::try_from(sorted.len()).ok()?;
+    if n == 0 {
+        return Some("0".to_owned());
+    }
+    let (_, max_scale, sum) = lh_scale_prices_u128(sorted)?;
+    let mut q = sum / n;
+    let r = sum % n;
+    if r == 0 {
+        return Some(lh_format_scaled_u128(q, usize::from(max_scale)));
+    }
+    let extra: usize = 15;
+    let factor = 10u128.pow(extra as u32);
+    let mut rem = r;
+    let mut frac_val: u128 = 0;
+    for _ in 0..extra {
+        rem = rem.checked_mul(10)?;
+        let digit = rem / n;
+        rem %= n;
+        frac_val = frac_val * 10 + digit;
+    }
+    if rem.saturating_mul(2) >= n {
+        frac_val += 1;
+        if frac_val >= factor {
+            frac_val -= factor;
+            q = q.checked_add(1)?;
+        }
+    }
+    Some(lh_format_scaled_u128_with_extra_frac(
+        q,
+        usize::from(max_scale),
+        frac_val,
+        extra,
+    ))
+}
+
+fn lh_format_agg_number(val: f64) -> String {
+    if !val.is_finite() || val == 0.0 {
+        return "0".to_owned();
+    }
+    let negative = val.is_sign_negative();
+    let abs = val.abs();
+    let sci = format!("{abs:.14e}");
+    let Some((mantissa, exp_str)) = sci.split_once('e') else {
+        return sci;
+    };
+    let Ok(exp) = exp_str.parse::<i32>() else {
+        return sci;
+    };
+    let digits: String = mantissa.chars().filter(|&c| c != '.').collect();
+    let plain = if exp >= 0 {
+        let int_len = (exp as usize) + 1;
+        if int_len >= digits.len() {
+            let pad = int_len - digits.len();
+            let mut out = digits;
+            out.push_str(&"0".repeat(pad));
+            out
+        } else {
+            let frac = digits[int_len..].trim_end_matches('0');
+            if frac.is_empty() {
+                digits[..int_len].to_owned()
+            } else {
+                format!("{}.{}", &digits[..int_len], frac)
+            }
+        }
+    } else {
+        let leading_zeros = (-exp - 1) as usize;
+        let trimmed = digits.trim_end_matches('0');
+        format!("0.{}{}", "0".repeat(leading_zeros), trimmed)
+    };
+    if negative && plain != "0" {
+        format!("-{plain}")
+    } else {
+        plain
+    }
+}
+
+fn lh_compute_price_stats(sorted: &[LhOraclePrice]) -> Value {
+    let n = sorted.len();
+    if n == 0 {
+        return json!({
+            "mean": "0",
+            "size": 0,
+            "standard_deviation": "0",
+        });
+    }
+    if n == 1 {
+        return json!({
+            "mean": lh_format_scaled_u64(sorted[0].raw, sorted[0].scale),
+            "size": 1,
+            "standard_deviation": "0",
+        });
+    }
+    let mean_f64 = sorted.iter().map(|p| p.value).sum::<f64>() / (n as f64);
+    let mean_str = lh_exact_mean_u128(sorted).unwrap_or_else(|| lh_format_agg_number(mean_f64));
+    let sd = if let Some((scaled, max_scale, sum)) = lh_scale_prices_u128(sorted) {
+        let n_u128 = n as u128;
+        let mean_q = sum / n_u128;
+        let mean_rem = (sum % n_u128) as f64 / (n as f64);
+        let inv_scale = 10f64.powi(i32::from(max_scale));
+        let var = scaled
+            .iter()
+            .map(|&v| {
+                let delta = if v >= mean_q {
+                    (v - mean_q) as f64 - mean_rem
+                } else {
+                    -((mean_q - v) as f64) - mean_rem
+                };
+                (delta / inv_scale).powi(2)
+            })
+            .sum::<f64>()
+            / ((n - 1) as f64);
+        var.sqrt()
+    } else {
+        let var = sorted
+            .iter()
+            .map(|p| (p.value - mean_f64).powi(2))
+            .sum::<f64>()
+            / ((n - 1) as f64);
+        var.sqrt()
+    };
+    json!({
+        "mean": mean_str,
+        "size": n,
+        "standard_deviation": lh_format_agg_number(sd),
+    })
+}
+
+fn lh_compute_median_str(sorted: &[LhOraclePrice]) -> String {
+    let n = sorted.len();
+    if n == 0 {
+        return "0".to_owned();
+    }
+    if n % 2 == 1 {
+        lh_format_scaled_u64(sorted[n / 2].raw, sorted[n / 2].scale)
+    } else {
+        let pair = [sorted[n / 2 - 1], sorted[n / 2]];
+        lh_exact_mean_u128(&pair).unwrap_or_else(|| {
+            lh_format_agg_number((sorted[n / 2 - 1].value + sorted[n / 2].value) / 2.0)
+        })
+    }
+}
+
+fn aggregate_oracle_prices(
+    raw_prices: &[(u32, LhOraclePrice)],
+    max_time: u32,
+    trim: Option<usize>,
+    time_threshold: Option<u32>,
+) -> Option<Value> {
+    let cutoff = time_threshold
+        .map(|thresh| max_time.saturating_sub(thresh))
+        .unwrap_or(0);
+    let mut prices: Vec<LhOraclePrice> = raw_prices
+        .iter()
+        .filter(|(t, _)| *t >= cutoff)
+        .map(|(_, p)| *p)
+        .collect();
+    if prices.is_empty() {
+        return None;
+    }
+    prices.sort_by(LhOraclePrice::cmp_exact);
+    let entire_set = lh_compute_price_stats(&prices);
+
+    let mut out = serde_json::Map::new();
+    out.insert("entire_set".to_owned(), entire_set);
+    if let Some(trim_pct) = trim {
+        let trim_count = (prices.len() * trim_pct) / 100;
+        let trimmed = if trim_count * 2 < prices.len() {
+            &prices[trim_count..prices.len() - trim_count]
+        } else {
+            &prices[..]
+        };
+        out.insert("trimmed_set".to_owned(), lh_compute_price_stats(trimmed));
+        out.insert(
+            "median".to_owned(),
+            Value::String(lh_compute_median_str(trimmed)),
+        );
+    } else {
+        out.insert(
+            "median".to_owned(),
+            Value::String(lh_compute_median_str(&prices)),
+        );
+    }
+    out.insert("time".to_owned(), json!(max_time));
+    Some(Value::Object(out))
+}
+
+fn find_nft_in_page_fields<'a>(
+    fields: &'a STObject,
+    nft_id: &xrpl_crypto::Hash256,
+) -> Option<Option<&'a [u8]>> {
+    let arr = fields.get_array(&xrpl_codec::sf::NFTOKENS)?;
+    for (_f, tok) in arr.iter() {
+        if tok.get_h256(&xrpl_codec::sf::NFTOKEN_ID) == Some(*nft_id) {
+            return Some(tok.get_vl(&xrpl_codec::sf::URI));
+        }
+    }
+    None
+}
+
+/// Exact structural check matching `crates/xrpl-validator/src/rpc/history/tx.rs`
+/// (`tx_or_meta_references_nft`), avoiding false positives on zero-filled fields,
+/// untouched neighbor NFTs, and page split/merge relocations.
+fn tx_or_meta_references_nft(
+    tx: &STObject,
+    meta: Option<&STObject>,
+    nft_id: &xrpl_crypto::Hash256,
+) -> bool {
+    use xrpl_codec::{sf, LedgerEntryType};
+
+    if tx.get_h256(&sf::NFTOKEN_ID) == Some(*nft_id) {
+        return true;
+    }
+    let Some(nodes) = meta.and_then(|m| m.get_array(&sf::AFFECTED_NODES)) else {
+        return false;
+    };
+    let page_type = LedgerEntryType::NFTokenPage.as_u16();
+    let offer_type = LedgerEntryType::NFTokenOffer.as_u16();
+    let mut page_before: Option<([u8; 20], Option<&[u8]>)> = None;
+    let mut page_after: Option<([u8; 20], Option<&[u8]>)> = None;
+    for (kind, node) in nodes.iter() {
+        let Some(let_type) = node.get_u16(&sf::LEDGER_ENTRY_TYPE) else {
+            continue;
+        };
+        if let_type == offer_type {
+            for field in [&sf::NEW_FIELDS, &sf::FINAL_FIELDS, &sf::PREVIOUS_FIELDS] {
+                if node
+                    .get_object(field)
+                    .and_then(|f| f.get_h256(&sf::NFTOKEN_ID))
+                    == Some(*nft_id)
+                {
+                    return true;
+                }
+            }
+        } else if let_type == page_type {
+            let mut owner_prefix = [0u8; 20];
+            if let Some(idx) = node.get_h256(&sf::LEDGER_INDEX) {
+                owner_prefix.copy_from_slice(&idx.as_bytes()[..20]);
+            }
+            if *kind == sf::CREATED_NODE {
+                if let Some(uri) = node
+                    .get_object(&sf::NEW_FIELDS)
+                    .and_then(|f| find_nft_in_page_fields(f, nft_id))
+                {
+                    page_after = Some((owner_prefix, uri));
+                }
+            } else if *kind == sf::DELETED_NODE {
+                let del_fields = node
+                    .get_object(&sf::PREVIOUS_FIELDS)
+                    .filter(|f| f.get_array(&sf::NFTOKENS).is_some())
+                    .or_else(|| node.get_object(&sf::FINAL_FIELDS));
+                if let Some(uri) = del_fields.and_then(|f| find_nft_in_page_fields(f, nft_id)) {
+                    page_before = Some((owner_prefix, uri));
+                }
+            } else if *kind == sf::MODIFIED_NODE {
+                let prev_fields = node.get_object(&sf::PREVIOUS_FIELDS);
+                if prev_fields.and_then(|f| f.get_array(&sf::NFTOKENS)).is_some() {
+                    if let Some(uri) = prev_fields.and_then(|f| find_nft_in_page_fields(f, nft_id))
+                    {
+                        page_before = Some((owner_prefix, uri));
+                    }
+                    if let Some(uri) = node
+                        .get_object(&sf::FINAL_FIELDS)
+                        .and_then(|f| find_nft_in_page_fields(f, nft_id))
+                    {
+                        page_after = Some((owner_prefix, uri));
+                    }
+                }
+            }
+        }
+    }
+    page_before != page_after
+}
+
+fn find_nft_bitmap_in_raw(
+    raw: &[u8],
+    nft_bytes: [u8; 32],
+) -> Result<Option<RoaringBitmap>, String> {
+    if raw.len() < 12 || &raw[0..8] != b"CHALNFT1" {
+        return Err("invalid CHALNFT1 shard".into());
+    }
+    let count = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+    let mut pos = 12usize;
+    for _ in 0..count {
+        let Some(key_end) = pos.checked_add(36) else {
+            return Err("CHALNFT1 entry header offset overflow".into());
+        };
+        if key_end > raw.len() {
+            return Err("truncated CHALNFT1 entry header".into());
+        }
+        let key = &raw[pos..pos + 32];
+        let blen = u32::from_le_bytes(raw[pos + 32..pos + 36].try_into().unwrap()) as usize;
+        pos = key_end;
+        let Some(bm_end) = pos.checked_add(blen) else {
+            return Err("CHALNFT1 bitmap length overflow".into());
+        };
+        if bm_end > raw.len() {
+            return Err("truncated CHALNFT1 bitmap".into());
+        }
+        if key == nft_bytes {
+            let bm = RoaringBitmap::deserialize_from(&raw[pos..bm_end])
+                .map_err(|e| e.to_string())?;
+            return Ok(Some(bm));
+        }
+        if key > nft_bytes.as_slice() {
+            break;
+        }
+        pos = bm_end;
+    }
+    Ok(None)
+}
+
+fn extract_nft_txs_from_ledger(
+    bl: &BinaryLedger,
+    nft_bytes: [u8; 32],
+    binary: bool,
+    forward: bool,
+    api_version: u32,
+) -> Result<Vec<(u32, Value)>, String> {
+    let close_time = if bl.header.len() == 118 {
+        u32::from_be_bytes(bl.header[112..116].try_into().unwrap())
+    } else {
+        0
+    };
+    let is_v2 = api_version >= 2;
+    let ledger_hash = if is_v2 && bl.header.len() == 118 {
+        hex::encode_upper(sha512_half_prefixed(b"LWR\0", &bl.header))
+    } else {
+        String::new()
+    };
+    let close_time_iso = if is_v2 {
+        lh_ripple_epoch_to_iso(close_time)
+    } else {
+        String::new()
+    };
+    let nft_h256 = xrpl_crypto::Hash256(nft_bytes);
+    let mut out: Vec<(u32, Value)> = Vec::new();
+    for (tx_pos, (tx_b, meta_b)) in bl.txs.iter().enumerate() {
+        if !tx_b.windows(32).any(|w| w == nft_bytes) && !meta_b.windows(32).any(|w| w == nft_bytes)
+        {
+            continue;
+        }
+        let Ok(tx_obj) = decode_stobject(tx_b) else {
+            continue;
+        };
+        let meta_obj = decode_stobject(meta_b).ok();
+        if !tx_or_meta_references_nft(&tx_obj, meta_obj.as_ref(), &nft_h256) {
+            continue;
+        }
+        let tx_seq = meta_obj
+            .as_ref()
+            .and_then(|m| m.get_u32(&xrpl_codec::sf::TRANSACTION_INDEX))
+            .unwrap_or(tx_pos as u32);
+        let txh = hex::encode_upper(sha512_half_prefixed(b"TXN\0", tx_b));
+        if binary {
+            if is_v2 {
+                out.push((
+                    tx_seq,
+                    json!({
+                        "tx_blob": hex::encode_upper(tx_b),
+                        "meta_blob": hex::encode_upper(meta_b),
+                        "hash": txh,
+                        "ledger_index": bl.seq,
+                        "ledger_hash": ledger_hash,
+                        "close_time_iso": close_time_iso,
+                        "validated": true,
+                    }),
+                ));
+            } else {
+                out.push((
+                    tx_seq,
+                    json!({
+                        "tx_blob": hex::encode_upper(tx_b),
+                        "meta": hex::encode_upper(meta_b),
+                        "validated": true,
+                    }),
+                ));
+            }
+        } else {
+            let Ok(mut tx_j) = stobject_to_json(&tx_obj) else {
+                continue;
+            };
+            let mut meta_j = meta_obj
+                .as_ref()
+                .and_then(|o| stobject_to_json(o).ok())
+                .unwrap_or_else(|| json!({}));
+            lh_inject_delivered_amount(&tx_j, &mut meta_j, bl.seq, close_time);
+            if is_v2 {
+                lh_apply_v2_deliver_max(&mut tx_j);
+                if let Some(m) = tx_j.as_object_mut() {
+                    m.insert("date".to_owned(), json!(close_time));
+                    m.insert("ledger_index".to_owned(), json!(bl.seq));
+                }
+                out.push((
+                    tx_seq,
+                    json!({
+                        "tx_json": tx_j,
+                        "meta": meta_j,
+                        "hash": txh,
+                        "ledger_index": bl.seq,
+                        "ledger_hash": ledger_hash,
+                        "close_time_iso": close_time_iso,
+                        "validated": true,
+                    }),
+                ));
+            } else {
+                if let Some(m) = tx_j.as_object_mut() {
+                    m.insert("date".to_owned(), json!(close_time));
+                    m.insert("hash".to_owned(), Value::String(txh));
+                    m.insert("inLedger".to_owned(), json!(bl.seq));
+                    m.insert("ledger_index".to_owned(), json!(bl.seq));
+                }
+                out.push((
+                    tx_seq,
+                    json!({
+                        "tx": tx_j,
+                        "meta": meta_j,
+                        "validated": true,
+                    }),
+                ));
+            }
+        }
+    }
+    if forward {
+        out.sort_unstable_by_key(|a| a.0);
+    } else {
+        out.sort_unstable_by_key(|e| std::cmp::Reverse(e.0));
+    }
+    Ok(out)
 }
 
 fn attach_historical_state_fields(
@@ -4728,6 +6861,10 @@ mod local_tests {
             acct_idx_cache: RwLock::new(BoundedLru::new(8)),
             acct_idx_neg_cache: RwLock::new(HashMap::new()),
             acct_idx_inflight: std::sync::Mutex::new(HashMap::new()),
+            nft_bloom_cache: RwLock::new(BoundedLru::new(8)),
+            nft_idx_cache: RwLock::new(BoundedLru::new(8)),
+            nft_idx_neg_cache: RwLock::new(HashMap::new()),
+            nft_idx_inflight: std::sync::Mutex::new(HashMap::new()),
             op_sem: Arc::new(Semaphore::new(4)),
             tx_global_headers: RwLock::new(HashMap::new()),
             disk_cache_dir: None,
@@ -4816,5 +6953,508 @@ mod local_tests {
         attach_historical_state_fields(&mut resp_no_hash, None, 50);
         assert!(resp_no_hash.get("ledger_hash").is_none());
         assert_eq!(resp_no_hash["limit"], 50);
+    }
+
+    #[tokio::test]
+    async fn book_changes_computes_exact_ohlc_volumes_and_bounds() {
+        use xrpl_codec::{serialize, sf, Currency, LedgerEntryType, STAmount, STArray, STObject};
+
+        let issuer = AccountId::from_base58("rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B").unwrap();
+        let usd = Currency::from_iso("USD").unwrap();
+
+        let make_offer_meta = |tx_idx: u32,
+                               result: u8,
+                               prev_xrp: u64,
+                               fin_xrp: u64,
+                               prev_usd: (i128, i32),
+                               fin_usd: (i128, i32)|
+         -> Vec<u8> {
+            let mut prev = STObject::new();
+            prev.set_amount(sf::TAKER_GETS, STAmount::xrp(prev_xrp).unwrap())
+                .unwrap();
+            prev.set_amount(
+                sf::TAKER_PAYS,
+                STAmount::iou(prev_usd.0, prev_usd.1, usd, issuer).unwrap(),
+            )
+            .unwrap();
+            let mut fin = STObject::new();
+            fin.set_amount(sf::TAKER_GETS, STAmount::xrp(fin_xrp).unwrap())
+                .unwrap();
+            fin.set_amount(
+                sf::TAKER_PAYS,
+                STAmount::iou(fin_usd.0, fin_usd.1, usd, issuer).unwrap(),
+            )
+            .unwrap();
+            let mut node = STObject::new();
+            node.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Offer as u16)
+                .unwrap();
+            node.set_object(sf::PREVIOUS_FIELDS, prev).unwrap();
+            node.set_object(sf::FINAL_FIELDS, fin).unwrap();
+
+            let mut meta = STObject::new();
+            meta.set_u8(sf::TRANSACTION_RESULT, result).unwrap();
+            meta.set_u32(sf::TRANSACTION_INDEX, tx_idx).unwrap();
+            let mut arr = STArray::new();
+            arr.push(sf::MODIFIED_NODE, node).unwrap();
+            meta.set_array(sf::AFFECTED_NODES, arr).unwrap();
+            serialize(&meta).unwrap()
+        };
+
+        // Out-of-order TransactionIndex:
+        // idx=1 (open): 2_000_000 drops / 1 USD -> rate 2_000_000
+        // idx=3 (close): 4_000_000 drops / 1 USD -> rate 4_000_000
+        // idx=2 (failed tec): ignored
+        let mut header = vec![0u8; 118];
+        header[0..4].copy_from_slice(&80_000_000u32.to_be_bytes());
+        header[112..116].copy_from_slice(&750_000_000u32.to_be_bytes());
+        let bl = BinaryLedger {
+            seq: 80_000_000,
+            header,
+            txs: vec![
+                (
+                    vec![],
+                    make_offer_meta(3, 0, 5_000_000, 1_000_000, (2, 0), (1, 0)),
+                ),
+                (
+                    vec![],
+                    make_offer_meta(2, 100, 9_000_000, 1_000_000, (5, 0), (1, 0)),
+                ),
+                (
+                    vec![],
+                    make_offer_meta(1, 0, 3_000_000, 1_000_000, (2, 0), (1, 0)),
+                ),
+            ],
+        };
+
+        let res = compute_book_changes_from_ledger(&bl).unwrap();
+        assert_eq!(res["status"], "success");
+        assert_eq!(res["type"], "bookChanges");
+        assert_eq!(res["ledger_index"], 80_000_000);
+        assert_eq!(res["ledger_time"], 750_000_000);
+        assert_eq!(res["validated"], true);
+        let changes = res["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0]["currency_a"], "XRP_drops");
+        assert_eq!(
+            changes[0]["currency_b"],
+            "rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B/USD"
+        );
+        assert_eq!(changes[0]["volume_a"], "6000000");
+        assert_eq!(changes[0]["volume_b"], "2");
+        assert_eq!(changes[0]["open"], "2000000");
+        assert_eq!(changes[0]["low"], "2000000");
+        assert_eq!(changes[0]["high"], "4000000");
+        assert_eq!(changes[0]["close"], "4000000");
+
+        let lh = make_test_reader_with_checkpoint(80_000_000);
+        assert_eq!(
+            lh.handle_book_changes_rpc(32_569, 90_000_000)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            lh.handle_book_changes_rpc(90_000_001, 90_000_000)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn transaction_entry_v1_v2_and_errors() {
+        use xrpl_codec::{serialize, sf, STAmount, STObject};
+
+        let acct = AccountId::from_base58("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh").unwrap();
+        let dest = AccountId::from_base58("rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe").unwrap();
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, 0).unwrap(); // Payment
+        tx.set_account(sf::ACCOUNT, acct).unwrap();
+        tx.set_account(sf::DESTINATION, dest).unwrap();
+        tx.set_amount(sf::AMOUNT, STAmount::xrp(1_000_000).unwrap())
+            .unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(12).unwrap()).unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        let tx_b = serialize(&tx).unwrap();
+        let tx_hash = sha512_half_prefixed(b"TXN\0", &tx_b);
+        let tx_hash_hex = hex::encode_upper(tx_hash);
+
+        let mut meta = STObject::new();
+        meta.set_u8(sf::TRANSACTION_RESULT, 0).unwrap();
+        meta.set_u32(sf::TRANSACTION_INDEX, 0).unwrap();
+        let meta_b = serialize(&meta).unwrap();
+
+        let mut header = vec![0u8; 118];
+        header[0..4].copy_from_slice(&85_000_000u32.to_be_bytes());
+        header[112..116].copy_from_slice(&850_181_025u32.to_be_bytes());
+        let expected_lh = hex::encode_upper(sha512_half_prefixed(b"LWR\0", &header));
+        let bl = BinaryLedger {
+            seq: 85_000_000,
+            header,
+            txs: vec![(tx_b, meta_b)],
+        };
+
+        // API v1
+        let v1 = extract_transaction_entry_from_ledger(&bl, &tx_hash, 1).unwrap();
+        assert_eq!(v1["status"], "success");
+        assert_eq!(v1["ledger_index"], 85_000_000);
+        assert_eq!(v1["ledger_hash"], expected_lh);
+        assert_eq!(v1["validated"], true);
+        assert_eq!(v1["tx_json"]["hash"], tx_hash_hex);
+        assert_eq!(v1["tx_json"]["Amount"], "1000000");
+        assert!(v1.get("metadata").is_some());
+        assert_eq!(v1["metadata"]["delivered_amount"], "1000000");
+
+        // API v2
+        let v2 = extract_transaction_entry_from_ledger(&bl, &tx_hash, 2).unwrap();
+        assert_eq!(v2["status"], "success");
+        assert_eq!(v2["hash"], tx_hash_hex);
+        assert_eq!(v2["ledger_index"], 85_000_000);
+        assert_eq!(v2["ledger_hash"], expected_lh);
+        assert_eq!(v2["close_time_iso"], "2026-12-10T01:23:45Z");
+        assert_eq!(v2["validated"], true);
+        assert_eq!(v2["tx_json"]["DeliverMax"], "1000000");
+        assert!(v2["tx_json"].get("Amount").is_none());
+        assert!(v2.get("meta").is_some());
+        assert!(v2.get("metadata").is_none());
+
+        // Absent tx -> txnNotFound
+        let absent = [0xAAu8; 32];
+        assert_eq!(
+            extract_transaction_entry_from_ledger(&bl, &absent, 2).unwrap_err(),
+            "txnNotFound"
+        );
+
+        // Malformed tx_hash -> invalidParams
+        let lh = make_test_reader_with_checkpoint(85_000_000);
+        assert_eq!(
+            lh.handle_transaction_entry_rpc("not-hex", 85_000_000, 2, 90_000_000)
+                .await
+                .unwrap_err(),
+            "invalidParams"
+        );
+    }
+
+    #[tokio::test]
+    async fn oracle_get_aggregate_price_and_deposit_authorized_from_checkpoint() {
+        use xrpl_codec::{serialize, sf, Currency, LedgerEntryType, STArray, STObject};
+
+        let cp_seq = 90_000_000u32;
+        let tip_seq = 91_000_000u32;
+        let lh = make_test_reader_with_checkpoint(cp_seq);
+
+        let acct1 = AccountId::from_base58("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh").unwrap();
+        let acct2 = AccountId::from_base58("rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe").unwrap();
+        let usd = Currency::from_iso("USD").unwrap();
+
+        let make_oracle_sle = |owner: AccountId, price: u64, scale: u8, time: u32| -> Vec<u8> {
+            let mut pd = STObject::new();
+            pd.set_currency(sf::BASE_ASSET, Currency::XRP).unwrap();
+            pd.set_currency(sf::QUOTE_ASSET, usd).unwrap();
+            pd.set_u64(sf::ASSET_PRICE, price).unwrap();
+            pd.set_u8(sf::SCALE, scale).unwrap();
+            let mut sle = STObject::new();
+            sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Oracle as u16)
+                .unwrap();
+            sle.set_account(sf::OWNER, owner).unwrap();
+            sle.set_u32(sf::LAST_UPDATE_TIME, time).unwrap();
+            let mut series = STArray::new();
+            series.push(sf::PRICE_DATA, pd).unwrap();
+            sle.set_array(sf::PRICE_DATA_SERIES, series).unwrap();
+            serialize(&sle).unwrap()
+        };
+
+        {
+            let mut cache = lh.state_entry_cache.write().await;
+            cache.insert(
+                (cp_seq, keylet_oracle(&acct1, 1)),
+                Some(make_oracle_sle(acct1, 50_000, 5, 780_000_100)), // 0.5
+            );
+            cache.insert(
+                (cp_seq, keylet_oracle(&acct2, 2)),
+                Some(make_oracle_sle(acct2, 70, 2, 780_000_200)), // 0.7
+            );
+            cache.insert(
+                (cp_seq, keylet_oracle(&acct1, 3)),
+                Some(make_oracle_sle(acct1, 900, 3, 780_000_150)), // 0.9
+            );
+
+            // DepositAuthorized test entries
+            let mut src_root = STObject::new();
+            src_root
+                .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot as u16)
+                .unwrap();
+            src_root.set_account(sf::ACCOUNT, acct1).unwrap();
+            src_root.set_u32(sf::FLAGS, 0).unwrap();
+            cache.insert(
+                (cp_seq, keylet_account(&acct1)),
+                Some(serialize(&src_root).unwrap()),
+            );
+
+            let mut dst_root = STObject::new();
+            dst_root
+                .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot as u16)
+                .unwrap();
+            dst_root.set_account(sf::ACCOUNT, acct2).unwrap();
+            dst_root.set_u32(sf::FLAGS, 0x0100_0000).unwrap(); // LSF_DEPOSIT_AUTH
+            cache.insert(
+                (cp_seq, keylet_account(&acct2)),
+                Some(serialize(&dst_root).unwrap()),
+            );
+            cache.insert((cp_seq, keylet_deposit_preauth(&acct2, &acct1)), None);
+        }
+
+        // 1) oracle_get
+        let og = lh
+            .handle_oracle_get_rpc(&acct1.to_base58(), 1, cp_seq, tip_seq)
+            .await
+            .unwrap()
+            .expect("oracle_get result");
+        assert_eq!(og["status"], "success");
+        assert_eq!(og["ledger_index"], cp_seq);
+        assert_eq!(og["validated"], true);
+        assert_eq!(og["oracle"]["LastUpdateTime"], 780_000_100);
+
+        // 2) get_aggregate_price (exact u128 mean of [0.5, 0.7, 0.9] = 0.7, median = 0.7)
+        let agg = lh
+            .handle_get_aggregate_price_rpc(
+                &json!({
+                    "base_asset": "XRP",
+                    "quote_asset": "USD",
+                    "oracles": [
+                        { "account": acct1.to_base58(), "oracle_document_id": 1 },
+                        { "account": acct2.to_base58(), "oracle_document_id": 2 },
+                        { "account": acct1.to_base58(), "oracle_document_id": 3 },
+                    ],
+                }),
+                cp_seq,
+                tip_seq,
+            )
+            .await
+            .unwrap()
+            .expect("aggregate price result");
+        assert_eq!(agg["status"], "success");
+        assert_eq!(agg["entire_set"]["mean"], "0.7");
+        assert_eq!(agg["entire_set"]["size"], 3);
+        assert_eq!(agg["median"], "0.7");
+        assert_eq!(agg["time"], 780_000_200);
+        assert_eq!(agg["ledger_index"], cp_seq);
+        assert_eq!(agg["validated"], true);
+
+        // 3) deposit_authorized: false without preauth, true after preauth added, true for self
+        let da_false = lh
+            .handle_deposit_authorized_rpc(&acct1.to_base58(), &acct2.to_base58(), cp_seq, tip_seq)
+            .await
+            .unwrap()
+            .expect("deposit_authorized false");
+        assert_eq!(da_false["deposit_authorized"], false);
+
+        let da_self = lh
+            .handle_deposit_authorized_rpc(&acct2.to_base58(), &acct2.to_base58(), cp_seq, tip_seq)
+            .await
+            .unwrap()
+            .expect("deposit_authorized self");
+        assert_eq!(da_self["deposit_authorized"], true);
+
+        lh.state_entry_cache
+            .write()
+            .await
+            .insert((cp_seq, keylet_deposit_preauth(&acct2, &acct1)), Some(vec![1]));
+        let da_true = lh
+            .handle_deposit_authorized_rpc(&acct1.to_base58(), &acct2.to_base58(), cp_seq, tip_seq)
+            .await
+            .unwrap()
+            .expect("deposit_authorized true");
+        assert_eq!(da_true["deposit_authorized"], true);
+
+        // 4) All 7 state_v3 RPCs fail closed when hi != cp_seq
+        let nft_hex = "00".repeat(32);
+        assert_eq!(
+            lh.handle_oracle_get_rpc(&acct1.to_base58(), 1, cp_seq + 1, tip_seq)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            lh.handle_get_aggregate_price_rpc(
+                &json!({
+                    "base_asset": "XRP",
+                    "quote_asset": "USD",
+                    "oracles": [{ "account": acct1.to_base58(), "oracle_document_id": 1 }],
+                }),
+                cp_seq + 1,
+                tip_seq,
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            lh.handle_deposit_authorized_rpc(
+                &acct1.to_base58(),
+                &acct2.to_base58(),
+                cp_seq + 1,
+                tip_seq,
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            lh.handle_noripple_check_rpc(&acct1.to_base58(), "user", false, 50, cp_seq + 1, tip_seq)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            lh.handle_vault_info_rpc(&json!({ "vault_id": nft_hex }), cp_seq + 1, tip_seq)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            lh.handle_nft_info_rpc(&nft_hex, None, cp_seq + 1, tip_seq)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            lh.handle_nft_offers_rpc(&nft_hex, true, 100, cp_seq + 1, tip_seq)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn nft_history_roar_shard_structural_filter_and_404_graceful_none() {
+        use xrpl_codec::{serialize, sf, STObject};
+
+        let nft_bytes = [0x42u8; 32];
+        let nft_hex = hex::encode_upper(nft_bytes);
+
+        // 1) 32-byte CHALNFT1 shard parsing
+        let mut bm = RoaringBitmap::new();
+        bm.insert(80_000_123);
+        bm.insert(80_000_456);
+        let mut bm_bytes = Vec::new();
+        bm.serialize_into(&mut bm_bytes).unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"CHALNFT1");
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&nft_bytes);
+        raw.extend_from_slice(&(bm_bytes.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&bm_bytes);
+        let parsed = find_nft_bitmap_in_raw(&raw, nft_bytes)
+            .unwrap()
+            .expect("bitmap found");
+        assert_eq!(parsed.iter().collect::<Vec<_>>(), vec![80_000_123, 80_000_456]);
+        assert!(find_nft_bitmap_in_raw(&raw, [0x99u8; 32]).unwrap().is_none());
+
+        // 1b) Forward scan hitting open pack caps `ledger_index_max` and emits continuation marker
+        {
+            let mut raw_empty = Vec::new();
+            raw_empty.extend_from_slice(b"CHALNFT1");
+            raw_empty.extend_from_slice(&0u32.to_le_bytes());
+            let lh_fwd = make_test_reader_with_checkpoint(80_000_000);
+            lh_fwd
+                .nft_idx_cache
+                .write()
+                .await
+                .insert(89_999_000, Arc::new(raw_empty));
+            let fwd_res = lh_fwd
+                .handle_nft_history_rpc(NftHistoryQuery {
+                    nft_id: &nft_hex,
+                    ledger_min: Some(89_999_000),
+                    ledger_max: Some(90_000_500),
+                    limit: 20,
+                    tip_seq: 90_000_500,
+                    binary: false,
+                    forward: true,
+                    api_version: 2,
+                    marker: None,
+                })
+                .await
+                .unwrap()
+                .expect("forward nft_history result");
+            assert_eq!(fwd_res["ledger_index_max"], 89_999_999);
+            assert_eq!(fwd_res["marker"]["ledger"], 90_000_000);
+            assert_eq!(fwd_res["marker"]["seq"], 0);
+        }
+
+        // 1c) Fail-closed when ANY shard in a multi-shard batch is missing
+        {
+            let mut raw_empty = Vec::new();
+            raw_empty.extend_from_slice(b"CHALNFT1");
+            raw_empty.extend_from_slice(&0u32.to_le_bytes());
+            let lh_partial = make_test_reader_with_checkpoint(80_000_000);
+            // Populate shard 89_999_000, leave 89_998_000 missing -> must return Ok(None)
+            lh_partial
+                .nft_idx_cache
+                .write()
+                .await
+                .insert(89_999_000, Arc::new(raw_empty));
+            let partial_res = lh_partial
+                .handle_nft_history_rpc(NftHistoryQuery {
+                    nft_id: &nft_hex,
+                    ledger_min: Some(89_998_000),
+                    ledger_max: Some(89_999_999),
+                    limit: 20,
+                    tip_seq: 90_000_500,
+                    binary: false,
+                    forward: false,
+                    api_version: 2,
+                    marker: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(partial_res, None);
+        }
+
+        // 2) Structural tx extraction (direct NFTokenID reference)
+        let acct = AccountId::from_base58("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh").unwrap();
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, 26).unwrap(); // NFTokenBurn
+        tx.set_account(sf::ACCOUNT, acct).unwrap();
+        tx.set_h256(sf::NFTOKEN_ID, xrpl_crypto::Hash256(nft_bytes))
+            .unwrap();
+        let tx_b = serialize(&tx).unwrap();
+        let mut meta = STObject::new();
+        meta.set_u8(sf::TRANSACTION_RESULT, 0).unwrap();
+        meta.set_u32(sf::TRANSACTION_INDEX, 4).unwrap();
+        let meta_b = serialize(&meta).unwrap();
+
+        let mut header = vec![0u8; 118];
+        header[0..4].copy_from_slice(&80_000_123u32.to_be_bytes());
+        header[112..116].copy_from_slice(&850_181_025u32.to_be_bytes());
+        let bl = BinaryLedger {
+            seq: 80_000_123,
+            header,
+            txs: vec![(tx_b, meta_b)],
+        };
+        let extracted = extract_nft_txs_from_ledger(&bl, nft_bytes, false, false, 2).unwrap();
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].0, 4);
+        assert_eq!(extracted[0].1["ledger_index"], 80_000_123);
+        assert_eq!(extracted[0].1["validated"], true);
+        assert_eq!(extracted[0].1["tx_json"]["NFTokenID"], nft_hex);
+
+        // 3) Missing nft_idx_v1 shards return Ok(None) gracefully
+        let lh = make_test_reader_with_checkpoint(80_000_000);
+        let res = lh
+            .handle_nft_history_rpc(NftHistoryQuery {
+                nft_id: &nft_hex,
+                ledger_min: Some(XLS20_ACTIVATION_LEDGER),
+                ledger_max: Some(80_000_999),
+                limit: 20,
+                tip_seq: 90_000_000,
+                binary: false,
+                forward: false,
+                api_version: 2,
+                marker: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(res, None);
     }
 }

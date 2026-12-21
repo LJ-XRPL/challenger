@@ -6,18 +6,18 @@
 
 // Tuple-heavy rayon/spawn_blocking pipelines; aliases would not make them clearer.
 #![allow(clippy::type_complexity)]
-mod blooms;
 mod checkpoints;
-// `pack` is public API via lib.rs (used by xrpl-formal); this binary's copy uses only part of it.
-#[allow(dead_code)]
-mod pack;
-mod r2;
 mod tx_global;
 mod xrpla;
 
 use challenger_archive::binary::{
-    decode_binary_ledger, encode_binary_ledger, encode_roaring_account_index, BinaryLedger,
+    decode_binary_ledger, encode_binary_ledger, encode_roaring_account_index,
+    encode_roaring_nft_index, BinaryLedger,
 };
+use challenger_archive::nft_idx::{
+    collect_tx_affected_nfts, DEFAULT_NFT_BACKFILL_START, XLS20_ACTIVATION_LEDGER,
+};
+use challenger_archive::{blooms, nft_idx, pack, r2};
 use pack::{encode_pack_with_codec, read_ledger_from_pack_with_dict, PackCodec, PackEntry};
 use r2::{ObjectStore, R2Client};
 use roaring::RoaringBitmap;
@@ -62,6 +62,8 @@ struct Config {
     build_blooms: bool,
     repair_dir_indexes: bool,
     build_tx_global: bool,
+    backfill_nft_idx: bool,
+    with_nft_blooms: bool,
     checkpoint_interval: u32,
     archive_url: String,
 }
@@ -97,26 +99,28 @@ fn parse_args() -> Result<Config, String> {
     let mut build_blooms = false;
     let mut repair_dir_indexes = false;
     let mut build_tx_global = false;
+    let mut backfill_nft_idx = false;
+    let mut with_nft_blooms = false;
     let mut checkpoint_interval: u32 = 1_000_000;
     let mut archive_url = "https://archive.lukejudges.com".to_owned();
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--from" => {
+            "--from" | "--start" => {
                 from_seq = Some(
                     args.next()
-                        .ok_or("--from requires ledger seq")?
+                        .ok_or("--from/--start requires ledger seq")?
                         .parse()
-                        .map_err(|_| "invalid --from")?,
+                        .map_err(|_| "invalid --from/--start")?,
                 );
             }
-            "--to" => {
+            "--to" | "--end" => {
                 to_seq = Some(
                     args.next()
-                        .ok_or("--to requires ledger seq")?
+                        .ok_or("--to/--end requires ledger seq")?
                         .parse()
-                        .map_err(|_| "invalid --to")?,
+                        .map_err(|_| "invalid --to/--end")?,
                 );
             }
             "--pack-size" => {
@@ -126,12 +130,12 @@ fn parse_args() -> Result<Config, String> {
                     .parse()
                     .map_err(|_| "invalid --pack-size")?;
             }
-            "--workers" => {
+            "--workers" | "--concurrency" => {
                 workers = args
                     .next()
-                    .ok_or("--workers requires N")?
+                    .ok_or("--workers/--concurrency requires N")?
                     .parse()
-                    .map_err(|_| "invalid --workers")?;
+                    .map_err(|_| "invalid --workers/--concurrency")?;
             }
             "--zstd-level" => {
                 zstd_level = args
@@ -217,6 +221,13 @@ fn parse_args() -> Result<Config, String> {
                 build_tx_global = true;
                 binary_mode = true;
             }
+            "backfill-nft-idx" | "--backfill-nft-idx" => {
+                backfill_nft_idx = true;
+                binary_mode = true;
+            }
+            "--with-blooms" | "--build-nft-blooms" => {
+                with_nft_blooms = true;
+            }
             "--checkpoint-interval" => {
                 checkpoint_interval = args
                     .next()
@@ -270,6 +281,8 @@ fn parse_args() -> Result<Config, String> {
         build_blooms,
         repair_dir_indexes,
         build_tx_global,
+        backfill_nft_idx,
+        with_nft_blooms,
         checkpoint_interval: checkpoint_interval.max(1000),
         archive_url,
     })
@@ -728,6 +741,30 @@ async fn main() -> Result<(), String> {
         };
         return tx_global::run_build_tx_global(Arc::new(store), from, to, work_dir, cfg.overwrite)
             .await;
+    }
+
+    if cfg.backfill_nft_idx {
+        let start = if cfg.from_seq == 0 {
+            DEFAULT_NFT_BACKFILL_START
+        } else {
+            cfg.from_seq
+        };
+        if cfg.to_seq == 0 {
+            return Err("backfill-nft-idx requires --end <SEQ> (or --to <SEQ>)".into());
+        }
+        return nft_idx::run_backfill_nft_idx(
+            Arc::new(store),
+            dict_bytes,
+            start,
+            cfg.to_seq,
+            cfg.pack_size,
+            cfg.workers,
+            cfg.zstd_level,
+            cfg.overwrite,
+            cfg.with_nft_blooms,
+            cfg.checkpoint_interval,
+        )
+        .await;
     }
 
     if cfg.build_checkpoints {
@@ -1516,26 +1553,41 @@ async fn run_live_tail(
                     let zstd_level = cfg.zstd_level;
                     let codec_c = Arc::clone(&codec);
 
-                    let (pack_blob, roar_zst, txfp_zst, accounts_cnt, raw_sum) =
+                    let (pack_blob, roar_zst, txfp_zst, nft_zst, accounts_cnt, nfts_cnt, raw_sum) =
                         tokio::task::spawn_blocking(
-                            move || -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, usize, u64), String> {
+                            move || -> Result<
+                                (Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>, usize, usize, u64),
+                                String,
+                            > {
                                 verify_binary_header_chain(&bucket)?;
                                 let mut entries = Vec::with_capacity(bucket.len());
                                 let mut roar_idx: BTreeMap<[u8; 20], RoaringBitmap> =
                                     BTreeMap::new();
+                                let mut nft_map: BTreeMap<[u8; 32], RoaringBitmap> =
+                                    BTreeMap::new();
+                                let emit_nft =
+                                    base.saturating_add(pack_size) > XLS20_ACTIVATION_LEDGER;
                                 let mut all_fps: Vec<([u8; 8], u32)> = Vec::new();
                                 let mut raw_sum = 0u64;
                                 for bl in &bucket {
                                     let mut seen: BTreeSet<[u8; 20]> = BTreeSet::new();
+                                    let mut seen_nfts: BTreeSet<[u8; 32]> = BTreeSet::new();
+                                    let scan_nfts = emit_nft && bl.seq >= XLS20_ACTIVATION_LEDGER;
                                     for (tx_b, meta_b) in &bl.txs {
                                         let txh = sha512_half_prefixed(b"TXN\0", tx_b);
                                         let mut p8 = [0u8; 8];
                                         p8.copy_from_slice(&txh[..8]);
                                         all_fps.push((p8, bl.seq));
                                         collect_tx_affected_accounts(tx_b, meta_b, &mut seen);
+                                        if scan_nfts {
+                                            collect_tx_affected_nfts(tx_b, meta_b, &mut seen_nfts);
+                                        }
                                     }
                                     for acct in seen {
                                         roar_idx.entry(acct).or_default().insert(bl.seq);
+                                    }
+                                    for nft in seen_nfts {
+                                        nft_map.entry(nft).or_default().insert(bl.seq);
                                     }
                                     let encoded = encode_binary_ledger(bl);
                                     raw_sum += encoded.len() as u64;
@@ -1559,7 +1611,27 @@ async fn run_live_tail(
                                     .map_err(|e| e.to_string())?;
                                 let txfp_zst = zstd::encode_all(txfp_raw.as_slice(), zstd_level)
                                     .map_err(|e| e.to_string())?;
-                                Ok((pack_blob, roar_zst, txfp_zst, roar_idx.len(), raw_sum))
+                                let nfts_cnt = nft_map.len();
+                                // Always emit a CHALNFT1 shard (even with count = 0) for post-XLS-20
+                                // packs so presence unambiguously proves "indexed & empty" vs 404.
+                                let nft_zst = if emit_nft {
+                                    let nft_raw = encode_roaring_nft_index(&nft_map)?;
+                                    Some(
+                                        zstd::encode_all(nft_raw.as_slice(), zstd_level)
+                                            .map_err(|e| e.to_string())?,
+                                    )
+                                } else {
+                                    None
+                                };
+                                Ok((
+                                    pack_blob,
+                                    roar_zst,
+                                    txfp_zst,
+                                    nft_zst,
+                                    roar_idx.len(),
+                                    nfts_cnt,
+                                    raw_sum,
+                                ))
                             },
                         )
                         .await
@@ -1567,14 +1639,23 @@ async fn run_live_tail(
 
                     let comp_kb = pack_blob.len() / 1024;
                     let ratio = raw_sum as f64 / (pack_blob.len().max(1) as f64);
-                    let (r1, r2, r3) = tokio::join!(
+                    let nft_key = format!("nft_idx_v1/{base:09}.roar.zst");
+                    let (r1, r2, r3, r4) = tokio::join!(
                         store.put(&pack_key, pack_blob, "application/octet-stream"),
                         store.put(&idx_key, roar_zst, "application/zstd"),
-                        store.put(&tx_key, txfp_zst, "application/zstd")
+                        store.put(&tx_key, txfp_zst, "application/zstd"),
+                        async {
+                            if let Some(blob) = nft_zst {
+                                store.put(&nft_key, blob, "application/zstd").await
+                            } else {
+                                Ok(())
+                            }
+                        }
                     );
                     r1?;
                     r2?;
                     r3?;
+                    r4?;
 
                     let now_ts = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
@@ -1606,6 +1687,7 @@ async fn run_live_tail(
                     info!(
                         pack = %pack_key,
                         accounts = accounts_cnt,
+                        nfts = nfts_cnt,
                         comp_kb,
                         ratio = format!("{ratio:.2}x"),
                         latest_seq = cur_seq,

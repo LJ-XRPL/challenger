@@ -3,5 +3,6 @@
 
 pub mod binary;
 pub mod blooms;
+pub mod nft_idx;
 pub mod pack;
 pub mod r2;
