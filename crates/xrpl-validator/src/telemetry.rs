@@ -43,6 +43,8 @@ pub fn message_type_wire_name(mt: MessageType) -> String {
         MessageType::MtReplayDeltaResponse => "mtREPLAY_DELTA_RESPONSE".to_owned(),
         MessageType::MtHaveTransactions => "mtHAVE_TRANSACTIONS".to_owned(),
         MessageType::MtTransactions => "mtTRANSACTIONS".to_owned(),
+        MessageType::MtHaveShortTxs => "mtHAVE_SHORT_TXS".to_owned(),
+        MessageType::MtGetShortTxs => "mtGET_SHORT_TXS".to_owned(),
         MessageType::Unknown(code) => format!("mtUNKNOWN_{code}"),
     }
 }
@@ -804,6 +806,16 @@ pub struct GossipEfficiencyTelemetry {
     pub tx_batch_frames_tx_total: u64,
     /// Total outbound coalesced multi-transaction writes flushed to peers.
     pub tx_coalesced_writes_total: u64,
+    /// Live count of active peers that negotiated `txrr2=1`.
+    pub txrr2_peers: usize,
+    /// Total short transaction IDs announced via outbound `TMHaveShortTxs`.
+    pub txrr2_short_ids_sent_total: u64,
+    /// Total inbound `TMHaveShortTxs` short IDs suppressed (already known locally).
+    pub txrr2_short_ids_suppressed_total: u64,
+    /// Total unseen short transaction IDs requested via outbound `TMGetShortTxs`.
+    pub txrr2_short_ids_pulled_total: u64,
+    /// Estimated wire bytes saved by `txrr2=1` short-ID duplicate suppression.
+    pub txrr2_estimated_bytes_saved: u64,
 }
 
 impl GossipEfficiencyTelemetry {
@@ -826,6 +838,11 @@ impl GossipEfficiencyTelemetry {
             duplicate_ratio_pct,
             tx_batch_frames_tx_total: stats.tx_batch_frames_tx_total,
             tx_coalesced_writes_total: stats.tx_coalesced_writes_total,
+            txrr2_peers: stats.txrr2_peers,
+            txrr2_short_ids_sent_total: stats.txrr2_short_ids_sent_total,
+            txrr2_short_ids_suppressed_total: stats.txrr2_short_ids_suppressed_total,
+            txrr2_short_ids_pulled_total: stats.txrr2_short_ids_pulled_total,
+            txrr2_estimated_bytes_saved: stats.txrr2_estimated_bytes_saved,
         }
     }
 }
@@ -1603,6 +1620,43 @@ pub fn render_prometheus_metrics(snap: &TelemetrySnapshot) -> String {
         "counter",
         snap.overlay.gossip_efficiency.tx_coalesced_writes_total,
     );
+    write_metric_u64(
+        &mut out,
+        "xrpl_overlay_gossip_txrr2_peers",
+        "Live count of active peers that negotiated txrr2=1.",
+        "gauge",
+        snap.overlay.gossip_efficiency.txrr2_peers as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_overlay_gossip_txrr2_short_ids_sent_total",
+        "Total short transaction IDs announced via outbound TMHaveShortTxs.",
+        "counter",
+        snap.overlay.gossip_efficiency.txrr2_short_ids_sent_total,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_overlay_gossip_txrr2_short_ids_suppressed_total",
+        "Total inbound TMHaveShortTxs short IDs suppressed locally.",
+        "counter",
+        snap.overlay
+            .gossip_efficiency
+            .txrr2_short_ids_suppressed_total,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_overlay_gossip_txrr2_short_ids_pulled_total",
+        "Total unseen short transaction IDs requested via outbound TMGetShortTxs.",
+        "counter",
+        snap.overlay.gossip_efficiency.txrr2_short_ids_pulled_total,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_overlay_gossip_txrr2_estimated_bytes_saved",
+        "Estimated wire bytes saved by txrr2=1 short-ID duplicate suppression.",
+        "counter",
+        snap.overlay.gossip_efficiency.txrr2_estimated_bytes_saved,
+    );
 
     if !snap.runtime.event_loop_stalls.is_empty() {
         let _ = writeln!(
@@ -1708,6 +1762,11 @@ mod tests {
             tx_rx_duplicate_bytes: 15_000,
             tx_batch_frames_tx_total: 12,
             tx_coalesced_writes_total: 18,
+            txrr2_peers: 6,
+            txrr2_short_ids_sent_total: 120,
+            txrr2_short_ids_suppressed_total: 90,
+            txrr2_short_ids_pulled_total: 15,
+            txrr2_estimated_bytes_saved: 90 * 412,
         });
         assert_eq!(snap.tx_rx_unique_total, 25);
         assert_eq!(snap.tx_rx_duplicate_total, 75);
@@ -1716,6 +1775,11 @@ mod tests {
         assert!((snap.duplicate_ratio_pct - 75.0).abs() < 1e-9);
         assert_eq!(snap.tx_batch_frames_tx_total, 12);
         assert_eq!(snap.tx_coalesced_writes_total, 18);
+        assert_eq!(snap.txrr2_peers, 6);
+        assert_eq!(snap.txrr2_short_ids_sent_total, 120);
+        assert_eq!(snap.txrr2_short_ids_suppressed_total, 90);
+        assert_eq!(snap.txrr2_short_ids_pulled_total, 15);
+        assert_eq!(snap.txrr2_estimated_bytes_saved, 90 * 412);
     }
 
     #[test]
@@ -1738,7 +1802,14 @@ mod tests {
         assert_eq!(tracker.ledgers.back().unwrap().ledger_seq, 25);
 
         // A stale ledger older than the oldest retained (seq 3 < 6) must be ignored.
-        tracker.record_arrival(3, "HASH_3".to_owned(), "n9stale".to_owned(), 999, false, true);
+        tracker.record_arrival(
+            3,
+            "HASH_3".to_owned(),
+            "n9stale".to_owned(),
+            999,
+            false,
+            true,
+        );
         assert_eq!(tracker.ledgers.len(), VALIDATION_RACE_MAX_LEDGERS);
         assert_eq!(tracker.ledgers.front().unwrap().ledger_seq, 6);
 
@@ -1775,7 +1846,14 @@ mod tests {
         let mut tracker = ValidationRaceTracker::default();
 
         // Observer-only ledger (no self arrival) -> self stats remain None.
-        tracker.record_arrival(100, "H100".to_owned(), "n9peer1".to_owned(), 10_000, false, true);
+        tracker.record_arrival(
+            100,
+            "H100".to_owned(),
+            "n9peer1".to_owned(),
+            10_000,
+            false,
+            true,
+        );
         let obs = tracker.snapshot();
         assert_eq!(obs.tracked_ledgers, 1);
         assert_eq!(obs.self_p50_delta_ms, None);
@@ -1789,24 +1867,108 @@ mod tests {
 
         // Add 4 ledgers where self participates with known ranks and deltas:
         // seq 101: self is 1st (delta 0ms)
-        tracker.record_arrival(101, "H101".to_owned(), "n9self".to_owned(), 20_000, true, true);
-        tracker.record_arrival(101, "H101".to_owned(), "n9p1".to_owned(), 20_040, false, true);
+        tracker.record_arrival(
+            101,
+            "H101".to_owned(),
+            "n9self".to_owned(),
+            20_000,
+            true,
+            true,
+        );
+        tracker.record_arrival(
+            101,
+            "H101".to_owned(),
+            "n9p1".to_owned(),
+            20_040,
+            false,
+            true,
+        );
 
         // seq 102: self is 2nd (delta 15ms)
-        tracker.record_arrival(102, "H102".to_owned(), "n9p1".to_owned(), 30_000, false, true);
-        tracker.record_arrival(102, "H102".to_owned(), "n9self".to_owned(), 30_015, true, true);
-        tracker.record_arrival(102, "H102".to_owned(), "n9p2".to_owned(), 30_030, false, false);
+        tracker.record_arrival(
+            102,
+            "H102".to_owned(),
+            "n9p1".to_owned(),
+            30_000,
+            false,
+            true,
+        );
+        tracker.record_arrival(
+            102,
+            "H102".to_owned(),
+            "n9self".to_owned(),
+            30_015,
+            true,
+            true,
+        );
+        tracker.record_arrival(
+            102,
+            "H102".to_owned(),
+            "n9p2".to_owned(),
+            30_030,
+            false,
+            false,
+        );
 
         // seq 103: self is 3rd (delta 50ms)
-        tracker.record_arrival(103, "H103".to_owned(), "n9p1".to_owned(), 40_000, false, true);
-        tracker.record_arrival(103, "H103".to_owned(), "n9p2".to_owned(), 40_020, false, true);
-        tracker.record_arrival(103, "H103".to_owned(), "n9self".to_owned(), 40_050, true, true);
+        tracker.record_arrival(
+            103,
+            "H103".to_owned(),
+            "n9p1".to_owned(),
+            40_000,
+            false,
+            true,
+        );
+        tracker.record_arrival(
+            103,
+            "H103".to_owned(),
+            "n9p2".to_owned(),
+            40_020,
+            false,
+            true,
+        );
+        tracker.record_arrival(
+            103,
+            "H103".to_owned(),
+            "n9self".to_owned(),
+            40_050,
+            true,
+            true,
+        );
 
         // seq 104: self is 4th (delta 120ms)
-        tracker.record_arrival(104, "H104".to_owned(), "n9p1".to_owned(), 50_000, false, true);
-        tracker.record_arrival(104, "H104".to_owned(), "n9p2".to_owned(), 50_030, false, true);
-        tracker.record_arrival(104, "H104".to_owned(), "n9p3".to_owned(), 50_080, false, true);
-        tracker.record_arrival(104, "H104".to_owned(), "n9self".to_owned(), 50_120, true, true);
+        tracker.record_arrival(
+            104,
+            "H104".to_owned(),
+            "n9p1".to_owned(),
+            50_000,
+            false,
+            true,
+        );
+        tracker.record_arrival(
+            104,
+            "H104".to_owned(),
+            "n9p2".to_owned(),
+            50_030,
+            false,
+            true,
+        );
+        tracker.record_arrival(
+            104,
+            "H104".to_owned(),
+            "n9p3".to_owned(),
+            50_080,
+            false,
+            true,
+        );
+        tracker.record_arrival(
+            104,
+            "H104".to_owned(),
+            "n9self".to_owned(),
+            50_120,
+            true,
+            true,
+        );
 
         let snap = tracker.snapshot();
         assert_eq!(snap.tracked_ledgers, 5);

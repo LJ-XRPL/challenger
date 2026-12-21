@@ -1,10 +1,10 @@
 //! Async Tokio peer state machine, ping/pong keepalive, and framed I/O session loop.
 
 use core::fmt;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -16,8 +16,11 @@ use xrpl_crypto::{Hash256, NodePublicKey, SecretKey};
 
 use crate::error::OverlayError;
 use crate::framing::try_decode_frame;
-use crate::handshake::{PeerHandshakeInfo, ProtocolVersion};
-use crate::messages::{NodeStatus, PeerMessage, PingType, TMPing, TMTransaction, TMTransactions};
+use crate::handshake::{derive_txrr2_key, short_tx_id, PeerHandshakeInfo, ProtocolVersion};
+use crate::messages::{
+    NodeStatus, PeerMessage, PingType, TMGetShortTxs, TMHaveShortTxs, TMPing, TMTransaction,
+    TMTransactions, TransactionStatus, MAX_GET_SHORT_TXS,
+};
 
 /// Unique identifier assigned to a connected peer within an [`crate::OverlayManager`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -203,6 +206,8 @@ fn estimate_event_bytes(event: &OverlayEvent) -> usize {
         }
         PeerMessage::GetLedger(g) => g.node_ids.len().saturating_mul(40),
         PeerMessage::HaveTransactions(h) => h.hashes.len().saturating_mul(32),
+        PeerMessage::HaveShortTxs(h) => h.short_ids.len().saturating_mul(8),
+        PeerMessage::GetShortTxs(g) => g.short_ids.len().saturating_mul(8),
         PeerMessage::ProposeSet(p) => {
             p.node_pub_key.len()
                 + p.signature.len()
@@ -641,6 +646,346 @@ const MAX_OUTBOUND_TX_BATCH_BYTES: usize = 256 * 1024;
 /// Default micro-linger window for coalescing outbound `TMTransaction` relays into `TMTransactions`.
 pub const DEFAULT_TX_BATCH_LINGER: Duration = Duration::from_millis(5);
 
+/// Maximum recent transactions retained in the shared `txrr2=1` pull-serving cache.
+pub(crate) const TXRR2_RECENT_TX_CACHE_CAP: usize = 4_096;
+/// Maximum announced `(short_id -> tx_hash)` entries tracked per `txrr2=1` peer.
+const TXRR2_ANNOUNCED_CAP: usize = 2_048;
+/// Maximum known short IDs retained per `txrr2=1` peer for O(1) duplicate suppression.
+const TXRR2_KNOWN_SHORT_IDS_CAP: usize = 4_096;
+/// Maximum short IDs batched into a single outbound `TMHaveShortTxs` frame.
+const TXRR2_SHORT_ID_BATCH_MAX: usize = 64;
+/// Linger interval for flushing outbound `TMHaveShortTxs` announcements.
+const TXRR2_SHORT_ID_LINGER: Duration = Duration::from_millis(20);
+/// Per-peer `TMGetShortTxs` -> `TMTransactions` pull response burst cap (`256 KiB`).
+const TXRR2_PULL_BUCKET_BURST_BYTES: f64 = (256 * 1024) as f64;
+/// Per-peer `TMGetShortTxs` -> `TMTransactions` pull response sustained rate (`1 MiB/s`).
+const TXRR2_PULL_BUCKET_RATE_BYTES_PER_SEC: f64 = (1024 * 1024) as f64;
+/// Maximum in-flight pull short IDs tracked per peer to dedup concurrent announcements.
+const TXRR2_INFLIGHT_PULL_CAP: usize = 1_024;
+/// Expiration window for in-flight pull short IDs.
+const TXRR2_INFLIGHT_PULL_TTL: Duration = Duration::from_secs(5);
+/// Conservative estimated bytes saved per suppressed short ID (`~420B avg tx - 8B short ID`).
+pub(crate) const TXRR2_ESTIMATED_BYTES_SAVED_PER_SUPPRESSED: u64 = 412;
+
+#[derive(Debug)]
+struct RecentTxCacheInner {
+    order: VecDeque<Hash256>,
+    by_hash: HashMap<Hash256, Bytes>,
+    cap: usize,
+}
+
+/// Shared bounded FIFO cache of recent raw `TMTransaction` blobs (`Hash256 -> Bytes`)
+/// used to serve `txrr2=1` `TMGetShortTxs` pulls in O(1) without touching the validator loop.
+#[derive(Debug)]
+pub(crate) struct RecentTxCache {
+    inner: StdMutex<RecentTxCacheInner>,
+}
+
+impl RecentTxCache {
+    pub(crate) fn new(cap: usize) -> Self {
+        let cap = cap.max(1);
+        Self {
+            inner: StdMutex::new(RecentTxCacheInner {
+                order: VecDeque::with_capacity(cap.min(4096)),
+                by_hash: HashMap::with_capacity(cap.min(4096)),
+                cap,
+            }),
+        }
+    }
+
+    pub(crate) fn insert(&self, hash: Hash256, raw_tx: Bytes) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.by_hash.contains_key(&hash) {
+            return;
+        }
+        while guard.order.len() >= guard.cap {
+            if let Some(evicted) = guard.order.pop_front() {
+                guard.by_hash.remove(&evicted);
+            }
+        }
+        guard.order.push_back(hash);
+        guard.by_hash.insert(hash, raw_tx);
+    }
+
+    pub(crate) fn get(&self, hash: &Hash256) -> Option<Bytes> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.by_hash.get(hash).cloned()
+    }
+
+    pub(crate) fn recent_hashes(&self) -> Vec<Hash256> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.order.iter().copied().collect()
+    }
+}
+
+/// Two-generation rotating set of 64-bit short transaction IDs bounded at `<= cap`.
+#[derive(Debug)]
+struct RotatingShortIdSet {
+    current: HashSet<u64>,
+    previous: HashSet<u64>,
+    max_gen: usize,
+}
+
+impl RotatingShortIdSet {
+    fn new(cap: usize) -> Self {
+        Self {
+            current: HashSet::new(),
+            previous: HashSet::new(),
+            max_gen: (cap / 2).max(1),
+        }
+    }
+
+    fn insert(&mut self, short_id: u64) {
+        if self.current.contains(&short_id) || self.previous.contains(&short_id) {
+            return;
+        }
+        if self.current.len() >= self.max_gen {
+            self.previous = std::mem::take(&mut self.current);
+        }
+        self.current.insert(short_id);
+    }
+
+    fn contains(&self, short_id: u64) -> bool {
+        self.current.contains(&short_id) || self.previous.contains(&short_id)
+    }
+}
+
+/// Strictly bounded per-peer map of short IDs *we announced to this peer*, removing entries
+/// on pull so a peer can only pull IDs we announced to it at most once (anti-amplification).
+#[derive(Debug)]
+struct Txrr2AnnouncedMap {
+    order: VecDeque<(u64, Hash256)>,
+    by_short_id: HashMap<u64, Hash256>,
+    cap: usize,
+}
+
+impl Txrr2AnnouncedMap {
+    fn new(cap: usize) -> Self {
+        Self {
+            order: VecDeque::with_capacity(cap.min(2048)),
+            by_short_id: HashMap::with_capacity(cap.min(2048)),
+            cap: cap.max(1),
+        }
+    }
+
+    fn record(&mut self, short_id: u64, tx_hash: Hash256) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.by_short_id.entry(short_id)
+        {
+            e.insert(tx_hash);
+            return;
+        }
+        while self.order.len() >= self.cap {
+            if let Some((old_id, old_hash)) = self.order.pop_front() {
+                if self.by_short_id.get(&old_id) == Some(&old_hash) {
+                    self.by_short_id.remove(&old_id);
+                }
+            }
+        }
+        self.order.push_back((short_id, tx_hash));
+        self.by_short_id.insert(short_id, tx_hash);
+    }
+
+    fn take(&mut self, short_id: u64) -> Option<Hash256> {
+        self.by_short_id.remove(&short_id)
+    }
+}
+
+/// Per-peer `txrr2=1` state, allocated only when `txrr2=1` is mutually negotiated.
+#[derive(Debug)]
+pub(crate) struct Txrr2PeerState {
+    pub(crate) key: [u8; 16],
+    announced: StdMutex<Txrr2AnnouncedMap>,
+    known_short_ids: StdMutex<RotatingShortIdSet>,
+    short_id_tx: mpsc::Sender<u64>,
+}
+
+impl Txrr2PeerState {
+    fn new(key: [u8; 16], short_id_tx: mpsc::Sender<u64>, seed_hashes: &[Hash256]) -> Self {
+        let mut known = RotatingShortIdSet::new(TXRR2_KNOWN_SHORT_IDS_CAP);
+        for hash in seed_hashes {
+            known.insert(short_tx_id(&key, hash));
+        }
+        Self {
+            key,
+            announced: StdMutex::new(Txrr2AnnouncedMap::new(TXRR2_ANNOUNCED_CAP)),
+            known_short_ids: StdMutex::new(known),
+            short_id_tx,
+        }
+    }
+
+    pub(crate) fn enqueue_announcement(&self, tx_hash: Hash256) -> bool {
+        let sid = short_tx_id(&self.key, &tx_hash);
+        {
+            let mut announced = self.announced.lock().unwrap_or_else(|e| e.into_inner());
+            announced.record(sid, tx_hash);
+        }
+        if self.short_id_tx.try_send(sid).is_ok() {
+            true
+        } else {
+            let mut announced = self.announced.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = announced.take(sid);
+            false
+        }
+    }
+
+    pub(crate) fn take_announced(&self, short_id: u64) -> Option<Hash256> {
+        self.announced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(short_id)
+    }
+
+    pub(crate) fn mark_known_tx_hash(&self, tx_hash: &Hash256) {
+        let sid = short_tx_id(&self.key, tx_hash);
+        self.known_short_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(sid);
+    }
+
+    pub(crate) fn is_known_short_id(&self, short_id: u64) -> bool {
+        self.known_short_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(short_id)
+    }
+}
+
+/// Per-peer byte token bucket capping `TMGetShortTxs` -> `TMTransactions` pull response bandwidth.
+#[derive(Debug)]
+struct Txrr2PullBucket {
+    tokens: f64,
+    capacity: f64,
+    rate_per_sec: f64,
+    last_refill: Instant,
+}
+
+impl Txrr2PullBucket {
+    fn new(capacity: f64, rate_per_sec: f64) -> Self {
+        Self {
+            tokens: capacity,
+            capacity,
+            rate_per_sec,
+            last_refill: Instant::now(),
+        }
+    }
+
+    fn try_consume(&mut self, bytes: usize) -> bool {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.last_refill = now;
+        self.tokens = (self.tokens + elapsed * self.rate_per_sec).min(self.capacity);
+        let cost = bytes as f64;
+        if self.tokens >= cost {
+            self.tokens -= cost;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Bounded in-flight short-ID set to deduplicate rapid repeated `TMHaveShortTxs` pulls.
+#[derive(Debug)]
+struct Txrr2InflightPulls {
+    order: VecDeque<(u64, Instant)>,
+    set: HashSet<u64>,
+    cap: usize,
+    ttl: Duration,
+}
+
+impl Txrr2InflightPulls {
+    fn new(cap: usize, ttl: Duration) -> Self {
+        Self {
+            order: VecDeque::with_capacity(cap.min(1024)),
+            set: HashSet::with_capacity(cap.min(1024)),
+            cap: cap.max(1),
+            ttl,
+        }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some(&(sid, ts)) = self.order.front() {
+            if now.duration_since(ts) >= self.ttl {
+                self.order.pop_front();
+                self.set.remove(&sid);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn insert(&mut self, short_id: u64, now: Instant) -> bool {
+        if self.set.contains(&short_id) {
+            return false;
+        }
+        while self.order.len() >= self.cap {
+            if let Some((old, _)) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        self.order.push_back((short_id, now));
+        self.set.insert(short_id);
+        true
+    }
+}
+
+/// Reader-task-local `txrr2=1` state (allocated only when `txrr2=1` is negotiated).
+#[derive(Debug)]
+struct Txrr2ReaderState {
+    shared: Arc<Txrr2PeerState>,
+    pull_bucket: Txrr2PullBucket,
+    inflight_pulls: Txrr2InflightPulls,
+}
+
+impl Txrr2ReaderState {
+    fn new(shared: Arc<Txrr2PeerState>) -> Self {
+        Self {
+            shared,
+            pull_bucket: Txrr2PullBucket::new(
+                TXRR2_PULL_BUCKET_BURST_BYTES,
+                TXRR2_PULL_BUCKET_RATE_BYTES_PER_SEC,
+            ),
+            inflight_pulls: Txrr2InflightPulls::new(
+                TXRR2_INFLIGHT_PULL_CAP,
+                TXRR2_INFLIGHT_PULL_TTL,
+            ),
+        }
+    }
+}
+
+/// RAII guard keeping `GossipStats::txrr2_peers` exact across all peer exit paths.
+struct Txrr2PeerCounterGuard(Arc<GossipStats>);
+
+impl Txrr2PeerCounterGuard {
+    fn new(stats: Arc<GossipStats>) -> Self {
+        stats.txrr2_peers.fetch_add(1, Ordering::Relaxed);
+        Self(stats)
+    }
+}
+
+impl Drop for Txrr2PeerCounterGuard {
+    fn drop(&mut self) {
+        self.0.txrr2_peers.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Inserts a newly seen transaction into the shared `RecentTxCache` and records its
+/// per-link salted short ID in every active `txrr2=1` peer's known-short-ID set.
+pub(crate) fn record_tx_for_txrr2(
+    recent_tx_cache: &RecentTxCache,
+    table: &RwLock<PeerTable>,
+    tx_hash: Hash256,
+    raw_tx: &[u8],
+) {
+    recent_tx_cache.insert(tx_hash, Bytes::copy_from_slice(raw_tx));
+    if let Ok(tbl) = table.read() {
+        for handle in tbl.by_id.values() {
+            handle.mark_known_tx_hash(&tx_hash);
+        }
+    }
+}
+
 /// Returns `true` for consensus and control messages that must preempt bulk data/gossip
 /// on the outbound peer write path (matching `rippled` priority lane semantics).
 #[must_use]
@@ -668,12 +1013,38 @@ pub(crate) struct PeerHandle {
     priority_write_tx: mpsc::Sender<Bytes>,
     bulk_write_tx: mpsc::Sender<Bytes>,
     tx_batch_tx: mpsc::Sender<TMTransaction>,
+    txrr2: Option<Arc<Txrr2PeerState>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
 impl PeerHandle {
     pub(crate) fn snapshot(&self) -> PeerInfo {
         self.info.read().expect("peer info lock poisoned").clone()
+    }
+
+    pub(crate) fn latency(&self) -> Option<Duration> {
+        self.info.read().ok().and_then(|i| i.latency)
+    }
+
+    pub(crate) fn is_txrr2(&self) -> bool {
+        self.txrr2.is_some()
+    }
+
+    pub(crate) fn enqueue_short_tx(&self, tx_hash: Hash256) -> bool {
+        self.txrr2
+            .as_ref()
+            .is_some_and(|state| state.enqueue_announcement(tx_hash))
+    }
+
+    pub(crate) fn mark_known_tx_hash(&self, tx_hash: &Hash256) {
+        if let Some(state) = &self.txrr2 {
+            state.mark_known_tx_hash(tx_hash);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn txrr2_key(&self) -> Option<[u8; 16]> {
+        self.txrr2.as_ref().map(|s| s.key)
     }
 
     pub(crate) fn try_send_bytes_for(
@@ -900,6 +1271,16 @@ pub struct GossipStatsSnapshot {
     pub tx_batch_frames_tx_total: u64,
     /// Total outbound coalesced multi-transaction writes flushed to peers.
     pub tx_coalesced_writes_total: u64,
+    /// Live count of active peers that negotiated `txrr2=1`.
+    pub txrr2_peers: usize,
+    /// Total short transaction IDs announced via outbound `TMHaveShortTxs`.
+    pub txrr2_short_ids_sent_total: u64,
+    /// Total inbound `TMHaveShortTxs` short IDs suppressed (already known locally).
+    pub txrr2_short_ids_suppressed_total: u64,
+    /// Total unseen short transaction IDs requested via outbound `TMGetShortTxs`.
+    pub txrr2_short_ids_pulled_total: u64,
+    /// Estimated wire bytes saved by `txrr2=1` short-ID duplicate suppression.
+    pub txrr2_estimated_bytes_saved: u64,
 }
 
 /// Shared lock-free atomic counters for inbound duplicate-gossip waste and outbound tx batching.
@@ -911,6 +1292,11 @@ pub(crate) struct GossipStats {
     tx_rx_duplicate_bytes: AtomicU64,
     tx_batch_frames_tx_total: AtomicU64,
     tx_coalesced_writes_total: AtomicU64,
+    txrr2_peers: AtomicUsize,
+    txrr2_short_ids_sent_total: AtomicU64,
+    txrr2_short_ids_suppressed_total: AtomicU64,
+    txrr2_short_ids_pulled_total: AtomicU64,
+    txrr2_estimated_bytes_saved: AtomicU64,
 }
 
 impl GossipStats {
@@ -940,6 +1326,28 @@ impl GossipStats {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    #[inline]
+    pub(crate) fn record_txrr2_short_ids_sent(&self, count: u64) {
+        self.txrr2_short_ids_sent_total
+            .fetch_add(count, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_txrr2_suppressed(&self, count: u64) {
+        self.txrr2_short_ids_suppressed_total
+            .fetch_add(count, Ordering::Relaxed);
+        self.txrr2_estimated_bytes_saved.fetch_add(
+            count.saturating_mul(TXRR2_ESTIMATED_BYTES_SAVED_PER_SUPPRESSED),
+            Ordering::Relaxed,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn record_txrr2_pulled(&self, count: u64) {
+        self.txrr2_short_ids_pulled_total
+            .fetch_add(count, Ordering::Relaxed);
+    }
+
     pub(crate) fn snapshot(&self) -> GossipStatsSnapshot {
         GossipStatsSnapshot {
             tx_rx_unique_total: self.tx_rx_unique_total.load(Ordering::Relaxed),
@@ -948,6 +1356,13 @@ impl GossipStats {
             tx_rx_duplicate_bytes: self.tx_rx_duplicate_bytes.load(Ordering::Relaxed),
             tx_batch_frames_tx_total: self.tx_batch_frames_tx_total.load(Ordering::Relaxed),
             tx_coalesced_writes_total: self.tx_coalesced_writes_total.load(Ordering::Relaxed),
+            txrr2_peers: self.txrr2_peers.load(Ordering::Relaxed),
+            txrr2_short_ids_sent_total: self.txrr2_short_ids_sent_total.load(Ordering::Relaxed),
+            txrr2_short_ids_suppressed_total: self
+                .txrr2_short_ids_suppressed_total
+                .load(Ordering::Relaxed),
+            txrr2_short_ids_pulled_total: self.txrr2_short_ids_pulled_total.load(Ordering::Relaxed),
+            txrr2_estimated_bytes_saved: self.txrr2_estimated_bytes_saved.load(Ordering::Relaxed),
         }
     }
 }
@@ -972,6 +1387,7 @@ pub(crate) struct PeerSessionArgs<S> {
     pub(crate) manager_shutdown_rx: watch::Receiver<bool>,
     pub(crate) verify_consensus_signatures: bool,
     pub(crate) tx_dedup: Option<Arc<TxDedupFilter>>,
+    pub(crate) recent_tx_cache: Arc<RecentTxCache>,
     pub(crate) trusted_signers: Arc<std::sync::RwLock<Option<std::collections::HashSet<Vec<u8>>>>>,
 }
 
@@ -1018,11 +1434,24 @@ where
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (ready_tx, ready_rx) = oneshot::channel();
 
+    let (txrr2_state, short_id_rx) = if args.handshake.txrr2_enabled {
+        let key = derive_txrr2_key(&args.handshake.shared_cookie);
+        let (sid_tx, sid_rx) = mpsc::channel::<u64>(512);
+        let seed_hashes = args.recent_tx_cache.recent_hashes();
+        (
+            Some(Arc::new(Txrr2PeerState::new(key, sid_tx, &seed_hashes))),
+            Some(sid_rx),
+        )
+    } else {
+        (None, None)
+    };
+
     let handle = PeerHandle {
         info: Arc::clone(&info),
         priority_write_tx: priority_write_tx.clone(),
-        bulk_write_tx,
+        bulk_write_tx: bulk_write_tx.clone(),
         tx_batch_tx,
+        txrr2: txrr2_state.clone(),
         shutdown_tx,
     };
 
@@ -1039,8 +1468,11 @@ where
         info,
         priority_write_tx,
         priority_write_rx,
+        bulk_write_tx,
         bulk_write_rx,
         tx_batch_rx,
+        txrr2_state,
+        short_id_rx,
         shutdown_rx,
         args.manager_shutdown_rx,
         ready_rx,
@@ -1048,6 +1480,7 @@ where
         args.table,
         args.verify_consensus_signatures,
         args.tx_dedup,
+        args.recent_tx_cache,
         args.trusted_signers,
         args.pings_sent,
         args.gossip_stats,
@@ -1073,8 +1506,11 @@ async fn run_peer_session<S>(
     info: Arc<RwLock<PeerInfo>>,
     write_tx: mpsc::Sender<Bytes>,
     mut priority_write_rx: mpsc::Receiver<Bytes>,
+    bulk_write_tx: mpsc::Sender<Bytes>,
     mut bulk_write_rx: mpsc::Receiver<Bytes>,
     mut tx_batch_rx: mpsc::Receiver<TMTransaction>,
+    txrr2_state: Option<Arc<Txrr2PeerState>>,
+    mut short_id_rx: Option<mpsc::Receiver<u64>>,
     mut shutdown_rx: watch::Receiver<bool>,
     mut manager_shutdown_rx: watch::Receiver<bool>,
     ready_rx: oneshot::Receiver<()>,
@@ -1082,6 +1518,7 @@ async fn run_peer_session<S>(
     table: Arc<RwLock<PeerTable>>,
     verify_consensus_signatures: bool,
     tx_dedup: Option<Arc<TxDedupFilter>>,
+    recent_tx_cache: Arc<RecentTxCache>,
     trusted_signers: Arc<std::sync::RwLock<Option<std::collections::HashSet<Vec<u8>>>>>,
     pings_sent: Arc<AtomicU64>,
     gossip_stats: Arc<GossipStats>,
@@ -1091,6 +1528,11 @@ async fn run_peer_session<S>(
     if ready_rx.await.is_err() {
         return;
     }
+
+    let _txrr2_peer_guard = txrr2_state
+        .as_ref()
+        .map(|_| Txrr2PeerCounterGuard::new(Arc::clone(&gossip_stats)));
+    let mut txrr2_reader = txrr2_state.map(Txrr2ReaderState::new);
 
     // Emit PeerConnected from inside the peer session task (before processing any
     // leftover or socket frames) so `OverlayHandle::connect()` and inbound handshakes
@@ -1131,6 +1573,44 @@ async fn run_peer_session<S>(
         let mut pending_txs: Vec<TMTransaction> = Vec::new();
         let mut pending_tx_bytes: usize = 0;
         let mut tx_linger_deadline: Option<tokio::time::Instant> = None;
+        let mut pending_short_ids: Vec<u64> = Vec::new();
+        let mut short_id_linger_deadline: Option<tokio::time::Instant> = None;
+
+        async fn flush_short_id_batch<W: AsyncWrite + Unpin>(
+            peer_id: PeerId,
+            writer: &mut W,
+            pending_short_ids: &mut Vec<u64>,
+            short_id_linger_deadline: &mut Option<tokio::time::Instant>,
+            timeout: Duration,
+            gossip_stats: &GossipStats,
+        ) -> Result<(), &'static str> {
+            *short_id_linger_deadline = None;
+            if pending_short_ids.is_empty() {
+                return Ok(());
+            }
+            let short_ids = std::mem::take(pending_short_ids);
+            let count = short_ids.len() as u64;
+            let msg = PeerMessage::HaveShortTxs(TMHaveShortTxs { short_ids });
+            let mut frame = BytesMut::new();
+            if let Err(err) = msg.encode_frame(&mut frame) {
+                tracing::warn!(%peer_id, error = %err, "dropped outbound TMHaveShortTxs that failed wire encoding");
+                return Ok(());
+            }
+            let bytes = frame.freeze();
+            match tokio::time::timeout(timeout, async {
+                writer.write_all(&bytes).await?;
+                writer.flush().await
+            })
+            .await
+            {
+                Ok(Ok(())) => {
+                    gossip_stats.record_txrr2_short_ids_sent(count);
+                    Ok(())
+                }
+                Ok(Err(_)) => Err("write error"),
+                Err(_) => Err("write timeout"),
+            }
+        }
 
         #[allow(clippy::too_many_arguments)]
         async fn flush_tx_batch<W: AsyncWrite + Unpin>(
@@ -1384,6 +1864,71 @@ async fn run_peer_session<S>(
                         }
                     }
                 }
+                maybe_sid = async {
+                    match short_id_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if short_id_rx.is_some() && pending_short_ids.len() < TXRR2_SHORT_ID_BATCH_MAX => {
+                    let Some(sid) = maybe_sid else {
+                        short_id_rx = None;
+                        continue;
+                    };
+                    pending_short_ids.push(sid);
+                    if let Some(rx) = short_id_rx.as_mut() {
+                        while pending_short_ids.len() < TXRR2_SHORT_ID_BATCH_MAX {
+                            let Ok(next_sid) = rx.try_recv() else {
+                                break;
+                            };
+                            pending_short_ids.push(next_sid);
+                        }
+                    }
+                    if pending_short_ids.len() >= TXRR2_SHORT_ID_BATCH_MAX {
+                        if let Err(reason) = flush_short_id_batch(
+                            peer_id,
+                            &mut writer,
+                            &mut pending_short_ids,
+                            &mut short_id_linger_deadline,
+                            WRITE_TIMEOUT,
+                            &writer_gossip_stats,
+                        )
+                        .await
+                        {
+                            exit_reason = Some(reason);
+                            break;
+                        }
+                    } else if short_id_linger_deadline.is_none() {
+                        short_id_linger_deadline =
+                            Some(tokio::time::Instant::now() + TXRR2_SHORT_ID_LINGER);
+                    }
+                }
+                _ = async {
+                    if let Some(deadline) = short_id_linger_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    }
+                }, if short_id_linger_deadline.is_some() => {
+                    if let Some(rx) = short_id_rx.as_mut() {
+                        while pending_short_ids.len() < TXRR2_SHORT_ID_BATCH_MAX {
+                            let Ok(next_sid) = rx.try_recv() else {
+                                break;
+                            };
+                            pending_short_ids.push(next_sid);
+                        }
+                    }
+                    if let Err(reason) = flush_short_id_batch(
+                        peer_id,
+                        &mut writer,
+                        &mut pending_short_ids,
+                        &mut short_id_linger_deadline,
+                        WRITE_TIMEOUT,
+                        &writer_gossip_stats,
+                    )
+                    .await
+                    {
+                        exit_reason = Some(reason);
+                        break;
+                    }
+                }
             }
         }
         // Best-effort bounded flush of any lingering transactions on graceful shutdown.
@@ -1428,6 +1973,7 @@ async fn run_peer_session<S>(
         &mut control_limiter,
         &info,
         &write_tx,
+        &bulk_write_tx,
         &event_tx,
         &table,
         &pings_sent,
@@ -1436,6 +1982,8 @@ async fn run_peer_session<S>(
         &mut manager_shutdown_rx,
         verify_consensus_signatures,
         tx_dedup.as_deref(),
+        Some(recent_tx_cache.as_ref()),
+        txrr2_reader.as_mut(),
         &trusted_signers,
     )
     .await
@@ -1525,6 +2073,7 @@ async fn run_peer_session<S>(
                             &mut control_limiter,
                             &info,
                             &write_tx,
+                            &bulk_write_tx,
                             &event_tx,
                             &table,
                             &pings_sent,
@@ -1533,6 +2082,8 @@ async fn run_peer_session<S>(
                             &mut manager_shutdown_rx,
                             verify_consensus_signatures,
                             tx_dedup.as_deref(),
+                            Some(recent_tx_cache.as_ref()),
+                            txrr2_reader.as_mut(),
                             &trusted_signers,
                         ).await {
                             disconnect_reason = reason;
@@ -1750,6 +2301,7 @@ async fn process_buffered_frames(
     control_limiter: &mut PeerControlLimiter,
     info: &Arc<RwLock<PeerInfo>>,
     write_tx: &mpsc::Sender<Bytes>,
+    bulk_write_tx: &mpsc::Sender<Bytes>,
     event_tx: &OverlayEventSender,
     table: &Arc<RwLock<PeerTable>>,
     pings_sent: &AtomicU64,
@@ -1758,6 +2310,8 @@ async fn process_buffered_frames(
     manager_shutdown_rx: &mut watch::Receiver<bool>,
     verify_consensus_signatures: bool,
     tx_dedup: Option<&TxDedupFilter>,
+    recent_tx_cache: Option<&RecentTxCache>,
+    mut txrr2_reader: Option<&mut Txrr2ReaderState>,
     trusted_signers: &std::sync::RwLock<Option<std::collections::HashSet<Vec<u8>>>>,
 ) -> Result<(), String> {
     loop {
@@ -1871,8 +2425,8 @@ async fn process_buffered_frames(
             }
             PeerMessage::Transaction(tx) => {
                 let raw_bytes = tx.raw_transaction.len() as u64;
+                let tx_id = tx.transaction_id();
                 if let Some(dedup) = tx_dedup {
-                    let tx_id = tx.transaction_id();
                     if !dedup.check_and_insert_from(tx_id.0, peer_id) {
                         gossip_stats.record_rx_duplicate(raw_bytes);
                         tracing::trace!(
@@ -1884,14 +2438,21 @@ async fn process_buffered_frames(
                     }
                 }
                 gossip_stats.record_rx_unique(raw_bytes);
+                if let Some(cache) = recent_tx_cache {
+                    record_tx_for_txrr2(cache, table, tx_id, &tx.raw_transaction);
+                }
             }
             PeerMessage::Transactions(batch) => {
                 if let Some(dedup) = tx_dedup {
                     let before = batch.transactions.len();
                     batch.transactions.retain(|tx| {
                         let raw_bytes = tx.raw_transaction.len() as u64;
-                        if dedup.check_and_insert_from(tx.transaction_id().0, peer_id) {
+                        let tx_id = tx.transaction_id();
+                        if dedup.check_and_insert_from(tx_id.0, peer_id) {
                             gossip_stats.record_rx_unique(raw_bytes);
+                            if let Some(cache) = recent_tx_cache {
+                                record_tx_for_txrr2(cache, table, tx_id, &tx.raw_transaction);
+                            }
                             true
                         } else {
                             gossip_stats.record_rx_duplicate(raw_bytes);
@@ -1913,8 +2474,79 @@ async fn process_buffered_frames(
                 } else {
                     for tx in &batch.transactions {
                         gossip_stats.record_rx_unique(tx.raw_transaction.len() as u64);
+                        if let Some(cache) = recent_tx_cache {
+                            record_tx_for_txrr2(
+                                cache,
+                                table,
+                                tx.transaction_id(),
+                                &tx.raw_transaction,
+                            );
+                        }
                     }
                 }
+            }
+            PeerMessage::HaveShortTxs(have) => {
+                if let Some(reader) = txrr2_reader.as_deref_mut() {
+                    let now = Instant::now();
+                    reader.inflight_pulls.prune(now);
+                    let mut suppressed = 0u64;
+                    let mut to_pull = Vec::new();
+                    for &sid in &have.short_ids {
+                        if reader.shared.is_known_short_id(sid) {
+                            suppressed += 1;
+                        } else if reader.inflight_pulls.insert(sid, now) {
+                            to_pull.push(sid);
+                        }
+                    }
+                    if suppressed > 0 {
+                        gossip_stats.record_txrr2_suppressed(suppressed);
+                    }
+                    if !to_pull.is_empty() {
+                        for chunk in to_pull.chunks(MAX_GET_SHORT_TXS) {
+                            let req = PeerMessage::GetShortTxs(TMGetShortTxs {
+                                short_ids: chunk.to_vec(),
+                            });
+                            let mut frame = BytesMut::new();
+                            if req.encode_frame(&mut frame).is_ok()
+                                && bulk_write_tx.try_send(frame.freeze()).is_ok()
+                            {
+                                gossip_stats.record_txrr2_pulled(chunk.len() as u64);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            PeerMessage::GetShortTxs(req) => {
+                if let (Some(reader), Some(cache)) = (txrr2_reader.as_deref_mut(), recent_tx_cache)
+                {
+                    let mut txs = Vec::new();
+                    for &sid in &req.short_ids {
+                        let Some(tx_hash) = reader.shared.take_announced(sid) else {
+                            continue;
+                        };
+                        let Some(raw) = cache.get(&tx_hash) else {
+                            continue;
+                        };
+                        if !reader.pull_bucket.try_consume(raw.len()) {
+                            break;
+                        }
+                        txs.push(TMTransaction {
+                            raw_transaction: raw.to_vec(),
+                            status: TransactionStatus::TsNew,
+                            receive_timestamp: None,
+                            deferred: None,
+                        });
+                    }
+                    if !txs.is_empty() {
+                        let reply = PeerMessage::Transactions(TMTransactions { transactions: txs });
+                        let mut frame = BytesMut::new();
+                        if reply.encode_frame(&mut frame).is_ok() {
+                            let _ = bulk_write_tx.try_send(frame.freeze());
+                        }
+                    }
+                }
+                continue;
             }
             PeerMessage::HaveTransactionSet(_) => {
                 if !control_limiter.allow_have_tx_set() {
@@ -2444,6 +3076,7 @@ mod tests {
             &mut limiter,
             &info,
             &write_tx,
+            &write_tx,
             &event_tx,
             &table,
             &pings_sent,
@@ -2451,6 +3084,8 @@ mod tests {
             &mut peer_sd_rx,
             &mut mgr_sd_rx,
             true,
+            None,
+            None,
             None,
             &std::sync::RwLock::new(None),
         )
@@ -2569,6 +3204,7 @@ mod tests {
             &mut limiter1,
             &info1,
             &wtx1,
+            &wtx1,
             &event_tx,
             &table,
             &pings_sent,
@@ -2577,6 +3213,8 @@ mod tests {
             &mut msd_rx,
             true,
             Some(&dedup),
+            None,
+            None,
             &std::sync::RwLock::new(None),
         )
         .await
@@ -2657,6 +3295,7 @@ mod tests {
             &mut limiter2,
             &info2,
             &wtx2,
+            &wtx2,
             &event_tx,
             &table,
             &pings_sent,
@@ -2665,6 +3304,8 @@ mod tests {
             &mut msd_rx,
             true,
             Some(&dedup),
+            None,
+            None,
             &std::sync::RwLock::new(None),
         )
         .await

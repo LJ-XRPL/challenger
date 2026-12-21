@@ -29,6 +29,8 @@ pub const MAX_PING_MESSAGE_SIZE: usize = 1_024;
 pub const fn max_payload_len(msg_type: MessageType) -> usize {
     match msg_type {
         MessageType::MtPing | MessageType::MtReplayDeltaReq => MAX_PING_MESSAGE_SIZE,
+        MessageType::MtHaveShortTxs => 8 * 1024,
+        MessageType::MtGetShortTxs => 4 * 1024,
         MessageType::MtLedgerData
         | MessageType::MtTransactions
         | MessageType::MtGetObjects
@@ -117,6 +119,10 @@ pub enum MessageType {
     MtHaveTransactions,
     /// Batched transaction relay (`mtTRANSACTIONS = 64`).
     MtTransactions,
+    /// Compact salted short-ID transaction availability (`mtHAVE_SHORT_TXS = 65`).
+    MtHaveShortTxs,
+    /// Compact salted short-ID transaction pull request (`mtGET_SHORT_TXS = 66`).
+    MtGetShortTxs,
     /// Unrecognized wire message type (skipped/delivered cleanly for forward compatibility).
     Unknown(u16),
 }
@@ -147,6 +153,8 @@ impl MessageType {
             60 => Self::MtReplayDeltaResponse,
             63 => Self::MtHaveTransactions,
             64 => Self::MtTransactions,
+            65 => Self::MtHaveShortTxs,
+            66 => Self::MtGetShortTxs,
             other => Self::Unknown(other),
         }
     }
@@ -176,6 +184,8 @@ impl MessageType {
             Self::MtReplayDeltaResponse => 60,
             Self::MtHaveTransactions => 63,
             Self::MtTransactions => 64,
+            Self::MtHaveShortTxs => 65,
+            Self::MtGetShortTxs => 66,
             Self::Unknown(code) => code,
         }
     }
@@ -205,6 +215,8 @@ impl MessageType {
             Self::MtReplayDeltaResponse => "replay_delta_response",
             Self::MtHaveTransactions => "have_transactions",
             Self::MtTransactions => "transactions",
+            Self::MtHaveShortTxs => "have_short_txs",
+            Self::MtGetShortTxs => "get_short_txs",
             Self::Unknown(_) => "unknown",
         }
     }
@@ -461,6 +473,8 @@ mod tests {
     fn per_message_type_payload_limits_enforced() {
         assert_eq!(max_payload_len(MessageType::MtPing), 1_024);
         assert_eq!(max_payload_len(MessageType::MtReplayDeltaReq), 1_024);
+        assert_eq!(max_payload_len(MessageType::MtHaveShortTxs), 8 * 1024);
+        assert_eq!(max_payload_len(MessageType::MtGetShortTxs), 4 * 1024);
         assert_eq!(max_payload_len(MessageType::MtValidation), 64 * 1024);
         assert_eq!(max_payload_len(MessageType::MtTransaction), 1024 * 1024);
         assert_eq!(max_payload_len(MessageType::MtLedgerData), 16 * 1024 * 1024);

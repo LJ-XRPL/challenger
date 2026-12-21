@@ -2346,6 +2346,97 @@ impl ProtoMessage for TMHaveTransactions {
     }
 }
 
+/// Maximum short transaction IDs permitted in a single [`TMHaveShortTxs`] message.
+pub const MAX_HAVE_SHORT_TXS: usize = 512;
+
+/// Maximum short transaction IDs permitted in a single [`TMGetShortTxs`] message.
+pub const MAX_GET_SHORT_TXS: usize = 256;
+
+fn encode_packed_short_ids(writer: &mut ProtoWriter, short_ids: &[u64]) {
+    if short_ids.is_empty() {
+        return;
+    }
+    let mut buf = Vec::with_capacity(short_ids.len() * 8);
+    for &id in short_ids {
+        buf.extend_from_slice(&id.to_le_bytes());
+    }
+    writer.write_bytes(1, &buf);
+}
+
+fn decode_packed_short_ids(
+    bytes: &[u8],
+    max_ids: usize,
+    msg_name: &'static str,
+) -> Result<Vec<u64>, OverlayError> {
+    let mut reader = ProtoReader::new(bytes);
+    let mut short_ids = Vec::new();
+    while let Some((field, wt)) = reader.read_tag()? {
+        match field {
+            1 => {
+                let raw = reader.read_bytes(wt)?;
+                if !raw.len().is_multiple_of(8) {
+                    return Err(OverlayError::Protobuf(format!(
+                        "{msg_name}.short_ids payload length {} is not a multiple of 8",
+                        raw.len()
+                    )));
+                }
+                let count = raw.len() / 8;
+                if short_ids.len().saturating_add(count) > max_ids {
+                    return Err(OverlayError::Protobuf(format!(
+                        "{msg_name}.short_ids exceeds maximum of {max_ids} entries"
+                    )));
+                }
+                short_ids.reserve(count);
+                for &arr in raw.as_chunks::<8>().0 {
+                    short_ids.push(u64::from_le_bytes(arr));
+                }
+            }
+            _ => reader.skip_field(wt)?,
+        }
+    }
+    Ok(short_ids)
+}
+
+/// Compact salted short-ID transaction availability (`mtHAVE_SHORT_TXS = 65`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TMHaveShortTxs {
+    /// Packed 64-bit little-endian salted short transaction IDs (`field 1`, max 512).
+    pub short_ids: Vec<u64>,
+}
+
+impl ProtoMessage for TMHaveShortTxs {
+    const MESSAGE_TYPE: MessageType = MessageType::MtHaveShortTxs;
+
+    fn encode_proto(&self, writer: &mut ProtoWriter) {
+        encode_packed_short_ids(writer, &self.short_ids);
+    }
+
+    fn decode_proto(bytes: &[u8]) -> Result<Self, OverlayError> {
+        let short_ids = decode_packed_short_ids(bytes, MAX_HAVE_SHORT_TXS, "TMHaveShortTxs")?;
+        Ok(Self { short_ids })
+    }
+}
+
+/// Compact salted short-ID transaction pull request (`mtGET_SHORT_TXS = 66`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TMGetShortTxs {
+    /// Packed 64-bit little-endian salted short transaction IDs (`field 1`, max 256).
+    pub short_ids: Vec<u64>,
+}
+
+impl ProtoMessage for TMGetShortTxs {
+    const MESSAGE_TYPE: MessageType = MessageType::MtGetShortTxs;
+
+    fn encode_proto(&self, writer: &mut ProtoWriter) {
+        encode_packed_short_ids(writer, &self.short_ids);
+    }
+
+    fn decode_proto(bytes: &[u8]) -> Result<Self, OverlayError> {
+        let short_ids = decode_packed_short_ids(bytes, MAX_GET_SHORT_TXS, "TMGetShortTxs")?;
+        Ok(Self { short_ids })
+    }
+}
+
 /// Unified typed peer overlay message enum.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PeerMessage {
@@ -2391,6 +2482,10 @@ pub enum PeerMessage {
     HaveTransactions(TMHaveTransactions),
     /// Batched transactions (`64`).
     Transactions(TMTransactions),
+    /// Compact short-ID transaction availability (`65`).
+    HaveShortTxs(TMHaveShortTxs),
+    /// Compact short-ID transaction pull request (`66`).
+    GetShortTxs(TMGetShortTxs),
     /// Unrecognized protocol message type preserved for forward compatibility.
     Unknown {
         /// Numeric wire message type.
@@ -2426,6 +2521,8 @@ impl PeerMessage {
             Self::ReplayDeltaResponse(_) => MessageType::MtReplayDeltaResponse,
             Self::HaveTransactions(_) => MessageType::MtHaveTransactions,
             Self::Transactions(_) => MessageType::MtTransactions,
+            Self::HaveShortTxs(_) => MessageType::MtHaveShortTxs,
+            Self::GetShortTxs(_) => MessageType::MtGetShortTxs,
             Self::Unknown { message_type, .. } => MessageType::Unknown(*message_type),
         }
     }
@@ -2455,6 +2552,8 @@ impl PeerMessage {
             Self::ReplayDeltaResponse(m) => m.to_proto_bytes(),
             Self::HaveTransactions(m) => m.to_proto_bytes(),
             Self::Transactions(m) => m.to_proto_bytes(),
+            Self::HaveShortTxs(m) => m.to_proto_bytes(),
+            Self::GetShortTxs(m) => m.to_proto_bytes(),
         }
     }
 
@@ -2511,6 +2610,12 @@ impl PeerMessage {
             )),
             MessageType::MtTransactions => {
                 Ok(Self::Transactions(TMTransactions::decode_proto(payload)?))
+            }
+            MessageType::MtHaveShortTxs => {
+                Ok(Self::HaveShortTxs(TMHaveShortTxs::decode_proto(payload)?))
+            }
+            MessageType::MtGetShortTxs => {
+                Ok(Self::GetShortTxs(TMGetShortTxs::decode_proto(payload)?))
             }
             MessageType::Unknown(code) => Ok(Self::Unknown {
                 message_type: code,
@@ -2660,5 +2765,72 @@ mod repeated_cap_tests {
         assert!(twin.verify_signature().unwrap());
         assert_ne!(twin.signature, prop.signature);
         assert_eq!(twin.suppression_id(), prop.suppression_id());
+    }
+
+    #[test]
+    fn txrr2_short_tx_messages_roundtrip_and_reject_invalid_payloads() {
+        // Roundtrip TMHaveShortTxs
+        let have = TMHaveShortTxs {
+            short_ids: vec![0, 1, 0x0123_4567_89ab_cdef, u64::MAX],
+        };
+        let have_bytes = have.to_proto_bytes();
+        let decoded_have = TMHaveShortTxs::decode_proto(&have_bytes).unwrap();
+        assert_eq!(decoded_have, have);
+
+        let mut frame = BytesMut::new();
+        PeerMessage::HaveShortTxs(have.clone())
+            .encode_frame(&mut frame)
+            .unwrap();
+        let (mt, payload) = crate::framing::try_decode_frame(&mut frame)
+            .unwrap()
+            .unwrap();
+        assert_eq!(mt, MessageType::MtHaveShortTxs);
+        assert_eq!(
+            PeerMessage::decode(mt, &payload).unwrap(),
+            PeerMessage::HaveShortTxs(have)
+        );
+
+        // Roundtrip TMGetShortTxs
+        let get = TMGetShortTxs {
+            short_ids: vec![42, 0xdead_beef_cafe_babe],
+        };
+        let get_bytes = get.to_proto_bytes();
+        let decoded_get = TMGetShortTxs::decode_proto(&get_bytes).unwrap();
+        assert_eq!(decoded_get, get);
+
+        // Reject len % 8 != 0
+        let mut bad_len = ProtoWriter::new();
+        bad_len.write_bytes(1, &[1, 2, 3, 4, 5, 6, 7]);
+        let bad_bytes = bad_len.into_bytes();
+        assert!(TMHaveShortTxs::decode_proto(&bad_bytes).is_err());
+        assert!(TMGetShortTxs::decode_proto(&bad_bytes).is_err());
+
+        // Reject oversized TMHaveShortTxs (> 512 IDs)
+        let over_have = TMHaveShortTxs {
+            short_ids: (0..=(MAX_HAVE_SHORT_TXS as u64)).collect(),
+        };
+        assert!(TMHaveShortTxs::decode_proto(&over_have.to_proto_bytes()).is_err());
+
+        // Reject oversized TMGetShortTxs (> 256 IDs)
+        let over_get = TMGetShortTxs {
+            short_ids: (0..=(MAX_GET_SHORT_TXS as u64)).collect(),
+        };
+        assert!(TMGetShortTxs::decode_proto(&over_get.to_proto_bytes()).is_err());
+
+        // Exact max limits succeed
+        let max_have = TMHaveShortTxs {
+            short_ids: (0..(MAX_HAVE_SHORT_TXS as u64)).collect(),
+        };
+        assert_eq!(
+            TMHaveShortTxs::decode_proto(&max_have.to_proto_bytes()).unwrap(),
+            max_have
+        );
+        let max_get = TMGetShortTxs {
+            short_ids: (0..(MAX_GET_SHORT_TXS as u64)).collect(),
+        };
+        assert_eq!(
+            TMGetShortTxs::decode_proto(&max_get.to_proto_bytes()).unwrap(),
+            max_get
+        );
     }
 }

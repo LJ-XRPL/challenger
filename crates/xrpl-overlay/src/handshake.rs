@@ -405,6 +405,8 @@ pub struct HandshakeConfig {
     pub max_header_bytes: usize,
     /// Optional instance cookie sent in `Instance-Cookie`.
     pub instance_cookie: u64,
+    /// Whether to advertise and negotiate `txrr2=1` in `X-Protocol-Ctl` (default `true`).
+    pub txrr2_enabled: bool,
 }
 
 impl HandshakeConfig {
@@ -424,6 +426,7 @@ impl HandshakeConfig {
             max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
             max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
             instance_cookie: 1,
+            txrr2_enabled: true,
         }
     }
 }
@@ -449,6 +452,87 @@ pub struct PeerHandshakeInfo {
     pub user_agent: Option<String>,
     /// Shared 32-byte cookie used to authenticate `Session-Signature`.
     pub shared_cookie: Hash256,
+    /// Whether both peers negotiated `txrr2=1` (Adaptive Push-Pull Compact Transaction Gossip).
+    pub txrr2_enabled: bool,
+}
+
+/// Parses an `X-Protocol-Ctl` header value and returns `true` if `txrr2=1` is advertised.
+#[must_use]
+pub fn parse_protocol_ctl_txrr2(header: &str) -> bool {
+    header
+        .split([';', ','])
+        .any(|tok| tok.trim().eq_ignore_ascii_case("txrr2=1"))
+}
+
+/// Derives the per-link 128-bit SipHash-2-4 key for `txrr2=1` short transaction IDs
+/// from the negotiated 32-byte session `shared_cookie`.
+#[must_use]
+pub fn derive_txrr2_key(shared_cookie: &Hash256) -> [u8; 16] {
+    let digest = sha512_half_chunks(&[b"TXRR2_SHORTID\0", shared_cookie.as_bytes()]);
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&digest[..16]);
+    key
+}
+
+#[inline]
+fn sipround(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
+    *v0 = v0.wrapping_add(*v1);
+    *v1 = v1.rotate_left(13);
+    *v1 ^= *v0;
+    *v0 = v0.rotate_left(32);
+    *v2 = v2.wrapping_add(*v3);
+    *v3 = v3.rotate_left(16);
+    *v3 ^= *v2;
+    *v0 = v0.wrapping_add(*v3);
+    *v3 = v3.rotate_left(21);
+    *v3 ^= *v0;
+    *v2 = v2.wrapping_add(*v1);
+    *v1 = v1.rotate_left(17);
+    *v1 ^= *v2;
+    *v2 = v2.rotate_left(32);
+}
+
+/// Standard SipHash-2-4 (Aumasson & Bernstein) over an arbitrary byte slice with a 128-bit key.
+#[must_use]
+pub fn siphash_2_4(key: &[u8; 16], data: &[u8]) -> u64 {
+    let k0 = u64::from_le_bytes(key[0..8].try_into().expect("8-byte k0"));
+    let k1 = u64::from_le_bytes(key[8..16].try_into().expect("8-byte k1"));
+    let mut v0 = 0x736f_6d65_7073_6575u64 ^ k0;
+    let mut v1 = 0x646f_7261_6e64_6f6du64 ^ k1;
+    let mut v2 = 0x6c79_6765_6e65_7261u64 ^ k0;
+    let mut v3 = 0x7465_6462_7974_6573u64 ^ k1;
+
+    let (chunks, rem) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let m = u64::from_le_bytes(*chunk);
+        v3 ^= m;
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+        v0 ^= m;
+    }
+
+    let mut b = ((data.len() as u64) & 0xff) << 56;
+    for (i, &byte) in rem.iter().enumerate() {
+        b |= u64::from(byte) << (i * 8);
+    }
+    v3 ^= b;
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    v0 ^= b;
+
+    v2 ^= 0xff;
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+
+    v0 ^ v1 ^ v2 ^ v3
+}
+
+/// Computes the salted per-link 64-bit short transaction ID for `tx_hash` using SipHash-2-4.
+#[must_use]
+pub fn short_tx_id(key: &[u8; 16], tx_hash: &Hash256) -> u64 {
+    siphash_2_4(key, tx_hash.as_bytes())
 }
 
 /// Result of a completed HTTP/1.1 Upgrade handshake, including any trailing bytes
@@ -685,6 +769,9 @@ fn format_upgrade_request(
     out.push_str("Connection: Upgrade\r\n");
     out.push_str("Connect-As: Peer\r\n");
     out.push_str("Crawl: private\r\n");
+    if config.txrr2_enabled {
+        out.push_str("X-Protocol-Ctl: txrr2=1\r\n");
+    }
     if let Some(net_id) = config.network_id {
         out.push_str(&format!("Network-ID: {net_id}\r\n"));
     }
@@ -713,6 +800,9 @@ fn format_upgrade_response(
     out.push_str("Connect-As: Peer\r\n");
     out.push_str(&format!("Server: {}\r\n", config.user_agent));
     out.push_str("Crawl: private\r\n");
+    if config.txrr2_enabled {
+        out.push_str("X-Protocol-Ctl: txrr2=1\r\n");
+    }
     if let Some(net_id) = config.network_id {
         out.push_str(&format!("Network-ID: {net_id}\r\n"));
     }
@@ -1050,6 +1140,9 @@ fn verify_peer_headers(
         .or_else(|| get_header(headers, "server"))
         .map(str::to_owned);
 
+    let txrr2_enabled = config.txrr2_enabled
+        && get_header(headers, "x-protocol-ctl").is_some_and(parse_protocol_ctl_txrr2);
+
     Ok(PeerHandshakeInfo {
         public_key,
         protocol_version: negotiated,
@@ -1060,6 +1153,7 @@ fn verify_peer_headers(
         instance_cookie,
         user_agent,
         shared_cookie,
+        txrr2_enabled,
     })
 }
 
@@ -1686,5 +1780,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok.peer.network_id, None);
+        assert!(!ok.peer.txrr2_enabled);
+    }
+
+    #[test]
+    fn siphash_2_4_matches_reference_test_vectors() {
+        // Official Aumasson & Bernstein SipHash-2-4 test vectors (Appendix A):
+        // key = 00 01 02 ... 0f, msg = 00 01 ... (len - 1)
+        let key: [u8; 16] = std::array::from_fn(|i| i as u8);
+        let vectors: &[(usize, u64)] = &[
+            (0, 0x726f_db47_dd0e_0e31),
+            (1, 0x74f8_39c5_93dc_67fd),
+            (2, 0x0d6c_8009_d9a9_4f5a),
+            (3, 0x8567_6696_d7fb_7e2d),
+            (4, 0xcf27_94e0_2771_87b7),
+            (15, 0xa129_ca61_49be_45e5),
+        ];
+        for &(len, expected) in vectors {
+            let msg: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            assert_eq!(
+                siphash_2_4(&key, &msg),
+                expected,
+                "SipHash-2-4 mismatch for len={len}"
+            );
+        }
+
+        // Verify short_tx_id is key-salted and deterministic.
+        let tx_hash = Hash256([0xAB; 32]);
+        let key_a = derive_txrr2_key(&Hash256([0x11; 32]));
+        let key_b = derive_txrr2_key(&Hash256([0x22; 32]));
+        assert_eq!(short_tx_id(&key_a, &tx_hash), short_tx_id(&key_a, &tx_hash));
+        assert_ne!(short_tx_id(&key_a, &tx_hash), short_tx_id(&key_b, &tx_hash));
+    }
+
+    #[test]
+    fn parse_protocol_ctl_txrr2_handles_semicolon_and_comma_tokens() {
+        assert!(parse_protocol_ctl_txrr2("txrr2=1"));
+        assert!(parse_protocol_ctl_txrr2("ledgerreplay=1;txrr=1;txrr2=1"));
+        assert!(parse_protocol_ctl_txrr2("txrr=1, txrr2=1"));
+        assert!(parse_protocol_ctl_txrr2("TXRR2=1"));
+        assert!(!parse_protocol_ctl_txrr2("txrr=1;ledgerreplay=1"));
+        assert!(!parse_protocol_ctl_txrr2("txrr2=0"));
+        assert!(!parse_protocol_ctl_txrr2(""));
     }
 }

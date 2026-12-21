@@ -25,14 +25,19 @@ use crate::messages::{
     TMValidation,
 };
 use crate::peer::{
-    create_and_spawn_peer, is_priority_outbound, GossipStats, GossipStatsSnapshot,
-    OverlayEventReceiver, OverlayEventSender, PeerDirection, PeerHandle, PeerId, PeerInfo,
-    PeerSessionArgs, PeerTable, SeenPeers, TxDedupFilter, DEFAULT_TX_BATCH_LINGER,
-    DEFAULT_TX_DEDUP_CAPACITY,
+    create_and_spawn_peer, is_priority_outbound, record_tx_for_txrr2, GossipStats,
+    GossipStatsSnapshot, OverlayEventReceiver, OverlayEventSender, PeerDirection, PeerHandle,
+    PeerId, PeerInfo, PeerSessionArgs, PeerTable, RecentTxCache, SeenPeers, TxDedupFilter,
+    DEFAULT_TX_BATCH_LINGER, DEFAULT_TX_DEDUP_CAPACITY, TXRR2_RECENT_TX_CACHE_CAP,
 };
 use crate::tls::{
     accept_tls, connect_tls, looks_like_tls_client_hello, PeerStream, TlsMaterial, TransportMode,
 };
+
+/// Default maximum number of `txrr2=1` peers to eager-push full transactions to
+/// (2 lowest-RTT + 2 rotated/other active peers); remaining `txrr2=1` peers receive
+/// lazy `TMHaveShortTxs` announcements.
+const TXRR2_EAGER_PUSH_K: usize = 4;
 
 /// Default maximum number of peers to forward a relayed `TMTransaction` to.
 ///
@@ -119,6 +124,9 @@ pub struct OverlayConfig {
     /// single-transaction flushes still emit a compact `TMTransaction` frame. Set to
     /// `Duration::ZERO` to disable linger batching.
     pub tx_batch_linger: Duration,
+    /// Whether to advertise and negotiate `txrr2=1` (Adaptive Push-Pull Compact Transaction
+    /// Gossip) in `X-Protocol-Ctl` (default `true`).
+    pub txrr2_enabled: bool,
 }
 
 impl OverlayConfig {
@@ -154,6 +162,7 @@ impl OverlayConfig {
             tx_dedup_capacity: DEFAULT_TX_DEDUP_CAPACITY,
             tx_relay_fanout: DEFAULT_TX_RELAY_FANOUT,
             tx_batch_linger: DEFAULT_TX_BATCH_LINGER,
+            txrr2_enabled: true,
         }
     }
 
@@ -188,6 +197,7 @@ impl OverlayConfig {
             max_clock_skew_secs: self.max_clock_skew_secs,
             max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
             instance_cookie: 1,
+            txrr2_enabled: self.txrr2_enabled,
         }
     }
 }
@@ -208,6 +218,7 @@ struct OverlayInner {
     shutdown_tx: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     tx_dedup: Option<Arc<TxDedupFilter>>,
+    recent_tx_cache: Arc<RecentTxCache>,
     trusted_signers: Arc<std::sync::RwLock<Option<std::collections::HashSet<Vec<u8>>>>>,
 }
 
@@ -261,6 +272,7 @@ impl OverlayManager {
             shutdown_tx,
             tasks: Mutex::new(Vec::new()),
             tx_dedup,
+            recent_tx_cache: Arc::new(RecentTxCache::new(TXRR2_RECENT_TX_CACHE_CAP)),
             trusted_signers: Arc::new(std::sync::RwLock::new(None)),
         });
 
@@ -446,13 +458,26 @@ impl OverlayHandle {
         if let Some(dedup) = &self.inner.tx_dedup {
             match msg {
                 PeerMessage::Transaction(tx) => {
-                    let tx_id = tx.transaction_id().0;
-                    known_peers = dedup.known_peers(&tx_id);
-                    dedup.mark_seen(tx_id);
+                    let tx_hash = tx.transaction_id();
+                    known_peers = dedup.known_peers(&tx_hash.0);
+                    dedup.mark_seen(tx_hash.0);
+                    record_tx_for_txrr2(
+                        &self.inner.recent_tx_cache,
+                        &self.inner.table,
+                        tx_hash,
+                        &tx.raw_transaction,
+                    );
                 }
                 PeerMessage::Transactions(batch) => {
                     for tx in &batch.transactions {
-                        dedup.mark_seen(tx.transaction_id().0);
+                        let tx_hash = tx.transaction_id();
+                        dedup.mark_seen(tx_hash.0);
+                        record_tx_for_txrr2(
+                            &self.inner.recent_tx_cache,
+                            &self.inner.table,
+                            tx_hash,
+                            &tx.raw_transaction,
+                        );
                     }
                 }
                 _ => {}
@@ -507,14 +532,21 @@ impl OverlayHandle {
         sent
     }
 
-    /// Relays a [`TMTransaction`] to up to `OverlayConfig::tx_relay_fanout` active peers,
-    /// excluding `exclude` and any peer already recorded in the wire dedup filter as holding
-    /// this transaction.
+    /// Relays a [`TMTransaction`] using adaptive push-pull (`txrr2=1`) gossip:
     ///
-    /// Uses a deterministic hash-based rotation over eligible peers so relay load is spread
-    /// evenly across the peer table while keeping outbound `mtTRANSACTION` fan-out bounded.
+    /// - For `txrr2=1` peers: eager-pushes the full transaction (via 5ms micro-batching)
+    ///   to up to `k = 4` peers (2 lowest-RTT + 2 hash-rotated active peers, bounded by
+    ///   `tx_relay_fanout` if `< 4`), and enqueues a compact salted 64-bit short ID via
+    ///   `TMHaveShortTxs` to all remaining `txrr2=1` peers.
+    /// - For legacy (non-`txrr2`) peers (e.g. C++ `rippled`): eager-pushes the full
+    ///   transaction up to `OverlayConfig::tx_relay_fanout`, keeping legacy peers 100%
+    ///   unaffected.
+    ///
+    /// Always excludes `exclude` and any peer already recorded in the wire dedup filter as
+    /// holding this transaction. Returns the number of peers eager-pushed.
     pub async fn relay_transaction(&self, exclude: Option<PeerId>, tx: TMTransaction) -> usize {
-        let tx_id = tx.transaction_id().0;
+        let tx_hash = tx.transaction_id();
+        let tx_id = tx_hash.0;
         let known_peers = if let Some(dedup) = &self.inner.tx_dedup {
             let peers = dedup.known_peers(&tx_id);
             dedup.mark_seen(tx_id);
@@ -522,30 +554,79 @@ impl OverlayHandle {
         } else {
             SeenPeers::default()
         };
+        record_tx_for_txrr2(
+            &self.inner.recent_tx_cache,
+            &self.inner.table,
+            tx_hash,
+            &tx.raw_transaction,
+        );
 
-        let mut targets: Vec<PeerHandle> = {
+        let mut txrr2_peers: Vec<(PeerId, Option<Duration>, PeerHandle)> = Vec::new();
+        let mut legacy_peers: Vec<PeerHandle> = Vec::new();
+        {
             let tbl = self.inner.table.read().expect("peer table lock poisoned");
-            tbl.by_id
-                .iter()
-                .filter(|(&id, _)| Some(id) != exclude && !known_peers.contains(id))
-                .map(|(_, h)| h.clone())
-                .collect()
-        };
-
-        let fanout = self.inner.config.tx_relay_fanout;
-        if fanout > 0 && targets.len() > fanout {
-            let start = (u64::from_le_bytes(tx_id[..8].try_into().unwrap_or([0; 8])) as usize)
-                % targets.len();
-            targets.rotate_left(start);
-            targets.truncate(fanout);
+            for (&id, handle) in &tbl.by_id {
+                if Some(id) == exclude || known_peers.contains(id) {
+                    continue;
+                }
+                if handle.is_txrr2() {
+                    txrr2_peers.push((id, handle.latency(), handle.clone()));
+                } else {
+                    legacy_peers.push(handle.clone());
+                }
+            }
         }
 
+        let fanout = self.inner.config.tx_relay_fanout;
+        let rot_seed = u64::from_le_bytes(tx_id[..8].try_into().unwrap_or([0; 8])) as usize;
         let mut sent = 0usize;
-        for handle in targets {
+
+        // 1. Legacy non-txrr2 peers: standard eager push up to tx_relay_fanout.
+        if fanout > 0 && legacy_peers.len() > fanout {
+            let start = rot_seed % legacy_peers.len();
+            legacy_peers.rotate_left(start);
+            legacy_peers.truncate(fanout);
+        }
+        for handle in legacy_peers {
             if handle.try_send_tx(tx.clone()).is_ok() {
                 sent += 1;
             }
         }
+
+        // 2. txrr2=1 peers: hybrid eager-push (up to k=4: 2 lowest-RTT + 2 rotated) + lazy short-ID.
+        if !txrr2_peers.is_empty() {
+            let eager_k = if fanout > 0 {
+                TXRR2_EAGER_PUSH_K.min(fanout)
+            } else {
+                TXRR2_EAGER_PUSH_K
+            };
+            if txrr2_peers.len() <= eager_k {
+                for (_, _, handle) in txrr2_peers {
+                    if handle.try_send_tx(tx.clone()).is_ok() {
+                        sent += 1;
+                    }
+                }
+            } else {
+                txrr2_peers.sort_by_key(|(id, latency, _)| (latency.unwrap_or(Duration::MAX), *id));
+                let low_rtt_count = (eager_k / 2).min(txrr2_peers.len());
+                let rotated_count = eager_k.saturating_sub(low_rtt_count);
+                let rest = &mut txrr2_peers[low_rtt_count..];
+                if !rest.is_empty() {
+                    let start = rot_seed % rest.len();
+                    rest.rotate_left(start);
+                }
+                let eager_split = low_rtt_count + rotated_count;
+                for (_, _, handle) in &txrr2_peers[..eager_split] {
+                    if handle.try_send_tx(tx.clone()).is_ok() {
+                        sent += 1;
+                    }
+                }
+                for (_, _, handle) in &txrr2_peers[eager_split..] {
+                    let _ = handle.enqueue_short_tx(tx_hash);
+                }
+            }
+        }
+
         sent
     }
 
@@ -626,6 +707,27 @@ impl OverlayHandle {
     #[must_use]
     pub fn gossip_stats(&self) -> GossipStatsSnapshot {
         self.inner.gossip_stats.snapshot()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn announce_short_tx(&self, peer_id: PeerId, tx: &TMTransaction) -> bool {
+        let tx_hash = tx.transaction_id();
+        record_tx_for_txrr2(
+            &self.inner.recent_tx_cache,
+            &self.inner.table,
+            tx_hash,
+            &tx.raw_transaction,
+        );
+        let tbl = self.inner.table.read().expect("peer table lock poisoned");
+        tbl.by_id
+            .get(&peer_id)
+            .is_some_and(|h| h.enqueue_short_tx(tx_hash))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peer_txrr2_key(&self, peer_id: PeerId) -> Option<[u8; 16]> {
+        let tbl = self.inner.table.read().expect("peer table lock poisoned");
+        tbl.by_id.get(&peer_id).and_then(PeerHandle::txrr2_key)
     }
 
     /// Gracefully stops the listener and disconnects all active peers.
@@ -1239,6 +1341,7 @@ async fn register_authenticated_peer(
                 manager_shutdown_rx: inner.shutdown_tx.subscribe(),
                 verify_consensus_signatures: inner.config.verify_consensus_signatures,
                 tx_dedup: inner.tx_dedup.clone(),
+                recent_tx_cache: Arc::clone(&inner.recent_tx_cache),
                 trusted_signers: Arc::clone(&inner.trusted_signers),
             });
 
@@ -2094,9 +2197,244 @@ mod tests {
                 }
             }
         }
-        assert_eq!(singles, N, "all 12 transactions must arrive as individual TMTransaction frames");
+        assert_eq!(
+            singles, N,
+            "all 12 transactions must arrive as individual TMTransaction frames"
+        );
 
         node_a.shutdown().await;
         node_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn txrr2_two_peer_negotiation_suppresses_seen_pulls_unseen_and_blocks_amplification() {
+        use crate::handshake::short_tx_id;
+        use crate::messages::TMGetShortTxs;
+
+        let (pk_a, sk_a) = Seed::from_passphrase("txrr2-2peer-a")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (pk_b, sk_b) = Seed::from_passphrase("txrr2-2peer-b")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+
+        let (node_a, mut rx_a) = OverlayManager::start(OverlayConfig::new(
+            pk_a,
+            sk_a,
+            "127.0.0.1:0".parse().unwrap(),
+        ))
+        .await
+        .unwrap();
+        let (node_b, mut rx_b) = OverlayManager::start(OverlayConfig::new(
+            pk_b,
+            sk_b,
+            "127.0.0.1:0".parse().unwrap(),
+        ))
+        .await
+        .unwrap();
+
+        let a_to_b = node_a.connect(node_b.local_addr()).await.unwrap();
+        let b_to_a = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(2), rx_b.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let OverlayEvent::PeerConnected(info) = ev {
+                break info.id;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx_a.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Both peers negotiated txrr2=1 and derived identical per-link SipHash keys.
+        assert_eq!(node_a.gossip_stats().txrr2_peers, 1);
+        assert_eq!(node_b.gossip_stats().txrr2_peers, 1);
+        let key_a = node_a
+            .peer_txrr2_key(a_to_b)
+            .expect("node_a should have txrr2 key");
+        let key_b = node_b
+            .peer_txrr2_key(b_to_a)
+            .expect("node_b should have txrr2 key");
+        assert_eq!(key_a, key_b);
+
+        // 1. Seed `seen_tx` on node_b so node_b already knows it; then node_a lazily announces it.
+        let seen_tx = TMTransaction {
+            raw_transaction: vec![0xAA; 128],
+            status: crate::messages::TransactionStatus::TsNew,
+            receive_timestamp: None,
+            deferred: None,
+        };
+        // Broadcast on node_b's local cache by having node_b broadcast (or mark seen) via
+        // sending to a dummy or direct relay_transaction(Some(b_to_a), ...) so it doesn't
+        // actually send to node_a, only records in node_b's dedup + known_short_ids!
+        assert_eq!(
+            node_b
+                .relay_transaction(Some(b_to_a), seen_tx.clone())
+                .await,
+            0
+        );
+
+        assert!(node_a.announce_short_tx(a_to_b, &seen_tx));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while node_b.gossip_stats().txrr2_short_ids_suppressed_total < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("node_b must suppress already-seen short ID");
+        assert_eq!(node_b.gossip_stats().txrr2_short_ids_pulled_total, 0);
+        assert_eq!(node_b.gossip_stats().txrr2_estimated_bytes_saved, 412);
+        assert_eq!(node_a.gossip_stats().txrr2_short_ids_sent_total, 1);
+
+        // 2. Announce `unseen_tx` from node_a -> node_b pulls via TMGetShortTxs -> TMTransactions.
+        let unseen_tx = TMTransaction {
+            raw_transaction: vec![0xBB; 192],
+            status: crate::messages::TransactionStatus::TsNew,
+            receive_timestamp: None,
+            deferred: None,
+        };
+        assert!(node_a.announce_short_tx(a_to_b, &unseen_tx));
+
+        let pulled = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = rx_b.recv().await {
+                if let OverlayEvent::Message {
+                    message: PeerMessage::Transactions(batch),
+                    ..
+                } = ev
+                {
+                    if batch
+                        .transactions
+                        .iter()
+                        .any(|t| t.raw_transaction == unseen_tx.raw_transaction)
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .await
+        .expect("node_b must pull unseen tx via TMGetShortTxs -> TMTransactions");
+        assert!(pulled);
+        assert_eq!(node_b.gossip_stats().txrr2_short_ids_pulled_total, 1);
+
+        // 3. Anti-amplification: node_b requests an unannounced short ID AND re-requests
+        //    the already-pulled `unseen_tx` short ID -> node_a must return 0 frames!
+        let unannounced_tx = TMTransaction {
+            raw_transaction: vec![0xCC; 160],
+            status: crate::messages::TransactionStatus::TsNew,
+            receive_timestamp: None,
+            deferred: None,
+        };
+        // Cache unannounced_tx on node_a without announcing it to node_b.
+        assert_eq!(
+            node_a
+                .relay_transaction(Some(a_to_b), unannounced_tx.clone())
+                .await,
+            0
+        );
+        let unannounced_sid = short_tx_id(&key_b, &unannounced_tx.transaction_id());
+        let duplicate_pulled_sid = short_tx_id(&key_b, &unseen_tx.transaction_id());
+        node_b
+            .send_to(
+                b_to_a,
+                &PeerMessage::GetShortTxs(TMGetShortTxs {
+                    short_ids: vec![unannounced_sid, duplicate_pulled_sid],
+                }),
+            )
+            .await
+            .unwrap();
+
+        let got_unexpected = tokio::time::timeout(Duration::from_millis(150), async {
+            while let Some(ev) = rx_b.recv().await {
+                if matches!(
+                    ev,
+                    OverlayEvent::Message {
+                        message: PeerMessage::Transactions(_) | PeerMessage::Transaction(_),
+                        ..
+                    }
+                ) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            !got_unexpected,
+            "unannounced and duplicate TMGetShortTxs pulls must be rejected (anti-amplification)"
+        );
+
+        node_a.shutdown().await;
+        node_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn legacy_peer_without_txrr2_never_receives_short_tx_frames() {
+        let (pk_hub, sk_hub) = Seed::from_passphrase("txrr2-legacy-hub")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (pk_leg, sk_leg) = Seed::from_passphrase("txrr2-legacy-peer")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+
+        let mut hub_cfg = OverlayConfig::new(pk_hub, sk_hub, "127.0.0.1:0".parse().unwrap());
+        hub_cfg.tx_batch_linger = Duration::ZERO;
+        let (hub, mut hub_rx) = OverlayManager::start(hub_cfg).await.unwrap();
+
+        let mut leg_cfg = OverlayConfig::new(pk_leg, sk_leg, "127.0.0.1:0".parse().unwrap());
+        leg_cfg.txrr2_enabled = false;
+        leg_cfg.user_agent = "rippled-3.4.1".to_owned();
+        let (legacy, mut leg_rx) = OverlayManager::start(leg_cfg).await.unwrap();
+
+        let _pid = hub.connect(legacy.local_addr()).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), hub_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), leg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Neither side negotiated txrr2=1.
+        assert_eq!(hub.gossip_stats().txrr2_peers, 0);
+        assert_eq!(legacy.gossip_stats().txrr2_peers, 0);
+
+        let tx = TMTransaction {
+            raw_transaction: vec![0x77; 96],
+            status: crate::messages::TransactionStatus::TsNew,
+            receive_timestamp: None,
+            deferred: None,
+        };
+        assert_eq!(hub.relay_transaction(None, tx.clone()).await, 1);
+
+        let got_tx = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = leg_rx.recv().await {
+                if let OverlayEvent::Message { message, .. } = ev {
+                    match message {
+                        PeerMessage::Transaction(got) => {
+                            assert_eq!(got.raw_transaction, tx.raw_transaction);
+                            return true;
+                        }
+                        PeerMessage::HaveShortTxs(_) | PeerMessage::GetShortTxs(_) => {
+                            panic!("legacy peer must never receive txrr2 short-tx frames");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            false
+        })
+        .await
+        .expect("legacy peer must receive standard TMTransaction");
+        assert!(got_tx);
+        assert_eq!(hub.gossip_stats().txrr2_short_ids_sent_total, 0);
+
+        hub.shutdown().await;
+        legacy.shutdown().await;
     }
 }
