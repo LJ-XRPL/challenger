@@ -68,6 +68,11 @@ pub(crate) fn run_niche_from_snapshot(
         attach_ledger_meta(&mut res, header, false, validated);
         return Ok(res);
     }
+    if method == "account_currencies" {
+        let mut res = account_currencies_from_snapshot(&snap, params)?;
+        attach_ledger_meta(&mut res, header, false, validated);
+        return Ok(res);
+    }
     let view = open_view_from_bonneville(header, snap, rules, fees);
     run_niche_on_view(method, &view, header, false, validated, params)
 }
@@ -157,7 +162,8 @@ use account::{
 };
 use amm::amm_info;
 use gateway_balances::{
-    gateway_balances, gateway_balances_from_snapshot, LSF_HIGH_FREEZE, LSF_LOW_FREEZE,
+    account_currencies_from_snapshot, gateway_balances, gateway_balances_from_snapshot,
+    LSF_HIGH_FREEZE, LSF_LOW_FREEZE,
 };
 use nft_oracle::{get_aggregate_price, nft_info, nft_offers, oracle_get, vault_info};
 

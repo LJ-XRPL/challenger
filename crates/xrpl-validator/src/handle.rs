@@ -610,6 +610,87 @@ impl ValidatorHandle {
             }
         }
 
+        // Off-loop `book_changes` directly against `RecentTxCache` and `TxLedgerStore`.
+        if method == "book_changes" {
+            if self.cmd_tx.is_closed() {
+                return Err(RpcError::bad_syntax("validator node has shut down"));
+            }
+            let has_hash = params.get("ledger_hash").is_some();
+            let has_index = params.get("ledger_index").is_some();
+            if has_hash && has_index {
+                return Err(RpcError::invalid_params(
+                    "Specify at most one of 'ledger_hash' or 'ledger_index'.",
+                ));
+            }
+            let tip = self.validated_tip_rx.borrow().clone();
+            let (target_hash, is_validated) = if let Some(h_val) = params.get("ledger_hash") {
+                let h_str = h_val
+                    .as_str()
+                    .ok_or_else(|| RpcError::invalid_params("Invalid field 'ledger_hash'."))?;
+                let parsed = h_str
+                    .parse::<Hash256>()
+                    .map_err(|_| RpcError::invalid_params("Malformed 'ledger_hash'."))?;
+                let validated = parsed == tip.validated_hash
+                    || tip.recent_validated.iter().any(|(_, rh)| *rh == parsed);
+                (Some(parsed), validated)
+            } else if let Some(li_val) = params.get("ledger_index") {
+                match li_val {
+                    Value::String(s) if s == "validated" => (Some(tip.validated_hash), true),
+                    Value::String(s) if s == "closed" => (Some(tip.validated_hash), true),
+                    Value::String(s) if s == "current" => {
+                        return Err(RpcError::invalid_params(
+                            "book_changes is only available for closed or validated ledgers.",
+                        ));
+                    }
+                    Value::String(s) => {
+                        let seq = s
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|&v| v > 0)
+                            .ok_or_else(|| RpcError::invalid_params("Invalid 'ledger_index'."))?;
+                        let hash = tip
+                            .recent_validated
+                            .iter()
+                            .find(|(rseq, _)| *rseq == seq)
+                            .map(|(_, h)| *h);
+                        (hash, hash.is_some())
+                    }
+                    Value::Number(n) => {
+                        let seq = n
+                            .as_u64()
+                            .and_then(|v| u32::try_from(v).ok())
+                            .filter(|&v| v > 0)
+                            .ok_or_else(|| RpcError::invalid_params("Invalid 'ledger_index'."))?;
+                        let hash = tip
+                            .recent_validated
+                            .iter()
+                            .find(|(rseq, _)| *rseq == seq)
+                            .map(|(_, h)| *h);
+                        (hash, hash.is_some())
+                    }
+                    _ => return Err(RpcError::invalid_params("Invalid 'ledger_index'.")),
+                }
+            } else {
+                (Some(tip.validated_hash), true)
+            };
+            let Some(ledger_hash) = target_hash else {
+                return Err(RpcError::lgr_not_found("Ledger not found."));
+            };
+            let store = Arc::clone(&tip.tx_store);
+            let tx_cache = Arc::clone(&self.recent_tx_cache);
+            let res = tokio::task::spawn_blocking(move || {
+                history_rpc::book_changes_from_store(
+                    store.as_ref(),
+                    tx_cache.as_ref(),
+                    ledger_hash,
+                    is_validated,
+                )
+            })
+            .await
+            .map_err(|_| RpcError::bad_syntax("RPC read worker panicked"))??;
+            return res.ok_or_else(|| RpcError::lgr_not_found("Ledger not found."));
+        }
+
         // Off-loop `nft_history` directly against `TxLedgerStore` and `RecentTxCache`.
         if method == "nft_history" {
             if self.cmd_tx.is_closed() {

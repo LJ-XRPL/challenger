@@ -649,6 +649,217 @@ pub(crate) fn nft_history_from_store(
     }))
 }
 
+fn book_change_currency_key(amt: &STAmount) -> Option<String> {
+    match amt.issue() {
+        xrpl_codec::Issue::Xrp => Some("XRP_drops".to_owned()),
+        xrpl_codec::Issue::Iou { currency, issuer } => {
+            Some(format!("{}/{}", issuer.to_base58(), currency))
+        }
+        xrpl_codec::Issue::Mpt { mpt_id } => Some(format!("MPT/{}", hex::encode_upper(mpt_id))),
+    }
+}
+
+/// Positive IOU magnitude ordering for exact `STAmount` rates (`currency_a / currency_b`).
+#[inline]
+fn cmp_positive_iou(a: &STAmount, b: &STAmount) -> std::cmp::Ordering {
+    a.exponent()
+        .cmp(&b.exponent())
+        .then_with(|| a.mantissa().cmp(&b.mantissa()))
+}
+
+fn format_book_volume(amt: &STAmount) -> String {
+    match amt {
+        STAmount::Xrp { drops, .. } => drops.to_string(),
+        STAmount::Mpt { value, .. } => value.to_string(),
+        STAmount::Iou { .. } => {
+            let v = xrpl_codec::amount_to_json(amt);
+            v.get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("0")
+                .to_owned()
+        }
+    }
+}
+
+/// Rippled-compatible `book_changes` — computes per-orderbook OHLC and volume deltas
+/// across all `tesSUCCESS` offer executions in a single ledger, using exact `STAmount`
+/// decimal arithmetic (`rate = currency_a / currency_b`, matching rippled `BookChanges.h`).
+pub(crate) fn book_changes_from_store(
+    store: &dyn NodeStore,
+    cache: &RecentTxCache,
+    ledger_hash: Hash256,
+    validated: bool,
+) -> Result<Option<Value>, RpcError> {
+    let cached = cache.get_ledger(&ledger_hash);
+    let loaded;
+    let (header, tx_map) = if let Some(entry) = &cached {
+        (&entry.header, &entry.tx_map)
+    } else {
+        let Some(data) = load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
+        else {
+            return Ok(None);
+        };
+        loaded = data;
+        (&loaded.0, &loaded.1)
+    };
+
+    // Decode metadata and sort by TransactionIndex so `open` and `close` match rippled order.
+    let mut metas: Vec<(u32, STObject)> = Vec::new();
+    for (_tx_key, payload) in tx_map.iter() {
+        let mut cursor = payload;
+        let Ok(_tx_bytes) = read_vl(&mut cursor) else {
+            continue;
+        };
+        let Ok(meta_bytes) = read_vl(&mut cursor) else {
+            continue;
+        };
+        let Ok(meta) = deserialize(meta_bytes) else {
+            continue;
+        };
+        if meta.get_u8(&sf::TRANSACTION_RESULT) != Some(0) {
+            continue;
+        }
+        let idx = meta.get_u32(&sf::TRANSACTION_INDEX).unwrap_or(0);
+        metas.push((idx, meta));
+    }
+    metas.sort_by_key(|(idx, _)| *idx);
+
+    struct BookChangeAcc {
+        vol_a: STAmount,
+        vol_b: STAmount,
+        open: STAmount,
+        close: STAmount,
+        high: STAmount,
+        low: STAmount,
+    }
+
+    let offer_type = LedgerEntryType::Offer.as_u16();
+    let rate_issue = xrpl_codec::Issue::Iou {
+        currency: xrpl_codec::Currency::from_iso("USD").unwrap_or(xrpl_codec::Currency::XRP),
+        issuer: AccountId::ZERO,
+    };
+    let mut books: std::collections::BTreeMap<(String, String), BookChangeAcc> =
+        std::collections::BTreeMap::new();
+
+    for (_, meta) in &metas {
+        let Some(nodes) = meta.get_array(&sf::AFFECTED_NODES) else {
+            continue;
+        };
+        for (kind, node) in nodes.iter() {
+            if *kind != sf::MODIFIED_NODE && *kind != sf::DELETED_NODE {
+                continue;
+            }
+            if node.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(offer_type) {
+                continue;
+            }
+            let Some(prev) = node.get_object(&sf::PREVIOUS_FIELDS) else {
+                continue;
+            };
+            let Some(fin) = node.get_object(&sf::FINAL_FIELDS) else {
+                continue;
+            };
+            let (Some(p_gets), Some(p_pays), Some(f_gets), Some(f_pays)) = (
+                prev.get_amount(&sf::TAKER_GETS),
+                prev.get_amount(&sf::TAKER_PAYS),
+                fin.get_amount(&sf::TAKER_GETS),
+                fin.get_amount(&sf::TAKER_PAYS),
+            ) else {
+                continue;
+            };
+            let Ok(d_gets) = p_gets.sub(&f_gets) else {
+                continue;
+            };
+            let Ok(d_pays) = p_pays.sub(&f_pays) else {
+                continue;
+            };
+            if d_gets.is_zero() || d_gets.is_negative() || d_pays.is_zero() || d_pays.is_negative()
+            {
+                continue;
+            }
+            let (Some(k_gets), Some(k_pays)) = (
+                book_change_currency_key(&d_gets),
+                book_change_currency_key(&d_pays),
+            ) else {
+                continue;
+            };
+            // Canonical pair order: "XRP_drops" always first, else lexicographical.
+            let gets_first = if k_gets == "XRP_drops" {
+                true
+            } else if k_pays == "XRP_drops" {
+                false
+            } else {
+                k_gets < k_pays
+            };
+            let (key_a, key_b, vol_a, vol_b) = if gets_first {
+                (k_gets, k_pays, d_gets, d_pays)
+            } else {
+                (k_pays, k_gets, d_pays, d_gets)
+            };
+            // XRPL `book_changes` spec: rate = currency_a / currency_b (XRP in drops).
+            let Ok(rate) = vol_a.div(&vol_b, Some(rate_issue)) else {
+                continue;
+            };
+            if rate.is_zero() || rate.is_negative() {
+                continue;
+            }
+            match books.entry((key_a, key_b)) {
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert(BookChangeAcc {
+                        vol_a,
+                        vol_b,
+                        open: rate,
+                        close: rate,
+                        high: rate,
+                        low: rate,
+                    });
+                }
+                std::collections::btree_map::Entry::Occupied(mut o) => {
+                    let acc = o.get_mut();
+                    let (Ok(sum_a), Ok(sum_b)) = (acc.vol_a.add(&vol_a), acc.vol_b.add(&vol_b))
+                    else {
+                        continue;
+                    };
+                    acc.vol_a = sum_a;
+                    acc.vol_b = sum_b;
+                    acc.close = rate;
+                    if cmp_positive_iou(&rate, &acc.high) == std::cmp::Ordering::Greater {
+                        acc.high = rate;
+                    }
+                    if cmp_positive_iou(&rate, &acc.low) == std::cmp::Ordering::Less {
+                        acc.low = rate;
+                    }
+                }
+            }
+        }
+    }
+
+    let changes: Vec<Value> = books
+        .into_iter()
+        .map(|((cur_a, cur_b), acc)| {
+            json!({
+                "currency_a": cur_a,
+                "currency_b": cur_b,
+                "volume_a": format_book_volume(&acc.vol_a),
+                "volume_b": format_book_volume(&acc.vol_b),
+                "high": format_book_volume(&acc.high),
+                "low": format_book_volume(&acc.low),
+                "open": format_book_volume(&acc.open),
+                "close": format_book_volume(&acc.close),
+            })
+        })
+        .collect();
+
+    Ok(Some(json!({
+        "status": "success",
+        "type": "bookChanges",
+        "ledger_index": header.ledger_seq,
+        "ledger_hash": hex::encode_upper(header.hash),
+        "ledger_time": header.close_time,
+        "changes": changes,
+        "validated": validated,
+    })))
+}
+
 /// `tfPartialPayment` transaction flag (`0x0002_0000`).
 const TF_PARTIAL_PAYMENT: u32 = 0x0002_0000;
 /// `rippled` `DeliveredAmount.cpp` ledger sequence cutoff (`4_594_095`).

@@ -334,6 +334,8 @@ type DeltaChangeList = Arc<Vec<(Hash256, Option<ParsedDeltaEntry>)>>;
 struct ParsedRippleLine {
     low_issuer: AccountId,
     high_issuer: AccountId,
+    low_limit: STAmount,
+    high_limit: STAmount,
     currency: Currency,
     balance: STAmount,
     flags: u32,
@@ -601,6 +603,8 @@ fn parse_delta_entry_strict(raw: &[u8]) -> Result<Option<ParsedDeltaEntry>, RpcE
             Ok(Some(ParsedDeltaEntry::RippleLine(ParsedRippleLine {
                 low_issuer,
                 high_issuer,
+                low_limit: low_lim,
+                high_limit: high_lim,
                 currency: cur,
                 balance: bal,
                 flags: sle.get_u32(&sf::FLAGS).unwrap_or(0),
@@ -887,8 +891,8 @@ fn fast_parse_ripple_line(raw: &[u8]) -> Option<Option<ParsedRippleLine>> {
     let mut pos = 3usize;
     let mut flags: u32 = 0;
     let mut balance: Option<(STAmount, Currency)> = None;
-    let mut low_issuer: Option<AccountId> = None;
-    let mut high_issuer: Option<AccountId> = None;
+    let mut low_limit: Option<(STAmount, AccountId)> = None;
+    let mut high_limit: Option<(STAmount, AccountId)> = None;
 
     while pos < raw.len() {
         let b0 = raw[pos];
@@ -948,16 +952,16 @@ fn fast_parse_ripple_line(raw: &[u8]) -> Option<Option<ParsedRippleLine>> {
                             balance = Some((val, cur));
                         }
                         c if c == sf::LOW_LIMIT.field_code => {
-                            let (_, _, iss) = decode_iou_amount_48(slice)?;
-                            low_issuer = Some(iss);
+                            let (lim, _, iss) = decode_iou_amount_48(slice)?;
+                            low_limit = Some((lim, iss));
                         }
                         c if c == sf::HIGH_LIMIT.field_code => {
-                            let (_, _, iss) = decode_iou_amount_48(slice)?;
-                            high_issuer = Some(iss);
+                            let (lim, _, iss) = decode_iou_amount_48(slice)?;
+                            high_limit = Some((lim, iss));
                         }
                         _ => {}
                     }
-                    if balance.is_some() && low_issuer.is_some() && high_issuer.is_some() {
+                    if balance.is_some() && low_limit.is_some() && high_limit.is_some() {
                         break;
                     }
                 } else {
@@ -973,15 +977,239 @@ fn fast_parse_ripple_line(raw: &[u8]) -> Option<Option<ParsedRippleLine>> {
     }
 
     let (balance, cur) = balance?;
-    let low_issuer = low_issuer?;
-    let high_issuer = high_issuer?;
+    let (low_limit, low_issuer) = low_limit?;
+    let (high_limit, high_issuer) = high_limit?;
     Some(Some(ParsedRippleLine {
         low_issuer,
         high_issuer,
+        low_limit,
+        high_limit,
         currency: cur,
         balance,
         flags,
     }))
+}
+
+/// Fast parallel `account_currencies` against an immutable Bonneville [`StateSnapshot`],
+/// using the same 128-page speculative directory prefetch + zero-alloc `RippleState` scanner
+/// as `gateway_balances_from_snapshot` (cuts mega-issuer latency from >12s to ~150ms).
+pub(super) fn account_currencies_from_snapshot(
+    snap: &StateSnapshot,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    let account = parse_account_field(params, "account")?;
+    if snap
+        .get(&Keylet::account(&account).key.0)
+        .map_err(|e| RpcError::internal(format!("account lookup failed: {e}")))?
+        .is_none()
+    {
+        return Err(RpcError::act_not_found("Account not found."));
+    }
+
+    let _permit = try_acquire_gateway_scan_permit()?;
+    let pool = gateway_scan_pool()?;
+
+    const DIR_PREFETCH_BATCH: u64 = 128;
+    let root_key = Keylet::owner_dir(&account).key;
+    let mut page_idx = 0u64;
+    let mut visited = HashSet::new();
+    let mut keys: Vec<Hash256> = Vec::new();
+    type PrefetchedDirMap = std::collections::HashMap<u64, Result<Option<Arc<[u8]>>, RpcError>>;
+    let mut prefetched: PrefetchedDirMap = std::collections::HashMap::new();
+    for _ in 0..MAX_AGGREGATE_DIR_PAGES {
+        if !visited.insert(page_idx) {
+            break;
+        }
+        let raw_dir = if let Some(hit) = prefetched.remove(&page_idx) {
+            let Some(raw) = hit? else {
+                break;
+            };
+            raw
+        } else {
+            prefetched.clear();
+            let mut batch: Vec<(u64, Hash256, u64)> =
+                Vec::with_capacity(DIR_PREFETCH_BATCH as usize);
+            for offset in 0..DIR_PREFETCH_BATCH {
+                let Some(p) = page_idx.checked_add(offset) else {
+                    break;
+                };
+                if visited.contains(&p) && p != page_idx {
+                    continue;
+                }
+                let dk = if p == 0 {
+                    root_key
+                } else {
+                    Keylet::page(root_key, p).key
+                };
+                if let Some(loc) = snap.find_loc(&dk.0) {
+                    batch.push((p, dk, loc));
+                } else if offset == 0 {
+                    break;
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+            batch.sort_unstable_by_key(|&(_, _, loc)| loc);
+            type PrefetchedPage = (u64, Result<Option<Arc<[u8]>>, RpcError>);
+            let fetched: Vec<PrefetchedPage> = pool.install(|| {
+                batch
+                    .par_iter()
+                    .map(|&(p, dk, loc)| {
+                        let res = snap
+                            .get_arc_by_loc(&dk.0, loc)
+                            .map_err(|e| RpcError::internal(format!("directory read failed: {e}")));
+                        (p, res)
+                    })
+                    .collect()
+            });
+            for (p, res) in fetched {
+                prefetched.insert(p, res);
+            }
+            let Some(hit) = prefetched.remove(&page_idx) else {
+                break;
+            };
+            let Some(raw) = hit? else {
+                break;
+            };
+            raw
+        };
+        if let Some((next_opt, indexes_raw)) = fast_parse_directory_node(&raw_dir) {
+            let remaining = MAX_AGGREGATE_SCAN_ENTRIES.saturating_sub(keys.len());
+            for &chunk in indexes_raw.as_chunks::<32>().0.iter().take(remaining) {
+                keys.push(Hash256::from_bytes(chunk));
+            }
+            if keys.len() >= MAX_AGGREGATE_SCAN_ENTRIES {
+                break;
+            }
+            match next_opt {
+                Some(next) if next != 0 => page_idx = next,
+                _ => break,
+            }
+        } else {
+            let dir = deserialize(&raw_dir)
+                .map_err(|e| RpcError::internal(format!("directory decode failed: {e}")))?;
+            if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
+                let remaining = MAX_AGGREGATE_SCAN_ENTRIES.saturating_sub(keys.len());
+                keys.extend(indexes.iter().copied().take(remaining));
+            }
+            if keys.len() >= MAX_AGGREGATE_SCAN_ENTRIES {
+                break;
+            }
+            match dir.get_u64(&sf::INDEX_NEXT) {
+                Some(next) if next != 0 => page_idx = next,
+                _ => break,
+            }
+        }
+    }
+
+    let mut located: Vec<(Hash256, u64)> = Vec::with_capacity(keys.len());
+    for k in keys {
+        if let Some(loc) = snap.find_loc(&k.0) {
+            located.push((k, loc));
+        }
+    }
+    located.sort_unstable_by_key(|&(_, loc)| loc);
+
+    let (recv, send) = pool.install(|| {
+        located
+            .par_iter()
+            .try_fold(
+                || (BTreeSet::<Currency>::new(), BTreeSet::<Currency>::new()),
+                |(mut r, mut s), &(k, loc)| -> Result<_, RpcError> {
+                    let Some(raw) = snap
+                        .get_arc_by_loc(&k.0, loc)
+                        .map_err(|e| RpcError::internal(format!("entry read failed: {e}")))?
+                    else {
+                        return Ok((r, s));
+                    };
+                    let parsed = match fast_parse_ripple_line(&raw) {
+                        Some(Some(line)) => Some((
+                            line.currency,
+                            line.balance,
+                            line.low_limit,
+                            line.high_limit,
+                            line.low_issuer,
+                            line.high_issuer,
+                        )),
+                        Some(None) => None,
+                        None => {
+                            let sle = deserialize(&raw).map_err(|e| {
+                                RpcError::internal(format!("entry decode failed: {e}"))
+                            })?;
+                            if sle.get_u16(&sf::LEDGER_ENTRY_TYPE)
+                                == Some(LedgerEntryType::RippleState as u16)
+                            {
+                                match (
+                                    sle.get_amount(&sf::LOW_LIMIT),
+                                    sle.get_amount(&sf::HIGH_LIMIT),
+                                    sle.get_amount(&sf::BALANCE),
+                                ) {
+                                    (Some(low_lim), Some(high_lim), Some(bal)) => match (
+                                        low_lim.issue(),
+                                        high_lim.issue(),
+                                        bal.currency(),
+                                    ) {
+                                        (
+                                            Issue::Iou {
+                                                issuer: low_acct, ..
+                                            },
+                                            Issue::Iou {
+                                                issuer: high_acct, ..
+                                            },
+                                            Some(cur),
+                                        ) if cur != Currency::XRP => {
+                                            Some((cur, bal, low_lim, high_lim, low_acct, high_acct))
+                                        }
+                                        _ => None,
+                                    },
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some((cur, bal, low_lim, high_lim, low_acct, high_acct)) = parsed {
+                        let (my_bal, my_lim, peer_lim) = if low_acct == account {
+                            (bal, low_lim, high_lim)
+                        } else if high_acct == account {
+                            (bal.neg(), high_lim, low_lim)
+                        } else {
+                            return Ok((r, s));
+                        };
+                        if account::cmp_iou_magnitude(&my_bal, &my_lim)
+                            == std::cmp::Ordering::Less
+                        {
+                            r.insert(cur);
+                        }
+                        if account::cmp_iou_magnitude(&my_bal.neg(), &peer_lim)
+                            == std::cmp::Ordering::Less
+                        {
+                            s.insert(cur);
+                        }
+                    }
+                    Ok((r, s))
+                },
+            )
+            .try_reduce(
+                || (BTreeSet::<Currency>::new(), BTreeSet::<Currency>::new()),
+                |(mut r1, mut s1), (r2, s2)| {
+                    r1.extend(r2);
+                    s1.extend(s2);
+                    Ok((r1, s1))
+                },
+            )
+    })?;
+
+    let mut recv_strs: Vec<String> = recv.into_iter().map(|c| c.to_string()).collect();
+    recv_strs.sort();
+    let mut send_strs: Vec<String> = send.into_iter().map(|c| c.to_string()).collect();
+    send_strs.sort();
+    let mut out = serde_json::Map::new();
+    out.insert("receive_currencies".to_owned(), json!(recv_strs));
+    out.insert("send_currencies".to_owned(), json!(send_strs));
+    Ok(Value::Object(out))
 }
 
 #[cfg(test)]

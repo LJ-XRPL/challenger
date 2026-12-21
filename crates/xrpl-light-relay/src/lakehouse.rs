@@ -1197,13 +1197,28 @@ impl LakehouseReader {
         let mut next_marker: Option<(u32, u32)> = None;
         let mut base = if q.forward { lo_base } else { hi_base };
         let mut scanned = 0usize;
+        let mut open_win_scanned = 0usize;
         let mut bloom_skips = 0usize;
         let mut exhausted_range = false;
         const BATCH: usize = 8;
+        const OPEN_WIN_BATCH: usize = 16;
         const BLOOM_WINDOW: u32 = 1_000_000;
         const MAX_BLOOM_SKIPS: usize = 160;
+        // Reverse scans starting inside the un-bloomed top 1M window (no CHALBLOOM v1 yet
+        // until the 1M window closes) track open-window shards separately while `txs_out`
+        // is empty so crossing into the first completed bloom window retains the full
+        // `MAX_SHARD_SCAN` budget to bloom-skip and return page-1 hits for dormant accounts.
+        const MAX_OPEN_WIN_SHARDS: usize = 256;
+        let open_win_base = (open_pack_base / BLOOM_WINDOW) * BLOOM_WINDOW;
+        let budget_remaining = |sc: usize, ow_sc: usize, txs_empty: bool, cur_base: u32| -> bool {
+            if !q.forward && txs_empty && cur_base >= open_win_base {
+                ow_sc < MAX_OPEN_WIN_SHARDS
+            } else {
+                sc < MAX_SHARD_SCAN
+            }
+        };
 
-        'outer: while scanned < MAX_SHARD_SCAN
+        'outer: while budget_remaining(scanned, open_win_scanned, txs_out.is_empty(), base)
             && if q.forward {
                 base <= hi_base
             } else {
@@ -1242,10 +1257,16 @@ impl LakehouseReader {
                 }
             }
 
-            let mut batch_bases = Vec::with_capacity(BATCH);
+            let in_open_win_empty = !q.forward && txs_out.is_empty() && base >= open_win_base;
+            let cur_batch = if in_open_win_empty {
+                OPEN_WIN_BATCH
+            } else {
+                BATCH
+            };
+            let mut batch_bases = Vec::with_capacity(cur_batch);
             let cur_win = (base / BLOOM_WINDOW) * BLOOM_WINDOW;
-            for _ in 0..BATCH {
-                if scanned >= MAX_SHARD_SCAN
+            for _ in 0..cur_batch {
+                if !budget_remaining(scanned, open_win_scanned, txs_out.is_empty(), base)
                     || (base / BLOOM_WINDOW) * BLOOM_WINDOW != cur_win
                     || if q.forward {
                         base > hi_base
@@ -1256,7 +1277,11 @@ impl LakehouseReader {
                     break;
                 }
                 batch_bases.push(base);
-                scanned += 1;
+                if in_open_win_empty {
+                    open_win_scanned += 1;
+                } else {
+                    scanned += 1;
+                }
                 if q.forward {
                     match base.checked_add(PACK_SIZE) {
                         Some(next_b) => base = next_b,
@@ -1343,7 +1368,10 @@ impl LakehouseReader {
             }
         }
 
-        if next_marker.is_none() && !exhausted_range && scanned >= MAX_SHARD_SCAN {
+        if next_marker.is_none()
+            && !exhausted_range
+            && !budget_remaining(scanned, open_win_scanned, txs_out.is_empty(), base)
+        {
             if q.forward {
                 if base <= hi_base && base <= hi {
                     next_marker = Some((base, 0));

@@ -95,7 +95,7 @@ pub(super) fn account_channels(view: &OpenView, params: &Value) -> Result<Value,
 
 /// Compares the numeric values of two IOU [`STAmount`]s ignoring issuer (for trustline
 /// `Balance` vs `LowLimit`/`HighLimit` comparisons matching rippled `AccountCurrencies.cpp`).
-fn cmp_iou_magnitude(a: &STAmount, b: &STAmount) -> std::cmp::Ordering {
+pub(super) fn cmp_iou_magnitude(a: &STAmount, b: &STAmount) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     if a.is_zero() && b.is_zero() {
         return Ordering::Equal;

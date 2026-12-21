@@ -279,6 +279,95 @@ fn nft_history_rejects_zero_hash_false_positives_and_untouched_page_neighbors() 
     );
 }
 
+#[test]
+fn book_changes_computes_ohlc_and_volume_for_xrp_iou_offers() {
+    let store = MemoryNodeStore::new();
+    let cache = RecentTxCache::default();
+    let usd = xrpl_codec::Currency::from_iso("USD").unwrap();
+    let issuer = AccountId([0x55; 20]);
+
+    let make_offer_tx = |tx_index: u32, prev_xrp: u64, fin_xrp: u64, prev_usd: u64, fin_usd: u64| {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::OfferCreate as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, AccountId([1; 20])).unwrap();
+        tx.set_u32(sf::SEQUENCE, tx_index + 1).unwrap();
+
+        let mut prev = STObject::new();
+        prev.set_amount(sf::TAKER_GETS, STAmount::xrp(prev_xrp).unwrap())
+            .unwrap();
+        prev.set_amount(
+            sf::TAKER_PAYS,
+            STAmount::iou_from_u64(prev_usd * 1_000_000_000_000_000, -15, false, usd, issuer)
+                .unwrap(),
+        )
+        .unwrap();
+
+        let mut fin = STObject::new();
+        fin.set_amount(sf::TAKER_GETS, STAmount::xrp(fin_xrp).unwrap())
+            .unwrap();
+        fin.set_amount(
+            sf::TAKER_PAYS,
+            STAmount::iou_from_u64(fin_usd * 1_000_000_000_000_000, -15, false, usd, issuer)
+                .unwrap(),
+        )
+        .unwrap();
+
+        let mut node = STObject::new();
+        node.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Offer.as_u16())
+            .unwrap();
+        node.set_object(sf::PREVIOUS_FIELDS, prev).unwrap();
+        node.set_object(sf::FINAL_FIELDS, fin).unwrap();
+
+        let mut meta = STObject::new();
+        meta.set_u32(sf::TRANSACTION_INDEX, tx_index).unwrap();
+        meta.set_u8(sf::TRANSACTION_RESULT, 0).unwrap();
+        meta.set_array(sf::AFFECTED_NODES, STArray(vec![(sf::MODIFIED_NODE, node)]))
+            .unwrap();
+
+        let mut data = Vec::new();
+        write_vl(&serialize(&tx).unwrap(), &mut data).unwrap();
+        write_vl(&serialize(&meta).unwrap(), &mut data).unwrap();
+        data
+    };
+
+    let mut map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+    // Tx 0: 2_000_000 drops sold for 4 USD -> rate = 2e-6 USD/drop
+    map.put([0x10; 32], make_offer_tx(0, 5_000_000, 3_000_000, 10, 6))
+        .unwrap();
+    // Tx 1: 1_000_000 drops sold for 3 USD -> rate = 3e-6 USD/drop
+    map.put([0x11; 32], make_offer_tx(1, 3_000_000, 2_000_000, 6, 3))
+        .unwrap();
+
+    let mut header = LedgerHeader {
+        ledger_seq: 50,
+        close_time: 800_000_000,
+        tx_hash: map.root_hash(),
+        validated: true,
+        ..Default::default()
+    };
+    header.hash = compute_ledger_header_hash(&header);
+    let hash = Hash256(header.hash);
+    save_ledger_header_and_tx_map(&store, &header, &map).unwrap();
+
+    let res = book_changes_from_store(&store, &cache, hash, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(res["type"], "bookChanges");
+    assert_eq!(res["ledger_index"], 50);
+    let changes = res["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0]["currency_a"], "XRP_drops");
+    assert_eq!(changes[0]["currency_b"], format!("{}/USD", issuer.to_base58()));
+    assert_eq!(changes[0]["volume_a"], "3000000");
+    assert_eq!(changes[0]["volume_b"], "7");
+    // Rate is currency_a / currency_b (drops per USD) using exact rippled STAmount::div rounding.
+    assert_eq!(changes[0]["open"], "500000");
+    assert_eq!(changes[0]["high"], "500000");
+    assert_eq!(changes[0]["low"], "333333.3333333334");
+    assert_eq!(changes[0]["close"], "333333.3333333334");
+}
+
 fn make_tx_with_meta(account: AccountId, tx_index: u32, seq: u32) -> ([u8; 32], Vec<u8>) {
     let mut tx = STObject::new();
     tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet as u16)

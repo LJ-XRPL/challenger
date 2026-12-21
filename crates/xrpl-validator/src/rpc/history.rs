@@ -2892,7 +2892,8 @@ pub(crate) use sign::sign_rpc;
 use sign::{ripple_path_find, ripple_path_find_from_snapshot, ED25519_SEED_PREFIX};
 pub(crate) use tx::{
     account_tx, account_tx_from_store, apply_v2_payment_deliver_max,
-    format_ledger_tx_entry_versioned, ledger_with_txs_from_store, nft_history_from_store,
+    book_changes_from_store, format_ledger_tx_entry_versioned, ledger_with_txs_from_store,
+    nft_history_from_store,
     parse_api_version, ripple_epoch_to_iso, try_ledger_header_from_tip, try_ledger_with_txs_cached,
     try_tx_lookup_cached, tx_lookup, tx_lookup_from_store, unix_secs_to_iso, RecentTxCache,
 };
