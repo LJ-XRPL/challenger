@@ -25,9 +25,9 @@ use crate::messages::{
     TMValidation,
 };
 use crate::peer::{
-    create_and_spawn_peer, send_event_or_shutdown, OverlayEvent, OverlayEventReceiver,
-    OverlayEventSender, PeerDirection, PeerHandle, PeerId, PeerInfo, PeerSessionArgs, PeerTable,
-    SeenPeers, TxDedupFilter, DEFAULT_TX_DEDUP_CAPACITY,
+    create_and_spawn_peer, OverlayEventReceiver, OverlayEventSender, PeerDirection, PeerHandle,
+    PeerId, PeerInfo, PeerSessionArgs, PeerTable, SeenPeers, TxDedupFilter,
+    DEFAULT_TX_DEDUP_CAPACITY,
 };
 use crate::tls::{
     accept_tls, connect_tls, looks_like_tls_client_hello, PeerStream, TlsMaterial, TransportMode,
@@ -1209,18 +1209,7 @@ async fn register_authenticated_peer(
         (peer_id, handle, initial_info, ready_tx, session_join)
     };
 
-    // Emit PeerConnected before releasing the peer session to read/emit messages.
-    let mut manager_shutdown_rx = inner.shutdown_tx.subscribe();
-    let connected_ok = send_event_or_shutdown(
-        &inner.event_tx,
-        OverlayEvent::PeerConnected(initial_info.clone()),
-        None,
-        &mut manager_shutdown_rx,
-        false,
-    )
-    .await;
-
-    if !connected_ok {
+    if inner.event_tx.is_closed() || *inner.shutdown_tx.borrow() {
         handle.close();
         if let Ok(mut tbl) = inner.table.write() {
             tbl.by_id.remove(&peer_id);
@@ -1251,6 +1240,9 @@ async fn register_authenticated_peer(
     tasks.push(session_join);
     drop(tasks);
 
+    // Release the peer session task; it emits OverlayEvent::PeerConnected first
+    // before reading or emitting any peer messages, preventing self-deadlock on a
+    // saturated priority_tx when the event loop calls OverlayHandle::connect().
     let _ = ready_tx.send(());
 
     Ok(peer_id)
@@ -1260,6 +1252,7 @@ async fn register_authenticated_peer(
 mod tests {
     use super::*;
     use crate::messages::{PingType, TMPing};
+    use crate::peer::OverlayEvent;
     use xrpl_crypto::Seed;
 
     #[tokio::test]
@@ -1723,5 +1716,99 @@ mod tests {
         let tbl = table.read().unwrap();
         assert_eq!(tbl.accepting_inbound, 0);
         assert!(tbl.accepting_inbound_by_ip.is_empty());
+    }
+
+    #[tokio::test]
+    async fn connect_does_not_deadlock_when_priority_lane_is_full() {
+        let (server_pk, server_sk) = Seed::from_passphrase("connect-deadlock-server")
+            .derive_node_keypair(xrpl_crypto::KeyType::Secp256k1)
+            .unwrap();
+        let mut cfg_server =
+            OverlayConfig::new(server_pk, server_sk, "127.0.0.1:0".parse().unwrap());
+        cfg_server.transport_mode = TransportMode::Plain;
+        let (server, _server_rx) = OverlayManager::start(cfg_server).await.unwrap();
+        let server_addr = server.local_addr();
+
+        let (client_pk, client_sk) = Seed::from_passphrase("connect-deadlock-client")
+            .derive_node_keypair(xrpl_crypto::KeyType::Secp256k1)
+            .unwrap();
+        let mut cfg_client =
+            OverlayConfig::new(client_pk, client_sk, "127.0.0.1:0".parse().unwrap());
+        cfg_client.transport_mode = TransportMode::Plain;
+        cfg_client.event_channel_capacity = 2;
+        let (client, mut client_rx) = OverlayManager::start(cfg_client).await.unwrap();
+
+        // Saturate all 16 slots of the client's priority_tx (OverlayManager::start
+        // clamps capacity to `.max(16)`) before calling client.connect() from the
+        // same task that owns client_rx.
+        let dummy_pk = Seed::from_passphrase("dummy-pk")
+            .derive_node_keypair(xrpl_crypto::KeyType::Secp256k1)
+            .unwrap()
+            .0;
+        let make_status = |seq| crate::peer::OverlayEvent::Message {
+            peer_id: PeerId(999),
+            public_key: dummy_pk,
+            message: PeerMessage::StatusChange(TMStatusChange {
+                new_status: None,
+                new_event: None,
+                ledger_seq: Some(seq),
+                ledger_hash: None,
+                ledger_hash_previous: None,
+                network_time: None,
+                first_seq: None,
+                last_seq: None,
+            }),
+        };
+        let mut dummy_shutdown = client.inner.shutdown_tx.subscribe();
+        for seq in 0..16 {
+            assert!(
+                crate::peer::send_event_or_shutdown(
+                    &client.inner.event_tx,
+                    make_status(seq),
+                    None,
+                    &mut dummy_shutdown,
+                    false
+                )
+                .await
+            );
+        }
+        // Confirm priority_tx is genuinely saturated (17th send blocks).
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                crate::peer::send_event_or_shutdown(
+                    &client.inner.event_tx,
+                    make_status(99),
+                    None,
+                    &mut dummy_shutdown,
+                    false,
+                ),
+            )
+            .await
+            .is_err(),
+            "priority_tx must be 100% saturated before testing connect()"
+        );
+
+        // Must complete promptly without self-deadlocking on priority_tx.reserve().
+        let peer_id = tokio::time::timeout(Duration::from_secs(3), client.connect(server_addr))
+            .await
+            .expect("connect must not deadlock when priority_tx is saturated")
+            .expect("connect succeeds");
+
+        // Give the spawned peer session task a moment to enqueue PeerConnected into
+        // lifecycle_tx, then verify PeerConnected arrives FIRST ahead of all 16
+        // pre-filled StatusChange events in priority_tx.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let first = tokio::time::timeout(Duration::from_secs(2), client_rx.recv())
+            .await
+            .expect("PeerConnected arrives immediately")
+            .expect("event present");
+        match first {
+            crate::peer::OverlayEvent::PeerConnected(info) => assert_eq!(info.id, peer_id),
+            other => panic!("expected PeerConnected first, got {other:?}"),
+        }
+
+        client.shutdown().await;
+        server.shutdown().await;
     }
 }

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use xrpl_crypto::{Hash256, NodePublicKey, SecretKey};
 
@@ -163,13 +163,99 @@ impl OverlayEvent {
     }
 }
 
-/// Internal three-lane sender splitting priority consensus/control events, ledger-data
-/// replies, and low-priority bulk traffic (`Transaction`, `GetLedger`, etc.).
+/// Maximum consecutive priority-lane events drained before yielding a turn
+/// to ready lower-priority lanes (`data_rx` / `bulk_rx`).
+const PRIORITY_BURST_LIMIT: u8 = 8;
+/// Maximum consecutive data-lane events drained before yielding a turn to `bulk_rx`.
+const DATA_BURST_LIMIT: u8 = 4;
+/// Default total queued payload budget across all overlay event lanes (64 MiB in KiB permits).
+const DEFAULT_MAX_QUEUED_EVENT_KB: usize = 64 * 1024;
+/// Maximum single-event permit charge (16 MiB in KiB) so a single max-size frame
+/// can never exceed the shared semaphore capacity.
+const MAX_SINGLE_EVENT_KB: u32 = 16 * 1024;
+
+#[derive(Debug)]
+pub(crate) struct QueuedEvent {
+    pub(crate) event: OverlayEvent,
+    _byte_permits: Option<OwnedSemaphorePermit>,
+}
+
+#[cfg(test)]
+impl QueuedEvent {
+    pub(crate) fn unbounded(event: OverlayEvent) -> Self {
+        Self {
+            event,
+            _byte_permits: None,
+        }
+    }
+}
+
+/// Conservative heap-byte estimate for queued [`OverlayEvent::Message`] payloads.
+fn estimate_event_bytes(event: &OverlayEvent) -> usize {
+    let OverlayEvent::Message { message, .. } = event else {
+        return 0;
+    };
+    match message {
+        PeerMessage::Hello(b) => b.len(),
+        PeerMessage::Endpoints(e) => e.endpoints_v2.len().saturating_mul(64),
+        PeerMessage::Cluster(c) => {
+            c.cluster_nodes.len().saturating_mul(128) + c.load_sources.len().saturating_mul(64)
+        }
+        PeerMessage::GetLedger(g) => g.node_ids.len().saturating_mul(40),
+        PeerMessage::HaveTransactions(h) => h.hashes.len().saturating_mul(32),
+        PeerMessage::ProposeSet(p) => {
+            p.node_pub_key.len()
+                + p.signature.len()
+                + p.added_transactions.len().saturating_mul(32)
+                + p.removed_transactions.len().saturating_mul(32)
+                + 64
+        }
+        PeerMessage::Transaction(tx) => tx.raw_transaction.len(),
+        PeerMessage::Transactions(batch) => batch
+            .transactions
+            .iter()
+            .map(|t| t.raw_transaction.len() + 32)
+            .sum(),
+        PeerMessage::LedgerData(ld) => ld.nodes.iter().map(|n| n.nodedata.len() + 48).sum(),
+        PeerMessage::Validation(v) => v.validation.len(),
+        PeerMessage::Manifests(m) => m.list.iter().map(|b| b.stobject.len() + 16).sum(),
+        PeerMessage::ValidatorListCollection(v) => {
+            v.manifest.len()
+                + v.blobs
+                    .iter()
+                    .map(|b| b.manifest.as_deref().map_or(0, <[u8]>::len) + b.blob.len() + 32)
+                    .sum::<usize>()
+        }
+        PeerMessage::GetObjectByHash(g) => g
+            .objects
+            .iter()
+            .map(|o| o.data.as_deref().map_or(0, <[u8]>::len) + 96)
+            .sum(),
+        PeerMessage::ProofPathResponse(p) => {
+            p.ledger_header.as_deref().map_or(0, <[u8]>::len)
+                + p.path.iter().map(|n| n.len() + 24).sum::<usize>()
+        }
+        PeerMessage::ReplayDeltaResponse(r) => {
+            r.ledger_header.as_ref().map_or(0, Vec::len)
+                + r.transactions.iter().map(|t| t.len() + 24).sum::<usize>()
+        }
+        PeerMessage::Unknown { payload, .. } => payload.len(),
+        _ => 256,
+    }
+}
+
+/// Internal four-lane sender splitting peer-connect lifecycle events (strictly ordered
+/// ahead of all peer messages), priority consensus/control events, ledger-data replies,
+/// and low-priority bulk traffic (`Transaction`, `GetLedger`, etc.), guarded by a shared
+/// queued-byte budget semaphore to prevent OOM under bulk-lane starvation.
 #[derive(Debug, Clone)]
 pub(crate) struct OverlayEventSender {
-    priority_tx: mpsc::Sender<OverlayEvent>,
-    data_tx: mpsc::Sender<OverlayEvent>,
-    bulk_tx: mpsc::Sender<OverlayEvent>,
+    lifecycle_tx: mpsc::Sender<QueuedEvent>,
+    priority_tx: mpsc::Sender<QueuedEvent>,
+    data_tx: mpsc::Sender<QueuedEvent>,
+    bulk_tx: mpsc::Sender<QueuedEvent>,
+    byte_budget: Arc<Semaphore>,
+    max_queued_kb: u32,
 }
 
 impl OverlayEventSender {
@@ -177,28 +263,59 @@ impl OverlayEventSender {
         priority_capacity: usize,
         bulk_capacity: usize,
     ) -> (Self, OverlayEventReceiver) {
+        Self::channel_with_byte_budget(
+            priority_capacity,
+            bulk_capacity,
+            DEFAULT_MAX_QUEUED_EVENT_KB,
+        )
+    }
+
+    pub(crate) fn channel_with_byte_budget(
+        priority_capacity: usize,
+        bulk_capacity: usize,
+        max_queued_kb: usize,
+    ) -> (Self, OverlayEventReceiver) {
+        let max_queued_kb = max_queued_kb.max(1);
+        let (lifecycle_tx, lifecycle_rx) = mpsc::channel(priority_capacity.max(64));
         let (priority_tx, priority_rx) = mpsc::channel(priority_capacity);
         let (data_tx, data_rx) = mpsc::channel(priority_capacity);
         let (bulk_tx, bulk_rx) = mpsc::channel(bulk_capacity);
         (
             Self {
+                lifecycle_tx,
                 priority_tx,
                 data_tx,
                 bulk_tx,
+                byte_budget: Arc::new(Semaphore::new(max_queued_kb)),
+                max_queued_kb: u32::try_from(max_queued_kb).unwrap_or(u32::MAX),
             },
             OverlayEventReceiver {
+                lifecycle_rx,
                 priority_rx,
                 data_rx,
                 bulk_rx,
+                lifecycle_closed: false,
                 priority_closed: false,
                 data_closed: false,
                 bulk_closed: false,
+                priority_streak: 0,
+                data_streak: 0,
+                stashed_event: None,
             },
         )
     }
 
-    pub(crate) fn sender_for(&self, event: &OverlayEvent) -> &mpsc::Sender<OverlayEvent> {
-        if event.is_priority() {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.lifecycle_tx.is_closed()
+            && self.priority_tx.is_closed()
+            && self.data_tx.is_closed()
+            && self.bulk_tx.is_closed()
+    }
+
+    pub(crate) fn sender_for(&self, event: &OverlayEvent) -> &mpsc::Sender<QueuedEvent> {
+        if matches!(event, OverlayEvent::PeerConnected(_)) {
+            &self.lifecycle_tx
+        } else if event.is_priority() {
             &self.priority_tx
         } else if event.is_data_lane() {
             &self.data_tx
@@ -206,67 +323,196 @@ impl OverlayEventSender {
             &self.bulk_tx
         }
     }
+
+    fn permit_cost_kb(&self, event: &OverlayEvent, wire_bytes: usize) -> u32 {
+        match event {
+            OverlayEvent::PeerConnected(_) | OverlayEvent::PeerDisconnected { .. } => 0,
+            OverlayEvent::Message { .. } => {
+                // Charge at least the exact wire payload length (when decoded from
+                // the socket) and the structural estimate so no dynamic field
+                // (strings, signatures, node IDs, etc.) can ever be undercounted.
+                let bytes = estimate_event_bytes(event).max(wire_bytes);
+                let kb = bytes.div_ceil(1024).max(1);
+                let kb_u32 = u32::try_from(kb).unwrap_or(MAX_SINGLE_EVENT_KB);
+                kb_u32.min(MAX_SINGLE_EVENT_KB).min(self.max_queued_kb)
+            }
+        }
+    }
 }
 
-/// Three-lane receiver for [`OverlayEvent`]s returned by [`crate::OverlayManager::start`].
+/// Multi-lane receiver for [`OverlayEvent`]s returned by [`crate::OverlayManager::start`].
 ///
-/// Always drains consensus-critical and peer-lifecycle events (the priority lane) first,
-/// then requested ledger/TxSet data (`LedgerData`, `HaveTransactionSet`), and finally
-/// bulk traffic (`Transaction`, `GetLedger`, etc.).
+/// Always drains `PeerConnected` lifecycle events first (guaranteeing `PeerConnected`
+/// precedes any message from that peer even during weighted-fair yielding), then prefers
+/// consensus/control events over ledger/TxSet data (`LedgerData`, `HaveTransactionSet`),
+/// and data over bulk traffic (`Transaction`, `GetLedger`, etc.) with bounded
+/// weighted-fair bursts (`PRIORITY_BURST_LIMIT`, `DATA_BURST_LIMIT`).
 #[derive(Debug)]
 pub struct OverlayEventReceiver {
-    priority_rx: mpsc::Receiver<OverlayEvent>,
-    data_rx: mpsc::Receiver<OverlayEvent>,
-    bulk_rx: mpsc::Receiver<OverlayEvent>,
+    lifecycle_rx: mpsc::Receiver<QueuedEvent>,
+    priority_rx: mpsc::Receiver<QueuedEvent>,
+    data_rx: mpsc::Receiver<QueuedEvent>,
+    bulk_rx: mpsc::Receiver<QueuedEvent>,
+    lifecycle_closed: bool,
     priority_closed: bool,
     data_closed: bool,
     bulk_closed: bool,
+    priority_streak: u8,
+    data_streak: u8,
+    /// Single-slot stash used by the post-dequeue lifecycle barrier so a
+    /// concurrently enqueued `PeerConnected` is always delivered before any
+    /// message dequeued from `priority_rx`/`data_rx`/`bulk_rx`.
+    stashed_event: Option<OverlayEvent>,
 }
 
 impl OverlayEventReceiver {
-    /// Receives the next [`OverlayEvent`], strictly preferring the priority lane over
-    /// the data lane and the data lane over the bulk lane whenever multiple lanes have
-    /// ready events.
+    fn try_recv_lifecycle(&mut self) -> Option<OverlayEvent> {
+        if self.lifecycle_closed {
+            return None;
+        }
+        match self.lifecycle_rx.try_recv() {
+            Ok(q) => Some(q.event),
+            Err(mpsc::error::TryRecvError::Empty) => None,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                self.lifecycle_closed = true;
+                None
+            }
+        }
+    }
+
+    fn try_recv_lane(&mut self, lane: u8) -> Option<OverlayEvent> {
+        match lane {
+            0 if !self.priority_closed => match self.priority_rx.try_recv() {
+                Ok(q) => {
+                    self.priority_streak = self.priority_streak.saturating_add(1);
+                    Some(q.event)
+                }
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    self.priority_streak = 0;
+                    None
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.priority_closed = true;
+                    self.priority_streak = 0;
+                    None
+                }
+            },
+            1 if !self.data_closed => match self.data_rx.try_recv() {
+                Ok(q) => {
+                    self.priority_streak = 0;
+                    self.data_streak = self.data_streak.saturating_add(1);
+                    Some(q.event)
+                }
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    self.data_streak = 0;
+                    None
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.data_closed = true;
+                    self.data_streak = 0;
+                    None
+                }
+            },
+            2 if !self.bulk_closed => match self.bulk_rx.try_recv() {
+                Ok(q) => {
+                    self.priority_streak = 0;
+                    self.data_streak = 0;
+                    Some(q.event)
+                }
+                Err(mpsc::error::TryRecvError::Empty) => None,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.bulk_closed = true;
+                    None
+                }
+            },
+            _ => None,
+        }
+    }
+
+    /// Post-dequeue happens-before barrier: because `run_peer_session` always
+    /// enqueues `PeerConnected` into `lifecycle_tx` before enqueuing any peer
+    /// message into `priority_tx`/`data_tx`/`bulk_tx`, re-checking `lifecycle_rx`
+    /// *after* dequeuing `ev` guarantees that any `PeerConnected` that happened-before
+    /// `ev` is observed and delivered first.
+    fn apply_lifecycle_barrier(&mut self, ev: OverlayEvent) -> OverlayEvent {
+        if let Some(lc) = self.try_recv_lifecycle() {
+            debug_assert!(self.stashed_event.is_none());
+            self.stashed_event = Some(ev);
+            lc
+        } else {
+            ev
+        }
+    }
+
+    fn try_recv_weighted(&mut self) -> Option<OverlayEvent> {
+        if let Some(ev) = self.try_recv_lifecycle() {
+            return Some(ev);
+        }
+        if let Some(ev) = self.stashed_event.take() {
+            return Some(self.apply_lifecycle_barrier(ev));
+        }
+        let order: [u8; 3] = if self.priority_streak >= PRIORITY_BURST_LIMIT {
+            if self.data_streak >= DATA_BURST_LIMIT {
+                [2, 1, 0]
+            } else {
+                [1, 2, 0]
+            }
+        } else if self.data_streak >= DATA_BURST_LIMIT {
+            [0, 2, 1]
+        } else {
+            [0, 1, 2]
+        };
+        for lane in order {
+            if let Some(ev) = self.try_recv_lane(lane) {
+                return Some(self.apply_lifecycle_barrier(ev));
+            }
+        }
+        None
+    }
+
+    /// Receives the next [`OverlayEvent`], draining `PeerConnected` lifecycle events first
+    /// (with a post-dequeue happens-before barrier) and then applying weighted-fair priority
+    /// across priority, data, and bulk lanes.
     ///
     /// Returns `None` once all lanes have closed and been completely drained.
     /// This method is cancel-safe and may be used directly inside `tokio::select!`.
     pub async fn recv(&mut self) -> Option<OverlayEvent> {
-        // Fast path: drain already-queued higher-priority lanes before polling lower ones.
-        if !self.priority_closed {
-            match self.priority_rx.try_recv() {
-                Ok(ev) => return Some(ev),
-                Err(mpsc::error::TryRecvError::Empty) => {}
-                Err(mpsc::error::TryRecvError::Disconnected) => {
-                    self.priority_closed = true;
-                }
-            }
-        }
-        if !self.data_closed {
-            match self.data_rx.try_recv() {
-                Ok(ev) => return Some(ev),
-                Err(mpsc::error::TryRecvError::Empty) => {}
-                Err(mpsc::error::TryRecvError::Disconnected) => {
-                    self.data_closed = true;
-                }
-            }
+        if let Some(ev) = self.try_recv_weighted() {
+            return Some(ev);
         }
 
         loop {
-            if self.priority_closed && self.data_closed && self.bulk_closed {
+            if self.lifecycle_closed && self.priority_closed && self.data_closed && self.bulk_closed
+            {
                 return None;
             }
             tokio::select! {
                 biased;
+                ev = self.lifecycle_rx.recv(), if !self.lifecycle_closed => match ev {
+                    Some(q) => return Some(q.event),
+                    None => self.lifecycle_closed = true,
+                },
                 ev = self.priority_rx.recv(), if !self.priority_closed => match ev {
-                    Some(ev) => return Some(ev),
+                    Some(q) => {
+                        self.priority_streak = self.priority_streak.saturating_add(1);
+                        return Some(self.apply_lifecycle_barrier(q.event));
+                    }
                     None => self.priority_closed = true,
                 },
                 ev = self.data_rx.recv(), if !self.data_closed => match ev {
-                    Some(ev) => return Some(ev),
+                    Some(q) => {
+                        self.priority_streak = 0;
+                        self.data_streak = self.data_streak.saturating_add(1);
+                        return Some(self.apply_lifecycle_barrier(q.event));
+                    }
                     None => self.data_closed = true,
                 },
                 ev = self.bulk_rx.recv(), if !self.bulk_closed => match ev {
-                    Some(ev) => return Some(ev),
+                    Some(q) => {
+                        self.priority_streak = 0;
+                        self.data_streak = 0;
+                        return Some(self.apply_lifecycle_barrier(q.event));
+                    }
                     None => self.bulk_closed = true,
                 },
             }
@@ -274,38 +520,12 @@ impl OverlayEventReceiver {
     }
 
     /// Attempts to receive the next queued [`OverlayEvent`] without blocking,
-    /// draining the priority lane before the data lane and the data lane before the bulk lane.
+    /// using the same lifecycle-first weighted-fair ordering as [`Self::recv`].
     pub fn try_recv(&mut self) -> Result<OverlayEvent, mpsc::error::TryRecvError> {
-        if !self.priority_closed {
-            match self.priority_rx.try_recv() {
-                Ok(ev) => return Ok(ev),
-                Err(mpsc::error::TryRecvError::Empty) => {}
-                Err(mpsc::error::TryRecvError::Disconnected) => {
-                    self.priority_closed = true;
-                }
-            }
+        if let Some(ev) = self.try_recv_weighted() {
+            return Ok(ev);
         }
-        if !self.data_closed {
-            match self.data_rx.try_recv() {
-                Ok(ev) => return Ok(ev),
-                Err(mpsc::error::TryRecvError::Empty) => {}
-                Err(mpsc::error::TryRecvError::Disconnected) => {
-                    self.data_closed = true;
-                }
-            }
-        }
-        if !self.bulk_closed {
-            match self.bulk_rx.try_recv() {
-                Ok(ev) => return Ok(ev),
-                Err(mpsc::error::TryRecvError::Empty) => {
-                    return Err(mpsc::error::TryRecvError::Empty);
-                }
-                Err(mpsc::error::TryRecvError::Disconnected) => {
-                    self.bulk_closed = true;
-                }
-            }
-        }
-        if self.priority_closed && self.data_closed && self.bulk_closed {
+        if self.lifecycle_closed && self.priority_closed && self.data_closed && self.bulk_closed {
             Err(mpsc::error::TryRecvError::Disconnected)
         } else {
             Err(mpsc::error::TryRecvError::Empty)
@@ -315,6 +535,7 @@ impl OverlayEventReceiver {
     /// Closes all underlying lanes, preventing further events from being enqueued
     /// while still allowing already-buffered events to be drained.
     pub fn close(&mut self) {
+        self.lifecycle_rx.close();
         self.priority_rx.close();
         self.data_rx.close();
         self.bulk_rx.close();
@@ -361,6 +582,9 @@ struct PeerControlLimiter {
     endpoints_window: Option<(Instant, u32)>,
     manifests_window: Option<(Instant, u32)>,
     vl_window: Option<(Instant, u32)>,
+    propose_window: Option<(Instant, u32)>,
+    validation_window: Option<(Instant, u32)>,
+    have_tx_set_window: Option<(Instant, u32)>,
 }
 
 impl PeerControlLimiter {
@@ -395,6 +619,18 @@ impl PeerControlLimiter {
 
     fn allow_validator_list_collection(&mut self) -> bool {
         Self::check(&mut self.vl_window, 4, Duration::from_secs(10))
+    }
+
+    fn allow_propose_set(&mut self) -> bool {
+        Self::check(&mut self.propose_window, 256, Duration::from_secs(1))
+    }
+
+    fn allow_validation(&mut self) -> bool {
+        Self::check(&mut self.validation_window, 512, Duration::from_secs(1))
+    }
+
+    fn allow_have_tx_set(&mut self) -> bool {
+        Self::check(&mut self.have_tx_set_window, 256, Duration::from_secs(1))
     }
 }
 
@@ -663,6 +899,7 @@ where
     let join = tokio::spawn(run_peer_session(
         args.peer_id,
         args.handshake.public_key,
+        initial_info.clone(),
         args.stream,
         args.leftover,
         args.ping_interval,
@@ -691,6 +928,7 @@ const MIN_VALIDATION_WIRE_BYTES: usize = 50;
 async fn run_peer_session<S>(
     peer_id: PeerId,
     public_key: NodePublicKey,
+    initial_info: PeerInfo,
     stream: S,
     mut read_buf: BytesMut,
     ping_interval: Duration,
@@ -711,6 +949,33 @@ async fn run_peer_session<S>(
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     if ready_rx.await.is_err() {
+        return;
+    }
+
+    // Emit PeerConnected from inside the peer session task (before processing any
+    // leftover or socket frames) so `OverlayHandle::connect()` and inbound handshakes
+    // never self-deadlock on a saturated `priority_tx` while strictly preserving
+    // PeerConnected-before-PeerMessage/PeerDisconnected ordering.
+    let connected_ok = send_event_or_shutdown(
+        &event_tx,
+        OverlayEvent::PeerConnected(initial_info),
+        Some(&mut shutdown_rx),
+        &mut manager_shutdown_rx,
+        false,
+    )
+    .await;
+    if !connected_ok {
+        if let Ok(mut guard) = info.write() {
+            guard.state = PeerState::Disconnected;
+        }
+        if let Ok(mut tbl) = table.write() {
+            if let Some(removed) = tbl.by_id.remove(&peer_id) {
+                removed.close();
+            }
+            if tbl.by_pubkey.get(&public_key) == Some(&peer_id) {
+                tbl.by_pubkey.remove(&public_key);
+            }
+        }
         return;
     }
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -989,17 +1254,83 @@ async fn finish_peer_session(
 pub(crate) async fn send_event_or_shutdown(
     event_tx: &OverlayEventSender,
     event: OverlayEvent,
+    peer_shutdown_rx: Option<&mut watch::Receiver<bool>>,
+    manager_shutdown_rx: &mut watch::Receiver<bool>,
+    try_on_shutdown: bool,
+) -> bool {
+    send_event_with_wire_len_or_shutdown(
+        event_tx,
+        event,
+        0,
+        peer_shutdown_rx,
+        manager_shutdown_rx,
+        try_on_shutdown,
+    )
+    .await
+}
+
+async fn send_event_with_wire_len_or_shutdown(
+    event_tx: &OverlayEventSender,
+    event: OverlayEvent,
+    wire_bytes: usize,
     mut peer_shutdown_rx: Option<&mut watch::Receiver<bool>>,
     manager_shutdown_rx: &mut watch::Receiver<bool>,
     try_on_shutdown: bool,
 ) -> bool {
     let lane_tx = event_tx.sender_for(&event);
-    let mut event = Some(event);
+    let cost_kb = event_tx.permit_cost_kb(&event, wire_bytes);
+    let mut byte_permits: Option<OwnedSemaphorePermit> = None;
+
+    // Acquire shared queued-byte budget for message payloads (lifecycle control events
+    // have cost_kb == 0 and never block on bulk-lane byte pressure).
+    if cost_kb > 0 {
+        let peer_down = peer_shutdown_rx.as_deref().is_some_and(|rx| *rx.borrow());
+        if peer_down || *manager_shutdown_rx.borrow() {
+            return false;
+        }
+        let permit_res = tokio::select! {
+            biased;
+            _ = lane_tx.closed() => return false,
+            changed = async {
+                match peer_shutdown_rx.as_deref_mut() {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if changed.is_err() || peer_shutdown_rx.as_deref().is_some_and(|rx| *rx.borrow()) {
+                    return false;
+                }
+                None
+            }
+            changed = manager_shutdown_rx.changed() => {
+                if changed.is_err() || *manager_shutdown_rx.borrow() {
+                    return false;
+                }
+                None
+            }
+            p = Arc::clone(&event_tx.byte_budget).acquire_many_owned(cost_kb) => {
+                match p {
+                    Ok(permit) => Some(permit),
+                    Err(_) => return false,
+                }
+            }
+        };
+        if let Some(permit) = permit_res {
+            byte_permits = Some(permit);
+        } else {
+            return false;
+        }
+    }
+
+    let mut queued = Some(QueuedEvent {
+        event,
+        _byte_permits: byte_permits,
+    });
     loop {
         let peer_down = peer_shutdown_rx.as_deref().is_some_and(|rx| *rx.borrow());
         if peer_down || *manager_shutdown_rx.borrow() {
             if try_on_shutdown {
-                if let Some(ev) = event.take() {
+                if let Some(ev) = queued.take() {
                     return lane_tx.try_send(ev).is_ok();
                 }
             }
@@ -1015,7 +1346,7 @@ pub(crate) async fn send_event_or_shutdown(
             } => {
                 if changed.is_err() || peer_shutdown_rx.as_deref().is_some_and(|rx| *rx.borrow()) {
                     if try_on_shutdown {
-                        if let Some(ev) = event.take() {
+                        if let Some(ev) = queued.take() {
                             return lane_tx.try_send(ev).is_ok();
                         }
                     }
@@ -1025,7 +1356,7 @@ pub(crate) async fn send_event_or_shutdown(
             changed = manager_shutdown_rx.changed() => {
                 if changed.is_err() || *manager_shutdown_rx.borrow() {
                     if try_on_shutdown {
-                        if let Some(ev) = event.take() {
+                        if let Some(ev) = queued.take() {
                             return lane_tx.try_send(ev).is_ok();
                         }
                     }
@@ -1034,7 +1365,7 @@ pub(crate) async fn send_event_or_shutdown(
             }
             permit = lane_tx.reserve() => {
                 if let Ok(permit) = permit {
-                    if let Some(ev) = event.take() {
+                    if let Some(ev) = queued.take() {
                         permit.send(ev);
                         return true;
                     }
@@ -1206,85 +1537,107 @@ async fn process_buffered_frames(
                     }
                 }
             }
-            PeerMessage::ProposeSet(prop) if verify_consensus_signatures => {
-                let trusted = trusted_signers.read().ok().is_none_or(|g| {
-                    g.as_ref()
-                        .is_none_or(|set| set.contains(&prop.node_pub_key))
-                });
-                if !trusted {
-                    continue;
-                }
-                match prop.verify_signature() {
-                    Ok(true) => {
-                        prop.sig_preverified = true;
-                    }
-                    Ok(false) => {
-                        tracing::debug!(
-                            %peer_id,
-                            propose_seq = prop.propose_seq,
-                            "dropping TMProposeSet with invalid signature at peer edge"
-                        );
-                        continue;
-                    }
-                    Err(e) => {
-                        tracing::debug!(
-                            %peer_id,
-                            propose_seq = prop.propose_seq,
-                            error = %e,
-                            "dropping malformed TMProposeSet at peer edge"
-                        );
-                        continue;
-                    }
-                }
-            }
-            PeerMessage::Validation(val) if verify_consensus_signatures => {
-                if val.validation.len() < MIN_VALIDATION_WIRE_BYTES {
-                    tracing::debug!(
+            PeerMessage::HaveTransactionSet(_) => {
+                if !control_limiter.allow_have_tx_set() {
+                    tracing::trace!(
                         %peer_id,
-                        len = val.validation.len(),
-                        "dropping short TMValidation at peer edge"
+                        "rate-limiting excess TMHaveTransactionSet at peer edge"
                     );
                     continue;
                 }
-                let verify_res = {
-                    let guard = trusted_signers.read().ok();
-                    let filter = guard.as_deref().and_then(Option::as_ref);
-                    val.verify_signature_if_trusted(filter)
-                };
-                match verify_res {
-                    Ok(None) => {
+            }
+            PeerMessage::ProposeSet(prop) => {
+                if !control_limiter.allow_propose_set() {
+                    tracing::trace!(%peer_id, "rate-limiting excess TMProposeSet at peer edge");
+                    continue;
+                }
+                if verify_consensus_signatures {
+                    let trusted = trusted_signers.read().ok().is_none_or(|g| {
+                        g.as_ref()
+                            .is_none_or(|set| set.contains(&prop.node_pub_key))
+                    });
+                    if !trusted {
                         continue;
                     }
-                    Ok(Some(true)) => {
-                        val.sig_preverified = true;
+                    match prop.verify_signature() {
+                        Ok(true) => {
+                            prop.sig_preverified = true;
+                        }
+                        Ok(false) => {
+                            tracing::debug!(
+                                %peer_id,
+                                propose_seq = prop.propose_seq,
+                                "dropping TMProposeSet with invalid signature at peer edge"
+                            );
+                            continue;
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                %peer_id,
+                                propose_seq = prop.propose_seq,
+                                error = %e,
+                                "dropping malformed TMProposeSet at peer edge"
+                            );
+                            continue;
+                        }
                     }
-                    Ok(Some(false)) => {
+                }
+            }
+            PeerMessage::Validation(val) => {
+                if !control_limiter.allow_validation() {
+                    tracing::trace!(%peer_id, "rate-limiting excess TMValidation at peer edge");
+                    continue;
+                }
+                if verify_consensus_signatures {
+                    if val.validation.len() < MIN_VALIDATION_WIRE_BYTES {
                         tracing::debug!(
                             %peer_id,
-                            "dropping TMValidation with invalid signature at peer edge"
+                            len = val.validation.len(),
+                            "dropping short TMValidation at peer edge"
                         );
                         continue;
                     }
-                    Err(e) => {
-                        tracing::debug!(
-                            %peer_id,
-                            error = %e,
-                            "dropping malformed TMValidation at peer edge"
-                        );
-                        continue;
+                    let verify_res = {
+                        let guard = trusted_signers.read().ok();
+                        let filter = guard.as_deref().and_then(Option::as_ref);
+                        val.verify_signature_if_trusted(filter)
+                    };
+                    match verify_res {
+                        Ok(None) => {
+                            continue;
+                        }
+                        Ok(Some(true)) => {
+                            val.sig_preverified = true;
+                        }
+                        Ok(Some(false)) => {
+                            tracing::debug!(
+                                %peer_id,
+                                "dropping TMValidation with invalid signature at peer edge"
+                            );
+                            continue;
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                %peer_id,
+                                error = %e,
+                                "dropping malformed TMValidation at peer edge"
+                            );
+                            continue;
+                        }
                     }
                 }
             }
             _ => {}
         }
 
-        if !send_event_or_shutdown(
+        if !send_event_with_wire_len_or_shutdown(
             event_tx,
             OverlayEvent::Message {
                 peer_id,
                 public_key,
                 message: msg,
             },
+            payload.len(),
             Some(shutdown_rx),
             manager_shutdown_rx,
             false,
@@ -1407,7 +1760,7 @@ mod tests {
         // Bulk lane is now completely full: a non-blocking try_send must report Full.
         assert!(tx
             .sender_for(&make_tx_event(pk, 99))
-            .try_send(make_tx_event(pk, 99))
+            .try_send(QueuedEvent::unbounded(make_tx_event(pk, 99)))
             .is_err());
 
         // Even with a packed bulk lane, LedgerData must enqueue immediately on the data lane
@@ -1550,8 +1903,12 @@ mod tests {
         let (tx, mut rx) = OverlayEventSender::channel(8, 8);
         let bulk = make_tx_event(pk, 1);
         let prio = make_proposal_event(pk, 42);
-        tx.sender_for(&bulk).try_send(bulk.clone()).unwrap();
-        tx.sender_for(&prio).try_send(prio.clone()).unwrap();
+        tx.sender_for(&bulk)
+            .try_send(QueuedEvent::unbounded(bulk.clone()))
+            .unwrap();
+        tx.sender_for(&prio)
+            .try_send(QueuedEvent::unbounded(prio.clone()))
+            .unwrap();
         drop(tx);
 
         assert_eq!(rx.try_recv().unwrap(), prio);
@@ -2011,5 +2368,186 @@ mod tests {
         assert!(filter.check_and_insert(other_shard));
         assert!(!filter.check_and_insert(other_shard));
         assert_eq!(filter.shards[7].lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn weighted_fair_draining_prevents_priority_and_data_lane_starvation() {
+        let pk = test_pubkey();
+        let (tx, mut rx) = OverlayEventSender::channel(32, 32);
+        let (_shutdown_tx, mut mgr_shutdown_rx) = watch::channel(false);
+
+        for i in 0..12u32 {
+            assert!(
+                send_event_or_shutdown(
+                    &tx,
+                    make_proposal_event(pk, i),
+                    None,
+                    &mut mgr_shutdown_rx,
+                    false
+                )
+                .await
+            );
+        }
+        for i in 0..6u8 {
+            let data_ev = OverlayEvent::Message {
+                peer_id: PeerId(1),
+                public_key: pk,
+                message: PeerMessage::HaveTransactionSet(TMHaveTransactionSet {
+                    status: TxSetStatus::TsHave,
+                    hash: Hash256([i; 32]),
+                }),
+            };
+            assert!(send_event_or_shutdown(&tx, data_ev, None, &mut mgr_shutdown_rx, false).await);
+        }
+        for i in 0..3u8 {
+            assert!(
+                send_event_or_shutdown(
+                    &tx,
+                    make_tx_event(pk, i),
+                    None,
+                    &mut mgr_shutdown_rx,
+                    false
+                )
+                .await
+            );
+        }
+        drop(tx);
+
+        // First PRIORITY_BURST_LIMIT (8) events are priority, then the 9th must yield to data.
+        for _ in 0..PRIORITY_BURST_LIMIT {
+            assert!(rx.recv().await.unwrap().is_priority());
+        }
+        assert!(
+            rx.recv().await.unwrap().is_data_lane(),
+            "receiver must yield to data lane after PRIORITY_BURST_LIMIT consecutive priority events"
+        );
+
+        // Drain remaining events and ensure a bulk event arrives while priority
+        // or data events are still queued (proving bulk is never starved).
+        let mut remaining = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            remaining.push(ev);
+        }
+        let first_bulk_idx = remaining
+            .iter()
+            .position(|e| !e.is_priority() && !e.is_data_lane())
+            .expect("bulk event must be delivered");
+        let has_higher_after_bulk = remaining[first_bulk_idx + 1..]
+            .iter()
+            .any(|e| e.is_priority() || e.is_data_lane());
+        assert!(
+            has_higher_after_bulk,
+            "bulk lane must receive a fair turn before higher-priority lanes completely drain"
+        );
+    }
+
+    #[tokio::test]
+    async fn receiver_close_unblocks_sender_waiting_on_byte_budget() {
+        let pk = test_pubkey();
+        let (tx, mut rx) = OverlayEventSender::channel_with_byte_budget(8, 8, 8);
+        let (_shutdown_tx, mut mgr_shutdown_rx) = watch::channel(false);
+
+        let big_tx = move |tag: u8| OverlayEvent::Message {
+            peer_id: PeerId(1),
+            public_key: pk,
+            message: PeerMessage::Transaction(TMTransaction {
+                raw_transaction: vec![tag; 8 * 1024],
+                status: TransactionStatus::TsNew,
+                receive_timestamp: None,
+                deferred: None,
+            }),
+        };
+
+        assert!(send_event_or_shutdown(&tx, big_tx(1), None, &mut mgr_shutdown_rx, false).await);
+
+        let tx2 = tx.clone();
+        let mut mgr_rx2 = mgr_shutdown_rx.clone();
+        let blocked_task = tokio::spawn(async move {
+            send_event_or_shutdown(&tx2, big_tx(2), None, &mut mgr_rx2, false).await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        rx.close();
+
+        let sent = tokio::time::timeout(Duration::from_secs(1), blocked_task)
+            .await
+            .expect("closing receiver must unblock semaphore waiter promptly")
+            .unwrap();
+        assert!(!sent);
+    }
+
+    #[tokio::test]
+    async fn event_channel_enforces_shared_byte_budget() {
+        let pk = test_pubkey();
+        // 16 KiB shared byte budget across all lanes.
+        let (tx, mut rx) = OverlayEventSender::channel_with_byte_budget(32, 32, 16);
+        let (_shutdown_tx, mut mgr_shutdown_rx) = watch::channel(false);
+
+        let big_tx = move |tag: u8| OverlayEvent::Message {
+            peer_id: PeerId(1),
+            public_key: pk,
+            message: PeerMessage::Transaction(TMTransaction {
+                raw_transaction: vec![tag; 8 * 1024],
+                status: TransactionStatus::TsNew,
+                receive_timestamp: None,
+                deferred: None,
+            }),
+        };
+
+        // First two 8 KiB messages fill the 16 KiB budget.
+        assert!(send_event_or_shutdown(&tx, big_tx(1), None, &mut mgr_shutdown_rx, false).await);
+        assert!(send_event_or_shutdown(&tx, big_tx(2), None, &mut mgr_shutdown_rx, false).await);
+
+        // Third 8 KiB message must block on byte_budget even though mpsc count cap is 32.
+        let mut blocked = tokio::time::timeout(
+            Duration::from_millis(40),
+            send_event_or_shutdown(&tx, big_tx(3), None, &mut mgr_shutdown_rx, false),
+        )
+        .await;
+        assert!(
+            blocked.is_err(),
+            "enqueue exceeding shared byte budget must apply backpressure"
+        );
+
+        // Control lifecycle events (PeerDisconnected) must NOT be blocked by byte_budget.
+        assert!(
+            send_event_or_shutdown(
+                &tx,
+                OverlayEvent::PeerDisconnected {
+                    peer_id: PeerId(1),
+                    public_key: Some(pk),
+                    reason: "test".to_owned(),
+                },
+                None,
+                &mut mgr_shutdown_rx,
+                false,
+            )
+            .await
+        );
+
+        // Drain the control event + one 8 KiB message -> releases 8 KiB permits.
+        let _ = rx.recv().await.unwrap();
+        let _ = rx.recv().await.unwrap();
+        blocked = tokio::time::timeout(
+            Duration::from_millis(200),
+            send_event_or_shutdown(&tx, big_tx(3), None, &mut mgr_shutdown_rx, false),
+        )
+        .await;
+        assert!(blocked.unwrap());
+    }
+
+    #[test]
+    fn peer_control_limiter_throttles_consensus_and_have_tx_set_floods() {
+        let mut lim = PeerControlLimiter::default();
+        for _ in 0..256 {
+            assert!(lim.allow_propose_set());
+            assert!(lim.allow_have_tx_set());
+        }
+        assert!(!lim.allow_propose_set());
+        assert!(!lim.allow_have_tx_set());
+        for _ in 0..512 {
+            assert!(lim.allow_validation());
+        }
+        assert!(!lim.allow_validation());
     }
 }
