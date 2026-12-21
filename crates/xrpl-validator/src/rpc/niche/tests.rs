@@ -1,4 +1,3 @@
-
 use super::*;
 use xrpl_codec::serialize;
 use xrpl_crypto::{KeyType, Seed};
@@ -311,7 +310,10 @@ fn get_aggregate_price_formats_exact_decimals_without_float_tail() {
             value: 1_000_000_000_000_001.0,
         },
     ];
-    assert_eq!(nft_oracle::compute_median_str(&big_pair), "1000000000000001");
+    assert_eq!(
+        nft_oracle::compute_median_str(&big_pair),
+        "1000000000000001"
+    );
     // Exact mean & median for large integer + tiny scaled price (no q * 10^15 overflow).
     let mixed = [
         nft_oracle::OraclePrice {
@@ -1110,7 +1112,10 @@ fn account_channels_paginates_with_marker() {
         .map(|c| c["channel_id"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(collected, expected_ids);
-    assert!(marker.ends_with(",1"), "marker should point to page 1: {marker}");
+    assert!(
+        marker.ends_with(",1"),
+        "marker should point to page 1: {marker}"
+    );
 
     // Invalid marker is rejected with invalidParams
     let bad_marker = run_niche_on_view(

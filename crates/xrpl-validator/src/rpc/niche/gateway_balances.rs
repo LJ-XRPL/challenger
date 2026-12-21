@@ -802,9 +802,10 @@ pub(super) fn try_incremental_gateway_balances(
                                         } else {
                                             let r = entry.next_rank;
                                             entry.next_rank = entry.next_rank.saturating_add(1);
-                                            entry
-                                                .items
-                                                .insert(*key, (r, Some(CachedGatewayItem::Line(c))));
+                                            entry.items.insert(
+                                                *key,
+                                                (r, Some(CachedGatewayItem::Line(c))),
+                                            );
                                             if entry.items.len() > MAX_INCREMENTAL_TOTAL_LINES {
                                                 break;
                                             }
@@ -824,11 +825,8 @@ pub(super) fn try_incremental_gateway_balances(
                                 || esc.account == account
                                 || esc.destination == account
                             {
-                                let rank = entry
-                                    .items
-                                    .get(key)
-                                    .map(|(r, _)| *r)
-                                    .unwrap_or_else(|| {
+                                let rank =
+                                    entry.items.get(key).map(|(r, _)| *r).unwrap_or_else(|| {
                                         let r = entry.next_rank;
                                         entry.next_rank = entry.next_rank.saturating_add(1);
                                         r
@@ -1253,24 +1251,22 @@ pub(super) fn account_currencies_from_snapshot(
                                     sle.get_amount(&sf::HIGH_LIMIT),
                                     sle.get_amount(&sf::BALANCE),
                                 ) {
-                                    (Some(low_lim), Some(high_lim), Some(bal)) => match (
-                                        low_lim.issue(),
-                                        high_lim.issue(),
-                                        bal.currency(),
-                                    ) {
-                                        (
-                                            Issue::Iou {
-                                                issuer: low_acct, ..
-                                            },
-                                            Issue::Iou {
-                                                issuer: high_acct, ..
-                                            },
-                                            Some(cur),
-                                        ) if cur != Currency::XRP => {
-                                            Some((cur, bal, low_lim, high_lim, low_acct, high_acct))
+                                    (Some(low_lim), Some(high_lim), Some(bal)) => {
+                                        match (low_lim.issue(), high_lim.issue(), bal.currency()) {
+                                            (
+                                                Issue::Iou {
+                                                    issuer: low_acct, ..
+                                                },
+                                                Issue::Iou {
+                                                    issuer: high_acct, ..
+                                                },
+                                                Some(cur),
+                                            ) if cur != Currency::XRP => Some((
+                                                cur, bal, low_lim, high_lim, low_acct, high_acct,
+                                            )),
+                                            _ => None,
                                         }
-                                        _ => None,
-                                    },
+                                    }
                                     _ => None,
                                 }
                             } else {
@@ -1286,8 +1282,7 @@ pub(super) fn account_currencies_from_snapshot(
                         } else {
                             return Ok((r, s));
                         };
-                        if account::cmp_iou_magnitude(&my_bal, &my_lim)
-                            == std::cmp::Ordering::Less
+                        if account::cmp_iou_magnitude(&my_bal, &my_lim) == std::cmp::Ordering::Less
                         {
                             r.insert(cur);
                         }

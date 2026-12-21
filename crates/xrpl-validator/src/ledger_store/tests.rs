@@ -2519,10 +2519,9 @@ fn block_stm_complex_dex_nft_path_payment_matches_sequential_bit_for_bit() {
 
     // Ledger 4: issue IOUs to makers (even indices) in each book.
     let mut issue_set = TxSet::new();
-    let mut usd_s = acct_seq(&mgr_seq, &l3_seq, &usd_id);
     let mut eur_s = acct_seq(&mgr_seq, &l3_seq, &eur_id);
     let mut gbp_s = acct_seq(&mgr_seq, &l3_seq, &gbp_id);
-    for (pk, _) in &accounts[0..4] {
+    for (usd_s, (pk, _)) in (acct_seq(&mgr_seq, &l3_seq, &usd_id)..).zip(&accounts[0..4]) {
         let pay = make_iou_payment(
             usd_id,
             pk.account_id(),
@@ -2532,7 +2531,6 @@ fn block_stm_complex_dex_nft_path_payment_matches_sequential_bit_for_bit() {
         issue_set
             .insert_raw(sign_raw(pay, &usd_pk, &usd_sk))
             .unwrap();
-        usd_s += 1;
     }
     for (pk, _) in &accounts[8..12] {
         let pay = make_iou_payment(
@@ -2971,8 +2969,7 @@ fn bench_block_stm_complex_300_tx() {
         let (iss_pk, iss_sk) = &issuers[b];
         let iss_id = iss_pk.account_id();
         let cur = currencies[b];
-        let mut iss_s = acct_seq(&mgr_seq, &l3_seq, &iss_id);
-        for j in 0..6usize {
+        for (iss_s, j) in (acct_seq(&mgr_seq, &l3_seq, &iss_id)..).zip(0..6usize) {
             let (pk, _) = &accounts[b * PER_BOOK + j];
             let pay = make_iou_payment(
                 iss_id,
@@ -2980,10 +2977,7 @@ fn bench_block_stm_complex_300_tx() {
                 xrpl_codec::STAmount::iou_from_u64(5_000, 0, false, cur, iss_id).unwrap(),
                 iss_s,
             );
-            issue_set
-                .insert_raw(sign_raw(pay, iss_pk, iss_sk))
-                .unwrap();
-            iss_s += 1;
+            issue_set.insert_raw(sign_raw(pay, iss_pk, iss_sk)).unwrap();
         }
     }
     let issue_req = CloseLedgerRequest {
@@ -3241,8 +3235,14 @@ fn bench_block_stm_scaling_matrix() {
                 receivers[i]
             };
             let snap = mgr_seq.flat_snapshot_for(&parent).unwrap();
-            let raw = snap.get(&Keylet::account(&pk.account_id()).key.0).unwrap().unwrap();
-            let seq = STObject::from_bytes(&raw).unwrap().get_u32(&sf::SEQUENCE).unwrap();
+            let raw = snap
+                .get(&Keylet::account(&pk.account_id()).key.0)
+                .unwrap()
+                .unwrap();
+            let seq = STObject::from_bytes(&raw)
+                .unwrap()
+                .get_u32(&sf::SEQUENCE)
+                .unwrap();
             let tx = make_xrp_payment(pk.account_id(), dst, 20_000_000, seq);
             tx_set.insert_raw(sign_raw(tx, pk, sk)).unwrap();
         }
@@ -3265,9 +3265,7 @@ fn bench_block_stm_scaling_matrix() {
         let seq_ms = t_seq.elapsed().as_secs_f64() * 1000.0;
 
         let t_par = Instant::now();
-        let (res_par, _) = mgr_par
-            .close_ledger_deferred_with_mode(&req, true)
-            .unwrap();
+        let (res_par, _) = mgr_par.close_ledger_deferred_with_mode(&req, true).unwrap();
         let par_ms = t_par.elapsed().as_secs_f64() * 1000.0;
 
         assert_eq!(res_par.header.hash, res_seq.header.hash);
@@ -3442,24 +3440,54 @@ fn bench_deep_suite() {
         };
 
         let t_seq = Instant::now();
-        let (r_seq, _) = mgr_seq.close_ledger_deferred_with_mode(&req, false).unwrap();
+        let (r_seq, _) = mgr_seq
+            .close_ledger_deferred_with_mode(&req, false)
+            .unwrap();
         let seq_ms = t_seq.elapsed().as_secs_f64() * 1000.0;
 
         let t_cold = Instant::now();
-        let (r_cold, _) = mgr_cold.close_ledger_deferred_with_mode(&req, true).unwrap();
+        let (r_cold, _) = mgr_cold
+            .close_ledger_deferred_with_mode(&req, true)
+            .unwrap();
         let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
-        let c_pre = mgr_cold.store_metrics.close_last_preverify_ms.load(Ordering::Relaxed);
-        let c_exec = mgr_cold.store_metrics.close_last_tx_exec_ms.load(Ordering::Relaxed);
-        let c_enc = mgr_cold.store_metrics.close_last_encode_ms.load(Ordering::Relaxed);
-        let c_bonn = mgr_cold.store_metrics.bonneville_last_apply_ms.load(Ordering::Relaxed);
+        let c_pre = mgr_cold
+            .store_metrics
+            .close_last_preverify_ms
+            .load(Ordering::Relaxed);
+        let c_exec = mgr_cold
+            .store_metrics
+            .close_last_tx_exec_ms
+            .load(Ordering::Relaxed);
+        let c_enc = mgr_cold
+            .store_metrics
+            .close_last_encode_ms
+            .load(Ordering::Relaxed);
+        let c_bonn = mgr_cold
+            .store_metrics
+            .bonneville_last_apply_ms
+            .load(Ordering::Relaxed);
 
         let t_warm = Instant::now();
-        let (r_warm, _) = mgr_warm.close_ledger_deferred_with_mode(&req, true).unwrap();
+        let (r_warm, _) = mgr_warm
+            .close_ledger_deferred_with_mode(&req, true)
+            .unwrap();
         let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
-        let w_pre = mgr_warm.store_metrics.close_last_preverify_ms.load(Ordering::Relaxed);
-        let w_exec = mgr_warm.store_metrics.close_last_tx_exec_ms.load(Ordering::Relaxed);
-        let w_enc = mgr_warm.store_metrics.close_last_encode_ms.load(Ordering::Relaxed);
-        let w_bonn = mgr_warm.store_metrics.bonneville_last_apply_ms.load(Ordering::Relaxed);
+        let w_pre = mgr_warm
+            .store_metrics
+            .close_last_preverify_ms
+            .load(Ordering::Relaxed);
+        let w_exec = mgr_warm
+            .store_metrics
+            .close_last_tx_exec_ms
+            .load(Ordering::Relaxed);
+        let w_enc = mgr_warm
+            .store_metrics
+            .close_last_encode_ms
+            .load(Ordering::Relaxed);
+        let w_bonn = mgr_warm
+            .store_metrics
+            .bonneville_last_apply_ms
+            .load(Ordering::Relaxed);
 
         assert_eq!(r_seq.header.hash, r_cold.header.hash);
         assert_eq!(r_seq.header.hash, r_warm.header.hash);
@@ -3521,8 +3549,14 @@ fn bench_deep_suite() {
     let mut seqs: Vec<u32> = senders
         .iter()
         .map(|(pk, _)| {
-            let raw = snap.get(&Keylet::account(&pk.account_id()).key.0).unwrap().unwrap();
-            STObject::from_bytes(&raw).unwrap().get_u32(&sf::SEQUENCE).unwrap()
+            let raw = snap
+                .get(&Keylet::account(&pk.account_id()).key.0)
+                .unwrap()
+                .unwrap();
+            STObject::from_bytes(&raw)
+                .unwrap()
+                .get_u32(&sf::SEQUENCE)
+                .unwrap()
         })
         .collect();
 

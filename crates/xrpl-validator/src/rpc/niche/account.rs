@@ -88,7 +88,8 @@ pub(super) fn account_channels(view: &OpenView, params: &Value) -> Result<Value,
                     .read(&Keylet::unchecked(key))
                     .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?
                 {
-                    if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::PayChannel as u16)
+                    if sle.get_u16(&sf::LEDGER_ENTRY_TYPE)
+                        == Some(LedgerEntryType::PayChannel as u16)
                     {
                         let src = sle.get_account(&sf::ACCOUNT);
                         let dst = sle.get_account(&sf::DESTINATION);

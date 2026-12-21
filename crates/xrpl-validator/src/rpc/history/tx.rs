@@ -398,8 +398,12 @@ fn tx_or_meta_references_nft(tx: &STObject, meta: Option<&STObject>, nft_id: &Ha
             } else if *kind == sf::MODIFIED_NODE {
                 let prev_fields = node.get_object(&sf::PREVIOUS_FIELDS);
                 // Only inspect ModifiedNode when NFTokens itself changed on this page.
-                if prev_fields.and_then(|f| f.get_array(&sf::NFTOKENS)).is_some() {
-                    if let Some(uri) = prev_fields.and_then(|f| find_nft_in_page_fields(f, nft_id)) {
+                if prev_fields
+                    .and_then(|f| f.get_array(&sf::NFTOKENS))
+                    .is_some()
+                {
+                    if let Some(uri) = prev_fields.and_then(|f| find_nft_in_page_fields(f, nft_id))
+                    {
                         page_before = Some((owner_prefix, uri));
                     }
                     if let Some(uri) = node
@@ -2083,7 +2087,14 @@ pub(crate) fn ledger_with_txs_from_store(
         };
         cache.insert(ledger_hash, header, tx_map)
     };
-    format_ledger_with_txs(&cached.header, &cached.tx_map, validated, network_id, params).map(Some)
+    format_ledger_with_txs(
+        &cached.header,
+        &cached.tx_map,
+        validated,
+        network_id,
+        params,
+    )
+    .map(Some)
 }
 
 /// Parses and validates the required 64-hex `tx_hash` parameter for `transaction_entry`.

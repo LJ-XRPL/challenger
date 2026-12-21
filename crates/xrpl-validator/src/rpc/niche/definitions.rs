@@ -918,7 +918,10 @@ fn cached_server_definitions() -> &'static CachedServerDefinitions {
                     ("TradingFee", "REQUIRED"),
                 ],
             ),
-            ("AMMDelete", &[("Asset", "REQUIRED"), ("Asset2", "REQUIRED")]),
+            (
+                "AMMDelete",
+                &[("Asset", "REQUIRED"), ("Asset2", "REQUIRED")],
+            ),
             (
                 "AMMDeposit",
                 &[
@@ -1092,7 +1095,10 @@ fn cached_server_definitions() -> &'static CachedServerDefinitions {
                     ("MPTokenMetadata", "OPTIONAL"),
                 ],
             ),
-            ("MPTokenIssuanceDestroy", &[("MPTokenIssuanceID", "REQUIRED")]),
+            (
+                "MPTokenIssuanceDestroy",
+                &[("MPTokenIssuanceID", "REQUIRED")],
+            ),
             (
                 "MPTokenIssuanceSet",
                 &[("MPTokenIssuanceID", "REQUIRED"), ("Holder", "OPTIONAL")],

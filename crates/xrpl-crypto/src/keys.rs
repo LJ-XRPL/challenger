@@ -1228,8 +1228,7 @@ mod libsecp256k1_differential_tests {
             let msg = format!("xrpl-challenger-diff-msg-{i}");
             let digest = sha512_half(msg.as_bytes());
             let sig = sk.as_secret_key().sign_digest(&digest).unwrap();
-            let (canon, r_be, s_be) =
-                parse_der_ecdsa_canonical(sig.as_bytes()).expect("valid DER");
+            let (canon, r_be, s_be) = parse_der_ecdsa_canonical(sig.as_bytes()).expect("valid DER");
             assert_eq!(canon, EcdsaCanonicality::FullyCanonical);
 
             let lib_ok =

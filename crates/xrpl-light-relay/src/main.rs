@@ -1066,9 +1066,7 @@ fn ter_engine_result_message(ter: &str) -> String {
         "tecBAD_PROOF" => "Proof cannot be verified",
         "tecNO_SPONSOR_PERMISSION" => "Sponsor has not authorized this transaction.",
         "tecOUT_OF_GAS" => "The WASM code ran out of gas during execution.",
-        "tecBYTECODE_REJECTED" => {
-            "The custom WASM code that was run rejected your transaction."
-        }
+        "tecBYTECODE_REJECTED" => "The custom WASM code that was run rejected your transaction.",
         _ => ter,
     };
     msg.to_owned()
@@ -5565,13 +5563,8 @@ mod tests {
         );
 
         // Non-zero network_id (testnet = 1)
-        let testnet_batch = parse_validated_ledger_txs(
-            0x0012_3456,
-            "22".repeat(32),
-            850_181_025,
-            1,
-            &raw_txs[..1],
-        );
+        let testnet_batch =
+            parse_validated_ledger_txs(0x0012_3456, "22".repeat(32), 850_181_025, 1, &raw_txs[..1]);
         let ev_testnet = build_tx_stream_event(&testnet_batch, &testnet_batch.txs[0], 1);
         assert_eq!(ev_testnet["ctid"], "C012345600050001");
     }

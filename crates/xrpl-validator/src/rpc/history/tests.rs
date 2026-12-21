@@ -1,4 +1,3 @@
-
 use super::*;
 use xrpl_codec::{serialize, write_vl, STArray, TransactionType};
 use xrpl_nodestore::{save_ledger_header_and_tx_map, MemoryNodeStore};
@@ -138,9 +137,7 @@ fn nft_history_rejects_zero_hash_false_positives_and_untouched_page_neighbors() 
         tx.set_account(sf::ACCOUNT, AccountId([3; 20])).unwrap();
         tx.set_u32(sf::SEQUENCE, 1).unwrap();
         let mut final_fields = STObject::new();
-        final_fields
-            .set_h256(sf::NFTOKEN_ID, offer_nft_id)
-            .unwrap();
+        final_fields.set_h256(sf::NFTOKEN_ID, offer_nft_id).unwrap();
         let mut node = STObject::new();
         node.set_u16(
             sf::LEDGER_ENTRY_TYPE,
@@ -180,14 +177,26 @@ fn nft_history_rejects_zero_hash_false_positives_and_untouched_page_neighbors() 
             .unwrap()
             .len()
     };
-    assert_eq!(query(zero_id), 0, "zero hash must not match unrelated AccountSet");
+    assert_eq!(
+        query(zero_id),
+        0,
+        "zero hash must not match unrelated AccountSet"
+    );
     assert_eq!(
         query(neighbor_id),
         0,
         "untouched neighbor on same NFTokenPage must not match"
     );
-    assert_eq!(query(minted_id), 1, "newly minted NFT on ModifiedNode page must match");
-    assert_eq!(query(offer_nft_id), 1, "deleted NFTokenOffer must match its NFTokenID");
+    assert_eq!(
+        query(minted_id),
+        1,
+        "newly minted NFT on ModifiedNode page must match"
+    );
+    assert_eq!(
+        query(offer_nft_id),
+        1,
+        "deleted NFTokenOffer must match its NFTokenID"
+    );
 
     // Tx 3 (ledger 21): NFTokenPage split relocating `relocated_id` to a new page of the same owner.
     let relocated_id = Hash256([0x44; 32]);
@@ -246,7 +255,10 @@ fn nft_history_rejects_zero_hash_false_positives_and_untouched_page_neighbors() 
         meta.set_u32(sf::TRANSACTION_INDEX, 0).unwrap();
         meta.set_array(
             sf::AFFECTED_NODES,
-            STArray(vec![(sf::MODIFIED_NODE, node_a), (sf::CREATED_NODE, node_b)]),
+            STArray(vec![
+                (sf::MODIFIED_NODE, node_a),
+                (sf::CREATED_NODE, node_b),
+            ]),
         )
         .unwrap();
         let mut data = Vec::new();
@@ -286,50 +298,51 @@ fn book_changes_computes_ohlc_and_volume_for_xrp_iou_offers() {
     let usd = xrpl_codec::Currency::from_iso("USD").unwrap();
     let issuer = AccountId([0x55; 20]);
 
-    let make_offer_tx = |tx_index: u32, prev_xrp: u64, fin_xrp: u64, prev_usd: u64, fin_usd: u64| {
-        let mut tx = STObject::new();
-        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::OfferCreate as u16)
-            .unwrap();
-        tx.set_account(sf::ACCOUNT, AccountId([1; 20])).unwrap();
-        tx.set_u32(sf::SEQUENCE, tx_index + 1).unwrap();
+    let make_offer_tx =
+        |tx_index: u32, prev_xrp: u64, fin_xrp: u64, prev_usd: u64, fin_usd: u64| {
+            let mut tx = STObject::new();
+            tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::OfferCreate as u16)
+                .unwrap();
+            tx.set_account(sf::ACCOUNT, AccountId([1; 20])).unwrap();
+            tx.set_u32(sf::SEQUENCE, tx_index + 1).unwrap();
 
-        let mut prev = STObject::new();
-        prev.set_amount(sf::TAKER_GETS, STAmount::xrp(prev_xrp).unwrap())
-            .unwrap();
-        prev.set_amount(
-            sf::TAKER_PAYS,
-            STAmount::iou_from_u64(prev_usd * 1_000_000_000_000_000, -15, false, usd, issuer)
-                .unwrap(),
-        )
-        .unwrap();
-
-        let mut fin = STObject::new();
-        fin.set_amount(sf::TAKER_GETS, STAmount::xrp(fin_xrp).unwrap())
-            .unwrap();
-        fin.set_amount(
-            sf::TAKER_PAYS,
-            STAmount::iou_from_u64(fin_usd * 1_000_000_000_000_000, -15, false, usd, issuer)
-                .unwrap(),
-        )
-        .unwrap();
-
-        let mut node = STObject::new();
-        node.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Offer.as_u16())
-            .unwrap();
-        node.set_object(sf::PREVIOUS_FIELDS, prev).unwrap();
-        node.set_object(sf::FINAL_FIELDS, fin).unwrap();
-
-        let mut meta = STObject::new();
-        meta.set_u32(sf::TRANSACTION_INDEX, tx_index).unwrap();
-        meta.set_u8(sf::TRANSACTION_RESULT, 0).unwrap();
-        meta.set_array(sf::AFFECTED_NODES, STArray(vec![(sf::MODIFIED_NODE, node)]))
+            let mut prev = STObject::new();
+            prev.set_amount(sf::TAKER_GETS, STAmount::xrp(prev_xrp).unwrap())
+                .unwrap();
+            prev.set_amount(
+                sf::TAKER_PAYS,
+                STAmount::iou_from_u64(prev_usd * 1_000_000_000_000_000, -15, false, usd, issuer)
+                    .unwrap(),
+            )
             .unwrap();
 
-        let mut data = Vec::new();
-        write_vl(&serialize(&tx).unwrap(), &mut data).unwrap();
-        write_vl(&serialize(&meta).unwrap(), &mut data).unwrap();
-        data
-    };
+            let mut fin = STObject::new();
+            fin.set_amount(sf::TAKER_GETS, STAmount::xrp(fin_xrp).unwrap())
+                .unwrap();
+            fin.set_amount(
+                sf::TAKER_PAYS,
+                STAmount::iou_from_u64(fin_usd * 1_000_000_000_000_000, -15, false, usd, issuer)
+                    .unwrap(),
+            )
+            .unwrap();
+
+            let mut node = STObject::new();
+            node.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Offer.as_u16())
+                .unwrap();
+            node.set_object(sf::PREVIOUS_FIELDS, prev).unwrap();
+            node.set_object(sf::FINAL_FIELDS, fin).unwrap();
+
+            let mut meta = STObject::new();
+            meta.set_u32(sf::TRANSACTION_INDEX, tx_index).unwrap();
+            meta.set_u8(sf::TRANSACTION_RESULT, 0).unwrap();
+            meta.set_array(sf::AFFECTED_NODES, STArray(vec![(sf::MODIFIED_NODE, node)]))
+                .unwrap();
+
+            let mut data = Vec::new();
+            write_vl(&serialize(&tx).unwrap(), &mut data).unwrap();
+            write_vl(&serialize(&meta).unwrap(), &mut data).unwrap();
+            data
+        };
 
     let mut map = SHAMap::new(SHAMapKind::TransactionWithMeta);
     // Tx 0: 2_000_000 drops sold for 4 USD -> rate = 2e-6 USD/drop
@@ -358,7 +371,10 @@ fn book_changes_computes_ohlc_and_volume_for_xrp_iou_offers() {
     let changes = res["changes"].as_array().unwrap();
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0]["currency_a"], "XRP_drops");
-    assert_eq!(changes[0]["currency_b"], format!("{}/USD", issuer.to_base58()));
+    assert_eq!(
+        changes[0]["currency_b"],
+        format!("{}/USD", issuer.to_base58())
+    );
     assert_eq!(changes[0]["volume_a"], "3000000");
     assert_eq!(changes[0]["volume_b"], "7");
     // Rate is currency_a / currency_b (drops per USD) using exact rippled STAmount::div rounding.
@@ -1479,9 +1495,8 @@ fn rippled_parity_fixes_transaction_entry_ledger_tx_account_tx_and_account_info_
     let cache = RecentTxCache::default();
     cache.insert(ledger_hash, header.clone(), tx_map);
 
-    let te =
-        transaction_entry_from_store(&store, &cache, ledger_hash, tx_hash, true, &json!({}))
-            .unwrap();
+    let te = transaction_entry_from_store(&store, &cache, ledger_hash, tx_hash, true, &json!({}))
+        .unwrap();
     assert_eq!(te["status"], "success");
     assert_eq!(te["ledger_index"], 120);
     assert_eq!(te["ledger_hash"], hex::encode_upper(header.hash));
@@ -1577,7 +1592,10 @@ fn rippled_parity_fixes_transaction_entry_ledger_tx_account_tx_and_account_info_
         .unwrap();
     acct_sle.set_u32(sf::SEQUENCE, 1).unwrap();
     state_map
-        .put(*Keylet::account(&src).key.as_bytes(), serialize(&acct_sle).unwrap())
+        .put(
+            *Keylet::account(&src).key.as_bytes(),
+            serialize(&acct_sle).unwrap(),
+        )
         .unwrap();
     let snap = xrpl_nodestore::LedgerSnapshot {
         header,

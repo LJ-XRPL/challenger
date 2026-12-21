@@ -2066,10 +2066,8 @@ impl LakehouseReader {
                     };
                     match extract_account_root_from_ledger(&bl, account_str) {
                         AccountRootHit::Found(mut acct_data) => {
-                            let flags = acct_data
-                                .get("Flags")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0) as u32;
+                            let flags =
+                                acct_data.get("Flags").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                             if let Some(obj) = acct_data.as_object_mut() {
                                 obj.entry("LedgerEntryType".to_owned())
                                     .or_insert_with(|| json!("AccountRoot"));
@@ -2615,35 +2613,29 @@ impl LakehouseReader {
         let cap = limit.clamp(1, 400);
         let filter_lower = type_filter.map(|s| s.to_ascii_lowercase());
         let (raw_objs, next_marker) = self
-            .fetch_owner_directory_page_filtered(
-                cp_seq,
-                *acct.as_bytes(),
-                cap,
-                start_marker,
-                |v| {
-                    let Some(ref flt) = filter_lower else {
-                        return true;
-                    };
-                    let let_type = v
-                        .get("LedgerEntryType")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    match flt.as_str() {
-                        "state" => let_type == "ripplestate",
-                        "offer" => let_type == "offer",
-                        "escrow" => let_type == "escrow",
-                        "payment_channel" => let_type == "paychannel",
-                        "check" => let_type == "check",
-                        "nft_offer" => let_type == "nftokenoffer",
-                        "nft_page" => let_type == "nftokenpage",
-                        "deposit_preauth" => let_type == "depositpreauth",
-                        "ticket" => let_type == "ticket",
-                        "signer_list" => let_type == "signerlist",
-                        other => let_type == other,
-                    }
-                },
-            )
+            .fetch_owner_directory_page_filtered(cp_seq, *acct.as_bytes(), cap, start_marker, |v| {
+                let Some(ref flt) = filter_lower else {
+                    return true;
+                };
+                let let_type = v
+                    .get("LedgerEntryType")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                match flt.as_str() {
+                    "state" => let_type == "ripplestate",
+                    "offer" => let_type == "offer",
+                    "escrow" => let_type == "escrow",
+                    "payment_channel" => let_type == "paychannel",
+                    "check" => let_type == "check",
+                    "nft_offer" => let_type == "nftokenoffer",
+                    "nft_page" => let_type == "nftokenpage",
+                    "deposit_preauth" => let_type == "depositpreauth",
+                    "ticket" => let_type == "ticket",
+                    "signer_list" => let_type == "signerlist",
+                    other => let_type == other,
+                }
+            })
             .await?;
 
         let objects: Vec<Value> = raw_objs.into_iter().map(|(_, v)| v).collect();
@@ -2693,13 +2685,9 @@ impl LakehouseReader {
         }
         let cap = limit.clamp(1, 400);
         let (raw_objs, next_marker) = self
-            .fetch_owner_directory_page_filtered(
-                cp_seq,
-                *acct.as_bytes(),
-                cap,
-                start_marker,
-                |v| v.get("LedgerEntryType").and_then(|x| x.as_str()) == Some("Offer"),
-            )
+            .fetch_owner_directory_page_filtered(cp_seq, *acct.as_bytes(), cap, start_marker, |v| {
+                v.get("LedgerEntryType").and_then(|x| x.as_str()) == Some("Offer")
+            })
             .await?;
 
         let offers: Vec<Value> = raw_objs
@@ -2994,8 +2982,7 @@ impl LakehouseReader {
                                 }),
                             );
                         } else if let Ok(mut ledger_obj) = parse_header_fields(&bl.header) {
-                            let close_time =
-                                ledger_obj["close_time"].as_u64().unwrap_or(0) as u32;
+                            let close_time = ledger_obj["close_time"].as_u64().unwrap_or(0) as u32;
                             ledger_obj["close_time_iso"] =
                                 Value::String(lh_ripple_epoch_to_iso(close_time));
                             ledger_obj["close_time_human"] =
@@ -3891,7 +3878,8 @@ impl LakehouseReader {
             .get("quote_asset")
             .and_then(Value::as_str)
             .ok_or_else(|| "invalidParams".to_owned())?;
-        let base_asset = parse_currency_str_lh(base_str).ok_or_else(|| "invalidParams".to_owned())?;
+        let base_asset =
+            parse_currency_str_lh(base_str).ok_or_else(|| "invalidParams".to_owned())?;
         let quote_asset =
             parse_currency_str_lh(quote_str).ok_or_else(|| "invalidParams".to_owned())?;
 
@@ -4009,8 +3997,7 @@ impl LakehouseReader {
             }
         }
 
-        let Some(mut agg) =
-            aggregate_oracle_prices(&raw_prices, max_time, trim, time_threshold)
+        let Some(mut agg) = aggregate_oracle_prices(&raw_prices, max_time, trim, time_threshold)
         else {
             return Ok(None);
         };
@@ -4155,9 +4142,7 @@ impl LakehouseReader {
             return Err("invalidParams".to_owned());
         }
         let nft_vec = hex::decode(&nft_upper).map_err(|_| "invalidParams".to_owned())?;
-        let nft_bytes: [u8; 32] = nft_vec
-            .try_into()
-            .map_err(|_| "invalidParams".to_owned())?;
+        let nft_bytes: [u8; 32] = nft_vec.try_into().map_err(|_| "invalidParams".to_owned())?;
         let flags = u16::from_be_bytes([nft_bytes[0], nft_bytes[1]]);
         let transfer_fee = u16::from_be_bytes([nft_bytes[2], nft_bytes[3]]);
         let issuer =
@@ -4246,10 +4231,7 @@ impl LakehouseReader {
                             out.insert("nft_taxon".to_owned(), json!(taxon));
                             out.insert("nft_serial".to_owned(), json!(serial));
                             if let Some(uri) = tok.get_vl(&xrpl_codec::sf::URI) {
-                                out.insert(
-                                    "uri".to_owned(),
-                                    Value::String(hex::encode_upper(uri)),
-                                );
+                                out.insert("uri".to_owned(), Value::String(hex::encode_upper(uri)));
                             }
                             out.insert("ledger_index".to_owned(), json!(hi));
                             out.insert("checkpoint_ledger".to_owned(), json!(cp_seq));
@@ -4286,9 +4268,7 @@ impl LakehouseReader {
             return Err("invalidParams".to_owned());
         }
         let nft_vec = hex::decode(&nft_upper).map_err(|_| "invalidParams".to_owned())?;
-        let nft_bytes: [u8; 32] = nft_vec
-            .try_into()
-            .map_err(|_| "invalidParams".to_owned())?;
+        let nft_bytes: [u8; 32] = nft_vec.try_into().map_err(|_| "invalidParams".to_owned())?;
         let hi = if tip_seq > 0 {
             target_seq.min(tip_seq)
         } else {
@@ -4388,7 +4368,12 @@ impl LakehouseReader {
                 }
                 Some(Value::Object(o))
             });
-            offers.extend(futures_util::future::join_all(futs).await.into_iter().flatten());
+            offers.extend(
+                futures_util::future::join_all(futs)
+                    .await
+                    .into_iter()
+                    .flatten(),
+            );
         }
 
         let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
@@ -4463,10 +4448,7 @@ impl LakehouseReader {
                         xrpl_codec::STAmount::Xrp { drops, .. } => Some(drops.to_string()),
                         _ => None,
                     })
-                    .or_else(|| {
-                        o.get_u64(&xrpl_codec::sf::BASE_FEE)
-                            .map(|f| f.to_string())
-                    })
+                    .or_else(|| o.get_u64(&xrpl_codec::sf::BASE_FEE).map(|f| f.to_string()))
             })
             .unwrap_or_else(|| "10".to_owned());
 
@@ -4746,9 +4728,7 @@ impl LakehouseReader {
             return Err("invalidParams".to_owned());
         }
         let nft_vec = hex::decode(&nft_upper).map_err(|_| "invalidParams".to_owned())?;
-        let nft_bytes: [u8; 32] = nft_vec
-            .try_into()
-            .map_err(|_| "invalidParams".to_owned())?;
+        let nft_bytes: [u8; 32] = nft_vec.try_into().map_err(|_| "invalidParams".to_owned())?;
         let cap = q.limit.clamp(1, 400);
 
         let hi_raw = q.ledger_max.unwrap_or(q.tip_seq).min(q.tip_seq);
@@ -5735,7 +5715,10 @@ fn tx_or_meta_references_nft(
                 }
             } else if *kind == sf::MODIFIED_NODE {
                 let prev_fields = node.get_object(&sf::PREVIOUS_FIELDS);
-                if prev_fields.and_then(|f| f.get_array(&sf::NFTOKENS)).is_some() {
+                if prev_fields
+                    .and_then(|f| f.get_array(&sf::NFTOKENS))
+                    .is_some()
+                {
                     if let Some(uri) = prev_fields.and_then(|f| find_nft_in_page_fields(f, nft_id))
                     {
                         page_before = Some((owner_prefix, uri));
@@ -5779,8 +5762,8 @@ fn find_nft_bitmap_in_raw(
             return Err("truncated CHALNFT1 bitmap".into());
         }
         if key == nft_bytes {
-            let bm = RoaringBitmap::deserialize_from(&raw[pos..bm_end])
-                .map_err(|e| e.to_string())?;
+            let bm =
+                RoaringBitmap::deserialize_from(&raw[pos..bm_end]).map_err(|e| e.to_string())?;
             return Ok(Some(bm));
         }
         if key > nft_bytes.as_slice() {
@@ -5934,10 +5917,7 @@ fn parse_owner_dir_marker(marker: Option<&Value>) -> Result<Option<([u8; 32], u6
     let Some(m) = marker else {
         return Ok(None);
     };
-    let s = m
-        .as_str()
-        .ok_or_else(|| "invalidParams".to_owned())?
-        .trim();
+    let s = m.as_str().ok_or_else(|| "invalidParams".to_owned())?.trim();
     let (key_hex, page_str) = s
         .split_once(',')
         .ok_or_else(|| "invalidParams".to_owned())?;
@@ -5952,11 +5932,7 @@ fn parse_owner_dir_marker(marker: Option<&Value>) -> Result<Option<([u8; 32], u6
     Ok(Some((key32, page_num)))
 }
 
-fn attach_historical_state_fields(
-    resp: &mut Value,
-    ledger_hash: Option<String>,
-    limit: usize,
-) {
+fn attach_historical_state_fields(resp: &mut Value, ledger_hash: Option<String>, limit: usize) {
     if let Some(obj) = resp.as_object_mut() {
         if let Some(lh) = ledger_hash {
             obj.insert("ledger_hash".to_owned(), Value::String(lh));
@@ -7798,10 +7774,10 @@ mod local_tests {
             .expect("deposit_authorized self");
         assert_eq!(da_self["deposit_authorized"], true);
 
-        lh.state_entry_cache
-            .write()
-            .await
-            .insert((cp_seq, keylet_deposit_preauth(&acct2, &acct1)), Some(vec![1]));
+        lh.state_entry_cache.write().await.insert(
+            (cp_seq, keylet_deposit_preauth(&acct2, &acct1)),
+            Some(vec![1]),
+        );
         let da_true = lh
             .handle_deposit_authorized_rpc(&acct1.to_base58(), &acct2.to_base58(), cp_seq, tip_seq)
             .await
@@ -7843,9 +7819,16 @@ mod local_tests {
             None
         );
         assert_eq!(
-            lh.handle_noripple_check_rpc(&acct1.to_base58(), "user", false, 50, cp_seq + 1, tip_seq)
-                .await
-                .unwrap(),
+            lh.handle_noripple_check_rpc(
+                &acct1.to_base58(),
+                "user",
+                false,
+                50,
+                cp_seq + 1,
+                tip_seq
+            )
+            .await
+            .unwrap(),
             None
         );
         assert_eq!(
@@ -7890,8 +7873,13 @@ mod local_tests {
         let parsed = find_nft_bitmap_in_raw(&raw, nft_bytes)
             .unwrap()
             .expect("bitmap found");
-        assert_eq!(parsed.iter().collect::<Vec<_>>(), vec![80_000_123, 80_000_456]);
-        assert!(find_nft_bitmap_in_raw(&raw, [0x99u8; 32]).unwrap().is_none());
+        assert_eq!(
+            parsed.iter().collect::<Vec<_>>(),
+            vec![80_000_123, 80_000_456]
+        );
+        assert!(find_nft_bitmap_in_raw(&raw, [0x99u8; 32])
+            .unwrap()
+            .is_none());
 
         // 1b) Forward scan hitting open pack caps `ledger_index_max` and emits continuation marker
         {
@@ -8116,7 +8104,9 @@ mod local_tests {
         acct_root
             .set_amount(sf::BALANCE, STAmount::xrp(100_000_000).unwrap())
             .unwrap();
-        acct_root.set_u32(sf::FLAGS, 0x0080_0000 | 0x0002_0000).unwrap();
+        acct_root
+            .set_u32(sf::FLAGS, 0x0080_0000 | 0x0002_0000)
+            .unwrap();
         acct_root.set_u32(sf::SEQUENCE, 1).unwrap();
         acct_root.set_u32(sf::OWNER_COUNT, 3).unwrap();
         let mut acct_k_in = [0u8; 22];
@@ -8313,9 +8303,16 @@ mod local_tests {
         //    must return Err("invalidParams") rather than silently restarting or returning empty.
         let missing_key_marker = json!(format!("{},0", "FF".repeat(32)));
         assert_eq!(
-            lh.handle_account_objects_rpc(acct_str, cp_seq, None, 2, Some(&missing_key_marker), tip_seq)
-                .await
-                .unwrap_err(),
+            lh.handle_account_objects_rpc(
+                acct_str,
+                cp_seq,
+                None,
+                2,
+                Some(&missing_key_marker),
+                tip_seq
+            )
+            .await
+            .unwrap_err(),
             "invalidParams"
         );
         // Seed negative cache for non-existent page 99
@@ -8332,20 +8329,37 @@ mod local_tests {
             .insert((cp_seq, page99_keylet), None);
         let missing_page_marker = json!(format!("{},99", "00".repeat(32)));
         assert_eq!(
-            lh.handle_account_objects_rpc(acct_str, cp_seq, None, 2, Some(&missing_page_marker), tip_seq)
-                .await
-                .unwrap_err(),
+            lh.handle_account_objects_rpc(
+                acct_str,
+                cp_seq,
+                None,
+                2,
+                Some(&missing_page_marker),
+                tip_seq
+            )
+            .await
+            .unwrap_err(),
             "invalidParams"
         );
 
         // H) H1: zero-key page-boundary marker resumes cleanly from the start of an existing page
         let page0_boundary_marker = json!(format!("{},0", "00".repeat(32)));
         let objs_boundary = lh
-            .handle_account_objects_rpc(acct_str, cp_seq, None, 2, Some(&page0_boundary_marker), tip_seq)
+            .handle_account_objects_rpc(
+                acct_str,
+                cp_seq,
+                None,
+                2,
+                Some(&page0_boundary_marker),
+                tip_seq,
+            )
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(objs_boundary["account_objects"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            objs_boundary["account_objects"].as_array().unwrap().len(),
+            2
+        );
         assert!(objs_boundary["marker"].is_string());
     }
 }

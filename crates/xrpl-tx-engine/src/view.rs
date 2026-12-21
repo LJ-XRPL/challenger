@@ -949,7 +949,11 @@ impl OpenView {
         base_overlay: Arc<BTreeMap<Hash256, Option<Arc<STObject>>>>,
         spec_tracker: Arc<Mutex<SpeculativeTracker>>,
     ) -> Self {
-        self.fork_speculative_layered(self.frozen_overlay.clone(), Some(base_overlay), spec_tracker)
+        self.fork_speculative_layered(
+            self.frozen_overlay.clone(),
+            Some(base_overlay),
+            spec_tracker,
+        )
     }
 
     /// Creates a lightweight 2-level read-only-base speculative fork of this view for Block-STM
@@ -997,10 +1001,11 @@ impl OpenView {
         let dirty = std::mem::take(&mut self.dirty_keys);
         let mut out = Vec::with_capacity(dirty.len());
         for key in dirty {
-            let val = self
-                .sle_cache
-                .remove(&key)
-                .or_else(|| self.frozen_overlay.as_ref().and_then(|f| f.get(&key).cloned()));
+            let val = self.sle_cache.remove(&key).or_else(|| {
+                self.frozen_overlay
+                    .as_ref()
+                    .and_then(|f| f.get(&key).cloned())
+            });
             if let Some(val) = val {
                 out.push((key, val));
             }
@@ -1365,11 +1370,7 @@ impl OpenView {
         self.raw_replace_preencoded(key, Arc::new(sle.clone()), bytes)
     }
 
-    fn raw_replace_arc(
-        &mut self,
-        key: Hash256,
-        sle: Arc<STObject>,
-    ) -> Result<(), TxEngineError> {
+    fn raw_replace_arc(&mut self, key: Hash256, sle: Arc<STObject>) -> Result<(), TxEngineError> {
         let bytes = match &self.state {
             StateStore::InMemory {
                 deferred: false, ..
@@ -1851,13 +1852,14 @@ impl ReadView for OpenView {
 
             for layer in self.parent_layers.iter().rev() {
                 if let Some(ub) = range_upper(eff_upper(overlay_cand)) {
-                    if let Some(c) = layer
-                        .sle_cache
-                        .range((Bound::Excluded(*key), ub))
-                        .find_map(|(k, v)| {
-                            (v.is_some() && matches!(self.lookup_overlay(k), Some(Some(_))))
-                                .then_some(*k)
-                        })
+                    if let Some(c) =
+                        layer
+                            .sle_cache
+                            .range((Bound::Excluded(*key), ub))
+                            .find_map(|(k, v)| {
+                                (v.is_some() && matches!(self.lookup_overlay(k), Some(Some(_))))
+                                    .then_some(*k)
+                            })
                     {
                         overlay_cand = Some(overlay_cand.map_or(c, |cur| cur.min(c)));
                     }
@@ -1891,7 +1893,10 @@ impl ReadView for OpenView {
             if base_limit.is_none_or(|u| *key < u) {
                 let mut cursor = *key;
                 while let Some(next) = self
-                    .base_succ(cursor.as_bytes(), base_limit.as_ref().map(Hash256::as_bytes))
+                    .base_succ(
+                        cursor.as_bytes(),
+                        base_limit.as_ref().map(Hash256::as_bytes),
+                    )
                     .map(Hash256)
                 {
                     if matches!(self.lookup_overlay(&next), Some(None)) {

@@ -2303,8 +2303,7 @@ impl SyncEngine {
             };
 
             let mut have_by_rtt = entry.have_peers.clone();
-            have_by_rtt
-                .sort_by_key(|id| peer_ranks.get(id).copied().unwrap_or((false, true, 120)));
+            have_by_rtt.sort_by_key(|id| peer_ranks.get(id).copied().unwrap_or((false, true, 120)));
             let mut hints_by_rtt = entry.hint_peers.clone();
             hints_by_rtt
                 .sort_by_key(|id| peer_ranks.get(id).copied().unwrap_or((false, true, 120)));
@@ -5072,13 +5071,10 @@ mod tests {
             let (pk, sk) = Seed::from_passphrase(&format!("hedged-txset-peer-{i}"))
                 .derive_node_keypair(KeyType::Secp256k1)
                 .unwrap();
-            let (p_ov, p_rx) = OverlayManager::start(OverlayConfig::new(
-                pk,
-                sk,
-                "127.0.0.1:0".parse().unwrap(),
-            ))
-            .await
-            .unwrap();
+            let (p_ov, p_rx) =
+                OverlayManager::start(OverlayConfig::new(pk, sk, "127.0.0.1:0".parse().unwrap()))
+                    .await
+                    .unwrap();
             p_ov.connect(local_addr).await.unwrap();
             let pid = tokio::time::timeout(std::time::Duration::from_secs(3), async {
                 while let Some(ev) = local_rx.recv().await {
@@ -5159,13 +5155,15 @@ mod tests {
             query_depth: Some(0),
             ..req_fast.clone()
         };
-        let reply_fast =
-            SyncEngine::reply_from_map(tx_set_hash, 0, &src_map, &root_only_req, true);
+        let reply_fast = SyncEngine::reply_from_map(tx_set_hash, 0, &src_map, &root_only_req, true);
         let res = sync
             .handle_ledger_data(peer_fast, reply_fast, 1_015, &mut dst, &overlay)
             .await
             .unwrap();
-        assert!(res.is_none(), "root-only reply should not complete 24-tx set");
+        assert!(
+            res.is_none(),
+            "root-only reply should not complete 24-tx set"
+        );
 
         let attempts_after_round1 = sync.pending_tx_sets.get(&tx_set_hash).unwrap().attempts;
 
@@ -5202,7 +5200,11 @@ mod tests {
             if completed.is_some() {
                 break;
             }
-            for (idx, pid) in [(0usize, peer_have), (1usize, peer_fast), (2usize, peer_slow)] {
+            for (idx, pid) in [
+                (0usize, peer_have),
+                (1usize, peer_fast),
+                (2usize, peer_slow),
+            ] {
                 while let Some(r2_req) = next_tx_set_req(&mut peer_rxs[idx]).await {
                     let r2_reply =
                         SyncEngine::reply_from_map(tx_set_hash, 0, &src_map, &r2_req, true);
@@ -5271,13 +5273,10 @@ mod tests {
             let (pk, sk) = Seed::from_passphrase(&format!("hedged-fallback-peer-{i}"))
                 .derive_node_keypair(KeyType::Secp256k1)
                 .unwrap();
-            let (p_ov, p_rx) = OverlayManager::start(OverlayConfig::new(
-                pk,
-                sk,
-                "127.0.0.1:0".parse().unwrap(),
-            ))
-            .await
-            .unwrap();
+            let (p_ov, p_rx) =
+                OverlayManager::start(OverlayConfig::new(pk, sk, "127.0.0.1:0".parse().unwrap()))
+                    .await
+                    .unwrap();
             p_ov.connect(local_addr).await.unwrap();
             let pid = tokio::time::timeout(std::time::Duration::from_secs(3), async {
                 while let Some(ev) = local_rx.recv().await {
@@ -5296,7 +5295,11 @@ mod tests {
 
         let mut sync = SyncEngine::new();
         // No TMHaveSet announcements; peers have distinct RTTs (95ms, 10ms, 22ms).
-        for (pid, rtt) in [(peer_ids[0], 95u64), (peer_ids[1], 10u64), (peer_ids[2], 22u64)] {
+        for (pid, rtt) in [
+            (peer_ids[0], 95u64),
+            (peer_ids[1], 10u64),
+            (peer_ids[2], 22u64),
+        ] {
             sync.on_peer_connected(pid, ProtocolVersion::V2_3, Some(100));
             sync.peer_rtt_ms.insert(pid, rtt);
         }

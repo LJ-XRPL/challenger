@@ -658,11 +658,10 @@ impl ValidatorHandle {
                     }
                     Value::String(s) if s == "current" => (None, false),
                     Value::String(s) => {
-                        let seq = s
-                            .parse::<u32>()
-                            .ok()
-                            .filter(|&v| v > 0)
-                            .ok_or_else(|| RpcError::invalid_params("Invalid 'ledger_index'."))?;
+                        let seq =
+                            s.parse::<u32>().ok().filter(|&v| v > 0).ok_or_else(|| {
+                                RpcError::invalid_params("Invalid 'ledger_index'.")
+                            })?;
                         let hash = if seq == tip.validated_seq {
                             Some(tip.validated_hash)
                         } else {
@@ -745,11 +744,10 @@ impl ValidatorHandle {
                         (Some(tip.validated_hash), true)
                     }
                     Value::String(s) => {
-                        let seq = s
-                            .parse::<u32>()
-                            .ok()
-                            .filter(|&v| v > 0)
-                            .ok_or_else(|| RpcError::invalid_params("Invalid 'ledger_index'."))?;
+                        let seq =
+                            s.parse::<u32>().ok().filter(|&v| v > 0).ok_or_else(|| {
+                                RpcError::invalid_params("Invalid 'ledger_index'.")
+                            })?;
                         let hash = tip
                             .recent_validated
                             .iter()
@@ -945,86 +943,98 @@ impl ValidatorHandle {
                 && params.get("ledger_index").is_none_or(Value::is_null);
             if !account_info_defaults_current_for_queue {
                 if let Some((header, snap)) = resolve_published_snapshot(&params, &tip) {
-                let inline_hit = match method {
-                    "account_info" => {
-                        history_rpc::try_account_info_cached(&header, &snap, true, &params)
+                    let inline_hit = match method {
+                        "account_info" => {
+                            history_rpc::try_account_info_cached(&header, &snap, true, &params)
+                        }
+                        "ledger_data" => {
+                            history_rpc::try_ledger_data_cached(&header, &snap, true, &params)
+                        }
+                        "book_offers" => {
+                            history_rpc::try_book_offers_cached(&header, &snap, true, &params)
+                        }
+                        "ledger_entry" => {
+                            history_rpc::try_ledger_entry_cached(&header, &snap, true, &params)
+                        }
+                        _ => None,
+                    };
+                    if let Some(res) = inline_hit {
+                        return res;
                     }
-                    "ledger_data" => {
-                        history_rpc::try_ledger_data_cached(&header, &snap, true, &params)
-                    }
-                    "book_offers" => {
-                        history_rpc::try_book_offers_cached(&header, &snap, true, &params)
-                    }
-                    "ledger_entry" => {
-                        history_rpc::try_ledger_entry_cached(&header, &snap, true, &params)
-                    }
-                    _ => None,
-                };
-                if let Some(res) = inline_hit {
-                    return res;
-                }
-                let method_owned = method.to_owned();
-                let params_owned = params;
-                let rules = tip.rules.clone();
-                let fees = tip.fees;
-                let network_id = tip.network_id;
-                return tokio::task::spawn_blocking(move || match method_owned.as_str() {
-                    "account_info" => {
-                        history_rpc::account_info_from_snapshot(&header, &snap, true, &params_owned)
-                    }
-                    "ledger_data" => {
-                        history_rpc::ledger_data_from_snapshot(&header, &snap, true, &params_owned)
-                    }
-                    "book_offers" => {
-                        history_rpc::book_offers_from_snapshot(&header, &snap, true, &params_owned)
-                    }
-                    "ripple_path_find" => crate::rpc::pathfind::ripple_path_find_from_snapshot(
-                        &header,
-                        snap,
-                        rules,
-                        fees,
-                        true,
-                        &params_owned,
-                    ),
-                    "simulate" => crate::rpc::simulate::simulate_from_snapshot(
-                        &header,
-                        snap,
-                        rules,
-                        fees,
-                        network_id,
-                        true,
-                        &params_owned,
-                    ),
-                    "ledger_entry" => {
-                        history_rpc::ledger_entry_from_snapshot(&header, &snap, true, &params_owned)
-                    }
-                    "account_objects" => history_rpc::account_objects_from_snapshot(
-                        &header,
-                        &snap,
-                        true,
-                        &params_owned,
-                    ),
-                    "account_lines" => history_rpc::account_lines_from_snapshot(
-                        &header,
-                        &snap,
-                        true,
-                        &params_owned,
-                    ),
-                    m if crate::rpc::niche::is_niche_state_method(m) => {
-                        crate::rpc::niche::run_niche_from_snapshot(
-                            m,
+                    let method_owned = method.to_owned();
+                    let params_owned = params;
+                    let rules = tip.rules.clone();
+                    let fees = tip.fees;
+                    let network_id = tip.network_id;
+                    return tokio::task::spawn_blocking(move || match method_owned.as_str() {
+                        "account_info" => history_rpc::account_info_from_snapshot(
+                            &header,
+                            &snap,
+                            true,
+                            &params_owned,
+                        ),
+                        "ledger_data" => history_rpc::ledger_data_from_snapshot(
+                            &header,
+                            &snap,
+                            true,
+                            &params_owned,
+                        ),
+                        "book_offers" => history_rpc::book_offers_from_snapshot(
+                            &header,
+                            &snap,
+                            true,
+                            &params_owned,
+                        ),
+                        "ripple_path_find" => crate::rpc::pathfind::ripple_path_find_from_snapshot(
                             &header,
                             snap,
                             rules,
                             fees,
                             true,
                             &params_owned,
-                        )
-                    }
-                    _ => unreachable!(),
-                })
-                .await
-                .map_err(|_| RpcError::bad_syntax("RPC read worker panicked"))?;
+                        ),
+                        "simulate" => crate::rpc::simulate::simulate_from_snapshot(
+                            &header,
+                            snap,
+                            rules,
+                            fees,
+                            network_id,
+                            true,
+                            &params_owned,
+                        ),
+                        "ledger_entry" => history_rpc::ledger_entry_from_snapshot(
+                            &header,
+                            &snap,
+                            true,
+                            &params_owned,
+                        ),
+                        "account_objects" => history_rpc::account_objects_from_snapshot(
+                            &header,
+                            &snap,
+                            true,
+                            &params_owned,
+                        ),
+                        "account_lines" => history_rpc::account_lines_from_snapshot(
+                            &header,
+                            &snap,
+                            true,
+                            &params_owned,
+                        ),
+                        m if crate::rpc::niche::is_niche_state_method(m) => {
+                            crate::rpc::niche::run_niche_from_snapshot(
+                                m,
+                                &header,
+                                snap,
+                                rules,
+                                fees,
+                                true,
+                                &params_owned,
+                            )
+                        }
+                        _ => unreachable!(),
+                    })
+                    .await
+                    .map_err(|_| RpcError::bad_syntax("RPC read worker panicked"))?;
                 }
             }
         }

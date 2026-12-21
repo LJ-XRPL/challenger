@@ -192,8 +192,9 @@ impl SHAMap {
         let kind = self.kind;
         let mut new_root = Arc::clone(&self.root);
         let root_mut = InnerNode::make_mut(&mut new_root);
-        let slots: [BranchSlot; BRANCH_FACTOR] =
-            std::array::from_fn(|b| std::mem::replace(&mut root_mut.branches[b], BranchSlot::Empty));
+        let slots: [BranchSlot; BRANCH_FACTOR] = std::array::from_fn(|b| {
+            std::mem::replace(&mut root_mut.branches[b], BranchSlot::Empty)
+        });
 
         use rayon::prelude::*;
         let updated: Vec<Result<BranchSlot, SHAMapError>> = slots

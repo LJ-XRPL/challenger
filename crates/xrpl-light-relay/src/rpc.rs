@@ -2428,8 +2428,7 @@ async fn proxy_rippled_rpc_inner(
             }
         } else if let Some(seq) = parse_numeric_ledger_index(ws_req) {
             if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
-                if let Some(resp) =
-                    try_lakehouse_state_rpc(lh, cmd, ws_req, seq, tip_seq, id).await
+                if let Some(resp) = try_lakehouse_state_rpc(lh, cmd, ws_req, seq, tip_seq, id).await
                 {
                     return resp;
                 }
@@ -2731,10 +2730,9 @@ async fn proxy_rippled_rpc_inner(
                                 .get("error")
                                 .and_then(|e| e.as_str())
                                 .unwrap_or("unknown");
-                            let err_code_val = result
-                                .get("error_code")
-                                .cloned()
-                                .or_else(|| rippled_error_code(err_str).map(serde_json::Value::from));
+                            let err_code_val = result.get("error_code").cloned().or_else(|| {
+                                rippled_error_code(err_str).map(serde_json::Value::from)
+                            });
                             let mut env = serde_json::json!({
                                 "id": id,
                                 "status": "error",
@@ -2918,10 +2916,9 @@ async fn proxy_rippled_rpc_inner(
                                                     )
                                                     .await
                                                 {
-                                                    let stitched =
-                                                        stitch_reverse_history_results(
-                                                            result, &lh_res,
-                                                        );
+                                                    let stitched = stitch_reverse_history_results(
+                                                        result, &lh_res,
+                                                    );
                                                     return (
                                                         serde_json::json!({
                                                             "id": id,
@@ -3667,7 +3664,8 @@ mod tests {
         }
 
         // Standard locally generated error includes error_code
-        let env = build_rpc_error_envelope(&serde_json::json!(7), "lgrIdxsInvalid", "bad range", None);
+        let env =
+            build_rpc_error_envelope(&serde_json::json!(7), "lgrIdxsInvalid", "bad range", None);
         assert_eq!(env["id"], 7);
         assert_eq!(env["status"], "error");
         assert_eq!(env["error"], "lgrIdxsInvalid");

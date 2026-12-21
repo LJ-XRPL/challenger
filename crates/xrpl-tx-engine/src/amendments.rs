@@ -1514,8 +1514,8 @@ impl Rules {
     #[must_use]
     pub fn fingerprint(&self) -> u64 {
         fn mix(h: &mut u64, id: &Hash256) {
-            for chunk in id.0.chunks_exact(8) {
-                let w = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
+            for &chunk in id.0.as_chunks::<8>().0 {
+                let w = u64::from_le_bytes(chunk);
                 *h ^= w;
                 *h = h.wrapping_mul(0x0000_0100_0000_01b3);
             }

@@ -336,8 +336,12 @@ impl CloseLedgerJob {
 
             let mut applied_txs = Vec::new();
             let mut failed_txs = Vec::new();
-            let mut deferred_tx_metas: Vec<(Hash256, &[u8], xrpl_tx_engine::TransactionMetaData, u32)> =
-                Vec::new();
+            let mut deferred_tx_metas: Vec<(
+                Hash256,
+                &[u8],
+                xrpl_tx_engine::TransactionMetaData,
+                u32,
+            )> = Vec::new();
 
             let prep_rules = view.rules().clone();
             let rules_fp = prep_rules.fingerprint();
@@ -710,7 +714,9 @@ impl CloseLedgerJob {
                                             spec.delta,
                                             spec.drops_burned,
                                         )
-                                        .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+                                        .map_err(|e| {
+                                            ConsensusError::ExecutionFailed(e.to_string())
+                                        })?;
                                     deferred_tx_metas.push((ptx.tx_id, ptx.raw_tx, meta, tx_index));
                                     let _ = view.drain_tracked_writes();
                                     applied_txs.push(ptx.tx_id);
@@ -791,20 +797,19 @@ impl CloseLedgerJob {
                     };
                     Ok((*tx_id.as_bytes(), payload))
                 };
-                let encoded: Vec<([u8; 32], Vec<u8>)> = if allow_parallel
-                    && deferred_tx_metas.len() >= PARALLEL_ENCODE_THRESHOLD
-                {
-                    use rayon::prelude::*;
-                    deferred_tx_metas
-                        .into_par_iter()
-                        .map(encode_one)
-                        .collect::<Result<Vec<_>, ConsensusError>>()?
-                } else {
-                    deferred_tx_metas
-                        .into_iter()
-                        .map(encode_one)
-                        .collect::<Result<Vec<_>, ConsensusError>>()?
-                };
+                let encoded: Vec<([u8; 32], Vec<u8>)> =
+                    if allow_parallel && deferred_tx_metas.len() >= PARALLEL_ENCODE_THRESHOLD {
+                        use rayon::prelude::*;
+                        deferred_tx_metas
+                            .into_par_iter()
+                            .map(encode_one)
+                            .collect::<Result<Vec<_>, ConsensusError>>()?
+                    } else {
+                        deferred_tx_metas
+                            .into_iter()
+                            .map(encode_one)
+                            .collect::<Result<Vec<_>, ConsensusError>>()?
+                    };
                 view.raw_tx_insert_preencoded_batch(encoded)
                     .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
             }
