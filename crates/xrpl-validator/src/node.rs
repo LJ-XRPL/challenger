@@ -20,7 +20,7 @@ use xrpl_nodestore::LedgerSnapshot;
 use xrpl_overlay::handshake::RIPPLE_EPOCH_UNIX_OFFSET;
 use xrpl_overlay::messages::{
     NodeEvent, NodeStatus, PeerMessage, TMEndpointV2, TMEndpoints, TMManifest, TMManifests,
-    TMProposeSet, TMStatusChange, TMTransaction, TMValidation, TransactionStatus,
+    TMProposeSet, TMStatusChange, TMTransaction, TMValidation, TransactionStatus, TxSetStatus,
 };
 use xrpl_overlay::{
     OverlayConfig, OverlayEvent, OverlayEventReceiver, OverlayHandle, OverlayManager,
@@ -1730,6 +1730,11 @@ impl NodeRuntime {
                     }
                 }
             }
+            PeerMessage::HaveTransactionSet(have) if self.bootstrap.is_none() => {
+                if have.status == TxSetStatus::TsHave && !have.hash.is_zero() {
+                    self.sync.record_have_tx_set(have.hash, peer_id);
+                }
+            }
             PeerMessage::LedgerData(ldata) => {
                 match self
                     .sync
@@ -2186,30 +2191,7 @@ impl NodeRuntime {
                     }
                 }
                 ConsensusAction::BroadcastValidation(val) => {
-                    if let Err(e) = persist_last_signed_validation(
-                        &self.cfg.resolved_node_db_path,
-                        val.ledger_seq,
-                        val.signing_time,
-                    ) {
-                        error!(
-                            seq = val.ledger_seq,
-                            error = %e,
-                            "CRITICAL: failed to persist last_validation.dat before broadcast; aborting validation broadcast and disabling proposing"
-                        );
-                        self.proposing = false;
-                        queue.extend(self.engine.disable_proposing());
-                        continue;
-                    }
-                    let tm_val = TMValidation {
-                        validation: val.raw_bytes.clone(),
-                        checked_signature: Some(true),
-                        hops: Some(0),
-                        sig_preverified: false,
-                    };
-                    self.seen_validations.insert(tm_val.key());
-                    self.last_self_validation = Some(val);
-                    let sent = self.overlay.broadcast_validation(tm_val).await;
-                    self.inc_tx("mtVALIDATION", sent as u64);
+                    self.emit_self_validation(val, &mut queue).await;
                 }
                 ConsensusAction::RelayValidation(val) => {
                     let tm_val = TMValidation {
@@ -2317,6 +2299,109 @@ impl NodeRuntime {
         }
     }
 
+    /// Persists the anti-double-sign guard (`last_validation.dat`) and immediately flushes
+    /// our signed `TMValidation` onto the high-priority `TCP_NODELAY` outbound overlay lane.
+    async fn emit_self_validation(
+        &mut self,
+        val: SignedValidation,
+        queue: &mut Vec<ConsensusAction>,
+    ) {
+        if let Err(e) = persist_last_signed_validation(
+            &self.cfg.resolved_node_db_path,
+            val.ledger_seq,
+            val.signing_time,
+        ) {
+            error!(
+                seq = val.ledger_seq,
+                error = %e,
+                "CRITICAL: failed to persist last_validation.dat before broadcast; aborting validation broadcast and disabling proposing"
+            );
+            self.proposing = false;
+            queue.extend(self.engine.disable_proposing());
+            return;
+        }
+        let tm_val = TMValidation {
+            validation: val.raw_bytes.clone(),
+            checked_signature: Some(true),
+            hops: Some(0),
+            sig_preverified: false,
+        };
+        self.seen_validations.insert(tm_val.key());
+        self.last_self_validation = Some(val);
+        let sent = self.overlay.broadcast_validation(tm_val).await;
+        self.inc_tx("mtVALIDATION", sent as u64);
+    }
+
+    /// Dispatches closed-ledger NodeStore/Bonneville persistence to `ledger-writer` (or runs
+    /// synchronously when no background writer is configured). `durable_validated_seq` /
+    /// `validated_durable_lag_ledgers` only advance once `mark_closed_persisted` runs.
+    fn dispatch_closed_ledger_persist(
+        &mut self,
+        closed_hash: Hash256,
+        closed_seq: u32,
+        job: PreparedLedgerStore,
+    ) {
+        if let Some(tx) = self.store_tx.as_ref() {
+            if self.pending_store_queue.is_empty() {
+                match tx.try_send((closed_hash, closed_seq, job)) {
+                    Ok(()) => {}
+                    Err(std::sync::mpsc::TrySendError::Full(item)) => {
+                        if self.pending_store_queue.len() < MAX_PENDING_STORE_QUEUE {
+                            self.pending_store_queue.push_back(item);
+                        } else {
+                            warn!(
+                                hash = %closed_hash,
+                                seq = closed_seq,
+                                "pending store queue saturated; dropping closed persist job"
+                            );
+                            let _ = self.ledger_mgr.mark_closed_persisted(closed_hash);
+                        }
+                    }
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                        warn!(
+                            hash = %closed_hash,
+                            seq = closed_seq,
+                            "ledger-writer channel disconnected"
+                        );
+                        let _ = self.ledger_mgr.mark_closed_persisted(closed_hash);
+                    }
+                }
+            } else if self.pending_store_queue.len() < MAX_PENDING_STORE_QUEUE {
+                self.pending_store_queue
+                    .push_back((closed_hash, closed_seq, job));
+            } else {
+                warn!(
+                    hash = %closed_hash,
+                    seq = closed_seq,
+                    "pending store queue saturated; dropping closed persist job"
+                );
+                let _ = self.ledger_mgr.mark_closed_persisted(closed_hash);
+            }
+        } else {
+            match job.persist() {
+                Ok(persisted) => {
+                    if let Err(e) = self.ledger_mgr.mark_closed_persisted(persisted.hash) {
+                        warn!(
+                            hash = %persisted.hash,
+                            seq = persisted.header.ledger_seq,
+                            error = %e,
+                            "failed to finalize closed ledger persistence"
+                        );
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        hash = %closed_hash,
+                        seq = closed_seq,
+                        error = %e,
+                        "synchronous closed ledger storage failed"
+                    );
+                    let _ = self.ledger_mgr.mark_closed_persisted(closed_hash);
+                }
+            }
+        }
+    }
+
     async fn finish_closed_ledger(
         &mut self,
         done: CompletedLedgerClose,
@@ -2331,54 +2416,14 @@ impl NodeRuntime {
         }
         let now_s = self.now_s();
         let now_ms = self.now_mono_ms();
+        // (a) Finalize canonical ledger header and caches in RAM without blocking on disk I/O.
         let close_res = done
             .result
-            .and_then(|executed| self.ledger_mgr.commit_closed_ledger(executed))
-            .and_then(|(outcome, prepared)| {
-                if let Some(job) = prepared {
-                    let closed_hash = outcome.header.hash256();
-                    let closed_seq = outcome.header.ledger_seq;
-                    if let Some(tx) = self.store_tx.as_ref() {
-                        if self.pending_store_queue.is_empty() {
-                            match tx.try_send((closed_hash, closed_seq, job)) {
-                                Ok(()) => {}
-                                Err(std::sync::mpsc::TrySendError::Full(item)) => {
-                                    if self.pending_store_queue.len() < MAX_PENDING_STORE_QUEUE {
-                                        self.pending_store_queue.push_back(item);
-                                    } else {
-                                        warn!(hash = %closed_hash, seq = closed_seq, "pending store queue saturated; dropping closed persist job");
-                                        let _ = self.ledger_mgr.mark_closed_persisted(closed_hash);
-                                    }
-                                }
-                                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                                    warn!(hash = %closed_hash, seq = closed_seq, "ledger-writer channel disconnected");
-                                    let _ = self.ledger_mgr.mark_closed_persisted(closed_hash);
-                                }
-                            }
-                        } else if self.pending_store_queue.len() < MAX_PENDING_STORE_QUEUE {
-                            self.pending_store_queue
-                                .push_back((closed_hash, closed_seq, job));
-                        } else {
-                            warn!(hash = %closed_hash, seq = closed_seq, "pending store queue saturated; dropping closed persist job");
-                            let _ = self.ledger_mgr.mark_closed_persisted(closed_hash);
-                        }
-                    } else {
-                        let persisted = job.persist().map_err(|e| {
-                            xrpl_consensus::ConsensusError::ExecutionFailed(e.to_string())
-                        })?;
-                        self.ledger_mgr
-                            .mark_closed_persisted(persisted.hash)
-                            .map_err(|e| {
-                                xrpl_consensus::ConsensusError::ExecutionFailed(e.to_string())
-                            })?;
-                    }
-                }
-                Ok(outcome)
-            });
+            .and_then(|executed| self.ledger_mgr.commit_closed_ledger(executed));
         self.last_close_ledger_ms =
             u64::try_from(done.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         match close_res {
-            Ok(outcome) => {
+            Ok((outcome, prepared)) => {
                 let closed = outcome.header;
                 for tx_id in &outcome.applied_txs {
                     self.deferred_txs.remove(tx_id);
@@ -2421,6 +2466,44 @@ impl NodeRuntime {
                     bonn_ms,
                     "closed ledger"
                 );
+                if xrpl_tx_engine::is_flag_ledger(closed_seq) {
+                    self.update_negative_unl_for(&closed);
+                }
+                self.sync.clear_pending_tx_sets();
+
+                // (b) Sign and immediately flush `TMValidation` on the high-priority `TCP_NODELAY`
+                // outbound lane BEFORE disk persistence (`PreparedLedgerStore::persist`) and
+                // BEFORE `TMStatusChange` / next-round bookkeeping.
+                let closed_ok = match self.engine.on_ledger_closed_with_amendments(
+                    now_s,
+                    now_ms,
+                    closed.clone(),
+                    outcome.validation_amendments,
+                ) {
+                    Ok(post) => {
+                        for action in post {
+                            match action {
+                                ConsensusAction::BroadcastValidation(val) => {
+                                    self.emit_self_validation(val, queue).await;
+                                }
+                                other => queue.push(other),
+                            }
+                        }
+                        true
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "on_ledger_closed error");
+                        false
+                    }
+                };
+
+                // (c) Dispatch / execute disk persistence AFTER `TMValidation` is already on the
+                // wire; `complete_ledgers` / `validated_durable_lag_ledgers` only advance once
+                // `mark_closed_persisted` runs after persistence succeeds.
+                if let Some(job) = prepared {
+                    self.dispatch_closed_ledger_persist(closed_hash, closed_seq, job);
+                }
+
                 let (first_seq, last_seq) = self.ledger_mgr.validated_seq_bounds();
                 self.overlay
                     .update_local_ledger(
@@ -2440,34 +2523,19 @@ impl NodeRuntime {
                 let sent_status = self.overlay.broadcast_status(status).await;
                 self.inc_tx("mtSTATUS_CHANGE", sent_status as u64);
 
-                if xrpl_tx_engine::is_flag_ledger(closed_seq) {
-                    self.update_negative_unl_for(&closed);
-                }
-                self.sync.clear_pending_tx_sets();
-                match self.engine.on_ledger_closed_with_amendments(
-                    now_s,
-                    now_ms,
-                    closed.clone(),
-                    outcome.validation_amendments,
-                ) {
-                    Ok(post) => {
-                        queue.extend(post);
-                        if self.engine.phase() == ConsensusPhase::Accepted {
-                            let pseudo_txs = self.build_flag_pseudo_txs_for(&closed);
-                            let next_actions = self.engine.start_round_with_pseudo_txs(
-                                now_s,
-                                now_ms,
-                                closed_hash,
-                                closed.clone(),
-                                &[],
-                                self.proposing,
-                                pseudo_txs,
-                            );
-                            queue.extend(next_actions);
-                            self.apply_lcl_transition(&closed, false).await;
-                        }
-                    }
-                    Err(e) => warn!(error = %e, "on_ledger_closed error"),
+                if closed_ok && self.engine.phase() == ConsensusPhase::Accepted {
+                    let pseudo_txs = self.build_flag_pseudo_txs_for(&closed);
+                    let next_actions = self.engine.start_round_with_pseudo_txs(
+                        now_s,
+                        now_ms,
+                        closed_hash,
+                        closed.clone(),
+                        &[],
+                        self.proposing,
+                        pseudo_txs,
+                    );
+                    queue.extend(next_actions);
+                    self.apply_lcl_transition(&closed, false).await;
                 }
             }
             Err(e) => {
@@ -4657,6 +4725,106 @@ mod tests {
             !saw_consensus,
             "non-standalone node with empty trusted_signers must drop untrusted proposals/validations at peer edge"
         );
+
+        peer_overlay.shutdown().await;
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn validation_broadcasts_before_closed_ledger_disk_persistence_and_durable_lag_tracks_persist(
+    ) {
+        let mut rt = build_test_runtime(true).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+
+        // Connect a peer overlay to observe outbound wire message ordering (`TMValidation`
+        // before `TMStatusChange`) while holding the `PreparedLedgerStore` job unpersisted.
+        let (peer_pk, peer_sk) = Seed::from_passphrase("val-before-persist-peer")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let mut peer_cfg =
+            OverlayConfig::new(peer_pk, peer_sk, "127.0.0.1:0".parse().unwrap());
+        peer_cfg.shared_cookie = Some(Hash256(sha512_half(b"XRPL-PLAIN-TCP")));
+        let (peer_overlay, mut peer_rx) = OverlayManager::start(peer_cfg).await.unwrap();
+        peer_overlay
+            .connect(rt.overlay.local_addr())
+            .await
+            .unwrap();
+        let _connected = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(ev) = rt.overlay_rx.recv().await {
+                if let OverlayEvent::PeerConnected(info) = ev {
+                    return info.id;
+                }
+            }
+            panic!("overlay_rx closed");
+        })
+        .await
+        .expect("peer connect timeout");
+
+        // Wire a manual `store_tx` channel so `job.persist()` is NOT executed until we
+        // explicitly pull and run it below.
+        let (store_tx, store_work_rx) = std::sync::mpsc::sync_channel(8);
+        rt.store_tx = Some(store_tx);
+
+        let now_s = rt.now_s();
+        let actions = rt.engine.simulate(now_s, 1_000, Some(100));
+        assert_eq!(rt.engine.phase(), ConsensusPhase::Processing);
+        rt.process_actions(actions).await;
+
+        // Before `job.persist()` has even started, `TMValidation` must already be on the wire
+        // and arrive BEFORE `TMStatusChange`.
+        let mut wire_order: Vec<&'static str> = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(ev) = peer_rx.recv().await {
+                if let OverlayEvent::Message { message, .. } = ev {
+                    match message {
+                        PeerMessage::Validation(_) => {
+                            wire_order.push("validation");
+                        }
+                        PeerMessage::StatusChange(_) => {
+                            wire_order.push("status");
+                            if wire_order.contains(&"validation") {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for TMValidation + TMStatusChange on wire");
+        assert_eq!(
+            wire_order.first().copied(),
+            Some("validation"),
+            "TMValidation must flush on wire before TMStatusChange and before disk persist: {wire_order:?}"
+        );
+
+        // The closed-ledger disk persist job is still queued (unpersisted) in `store_work_rx`.
+        let (closed_hash, closed_seq, job) = store_work_rx
+            .try_recv()
+            .expect("closed ledger persist job should be queued after validation broadcast");
+        assert_eq!(closed_seq, 2);
+
+        // Durable tip must NOT advance ahead of persistence (`validated_durable_lag_ledgers == 1`).
+        let (validated_seq, _) = rt.ledger_mgr.validated();
+        let (durable_seq_before, _) = rt.ledger_mgr.durable_validated();
+        assert_eq!(validated_seq, 2);
+        assert_eq!(
+            durable_seq_before, 1,
+            "durable_validated must not advance before closed ledger persistence succeeds"
+        );
+        assert_eq!(validated_seq.saturating_sub(durable_seq_before), 1);
+
+        // Now complete disk persistence and notify the runtime; durable lag drops to 0.
+        let kind = job.kind;
+        let persisted = job.persist().expect("closed ledger persist");
+        rt.handle_stored_ledger((kind, closed_hash, closed_seq, Ok(persisted)))
+            .await;
+
+        let (durable_seq_after, _) = rt.ledger_mgr.durable_validated();
+        assert_eq!(durable_seq_after, 2);
+        assert_eq!(validated_seq.saturating_sub(durable_seq_after), 0);
 
         peer_overlay.shutdown().await;
         rt.overlay.shutdown().await;

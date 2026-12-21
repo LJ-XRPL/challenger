@@ -33,11 +33,15 @@ const SYNC_BASE_HEDGE_MS: u64 = 200;
 /// so a single slow peer never drags ledger acquisition to the 2.5s hard stall timeout.
 const SYNC_NODE_HEDGE_MS: u64 = 350;
 /// Tail-latency hedge interval for live consensus candidate `TxSet`s:
-/// send 1 request immediately to the fastest `have_peer`, then hedge to another peer
-/// every 100ms if no progress arrives (or immediately on `TMReplyError`).
+/// hedge initial small-frontier fetches across the 2 lowest-RTT eligible peers
+/// (preferring `TMHaveSet` announcers, then proposal-hinted peers, then lowest-RTT
+/// converged active peers), and hedge again every 100ms if no progress arrives
+/// (or immediately on `TMReplyError`).
 const TX_SET_HEDGE_INTERVAL_MS: u64 = 100;
 /// Maximum number of peers queried in parallel when a large candidate `TxSet` has many missing nodes.
 const TX_SET_MAX_PARALLEL_PEERS: usize = 3;
+/// Bounded cap on tracked in-flight `TMGetLedger(LiTsCandidate)` cookies per pending `TxSet`.
+const MAX_TX_SET_IN_FLIGHT_REQUESTS: usize = 32;
 const SYNC_MAX_MISSING_BATCH: usize = 128;
 const SYNC_MAX_ATTEMPTS: u32 = 32;
 const MAX_PENDING_SYNCS: usize = 64;
@@ -374,19 +378,33 @@ struct PendingLedgerSync {
     is_backfill: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct TxSetInFlight {
+    peer: PeerId,
+    sent_ms: u64,
+    frontier_gen: u64,
+    hedged: bool,
+}
+
 #[derive(Debug)]
 struct PendingTxSetSync {
     map: SHAMap,
     last_request_ms: u64,
     attempts: u32,
-    /// Peers that announced this `TxSet` (via `TMProposeSet` or `TMHaveSet`), queried first.
+    /// Monotonic frontier generation; incremented whenever a reply applies or grafts nodes
+    /// so late duplicate hedged replies for an older frontier are cleanly deduplicated.
+    frontier_gen: u64,
+    /// Peers that explicitly announced `TMHaveSet(TsHave)` for this `TxSet`, queried first.
+    have_peers: Vec<PeerId>,
+    /// Peers that announced this `TxSet` via `TMProposeSet`, queried next.
     hint_peers: Vec<PeerId>,
     /// Peers already queried for the current frontier of missing nodes.
     asked_peers: HashSet<PeerId>,
     /// Peers that replied with an error (`ReNoLedger`/`ReNoNode`) or 0 useful nodes.
     failed_peers: HashSet<PeerId>,
-    /// Last request send timestamp per peer, used to measure `TxSet` reply RTT.
-    sent_by_peer: HashMap<PeerId, u64>,
+    /// In-flight requests keyed by `request_cookie`, used to measure RTT and deduplicate
+    /// late hedged replies without penalizing healthy peers or dropping newer-round replies.
+    in_flight_requests: HashMap<u32, TxSetInFlight>,
 }
 
 /// Coordinates inbound `TMGetLedger` serving and outbound `TxSet` / `LedgerSnapshot` syncing.
@@ -398,6 +416,8 @@ pub struct SyncEngine {
     fetch: FetchHandle,
     pending_ledgers: HashMap<Hash256, PendingLedgerSync>,
     pending_tx_sets: HashMap<Hash256, PendingTxSetSync>,
+    /// Peers that announced `TMHaveSet(TsHave)` for a `TxSet` hash (even before acquisition starts).
+    have_set_peers: HashMap<Hash256, Vec<PeerId>>,
     /// Global per-peer in-flight slot for bulk `LiAsNode` / `LiTxNode` requests.
     peer_slots: HashMap<PeerId, PeerSlot>,
     /// Dedicated fast-lane per-peer slot for tiny `LiBase` header requests so live
@@ -454,6 +474,7 @@ impl SyncEngine {
             fetch: FetchHandle::start(options),
             pending_ledgers: HashMap::new(),
             pending_tx_sets: HashMap::new(),
+            have_set_peers: HashMap::new(),
             peer_slots: HashMap::new(),
             base_slots: HashMap::new(),
             in_flight_batch_ids: HashMap::new(),
@@ -620,6 +641,16 @@ impl SyncEngine {
                 }
             }
         }
+        for pending in self.pending_tx_sets.values_mut() {
+            pending.have_peers.retain(|&p| p != peer_id);
+            pending.hint_peers.retain(|&p| p != peer_id);
+            pending.asked_peers.remove(&peer_id);
+            pending.in_flight_requests.retain(|_, r| r.peer != peer_id);
+        }
+        self.have_set_peers.retain(|_, peers| {
+            peers.retain(|&p| p != peer_id);
+            !peers.is_empty()
+        });
     }
 
     fn is_peer_backed_off(&self, peer_id: PeerId, now_ms: u64) -> bool {
@@ -1007,6 +1038,37 @@ impl SyncEngine {
             .await;
     }
 
+    /// Records a peer that explicitly announced `TMHaveSet(TsHave)` for `tx_set_hash`.
+    /// Stored even before acquisition starts so initial hedged fetches prioritize it.
+    pub fn record_have_tx_set(&mut self, tx_set_hash: Hash256, peer: PeerId) {
+        if tx_set_hash.is_zero() {
+            return;
+        }
+        if !self.have_set_peers.contains_key(&tx_set_hash)
+            && self.have_set_peers.len() >= MAX_PENDING_SYNCS
+        {
+            if let Some(evict_key) = self
+                .have_set_peers
+                .keys()
+                .find(|k| !self.pending_tx_sets.contains_key(*k))
+                .copied()
+                .or_else(|| self.have_set_peers.keys().next().copied())
+            {
+                self.have_set_peers.remove(&evict_key);
+            }
+        }
+        let peers = self.have_set_peers.entry(tx_set_hash).or_default();
+        if !peers.contains(&peer) && peers.len() < 16 {
+            peers.push(peer);
+        }
+        if let Some(existing) = self.pending_tx_sets.get_mut(&tx_set_hash) {
+            existing.failed_peers.remove(&peer);
+            if !existing.have_peers.contains(&peer) && existing.have_peers.len() < 16 {
+                existing.have_peers.push(peer);
+            }
+        }
+    }
+
     /// Adds a peer hint for an already-pending [`TxSet`] acquisition (e.g. when additional
     /// peers relay proposals referencing the same `tx_set_hash`).
     pub fn add_tx_set_hint(&mut self, tx_set_hash: Hash256, peer: PeerId) {
@@ -1022,6 +1084,7 @@ impl SyncEngine {
     /// preventing previous-round sets from consuming peer slots or `MAX_PENDING_SYNCS`.
     pub fn clear_pending_tx_sets(&mut self) {
         self.pending_tx_sets.clear();
+        self.have_set_peers.clear();
     }
 
     /// Initiates (or adds a peer hint to) acquisition of a candidate [`TxSet`].
@@ -1057,6 +1120,11 @@ impl SyncEngine {
             }
         }
         let map = SHAMap::new_syncing(SHAMapKind::TransactionNoMeta, tx_set_hash.0);
+        let have_peers = self
+            .have_set_peers
+            .get(&tx_set_hash)
+            .cloned()
+            .unwrap_or_default();
         let hint_peers = hint_peer.into_iter().collect();
         self.pending_tx_sets.insert(
             tx_set_hash,
@@ -1064,10 +1132,12 @@ impl SyncEngine {
                 map,
                 last_request_ms: now_ms,
                 attempts: 0,
+                frontier_gen: 0,
+                have_peers,
                 hint_peers,
                 asked_peers: HashSet::new(),
                 failed_peers: HashSet::new(),
-                sent_by_peer: HashMap::new(),
+                in_flight_requests: HashMap::new(),
             },
         );
         self.send_tx_set_requests(tx_set_hash, now_ms, overlay)
@@ -1879,11 +1949,38 @@ impl SyncEngine {
         let Some(entry) = self.pending_tx_sets.get_mut(&hash) else {
             return Ok(None);
         };
-        let Some(sent_ms) = entry.sent_by_peer.remove(&peer_id) else {
-            debug!(%hash, ?peer_id, "ignoring unsolicited TxSet reply from unqueried peer");
+        let matched_req = match ldata.request_cookie {
+            Some(cookie) => {
+                if entry
+                    .in_flight_requests
+                    .get(&cookie)
+                    .is_some_and(|r| r.peer == peer_id)
+                {
+                    entry.in_flight_requests.remove(&cookie)
+                } else {
+                    None
+                }
+            }
+            None => entry
+                .in_flight_requests
+                .iter()
+                .filter(|(_, r)| r.peer == peer_id)
+                .min_by_key(|(_, r)| (r.frontier_gen, r.sent_ms))
+                .map(|(&c, _)| c)
+                .and_then(|c| entry.in_flight_requests.remove(&c)),
+        };
+        let Some(req) = matched_req else {
+            debug!(%hash, ?peer_id, "ignoring unsolicited or duplicate TxSet reply");
             return Ok(None);
         };
-        if ldata.error.is_some() {
+        let is_stale_frontier = req.frontier_gen < entry.frontier_gen;
+        if let Some(err) = ldata.error {
+            if is_stale_frontier {
+                if err == TMReplyError::ReNoLedger {
+                    entry.failed_peers.insert(peer_id);
+                }
+                return Ok(None);
+            }
             // Immediate failover: mark this peer as lacking the TxSet and ask another
             // peer right away (0 ms) without resetting `attempts`.
             entry.failed_peers.insert(peer_id);
@@ -1897,32 +1994,40 @@ impl SyncEngine {
         } else {
             0
         };
-        let (is_complete, rtt_sample) = if applied > 0 || grafted > 0 {
-            let rtt_sample = if applied > 0 {
-                Some(now_ms.saturating_sub(sent_ms))
-            } else {
-                None
-            };
+        let rtt_ms = now_ms.saturating_sub(req.sent_ms);
+        let (is_complete, rtt_sample, is_duplicate_hedge) = if applied > 0 || grafted > 0 {
+            let rtt_sample = (applied > 0).then_some(rtt_ms);
             self.stalled_peers.remove(&peer_id);
             entry.last_request_ms = now_ms;
             entry.attempts = 0;
+            entry.frontier_gen = entry.frontier_gen.saturating_add(1);
             entry.asked_peers.clear();
             entry.failed_peers.remove(&peer_id);
-            if !entry.hint_peers.contains(&peer_id) {
+            if !entry.have_peers.contains(&peer_id)
+                && !entry.hint_peers.contains(&peer_id)
+                && entry.hint_peers.len() < 16
+            {
                 entry.hint_peers.insert(0, peer_id);
             }
-            (entry.map.is_complete(), rtt_sample)
+            (entry.map.is_complete(), rtt_sample, false)
+        } else if is_stale_frontier || (req.hedged && !ldata.nodes.is_empty()) {
+            // Late duplicate hedged reply for nodes already applied by a faster peer:
+            // record RTT if the peer returned nodes, but do not penalize the peer,
+            // inflate `nodes_unused_total`, burn `attempts`, or trigger a spurious retry.
+            let rtt_sample = (!ldata.nodes.is_empty()).then_some(rtt_ms);
+            (entry.map.is_complete(), rtt_sample, true)
         } else {
             entry.failed_peers.insert(peer_id);
             entry.asked_peers.insert(peer_id);
-            (entry.map.is_complete(), None)
+            (entry.map.is_complete(), None, false)
         };
-        if let Some(rtt_ms) = rtt_sample {
-            self.record_peer_rtt(peer_id, rtt_ms);
+        if let Some(sample_ms) = rtt_sample {
+            self.record_peer_rtt(peer_id, sample_ms);
         }
 
         if is_complete {
             let mut completed = self.pending_tx_sets.remove(&hash).expect("checked");
+            self.have_set_peers.remove(&hash);
             completed.map.set_immutable();
             if completed.map.root_hash256() != hash {
                 debug!(%hash, "acquired TxSet root hash mismatch");
@@ -1931,6 +2036,10 @@ impl SyncEngine {
             let tx_set = TxSet::from_shamap(completed.map)?;
             ledger_mgr.insert_tx_set(tx_set.clone());
             return Ok(Some(CompletedSync::TxSet(tx_set)));
+        }
+
+        if is_duplicate_hedge {
+            return Ok(None);
         }
 
         self.send_tx_set_requests(hash, now_ms, overlay).await;
@@ -2156,7 +2265,7 @@ impl SyncEngine {
                 (p.id, (stalled, unknown_seq, self.effective_peer_rtt_ms(p)))
             })
             .collect();
-        let dispatches: Vec<(PeerId, Vec<[u8; 33]>)> = {
+        let (frontier_gen, replicate_small, dispatches) = {
             let Some(entry) = self.pending_tx_sets.get_mut(&hash) else {
                 return;
             };
@@ -2171,10 +2280,12 @@ impl SyncEngine {
             entry.last_request_ms = now_ms;
             let attempt = entry.attempts as usize;
             entry.attempts = entry.attempts.saturating_add(1);
+            entry.have_peers.retain(|p| connected.contains(p));
             entry.hint_peers.retain(|p| connected.contains(p));
 
             // Small frontier (root or final 2-16 missing leaves): hedge immediately across
-            // up to 2 peers (prioritizing proposal-hinted peers) so one slow/missing peer
+            // the 2 lowest-RTT eligible peers (preferring `TMHaveSet` announcers, then
+            // proposal-hinted peers, then converged active peers) so one slow/missing peer
             // does not stall Establish into `MovedOn`.
             // Larger frontier (medium/large 200-600 tx sets): shard missing nodes across up to
             // `TX_SET_MAX_PARALLEL_PEERS` fastest converged peers concurrently.
@@ -2185,6 +2296,9 @@ impl SyncEngine {
                 (node_ids.len() / 16).clamp(2, TX_SET_MAX_PARALLEL_PEERS)
             };
 
+            let mut have_by_rtt = entry.have_peers.clone();
+            have_by_rtt
+                .sort_by_key(|id| peer_ranks.get(id).copied().unwrap_or((false, true, 120)));
             let mut hints_by_rtt = entry.hint_peers.clone();
             hints_by_rtt
                 .sort_by_key(|id| peer_ranks.get(id).copied().unwrap_or((false, true, 120)));
@@ -2192,7 +2306,11 @@ impl SyncEngine {
             all_by_rtt.sort_by_key(|id| peer_ranks.get(id).copied().unwrap_or((false, true, 120)));
 
             let mut ordered_candidates: Vec<PeerId> = Vec::with_capacity(peers.len());
-            for id in hints_by_rtt.into_iter().chain(all_by_rtt.iter().copied()) {
+            for id in have_by_rtt
+                .into_iter()
+                .chain(hints_by_rtt)
+                .chain(all_by_rtt.iter().copied())
+            {
                 if !ordered_candidates.contains(&id) {
                     ordered_candidates.push(id);
                 }
@@ -2234,7 +2352,6 @@ impl SyncEngine {
             if replicate_small {
                 for peer in chosen {
                     entry.asked_peers.insert(peer);
-                    entry.sent_by_peer.insert(peer, now_ms);
                     out.push((peer, node_ids.clone()));
                 }
             } else {
@@ -2244,11 +2361,10 @@ impl SyncEngine {
                     .min(SYNC_MAX_MISSING_BATCH);
                 for (peer, chunk) in chosen.into_iter().zip(node_ids.chunks(chunk_size)) {
                     entry.asked_peers.insert(peer);
-                    entry.sent_by_peer.insert(peer, now_ms);
                     out.push((peer, chunk.to_vec()));
                 }
             }
-            out
+            (entry.frontier_gen, replicate_small, out)
         };
 
         for (target_peer, node_ids) in dispatches {
@@ -2265,6 +2381,30 @@ impl SyncEngine {
             };
             if overlay.request_ledger(target_peer, req).await.is_ok() {
                 self.sent_get_ledger_count = self.sent_get_ledger_count.saturating_add(1);
+                if let Some(entry) = self.pending_tx_sets.get_mut(&hash) {
+                    while entry.in_flight_requests.len() >= MAX_TX_SET_IN_FLIGHT_REQUESTS {
+                        let Some(oldest) = entry
+                            .in_flight_requests
+                            .iter()
+                            .min_by_key(|(_, r)| (r.frontier_gen, r.sent_ms))
+                            .map(|(&c, _)| c)
+                        else {
+                            break;
+                        };
+                        entry.in_flight_requests.remove(&oldest);
+                    }
+                    entry.in_flight_requests.insert(
+                        cookie,
+                        TxSetInFlight {
+                            peer: target_peer,
+                            sent_ms: now_ms,
+                            frontier_gen,
+                            hedged: replicate_small,
+                        },
+                    );
+                }
+            } else if let Some(entry) = self.pending_tx_sets.get_mut(&hash) {
+                entry.asked_peers.remove(&target_peer);
             }
         }
     }
@@ -4899,6 +5039,301 @@ mod tests {
         );
         assert_eq!(sync.pending_ledgers.get(&h4).unwrap().ledger_seq, Some(4));
 
+        overlay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn hedged_tx_set_prefers_have_set_and_lowest_rtt_peers_and_deduplicates_replies() {
+        use xrpl_overlay::messages::PeerMessage;
+        use xrpl_overlay::OverlayEvent;
+
+        let (local_pk, local_sk) = Seed::from_passphrase("hedged-txset-local")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (overlay, mut local_rx) = OverlayManager::start(OverlayConfig::new(
+            local_pk,
+            local_sk,
+            "127.0.0.1:0".parse().unwrap(),
+        ))
+        .await
+        .unwrap();
+        let local_addr = overlay.local_addr();
+
+        let mut peer_overlays = Vec::new();
+        let mut peer_rxs = Vec::new();
+        let mut peer_ids = Vec::new();
+        for i in 0..3u8 {
+            let (pk, sk) = Seed::from_passphrase(&format!("hedged-txset-peer-{i}"))
+                .derive_node_keypair(KeyType::Secp256k1)
+                .unwrap();
+            let (p_ov, p_rx) = OverlayManager::start(OverlayConfig::new(
+                pk,
+                sk,
+                "127.0.0.1:0".parse().unwrap(),
+            ))
+            .await
+            .unwrap();
+            p_ov.connect(local_addr).await.unwrap();
+            let pid = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while let Some(ev) = local_rx.recv().await {
+                    if let OverlayEvent::PeerConnected(info) = ev {
+                        return info.id;
+                    }
+                }
+                panic!("local overlay closed before peer connected");
+            })
+            .await
+            .expect("peer connect timeout");
+            peer_overlays.push(p_ov);
+            peer_rxs.push(p_rx);
+            peer_ids.push(pid);
+        }
+
+        let [peer_have, peer_fast, peer_slow] = [peer_ids[0], peer_ids[1], peer_ids[2]];
+        let mut sync = SyncEngine::new();
+        for (pid, rtt) in [(peer_have, 80u64), (peer_fast, 12u64), (peer_slow, 60u64)] {
+            sync.on_peer_connected(pid, ProtocolVersion::V2_3, Some(100));
+            sync.peer_rtt_ms.insert(pid, rtt);
+        }
+
+        // Build a real multi-level TxSet (>16 leaves so root + children take 2 rounds).
+        let mut src_map = SHAMap::new(SHAMapKind::TransactionNoMeta);
+        for i in 0..24u8 {
+            src_map.insert_tx(vec![0xA0 + i; 32]).unwrap();
+        }
+        src_map.set_immutable();
+        let tx_set_hash = src_map.root_hash256();
+
+        // Announce TMHaveSet(TsHave) from `peer_have` BEFORE acquisition starts.
+        sync.record_have_tx_set(tx_set_hash, peer_have);
+        sync.start_acquire_tx_set(tx_set_hash, 1_000, &overlay)
+            .await;
+
+        // Helper to pop the next GetLedger(LiTsCandidate) from a peer's event stream.
+        async fn next_tx_set_req(
+            rx: &mut xrpl_overlay::OverlayEventReceiver,
+        ) -> Option<TMGetLedger> {
+            tokio::time::timeout(std::time::Duration::from_millis(400), async {
+                while let Some(ev) = rx.recv().await {
+                    if let OverlayEvent::Message {
+                        message: PeerMessage::GetLedger(req),
+                        ..
+                    } = ev
+                    {
+                        if req.itype == TMLedgerInfoType::LiTsCandidate {
+                            return Some(req);
+                        }
+                    }
+                }
+                None
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+
+        let req_have = next_tx_set_req(&mut peer_rxs[0])
+            .await
+            .expect("TMHaveSet peer must be queried in initial 2-peer hedge");
+        let req_fast = next_tx_set_req(&mut peer_rxs[1])
+            .await
+            .expect("lowest-RTT fallback peer must be queried in initial 2-peer hedge");
+        let req_slow = next_tx_set_req(&mut peer_rxs[2]).await;
+        assert!(
+            req_slow.is_none(),
+            "slower non-HaveSet peer should not be queried in initial 2-peer hedge"
+        );
+
+        let mut dst = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+            .expect("dst genesis");
+
+        // Reply from `peer_fast` with ONLY the root inner node (depth 0) so the TxSet stays
+        // pending for round 2 while advancing `frontier_gen`.
+        let root_only_req = TMGetLedger {
+            query_depth: Some(0),
+            ..req_fast.clone()
+        };
+        let reply_fast =
+            SyncEngine::reply_from_map(tx_set_hash, 0, &src_map, &root_only_req, true);
+        let res = sync
+            .handle_ledger_data(peer_fast, reply_fast, 1_015, &mut dst, &overlay)
+            .await
+            .unwrap();
+        assert!(res.is_none(), "root-only reply should not complete 24-tx set");
+
+        let attempts_after_round1 = sync.pending_tx_sets.get(&tx_set_hash).unwrap().attempts;
+
+        // Now deliver `peer_have`'s late duplicate hedged reply for the same root node!
+        let dup_root_req = TMGetLedger {
+            query_depth: Some(0),
+            ..req_have.clone()
+        };
+        let reply_dup = SyncEngine::reply_from_map(tx_set_hash, 0, &src_map, &dup_root_req, true);
+        let res_dup = sync
+            .handle_ledger_data(peer_have, reply_dup, 1_045, &mut dst, &overlay)
+            .await
+            .unwrap();
+        assert!(res_dup.is_none());
+
+        let entry = sync.pending_tx_sets.get(&tx_set_hash).unwrap();
+        assert_eq!(
+            sync.nodes_unused_total, 0,
+            "duplicate hedged reply must not inflate nodes_unused_total"
+        );
+        assert!(
+            !entry.failed_peers.contains(&peer_have),
+            "late duplicate hedged reply must not falsely mark peer_have as failed"
+        );
+        assert_eq!(
+            entry.attempts, attempts_after_round1,
+            "late duplicate hedged reply must not burn attempts or trigger spurious retry"
+        );
+
+        // Complete the TxSet by answering all remaining requests across rounds/peers.
+        let mut completed = None;
+        let mut last_reply = None;
+        for _round in 0..4 {
+            if completed.is_some() {
+                break;
+            }
+            for (idx, pid) in [(0usize, peer_have), (1usize, peer_fast), (2usize, peer_slow)] {
+                while let Some(r2_req) = next_tx_set_req(&mut peer_rxs[idx]).await {
+                    let r2_reply =
+                        SyncEngine::reply_from_map(tx_set_hash, 0, &src_map, &r2_req, true);
+                    last_reply = Some(r2_reply.clone());
+                    if let Some(done) = sync
+                        .handle_ledger_data(pid, r2_reply, 1_060, &mut dst, &overlay)
+                        .await
+                        .unwrap()
+                    {
+                        completed = Some(done);
+                        break;
+                    }
+                }
+                if completed.is_some() {
+                    break;
+                }
+            }
+        }
+        assert!(
+            matches!(completed, Some(CompletedSync::TxSet(ref ts)) if ts.id() == tx_set_hash),
+            "expected completed TxSet with matching root hash"
+        );
+        assert!(!sync.pending_tx_sets.contains_key(&tx_set_hash));
+
+        // Delivering a late duplicate reply after completion must also be cleanly ignored.
+        let late_after_complete = sync
+            .handle_ledger_data(
+                peer_slow,
+                last_reply.expect("round 2 reply"),
+                1_080,
+                &mut dst,
+                &overlay,
+            )
+            .await
+            .unwrap();
+        assert!(late_after_complete.is_none());
+        assert_eq!(sync.nodes_unused_total, 0);
+
+        for p_ov in peer_overlays {
+            p_ov.shutdown().await;
+        }
+        overlay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn hedged_tx_set_falls_back_to_two_lowest_rtt_converged_peers() {
+        use xrpl_overlay::messages::PeerMessage;
+        use xrpl_overlay::OverlayEvent;
+
+        let (local_pk, local_sk) = Seed::from_passphrase("hedged-fallback-local")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (overlay, mut local_rx) = OverlayManager::start(OverlayConfig::new(
+            local_pk,
+            local_sk,
+            "127.0.0.1:0".parse().unwrap(),
+        ))
+        .await
+        .unwrap();
+        let local_addr = overlay.local_addr();
+
+        let mut peer_overlays = Vec::new();
+        let mut peer_rxs = Vec::new();
+        let mut peer_ids = Vec::new();
+        for i in 0..3u8 {
+            let (pk, sk) = Seed::from_passphrase(&format!("hedged-fallback-peer-{i}"))
+                .derive_node_keypair(KeyType::Secp256k1)
+                .unwrap();
+            let (p_ov, p_rx) = OverlayManager::start(OverlayConfig::new(
+                pk,
+                sk,
+                "127.0.0.1:0".parse().unwrap(),
+            ))
+            .await
+            .unwrap();
+            p_ov.connect(local_addr).await.unwrap();
+            let pid = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while let Some(ev) = local_rx.recv().await {
+                    if let OverlayEvent::PeerConnected(info) = ev {
+                        return info.id;
+                    }
+                }
+                panic!("local overlay closed");
+            })
+            .await
+            .expect("peer connect timeout");
+            peer_overlays.push(p_ov);
+            peer_rxs.push(p_rx);
+            peer_ids.push(pid);
+        }
+
+        let mut sync = SyncEngine::new();
+        // No TMHaveSet announcements; peers have distinct RTTs (95ms, 10ms, 22ms).
+        for (pid, rtt) in [(peer_ids[0], 95u64), (peer_ids[1], 10u64), (peer_ids[2], 22u64)] {
+            sync.on_peer_connected(pid, ProtocolVersion::V2_3, Some(100));
+            sync.peer_rtt_ms.insert(pid, rtt);
+        }
+
+        let tx_set_hash = Hash256([0x77; 32]);
+        sync.start_acquire_tx_set(tx_set_hash, 1_000, &overlay)
+            .await;
+
+        async fn got_req(rx: &mut xrpl_overlay::OverlayEventReceiver) -> bool {
+            tokio::time::timeout(std::time::Duration::from_millis(350), async {
+                while let Some(ev) = rx.recv().await {
+                    if let OverlayEvent::Message {
+                        message: PeerMessage::GetLedger(req),
+                        ..
+                    } = ev
+                    {
+                        if req.itype == TMLedgerInfoType::LiTsCandidate {
+                            return true;
+                        }
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap_or(false)
+        }
+
+        assert!(
+            !got_req(&mut peer_rxs[0]).await,
+            "95ms slowest peer should not be picked over 10ms/22ms peers"
+        );
+        assert!(
+            got_req(&mut peer_rxs[1]).await,
+            "10ms lowest-RTT peer must be queried"
+        );
+        assert!(
+            got_req(&mut peer_rxs[2]).await,
+            "22ms second-lowest-RTT peer must be queried"
+        );
+
+        for p_ov in peer_overlays {
+            p_ov.shutdown().await;
+        }
         overlay.shutdown().await;
     }
 }
