@@ -1,4 +1,0 @@
-# Mitigate RUSTSEC-2026-0620 (curve25519-dalek AVX-512 arithmetic bug)
-# until ed25519-dalek supports curve25519-dalek >= 5.1.0.
-[target.'cfg(target_arch = "x86_64")']
-rustflags = ["--cfg", "curve25519_dalek_backend=\"u64\""]

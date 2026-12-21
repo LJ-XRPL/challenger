@@ -4,7 +4,7 @@
 //! accepted by `mpt_verify_aggregated_bulletproof` are supported.
 
 use super::{nonzero_scalar, parse_point, reduce_challenge, EC_POINT_LEN};
-use k256::elliptic_curve::{group::Group, sec1::ToEncodedPoint};
+use k256::elliptic_curve::{group::Group, sec1::ToSec1Point};
 use k256::{ProjectivePoint as Point, Scalar};
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
@@ -21,7 +21,7 @@ pub(super) fn hash_point(hash: &mut Sha256, point: Point) -> Option<()> {
     hash.update(
         nonidentity(point)?
             .to_affine()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes(),
     );
     Some(())

@@ -11,7 +11,7 @@ use k256::elliptic_curve::bigint::U256;
 use k256::elliptic_curve::group::Group;
 use k256::elliptic_curve::ops::Reduce;
 use k256::elliptic_curve::point::DecompressPoint;
-use k256::elliptic_curve::sec1::ToEncodedPoint;
+use k256::elliptic_curve::sec1::ToSec1Point;
 use k256::elliptic_curve::subtle::Choice;
 use k256::elliptic_curve::PrimeField;
 use k256::{AffinePoint, FieldBytes, ProjectivePoint, Scalar};
@@ -67,7 +67,7 @@ fn serialize_point(point: &ProjectivePoint, out: &mut [u8]) -> Option<()> {
     if bool::from(point.is_identity()) {
         return None;
     }
-    let enc = point.to_affine().to_encoded_point(true);
+    let enc = point.to_affine().to_sec1_point(true);
     let bytes = enc.as_bytes();
     if bytes.len() != EC_POINT_LEN {
         return None;
@@ -151,7 +151,7 @@ fn nonzero_scalar(bytes: &[u8]) -> Option<Scalar> {
 }
 
 fn reduce_challenge(hash: Sha256) -> Scalar {
-    <Scalar as Reduce<U256>>::reduce_bytes(&hash.finalize())
+    <Scalar as Reduce<U256>>::reduce(&U256::from_be_slice(&hash.finalize()))
 }
 
 fn context_hash(
@@ -332,7 +332,7 @@ pub fn verify_schnorr_proof(public_key: &[u8], proof: &[u8], context: &[u8; 32])
         .chain_update(t_bytes)
         .chain_update(context)
         .finalize();
-    <Scalar as Reduce<U256>>::reduce_bytes(&digest) == e
+    <Scalar as Reduce<U256>>::reduce(&U256::from_be_slice(&digest)) == e
 }
 
 /// Deterministic blinding factor of the canonical zero: `SHA256("EncZero" ||
