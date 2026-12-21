@@ -505,7 +505,6 @@ async fn handle_rippled_rpc_inner(
                 "ledger_hash": hex::encode_upper(h.as_bytes()),
                 "ledger_index": seq,
                 "validated": verified.quorum_validated,
-                "verified_by_proof": true,
             });
             let param_obj = sanitize_forwarded_rpc_params(&req);
             if let Some(key) = hub_read_cache_key("account_info", &param_obj, seq) {

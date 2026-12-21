@@ -455,7 +455,8 @@ pub(super) fn get_aggregate_price(view: &OpenView, params: &Value) -> Result<Val
     let mut max_time: u32 = 0;
 
     for entry in oracles {
-        let account = parse_account_field(entry, "account")?;
+        let account = parse_account_field(entry, "account")
+            .map_err(|_| RpcError::invalid_params("Invalid field 'oracles'."))?;
         let doc_id = entry
             .get("oracle_document_id")
             .and_then(|v| {

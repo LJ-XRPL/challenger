@@ -3158,7 +3158,11 @@ impl LakehouseReader {
                         .and_then(|b| b.get("currency"))
                         .and_then(|c| c.as_str())
                         .unwrap_or("");
-                    if cur.is_empty() {
+                    if cur.is_empty()
+                        || cur == "XRP"
+                        || cur.eq_ignore_ascii_case("0000000000000000000000005852500000000000")
+                        || cur.eq_ignore_ascii_case("0000000000000000000000000000000000000000")
+                    {
                         return;
                     }
                     let bal_f: f64 = obj
@@ -3517,7 +3521,9 @@ impl LakehouseReader {
             "validated": true,
             "lakehouse": true,
         });
-        attach_historical_state_fields(&mut resp, ledger_hash, cap);
+        if let (Some(obj), Some(lh)) = (resp.as_object_mut(), ledger_hash) {
+            obj.insert("ledger_hash".to_owned(), Value::String(lh));
+        }
         Ok(Some(resp))
     }
 
@@ -3768,7 +3774,6 @@ impl LakehouseReader {
             "ledger_index": hi,
             "checkpoint_ledger": cp_seq,
             "lines": lines,
-            "ledgers_scanned": scanned_ledgers,
             "validated": true,
             "lakehouse": true,
         });
