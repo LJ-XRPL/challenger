@@ -59,6 +59,14 @@ use crate::validator_list::{fetch_periodically, ValidatorList};
 use std::sync::atomic::Ordering;
 
 const CONSENSUS_TICK_MS: u64 = 50;
+
+/// Known Challenger Mainnet validator master + ephemeral signing keys so non-proposing
+/// observer hubs can measure Challenger's public-P2P `TMValidation` arrival rank against
+/// the 35 UNL validators (telemetry-only; never added to UNL consensus quorum).
+const CHALLENGER_TRACKED_KEYS: [&str; 2] = [
+    "nHU4DKb6wu2yR3qBWLHLQQ1h2BGXBxmP4aHy9LLiji4ZF3h6hmy2",
+    "n9K87xnf5HfhuZSheKohs3yGifz3qnXd5ytye9CcgbgVqapDPStT",
+];
 const STANDALONE_TX_BATCH_MS: u64 = 250;
 const STANDALONE_IDLE_CLOSE_MS: u64 = 2_000;
 const PEER_RECONNECT_INTERVAL_MS: u64 = 1_500;
@@ -959,10 +967,22 @@ impl NodeRuntime {
                 self.overlay.set_trusted_signers(Some(HashSet::new()));
             }
         } else {
-            let mut trusted = HashSet::with_capacity(keys.len() * 2);
+            let mut trusted = HashSet::with_capacity(keys.len() * 2 + 3);
             for (master, signing) in &keys {
                 trusted.insert(master.as_bytes().to_vec());
                 trusted.insert(signing.as_bytes().to_vec());
+            }
+            if !self.proposing {
+                for b58 in CHALLENGER_TRACKED_KEYS {
+                    if let Ok(pk) = NodePublicKey::from_base58(b58) {
+                        trusted.insert(pk.as_bytes().to_vec());
+                    }
+                }
+                if let Ok(custom) = std::env::var("CHALLENGER_RACE_TRACK_KEY") {
+                    if let Ok(pk) = NodePublicKey::from_base58(custom.trim()) {
+                        trusted.insert(pk.as_bytes().to_vec());
+                    }
+                }
             }
             self.overlay.set_trusted_signers(Some(trusted));
         }
@@ -2827,14 +2847,6 @@ impl NodeRuntime {
     }
 
     fn record_validation_arrival(&mut self, val: &SignedValidation, is_self: bool) {
-        // Known Challenger Mainnet validator master + ephemeral signing keys so independent
-        // observer hubs (non-proposing) can measure Challenger's real public P2P arrival rank
-        // against the 35 UNL validators with zero self-loopback bias.
-        const CHALLENGER_TRACKED_KEYS: [&str; 2] = [
-            "nHU4DKb6wu2yR3qBWLHLQQ1h2BGXBxmP4aHy9LLiji4ZF3h6hmy2",
-            "n9K87xnf5HfhuZSheKohs3yGifz3qnXd5ytye9CcgbgVqapDPStT",
-        ];
-
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
