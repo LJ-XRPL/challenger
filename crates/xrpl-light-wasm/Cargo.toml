@@ -14,6 +14,9 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 fips203 = "0.4"
 getrandom = { version = "0.2", features = ["js"] }
+# k256 0.14 pulls getrandom 0.4 through crypto-bigint; on wasm32-unknown-unknown it only
+# builds with the `wasm_js` backend enabled.
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
 hex = "0.4"
 serde_json = "1.0"
 wasm-bindgen = "0.2"
