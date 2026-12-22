@@ -556,6 +556,8 @@ pub struct LightVerifier {
     proposals_order: VecDeque<[u8; 32]>,
     latest_proposal_round: Option<ProposalResult>,
     total_verified_proposals: u64,
+    unl_signers_only: bool,
+    skipped_untrusted_sigs: u64,
 }
 
 impl LightVerifier {
@@ -591,6 +593,8 @@ impl LightVerifier {
             proposals_order: VecDeque::new(),
             latest_proposal_round: None,
             total_verified_proposals: 0,
+            unl_signers_only: false,
+            skipped_untrusted_sigs: 0,
         })
     }
 
@@ -894,17 +898,21 @@ impl LightVerifier {
         let signing_pk = NodePublicKey::from_slice(pk_slice)
             .map_err(|e| LightError::Encoding(format!("invalid proposal pubkey: {e}")))?;
 
-        let valid_sig = match signing_pk.key_type() {
-            xrpl_crypto::KeyType::Secp256k1 => {
-                let digest = sha512_half_chunks(&[&HashPrefix::Proposal.as_bytes(), &bytes[0..72]]);
-                signing_pk.verify_digest(&digest, sig_slice, false)
-            }
-            xrpl_crypto::KeyType::Ed25519 => {
-                signing_pk.verify_prefixed(HashPrefix::Proposal, &[&bytes[0..72]], sig_slice)
+        let resolved = self.resolve_active_unl_master(signing_pk);
+        let valid_sig = if self.skip_untrusted_signer(resolved.is_some()) {
+            false
+        } else {
+            match signing_pk.key_type() {
+                xrpl_crypto::KeyType::Secp256k1 => {
+                    let digest =
+                        sha512_half_chunks(&[&HashPrefix::Proposal.as_bytes(), &bytes[0..72]]);
+                    signing_pk.verify_digest(&digest, sig_slice, false)
+                }
+                xrpl_crypto::KeyType::Ed25519 => {
+                    signing_pk.verify_prefixed(HashPrefix::Proposal, &[&bytes[0..72]], sig_slice)
+                }
             }
         };
-
-        let resolved = self.resolve_active_unl_master(signing_pk);
         let master_pk = resolved.unwrap_or_else(|| {
             self.ephemeral_to_master
                 .get(&signing_pk)
@@ -1083,7 +1091,6 @@ impl LightVerifier {
             )));
         }
 
-        let valid_sig = verify_validation_signature(&obj).unwrap_or(false);
         let signing_bytes = obj
             .get_vl(&sf::SIGNING_PUB_KEY)
             .ok_or_else(|| LightError::Encoding("validation missing SigningPubKey".to_owned()))?;
@@ -1094,6 +1101,11 @@ impl LightVerifier {
             .ok_or_else(|| LightError::Encoding("validation missing LedgerHash".to_owned()))?;
 
         let resolved = self.resolve_active_unl_master(signing_key);
+        let valid_sig = if self.skip_untrusted_signer(resolved.is_some()) {
+            false
+        } else {
+            verify_validation_signature(&obj).unwrap_or(false)
+        };
         let master_key = resolved.unwrap_or_else(|| {
             self.ephemeral_to_master
                 .get(&signing_key)
@@ -1739,6 +1751,34 @@ impl LightVerifier {
     #[must_use]
     pub fn quorum_required(&self) -> usize {
         quorum_required(self.unl_validators.len())
+    }
+
+    /// Enables or disables UNL-signers-only verification (off by default).
+    ///
+    /// When enabled and a UNL is loaded, a validation or proposal whose signing key does not
+    /// resolve to an active UNL validator is not signature-checked: it is reported with
+    /// `valid_sig == false`, never counts toward quorum or a proposal round, and is tallied in
+    /// [`Self::skipped_untrusted_sigs`]. Such messages cannot affect quorum either way, so this
+    /// only saves the signature work. Messages that claim a UNL signing key are always checked.
+    pub fn set_unl_signers_only(&mut self, on: bool) {
+        self.unl_signers_only = on;
+    }
+
+    /// Returns `true` (and counts the skip) when the signature check for a signer that did not
+    /// resolve to an active UNL validator should be skipped.
+    fn skip_untrusted_signer(&mut self, signer_on_unl: bool) -> bool {
+        let skip = self.unl_signers_only && !signer_on_unl && !self.unl_validators.is_empty();
+        if skip {
+            self.skipped_untrusted_sigs += 1;
+        }
+        skip
+    }
+
+    /// Returns how many validations and proposals were not signature-checked because their
+    /// signer is not an active UNL validator (see [`Self::set_unl_signers_only`]).
+    #[must_use]
+    pub const fn skipped_untrusted_sigs(&self) -> u64 {
+        self.skipped_untrusted_sigs
     }
 
     /// Returns total cryptographically verified `STValidation` signatures seen in this session.
@@ -3073,6 +3113,141 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Verifier with a one-validator UNL (quorum 1); returns it with the validator's signing keys.
+    fn single_validator_verifier(seed: u8) -> (LightVerifier, (NodePrivateKey, NodePublicKey)) {
+        let pub_m = make_keypair(seed);
+        let pub_e = make_keypair(seed + 1);
+        let val = (make_keypair(seed + 2), make_keypair(seed + 3));
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+        let man = make_manifest_bytes(&val.0 .0, &val.0 .1, Some((&val.1 .0, &val.1 .1)), 1);
+        let unl = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            1,
+            1,
+            1000,
+            &[(&val.0 .1, Some(man))],
+        );
+        verifier.ingest_unl(&unl, 200).unwrap();
+        (verifier, val.1)
+    }
+
+    fn make_proposal_bytes(sk: &NodePrivateKey, pk: &NodePublicKey, close_time: u32) -> Vec<u8> {
+        let (prev, tx_set) = ([0x11u8; 32], [0x22u8; 32]);
+        let mut body = [0u8; 72];
+        body[0..4].copy_from_slice(&1u32.to_be_bytes());
+        body[4..8].copy_from_slice(&close_time.to_be_bytes());
+        body[8..40].copy_from_slice(&prev);
+        body[40..72].copy_from_slice(&tx_set);
+        let sig = sk
+            .sign_prefixed(KeyType::Ed25519, HashPrefix::Proposal, &[&body])
+            .unwrap();
+        pack_proposal_wire(1, close_time, &prev, &tx_set, pk.as_bytes(), &sig.0)
+    }
+
+    #[test]
+    fn unl_signers_only_skips_signature_check_for_non_unl_validation() {
+        let (mut verifier, unl_val) = single_validator_verifier(121);
+        let outsider = make_keypair(130);
+        let lh = [0x5A; 32];
+        let from_outsider =
+            make_validation_bytes(&outsider.0, &outsider.1, lh, 500, VF_FULL_VALIDATION, 210);
+
+        // Default: every signature is checked, UNL member or not.
+        let r = verifier
+            .verify_validation_bytes_at(&from_outsider, 300)
+            .unwrap();
+        assert!(r.valid_sig && !r.on_unl);
+        assert_eq!(verifier.total_verified_sigs(), 1);
+        assert_eq!(verifier.skipped_untrusted_sigs(), 0);
+
+        // Opt-in: a signer that is not an active UNL validator is not signature-checked.
+        verifier.set_unl_signers_only(true);
+        let r = verifier
+            .verify_validation_bytes_at(&from_outsider, 300)
+            .unwrap();
+        assert!(!r.valid_sig && !r.on_unl && !r.quorum_met);
+        assert_eq!(
+            verifier.total_verified_sigs(),
+            1,
+            "no signature work for the outsider"
+        );
+        assert_eq!(verifier.skipped_untrusted_sigs(), 1);
+
+        // UNL validators are still verified and still reach quorum.
+        let from_unl =
+            make_validation_bytes(&unl_val.0, &unl_val.1, lh, 500, VF_FULL_VALIDATION, 210);
+        let r = verifier.verify_validation_bytes_at(&from_unl, 300).unwrap();
+        assert!(r.valid_sig && r.on_unl && r.quorum_met);
+        assert_eq!(verifier.total_verified_sigs(), 2);
+        assert_eq!(verifier.skipped_untrusted_sigs(), 1);
+    }
+
+    #[test]
+    fn unl_signers_only_still_rejects_forged_unl_validation() {
+        let (mut verifier, unl_val) = single_validator_verifier(141);
+        verifier.set_unl_signers_only(true);
+        let outsider = make_keypair(150);
+        // Signed by an outsider's key but claiming the UNL validator's signing key.
+        let forged = make_validation_bytes(
+            &outsider.0,
+            &unl_val.1,
+            [0x5B; 32],
+            500,
+            VF_FULL_VALIDATION,
+            210,
+        );
+        let r = verifier.verify_validation_bytes_at(&forged, 300).unwrap();
+        assert!(!r.valid_sig && !r.quorum_met);
+        assert_eq!(
+            verifier.skipped_untrusted_sigs(),
+            0,
+            "claimed UNL signer must be checked"
+        );
+    }
+
+    #[test]
+    fn unl_signers_only_skips_signature_check_for_non_unl_proposal() {
+        let (mut verifier, unl_val) = single_validator_verifier(161);
+        let outsider = make_keypair(170);
+        verifier.set_unl_signers_only(true);
+
+        let r = verifier
+            .verify_proposal_bytes_at(
+                &make_proposal_bytes(&outsider.0, &outsider.1, 500),
+                Some(500),
+            )
+            .unwrap();
+        assert!(!r.valid_sig && !r.in_unl);
+        assert_eq!(verifier.total_verified_proposals(), 0);
+        assert_eq!(verifier.skipped_untrusted_sigs(), 1);
+
+        let r = verifier
+            .verify_proposal_bytes_at(&make_proposal_bytes(&unl_val.0, &unl_val.1, 500), Some(500))
+            .unwrap();
+        assert!(r.valid_sig && r.in_unl);
+        assert_eq!(verifier.total_verified_proposals(), 1);
+    }
+
+    #[test]
+    fn unl_signers_only_checks_everything_until_a_unl_is_loaded() {
+        let pub_m = make_keypair(181);
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+        verifier.set_unl_signers_only(true);
+        let anyone = make_keypair(190);
+        let v = make_validation_bytes(
+            &anyone.0,
+            &anyone.1,
+            [0x5C; 32],
+            500,
+            VF_FULL_VALIDATION,
+            210,
+        );
+        let r = verifier.verify_validation_bytes_at(&v, 300).unwrap();
+        assert!(r.valid_sig);
+        assert_eq!(verifier.skipped_untrusted_sigs(), 0);
     }
 
     #[test]

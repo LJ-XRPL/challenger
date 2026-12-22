@@ -62,6 +62,8 @@ const HEADER_RETRY_TICK_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_TRACKED_HEADER_REQUESTS: usize = 512;
 /// Maximum distinct peers remembered per tracked ledger hash.
 const MAX_TRACKED_PEERS_PER_HASH: usize = 16;
+/// Verified validation/proposal payloads remembered per generation for duplicate suppression.
+const RECENT_SIGNED_MESSAGES_CAPACITY: usize = 4096;
 const DEFAULT_MAX_PEERS: usize = 2;
 const DEFAULT_MESH_MAX_PEERS: usize = 6;
 const MAX_UNL_BYTES: usize = 2 * 1024 * 1024;
@@ -734,6 +736,7 @@ struct ClientState {
     discovered_peers: Mutex<VecDeque<SocketAddr>>,
     rpc_requests: AtomicU64,
     header_requests: HeaderRequestStats,
+    duplicate_signed_messages: AtomicU64,
     started_at: Instant,
     ledger_tx: tokio::sync::broadcast::Sender<wallet_ws::LedgerClosedEvent>,
     last_broadcast_seq: AtomicU32,
@@ -809,13 +812,15 @@ async fn main() {
             .init();
     }
 
-    let verifier = match LightVerifier::new(&config.publisher_key) {
+    let mut verifier = match LightVerifier::new(&config.publisher_key) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: invalid UNL publisher public key: {e}");
             std::process::exit(2);
         }
     };
+    // Only UNL validators can move quorum, so do not spend signature checks on anyone else.
+    verifier.set_unl_signers_only(true);
 
     let priv_key = NodePrivateKey::from_secret_key(SecretKey::random());
     let pub_key = match priv_key.derive_public_key(KeyType::Secp256k1) {
@@ -830,6 +835,9 @@ async fn main() {
     overlay_cfg.network_id = config.network.network_id();
     overlay_cfg.transport_mode = TransportMode::Tls;
     overlay_cfg.max_peers = config.max_peers;
+    // `LightVerifier` is the single place validation and proposal signatures are checked; the
+    // overlay's peer-edge check would verify every one of them a second time.
+    overlay_cfg.verify_consensus_signatures = false;
     overlay_cfg.user_agent = "challenger-light/0.1.0".to_owned();
 
     let (overlay, event_rx) = match OverlayManager::start(overlay_cfg).await {
@@ -886,6 +894,7 @@ async fn main() {
         discovered_peers: Mutex::new(VecDeque::with_capacity(64)),
         rpc_requests: AtomicU64::new(0),
         header_requests: HeaderRequestStats::default(),
+        duplicate_signed_messages: AtomicU64::new(0),
         started_at: Instant::now(),
         ledger_tx,
         last_broadcast_seq: AtomicU32::new(0),
@@ -1189,6 +1198,7 @@ async fn run_overlay_loop(
     mut event_rx: xrpl_overlay::OverlayEventReceiver,
 ) {
     let mut header_requests = HeaderRequestTracker::default();
+    let mut recent_signed = RecentSignedMessages::new(RECENT_SIGNED_MESSAGES_CAPACITY);
     let mut first_quorum_logged = false;
     let mut retry_tick = tokio::time::interval(HEADER_RETRY_TICK_INTERVAL);
     retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1249,16 +1259,62 @@ async fn run_overlay_loop(
                         &prop.node_pub_key,
                         &prop.signature,
                     ) {
-                        let _ = state.verifier.write().await.verify_proposal_bytes(&wire);
+                        let key = xrpl_crypto::sha512_half(&wire);
+                        if recent_signed.get(&key).is_some() {
+                            state
+                                .duplicate_signed_messages
+                                .fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        let res = state.verifier.write().await.verify_proposal_bytes(&wire);
+                        if res.is_ok_and(|r| r.valid_sig) {
+                            recent_signed.insert(key, None);
+                        }
                     }
                 }
                 PeerMessage::Validation(val) => {
+                    let key = xrpl_crypto::sha512_half(&val.validation);
+                    if let Some(remembered) = recent_signed.get(&key) {
+                        state
+                            .duplicate_signed_messages
+                            .fetch_add(1, Ordering::Relaxed);
+                        // The signature is not re-checked, but this peer's copy must still be
+                        // able to trigger a header fetch from this peer. Otherwise a peer that
+                        // relays validations first and withholds headers could stall the tip.
+                        if let Some(arr) = remembered {
+                            let wants_header = {
+                                let v = state.verifier.read().await;
+                                v.is_quorum_validated(&arr) && v.header_by_hash(&arr).is_none()
+                            };
+                            if wants_header {
+                                request_header_if_due(
+                                    &state,
+                                    &mut header_requests,
+                                    Hash256(arr),
+                                    peer_id,
+                                    true,
+                                )
+                                .await;
+                            }
+                        }
+                        continue;
+                    }
                     let res = state
                         .verifier
                         .write()
                         .await
                         .verify_validation_bytes_at(&val.validation, ripple_epoch_now());
                     if let Ok(vr) = res {
+                        // Act only on validations whose signature was checked and is valid.
+                        if !vr.valid_sig {
+                            continue;
+                        }
+                        recent_signed.insert(
+                            key,
+                            hex::decode(&vr.ledger_hash)
+                                .ok()
+                                .and_then(|b| <[u8; 32]>::try_from(b).ok()),
+                        );
                         if vr.quorum_met && !first_quorum_logged {
                             first_quorum_logged = true;
                             info!(
@@ -1463,6 +1519,40 @@ async fn run_overlay_loop(
     }
 }
 
+/// Bounded memory of recently verified validation and proposal payloads, keyed by
+/// `sha512_half` of the exact wire bytes, so a copy relayed by a second peer is not verified again.
+struct RecentSignedMessages {
+    current: HashMap<[u8; 32], Option<[u8; 32]>>,
+    previous: HashMap<[u8; 32], Option<[u8; 32]>>,
+    capacity: usize,
+}
+
+impl RecentSignedMessages {
+    fn new(capacity: usize) -> Self {
+        Self {
+            current: HashMap::new(),
+            previous: HashMap::new(),
+            capacity,
+        }
+    }
+
+    /// Returns `None` if `key` is not remembered, otherwise the ledger hash stored with it
+    /// (`Some(hash)` for a validation, `None` for a proposal).
+    fn get(&self, key: &[u8; 32]) -> Option<Option<[u8; 32]>> {
+        self.current
+            .get(key)
+            .or_else(|| self.previous.get(key))
+            .copied()
+    }
+
+    fn insert(&mut self, key: [u8; 32], ledger_hash: Option<[u8; 32]>) {
+        if self.current.len() >= self.capacity {
+            self.previous = std::mem::take(&mut self.current);
+        }
+        self.current.insert(key, ledger_hash);
+    }
+}
+
 /// Counters for ledger-header requests, reported by `/health`.
 ///
 /// `sent` counts successfully dispatched `TMGetLedger(liBase)` requests; `deduplicated` counts
@@ -1538,6 +1628,30 @@ impl HeaderRequestTracker {
         }
         self.record_request(hash, peer, now);
         true
+    }
+}
+
+/// Asks `peer_id` for the header of ledger `lh` if the tracker allows it, and keeps the
+/// `/health` header-request counters.
+async fn request_header_if_due(
+    state: &Arc<ClientState>,
+    tracker: &mut HeaderRequestTracker,
+    lh: Hash256,
+    peer_id: PeerId,
+    quorum_met: bool,
+) {
+    let now = Instant::now();
+    if tracker.can_request(lh, peer_id, quorum_met, now) {
+        // Count and start the cooldown only when the request was actually dispatched.
+        if request_ledger_header(&state.overlay, peer_id, lh).await {
+            tracker.record_request(lh, peer_id, now);
+            state.header_requests.sent.fetch_add(1, Ordering::Relaxed);
+        }
+    } else if quorum_met {
+        state
+            .header_requests
+            .deduplicated
+            .fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -2411,6 +2525,10 @@ async fn health_handler(State(state): State<Arc<ClientState>>, headers: HeaderMa
             "stateless_proposer": proposer_status,
             "stateless_verifier": verifier_status,
             "validated_ledger": tip,
+            "signatures": {
+                "skipped_non_unl": v.skipped_untrusted_sigs(),
+                "skipped_duplicate": state.duplicate_signed_messages.load(Ordering::Relaxed),
+            },
             "header_requests": {
                 "sent": state.header_requests.sent.load(Ordering::Relaxed),
                 "deduplicated": state.header_requests.deduplicated.load(Ordering::Relaxed),
@@ -3591,6 +3709,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recent_signed_messages_remembers_keys_with_their_ledger() {
+        let mut seen = RecentSignedMessages::new(4);
+        assert_eq!(seen.get(&[1; 32]), None);
+        seen.insert([1; 32], Some([9; 32]));
+        seen.insert([2; 32], None);
+        assert_eq!(
+            seen.get(&[1; 32]),
+            Some(Some([9; 32])),
+            "validation keeps its ledger hash"
+        );
+        assert_eq!(
+            seen.get(&[2; 32]),
+            Some(None),
+            "proposal has no ledger hash"
+        );
+        assert_eq!(seen.get(&[3; 32]), None);
+    }
+
+    #[test]
+    fn recent_signed_messages_is_bounded_and_keeps_the_newest_generation() {
+        let mut seen = RecentSignedMessages::new(4);
+        for i in 0..100u8 {
+            seen.insert([i; 32], Some([i; 32]));
+            assert_eq!(seen.get(&[i; 32]), Some(Some([i; 32])));
+            assert!(seen.current.len() + seen.previous.len() <= 8);
+        }
+        assert!(
+            seen.get(&[98; 32]).is_some(),
+            "recent keys survive a rotation"
+        );
+        assert!(seen.get(&[0; 32]).is_none(), "old keys are forgotten");
+    }
+
+    #[test]
     fn header_request_before_quorum_goes_out_once() {
         let mut t = HeaderRequestTracker::default();
         let (h, now) = (Hash256([7; 32]), Instant::now());
@@ -4257,6 +4409,7 @@ mod tests {
             discovered_peers: Mutex::new(VecDeque::new()),
             rpc_requests: AtomicU64::new(0),
             header_requests: HeaderRequestStats::default(),
+            duplicate_signed_messages: AtomicU64::new(0),
             started_at: Instant::now(),
             ledger_tx: tokio::sync::broadcast::channel(16).0,
             last_broadcast_seq: AtomicU32::new(0),
@@ -4542,6 +4695,7 @@ mod tests {
             discovered_peers: Mutex::new(VecDeque::new()),
             rpc_requests: AtomicU64::new(0),
             header_requests: HeaderRequestStats::default(),
+            duplicate_signed_messages: AtomicU64::new(0),
             started_at: Instant::now(),
             ledger_tx: tokio::sync::broadcast::channel(16).0,
             last_broadcast_seq: AtomicU32::new(0),
@@ -4680,6 +4834,7 @@ mod tests {
             discovered_peers: Mutex::new(VecDeque::new()),
             rpc_requests: AtomicU64::new(0),
             header_requests: HeaderRequestStats::default(),
+            duplicate_signed_messages: AtomicU64::new(0),
             started_at: Instant::now(),
             ledger_tx: tokio::sync::broadcast::channel(16).0,
             last_broadcast_seq: AtomicU32::new(0),
