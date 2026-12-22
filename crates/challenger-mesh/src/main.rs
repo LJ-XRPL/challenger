@@ -33,7 +33,7 @@ const REGISTER_BODY_CAP_BYTES: usize = 8 * 1024;
 const MAX_TIMESTAMP_SKEW_SECS: u64 = 300;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
-const PROBE_CYCLE_TIMEOUT: Duration = Duration::from_secs(7);
+const PROBE_CYCLE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_PROBES: usize = 16;
 const MAX_CONCURRENT_SEED_PROBES: usize = 8;
@@ -1515,11 +1515,6 @@ fn decode_chunked_body(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-enum ProbeTaskResult {
-    Completed(Result<ProbeOutcome, String>),
-    SkippedBusy,
-}
-
 async fn run_probe_cycle_with<R, RFut, P, PFut>(
     state: &Arc<AppState>,
     seed_sem: Arc<Semaphore>,
@@ -1534,64 +1529,82 @@ async fn run_probe_cycle_with<R, RFut, P, PFut>(
     P: Fn(ParsedHttpsUrl, SocketAddr) -> PFut + Send + Sync + 'static,
     PFut: std::future::Future<Output = Result<ProbeOutcome, String>> + Send + 'static,
 {
-    let targets: Vec<(String, String, String, bool, u64)> = {
+    let mut seed_targets = Vec::new();
+    let mut community_targets = Vec::new();
+    {
         let guard = state.nodes.read().await;
-        guard
-            .values()
-            .map(|n| {
-                (
-                    n.id.clone(),
-                    n.url.clone(),
-                    n.health_url.clone(),
-                    n.is_seed,
-                    n.url_generation,
-                )
-            })
-            .collect()
-    };
+        for n in guard.values() {
+            let item = (
+                n.last_checked_at,
+                n.id.clone(),
+                n.url.clone(),
+                n.health_url.clone(),
+                n.is_seed,
+                n.url_generation,
+            );
+            if n.is_seed {
+                seed_targets.push(item);
+            } else {
+                community_targets.push(item);
+            }
+        }
+    }
+    // Probe least-recently-checked (and newly registered, last_checked_at == 0) nodes
+    // first so slow-loris community nodes cannot monopolize FIFO semaphore permits every cycle.
+    seed_targets.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    community_targets.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     let cycle_deadline = tokio::time::Instant::now() + cycle_timeout;
     let resolver = Arc::new(resolver);
     let prober = Arc::new(prober);
-    let mut handles = Vec::with_capacity(targets.len());
-    for (id, probed_url, health_url, is_seed, probed_gen) in targets {
-        let sem = if is_seed {
-            Arc::clone(&seed_sem)
-        } else {
-            Arc::clone(&community_sem)
-        };
-        let resolver = Arc::clone(&resolver);
-        let prober = Arc::clone(&prober);
-        handles.push(tokio::spawn(async move {
-            // Acquire concurrency semaphore BEFORE DNS lookup so blackholed community
-            // domains cannot fan out unbounded tokio::net::lookup_host blocking threads.
-            // If waiting for a permit exceeds the cycle deadline, skip without marking
-            // the queued node unhealthy.
-            let _permit = match tokio::time::timeout_at(cycle_deadline, sem.acquire_owned()).await {
+
+    let dispatch_pool = |pool_targets: Vec<(u64, String, String, String, bool, u64)>,
+                         sem: Arc<Semaphore>,
+                         resolver: Arc<R>,
+                         prober: Arc<P>| async move {
+        let mut handles = Vec::with_capacity(pool_targets.len());
+        for (_last_checked_at, id, probed_url, health_url, is_seed, probed_gen) in pool_targets {
+            // Explicitly check deadline BEFORE and AFTER acquiring the permit because
+            // tokio::time::timeout_at polls the inner future first even if already expired.
+            if tokio::time::Instant::now() >= cycle_deadline {
+                break;
+            }
+            let permit = match tokio::time::timeout_at(cycle_deadline, sem.clone().acquire_owned()).await {
                 Ok(Ok(p)) => p,
-                Ok(Err(_)) | Err(_) => {
-                    return (id, probed_url, probed_gen, ProbeTaskResult::SkippedBusy);
-                }
+                Ok(Err(_)) | Err(_) => break,
             };
+            if tokio::time::Instant::now() >= cycle_deadline {
+                drop(permit);
+                break;
+            }
+            let resolver = Arc::clone(&resolver);
+            let prober = Arc::clone(&prober);
+            // Permit acquired in strict sorted order before spawn; once admitted, let the
+            // active probe finish under its own DNS/probe timeouts so slow/dead endpoints
+            // are always recorded as Completed(Err(_)).
+            handles.push(tokio::spawn(async move {
+                let _permit = permit;
+                let outcome = match resolver(health_url, is_seed).await {
+                    Ok((parsed, target_addr)) => {
+                        match tokio::time::timeout(probe_timeout, prober(parsed, target_addr)).await {
+                            Ok(res) => res,
+                            Err(_) => Err("http probe wall-clock deadline exceeded".to_string()),
+                        }
+                    }
+                    Err(e) => Err(e),
+                };
+                (id, probed_url, probed_gen, outcome)
+            }));
+        }
+        handles
+    };
 
-            let probe_fut = async move {
-                let (parsed, target_addr) = resolver(health_url, is_seed).await?;
-                // Enforce a single strict wall-clock deadline over async TCP + TLS + HTTP
-                // so slow-loris handshakes immediately drop sockets and release permits.
-                tokio::time::timeout(probe_timeout, prober(parsed, target_addr))
-                    .await
-                    .map_err(|_| "http probe wall-clock deadline exceeded".to_string())?
-            };
-
-            let task_result = match tokio::time::timeout_at(cycle_deadline, probe_fut).await {
-                Ok(res) => ProbeTaskResult::Completed(res),
-                // Cycle deadline fired before this node received its full probe_timeout:
-                // treat as skipped-busy so healthy queued nodes are not falsely marked unhealthy.
-                Err(_) => ProbeTaskResult::SkippedBusy,
-            };
-            (id, probed_url, probed_gen, task_result)
-        }));
-    }
+    let (seed_handles, community_handles) = tokio::join!(
+        dispatch_pool(seed_targets, seed_sem, Arc::clone(&resolver), Arc::clone(&prober)),
+        dispatch_pool(community_targets, community_sem, resolver, prober),
+    );
+    let mut handles = seed_handles;
+    handles.extend(community_handles);
 
     let checked_at = now_unix_secs();
     let mut results = Vec::with_capacity(handles.len());
@@ -1603,11 +1616,7 @@ async fn run_probe_cycle_with<R, RFut, P, PFut>(
 
     {
         let mut guard = state.nodes.write().await;
-        for (id, probed_url, probed_gen, task_result) in results {
-            let ProbeTaskResult::Completed(outcome) = task_result else {
-                debug!(id = %id, "probe skipped due to cycle concurrency budget");
-                continue;
-            };
+        for (id, probed_url, probed_gen, outcome) in results {
             if let Some(node) = guard.get_mut(&id) {
                 if node.url_generation != probed_gen || node.url != probed_url {
                     debug!(
@@ -3195,5 +3204,135 @@ mod tests {
         );
         assert_eq!(node.peers, 7);
         assert_eq!(node.unhealthy_since, None);
+    }
+
+    #[tokio::test]
+    async fn slow_dns_plus_hanging_probe_marks_node_unhealthy_not_skipped_busy() {
+        let now = now_unix_secs();
+        let mut node = MeshNode::from_parts(
+            "slow-dns-hanging-node".to_string(),
+            "https://slow-hang.example.com".to_string(),
+            "relay".to_string(),
+            "eu-central".to_string(),
+            "free".to_string(),
+            None,
+            vec![],
+            Some("55".repeat(32)),
+        );
+        node.healthy = true;
+        node.peers = 12;
+        node.last_healthy_at = now;
+        node.unhealthy_since = None;
+
+        let state = Arc::new(AppState::new(Network::Mainnet, vec![node]));
+        let seed_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SEED_PROBES));
+        let community_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES));
+
+        // Resolver takes 80ms and prober hangs beyond probe_timeout (150ms), while
+        // cycle_timeout (180ms) < 80ms + 150ms. Once admitted, the active probe MUST
+        // finish under its own probe_timeout and mark the node unhealthy (not SkippedBusy).
+        run_probe_cycle_with(
+            &state,
+            seed_sem,
+            community_sem,
+            Duration::from_millis(150),
+            Duration::from_millis(180),
+            |health_url, is_seed| async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let parsed = parse_and_validate_https_url_inner(&health_url, is_seed)?;
+                Ok((parsed, SocketAddr::from(([127, 0, 0, 1], 443))))
+            },
+            |_parsed, _addr| async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(ProbeOutcome {
+                    healthy: true,
+                    peers: 12,
+                    clients: 0,
+                    latest_ledger_seq: 100,
+                })
+            },
+        )
+        .await;
+
+        let guard = state.nodes.read().await;
+        let updated = guard.get("slow-dns-hanging-node").unwrap();
+        assert!(
+            !updated.healthy,
+            "active slow/hanging probe must mark node unhealthy, never SkippedBusy"
+        );
+        assert!(
+            updated.unhealthy_since.is_some(),
+            "unhealthy_since must start on active probe timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn last_checked_at_sorting_prevents_slow_loris_starvation_of_new_community_nodes() {
+        let now = now_unix_secs();
+        let mut nodes = Vec::new();
+        for i in 0..4u32 {
+            let mut slow = MeshNode::from_parts(
+                format!("aaa-slow-{i}"),
+                format!("https://slow-{i}.example.com"),
+                "relay".to_string(),
+                "eu-central".to_string(),
+                "free".to_string(),
+                None,
+                vec![],
+                Some(format!("{:02x}", i + 1).repeat(32)),
+            );
+            slow.last_checked_at = now;
+            nodes.push(slow);
+        }
+        // Newly registered legitimate node has last_checked_at == 0 (even with lexically later id).
+        let fresh = MeshNode::from_parts(
+            "zzz-fresh-legit".to_string(),
+            "https://fresh-legit.example.com".to_string(),
+            "relay".to_string(),
+            "eu-central".to_string(),
+            "free".to_string(),
+            None,
+            vec![],
+            Some("99".repeat(32)),
+        );
+        nodes.push(fresh);
+
+        let state = Arc::new(AppState::new(Network::Mainnet, nodes));
+        let seed_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SEED_PROBES));
+        // Only 2 community permits: without last_checked_at sorting, slow nodes would
+        // monopolize permits; with ascending last_checked_at, zzz-fresh-legit runs first.
+        let community_sem = Arc::new(Semaphore::new(2));
+
+        run_probe_cycle_with(
+            &state,
+            seed_sem,
+            community_sem,
+            Duration::from_millis(120),
+            Duration::from_millis(80),
+            |health_url, is_seed| async move {
+                let parsed = parse_and_validate_https_url_inner(&health_url, is_seed)?;
+                Ok((parsed, SocketAddr::from(([127, 0, 0, 1], 443))))
+            },
+            |parsed, _addr| async move {
+                if parsed.host.starts_with("slow-") {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                Ok(ProbeOutcome {
+                    healthy: true,
+                    peers: 15,
+                    clients: 2,
+                    latest_ledger_seq: 109_000_000,
+                })
+            },
+        )
+        .await;
+
+        let guard = state.nodes.read().await;
+        let fresh_node = guard.get("zzz-fresh-legit").unwrap();
+        assert!(
+            fresh_node.healthy,
+            "newly registered community node must be prioritized by last_checked_at and marked healthy"
+        );
+        assert_eq!(fresh_node.peers, 15);
     }
 }
