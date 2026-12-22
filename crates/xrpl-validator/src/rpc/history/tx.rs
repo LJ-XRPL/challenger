@@ -151,7 +151,6 @@ where
     let mut result = json!({"status": "success", "account": p.address, "ledger_index_min": p.start,
         "ledger_index_max": p.end, "validated": true, "limit": p.lim});
     let mut txs = Vec::new();
-    let mut seeking_marker = p.marker.is_some();
     let mut hit_limit = false;
     for step in 0..=p.end - p.start {
         if hit_limit {
@@ -193,12 +192,19 @@ where
             }
             matches.sort_unstable_by_key(|item| if p.forward { item.0 } else { !item.0 });
             for (index, key, tx, raw, meta) in matches {
-                // rippled accountTxPage uses the first unreturned row as the marker.
-                if seeking_marker {
-                    if p.marker != Some((seq, index)) {
+                // rippled accountTxPage uses the first unreturned row as the marker:
+                // forward resumes at (seq > m_ledger) || (seq == m_ledger && index >= m_index);
+                // reverse resumes at (seq < m_ledger) || (seq == m_ledger && index <= m_index).
+                if let Some((m_ledger, m_index)) = p.marker {
+                    if seq == m_ledger
+                        && if p.forward {
+                            index < m_index
+                        } else {
+                            index > m_index
+                        }
+                    {
                         continue;
                     }
-                    seeking_marker = false;
                 }
                 if txs.len() == p.lim {
                     result["marker"] = json!({"ledger": seq, "seq": index});
@@ -2077,24 +2083,34 @@ pub(crate) fn ledger_with_txs_from_store(
     network_id: u32,
     params: &Value,
 ) -> Result<Option<Value>, RpcError> {
-    let cached = if let Some(entry) = cache.get_ledger(&ledger_hash) {
-        entry
-    } else {
-        let Some((header, tx_map)) =
-            load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
-        else {
-            return Ok(None);
-        };
-        cache.insert(ledger_hash, header, tx_map)
+    if let Some(cached) = cache.get_ledger(&ledger_hash) {
+        return format_ledger_with_txs(
+            &cached.header,
+            &cached.tx_map,
+            validated,
+            network_id,
+            params,
+        )
+        .map(Some);
+    }
+    let Some((header, tx_map)) =
+        load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
+    else {
+        return Ok(None);
     };
-    format_ledger_with_txs(
-        &cached.header,
-        &cached.tx_map,
-        validated,
-        network_id,
-        params,
-    )
-    .map(Some)
+    if validated {
+        let cached = cache.insert(ledger_hash, header, tx_map);
+        format_ledger_with_txs(
+            &cached.header,
+            &cached.tx_map,
+            validated,
+            network_id,
+            params,
+        )
+        .map(Some)
+    } else {
+        format_ledger_with_txs(&header, &tx_map, false, network_id, params).map(Some)
+    }
 }
 
 /// Parses and validates the required 64-hex `tx_hash` parameter for `transaction_entry`.
@@ -2186,21 +2202,30 @@ pub(crate) fn transaction_entry_from_store(
     params: &Value,
 ) -> Result<Value, RpcError> {
     let api_version = parse_api_version(params)?;
-    let cached = if let Some(entry) = cache.get_ledger(&ledger_hash) {
-        entry
-    } else {
-        let Some((header, tx_map)) =
-            load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
-        else {
-            return Err(RpcError::lgr_not_found("Ledger not found."));
-        };
-        cache.insert(ledger_hash, header, tx_map)
+    if let Some(cached) = cache.get_ledger(&ledger_hash) {
+        return format_transaction_entry(
+            &cached.header,
+            &cached.tx_map,
+            &tx_hash,
+            validated,
+            api_version,
+        );
+    }
+    let Some((header, tx_map)) =
+        load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
+    else {
+        return Err(RpcError::lgr_not_found("Ledger not found."));
     };
-    format_transaction_entry(
-        &cached.header,
-        &cached.tx_map,
-        &tx_hash,
-        validated,
-        api_version,
-    )
+    if validated {
+        let cached = cache.insert(ledger_hash, header, tx_map);
+        format_transaction_entry(
+            &cached.header,
+            &cached.tx_map,
+            &tx_hash,
+            validated,
+            api_version,
+        )
+    } else {
+        format_transaction_entry(&header, &tx_map, &tx_hash, false, api_version)
+    }
 }

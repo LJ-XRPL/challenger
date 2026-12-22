@@ -220,6 +220,15 @@ pub async fn run_build_tx_global(
     let t_all = Instant::now();
     prepare_and_verify_work_dir(&work_dir)?;
 
+    let start_base = ((from_seq.max(32_000)) / 1000) * 1000;
+    let end_base = (to_seq / 1000) * 1000;
+    if to_seq < 32_000 || start_base > end_base {
+        return Err(format!(
+            "invalid tx_global range: start_base {start_base} > end_base {end_base} (from={from_seq}, to={to_seq})"
+        ));
+    }
+    let expected_packs: u64 = u64::from((end_base - start_base) / 1000) + 1;
+
     let scatter_done_marker = work_dir.join(".scatter_done");
     let scatter_done = match fs::symlink_metadata(&scatter_done_marker) {
         Ok(m) if m.file_type().is_symlink() => {
@@ -228,7 +237,30 @@ pub async fn run_build_tx_global(
                 scatter_done_marker.display()
             ));
         }
-        Ok(m) if m.is_file() => true,
+        Ok(m) if m.is_file() => {
+            let mut f = open_shard_read(&scatter_done_marker)?;
+            let mut raw = String::new();
+            f.read_to_string(&mut raw)
+                .map_err(|e| format!("read scatter_done marker: {e}"))?;
+            let meta: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+                format!(
+                    "invalid scatter_done marker JSON in {}: {e}",
+                    scatter_done_marker.display()
+                )
+            })?;
+            let m_from = meta.get("from_seq").and_then(|v| v.as_u64());
+            let m_to = meta.get("to_seq").and_then(|v| v.as_u64());
+            let m_expected = meta.get("expected_packs").and_then(|v| v.as_u64());
+            if m_from != Some(u64::from(from_seq))
+                || m_to != Some(u64::from(to_seq))
+                || m_expected != Some(expected_packs)
+            {
+                return Err(format!(
+                    "scatter_done marker range mismatch: marker has from={m_from:?}, to={m_to:?}, expected_packs={m_expected:?}; requested from={from_seq}, to={to_seq}, expected_packs={expected_packs}"
+                ));
+            }
+            true
+        }
         Ok(_) => {
             return Err(format!(
                 "scatter_done marker is not a regular file: {}",
@@ -248,8 +280,6 @@ pub async fn run_build_tx_global(
             writers.push(BufWriter::with_capacity(256 * 1024, f));
         }
 
-        let start_base = ((from_seq.max(32_000)) / 1000) * 1000;
-        let end_base = (to_seq / 1000) * 1000;
         const BATCH: u32 = 32;
         let mut base = start_base;
         let mut packs_done: u64 = 0;
@@ -258,69 +288,99 @@ pub async fn run_build_tx_global(
         while base <= end_base {
             let mut handles = Vec::with_capacity(BATCH as usize);
             for i in 0..BATCH {
-                let b = base + i * 1000;
+                let Some(b) = i.checked_mul(1000).and_then(|d| base.checked_add(d)) else {
+                    return Err(format!("tx_global pack base overflow at base={base}, i={i}"));
+                };
                 if b > end_base {
                     break;
                 }
                 let st = Arc::clone(&store);
                 handles.push(tokio::spawn(async move {
                     let key = format!("tx_idx_v3/{b:09}.txfp.zst");
+                    let mut last_err = None;
                     for attempt in 1..=3 {
                         match st.get(&key).await {
                             Ok(Some(comp)) => {
-                                let raw = tokio::task::spawn_blocking(move || {
+                                let key_c = key.clone();
+                                let raw = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
                                     const MAX_TXFP_DECOMPRESSED: u64 = 32 * 1024 * 1024;
-                                    let dec =
-                                        zstd::stream::Decoder::new(Cursor::new(&comp)).ok()?;
+                                    let dec = zstd::stream::Decoder::new(Cursor::new(&comp))
+                                        .map_err(|e| format!("{key_c}: zstd init failed: {e}"))?;
                                     let mut buf = Vec::new();
                                     dec.take(MAX_TXFP_DECOMPRESSED + 1)
                                         .read_to_end(&mut buf)
-                                        .ok()?;
+                                        .map_err(|e| format!("{key_c}: zstd decompress failed: {e}"))?;
                                     if buf.len() as u64 > MAX_TXFP_DECOMPRESSED {
-                                        return None;
+                                        return Err(format!(
+                                            "{key_c}: decompressed size exceeds {MAX_TXFP_DECOMPRESSED} byte cap"
+                                        ));
                                     }
-                                    Some(buf)
+                                    Ok(buf)
                                 })
                                 .await
-                                .ok()
-                                .flatten();
-                                return raw;
+                                .map_err(|e| format!("{key}: decompress task join failed: {e}"))??;
+                                return Ok::<(u32, Vec<u8>), String>((b, raw));
                             }
-                            Ok(None) => return None,
+                            Ok(None) => {
+                                return Err(format!("missing required shard {key} (404)"));
+                            }
                             Err(e) => {
                                 if attempt == 3 {
                                     warn!(key, err = %e, "failed tx_idx_v3 fetch");
                                 }
+                                last_err = Some(e);
                                 tokio::time::sleep(std::time::Duration::from_millis(250 * attempt))
                                     .await;
                             }
                         }
                     }
-                    None
+                    Err(format!(
+                        "failed to fetch {key} after 3 attempts: {}",
+                        last_err.unwrap_or_else(|| "unknown error".to_string())
+                    ))
                 }));
             }
 
             for h in handles {
-                if let Ok(Some(raw)) = h.await {
-                    if raw.len() >= 12 && &raw[0..8] == b"CHALTXFP" {
-                        let count = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
-                        let max_end = raw.len().min(12 + count * 12);
-                        let mut pos = 12usize;
-                        while pos + 12 <= max_end {
-                            let rec = &raw[pos..pos + 12];
-                            let b0 = rec[0] as usize;
-                            writers[b0]
-                                .write_all(rec)
-                                .map_err(|e| format!("write shard {b0:02x}: {e}"))?;
-                            total_txs += 1;
-                            pos += 12;
-                        }
-                        packs_done += 1;
-                    }
+                let (b, raw) = h
+                    .await
+                    .map_err(|e| format!("tx_global scatter worker panicked: {e}"))??;
+                if raw.len() < 12 || &raw[0..8] != b"CHALTXFP" {
+                    return Err(format!(
+                        "tx_idx_v3/{b:09}.txfp.zst: invalid CHALTXFP header (len={})",
+                        raw.len()
+                    ));
                 }
+                let count = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+                let expected_len = count
+                    .checked_mul(12)
+                    .and_then(|n| n.checked_add(12))
+                    .ok_or_else(|| {
+                        format!("tx_idx_v3/{b:09}.txfp.zst: record count overflow ({count})")
+                    })?;
+                if raw.len() != expected_len {
+                    return Err(format!(
+                        "tx_idx_v3/{b:09}.txfp.zst: truncated or malformed body (got {} bytes, expected {expected_len} for {count} records)",
+                        raw.len()
+                    ));
+                }
+                let mut pos = 12usize;
+                while pos < expected_len {
+                    let rec = &raw[pos..pos + 12];
+                    let b0 = rec[0] as usize;
+                    writers[b0]
+                        .write_all(rec)
+                        .map_err(|e| format!("write shard {b0:02x}: {e}"))?;
+                    total_txs += 1;
+                    pos += 12;
+                }
+                packs_done += 1;
             }
 
-            base = base.saturating_add(BATCH * 1000);
+            let Some(next_base) = base.checked_add(BATCH * 1000) else {
+                break;
+            };
+            base = next_base;
             if packs_done % 1000 < BATCH as u64 {
                 info!(
                     at_seq = base.min(end_base),
@@ -332,13 +392,26 @@ pub async fn run_build_tx_global(
             }
         }
 
+        if packs_done != expected_packs {
+            return Err(format!(
+                "incomplete tx_global scatter: processed {packs_done} packs, expected {expected_packs}"
+            ));
+        }
+
         for w in &mut writers {
             w.flush().map_err(|e| format!("flush shard: {e}"))?;
         }
         drop(writers);
+        let marker_json = serde_json::json!({
+            "from_seq": from_seq,
+            "to_seq": to_seq,
+            "expected_packs": expected_packs,
+            "total_txs": total_txs,
+        })
+        .to_string();
         let mut marker_file = open_shard_write(&scatter_done_marker)?;
         marker_file
-            .write_all(format!("{total_txs}\n").as_bytes())
+            .write_all(marker_json.as_bytes())
             .map_err(|e| format!("write marker: {e}"))?;
         info!(
             packs = packs_done,
@@ -355,7 +428,7 @@ pub async fn run_build_tx_global(
     for b0 in 0..256u16 {
         let key = format!("tx_global/{b0:02x}.idx");
         let raw_path = work_dir.join(format!("{b0:02x}.raw"));
-        if !overwrite && store.exists(&key).await.unwrap_or(false) {
+        if !overwrite && store.exists(&key).await? {
             let _ = fs::remove_file(&raw_path);
             continue;
         }
@@ -366,8 +439,20 @@ pub async fn run_build_tx_global(
                     raw_path.display()
                 ));
             }
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Ok(m) if m.is_file() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "scatter bucket is not a regular file: {}",
+                    raw_path.display()
+                ));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(format!(
+                    "missing local scatter bucket {} for {} (not already uploaded in R2)",
+                    raw_path.display(),
+                    key
+                ));
+            }
             Err(e) => return Err(format!("stat {}: {e}", raw_path.display())),
         }
 
@@ -379,6 +464,13 @@ pub async fn run_build_tx_global(
                 let mut bytes = Vec::new();
                 f.read_to_end(&mut bytes)
                     .map_err(|e| format!("read {}: {e}", raw_path_c.display()))?;
+                if !bytes.len().is_multiple_of(12) {
+                    return Err(format!(
+                        "corrupt local scatter bucket {}: length {} is not a multiple of 12",
+                        raw_path_c.display(),
+                        bytes.len()
+                    ));
+                }
                 let n = bytes.len() / 12;
                 let mut recs: Vec<([u8; 8], u32)> = Vec::with_capacity(n);
                 for i in 0..n {
@@ -512,5 +604,146 @@ mod tests {
 
         let _ = fs::remove_dir_all(&real_dir);
         let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[tokio::test]
+    async fn run_build_tx_global_fails_closed_on_missing_and_truncated_shards() {
+        let store_dir = create_private_work_dir().expect("create local store dir");
+        let work_dir_missing = create_private_work_dir().expect("create work dir 1");
+        let work_dir_trunc = create_private_work_dir().expect("create work dir 2");
+        let store = Arc::new(ObjectStore::Local(store_dir.clone()));
+
+        // Put one valid CHALTXFP shard at 32000 (1 record) and omit 33000.
+        let mut valid_raw = Vec::with_capacity(24);
+        valid_raw.extend_from_slice(b"CHALTXFP");
+        valid_raw.extend_from_slice(&1u32.to_le_bytes());
+        valid_raw.extend_from_slice(&[0xAB; 8]);
+        valid_raw.extend_from_slice(&32_570u32.to_le_bytes());
+        let valid_zst = zstd::encode_all(valid_raw.as_slice(), 1).unwrap();
+        store
+            .put("tx_idx_v3/000032000.txfp.zst", valid_zst, "application/zstd")
+            .await
+            .unwrap();
+
+        // 1. Missing shard at 33000 must return Err, not write .scatter_done, and publish no tx_global/*.idx.
+        let err_missing = run_build_tx_global(
+            Arc::clone(&store),
+            32_000,
+            33_999,
+            work_dir_missing.clone(),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_missing.contains("missing required shard") || err_missing.contains("404"),
+            "expected missing shard error, got: {err_missing}"
+        );
+        assert!(
+            !work_dir_missing.join(".scatter_done").exists(),
+            ".scatter_done must not be written on missing shard"
+        );
+        assert!(
+            !store_dir.join("tx_global").exists(),
+            "no tx_global/*.idx objects may be published on scatter failure"
+        );
+
+        // 2. Truncated CHALTXFP shard at 33000 (header claims 2 records, body has only 1) must fail closed.
+        let mut trunc_raw = Vec::with_capacity(24);
+        trunc_raw.extend_from_slice(b"CHALTXFP");
+        trunc_raw.extend_from_slice(&2u32.to_le_bytes());
+        trunc_raw.extend_from_slice(&[0xCD; 8]);
+        trunc_raw.extend_from_slice(&33_001u32.to_le_bytes());
+        let trunc_zst = zstd::encode_all(trunc_raw.as_slice(), 1).unwrap();
+        store
+            .put("tx_idx_v3/000033000.txfp.zst", trunc_zst, "application/zstd")
+            .await
+            .unwrap();
+
+        let err_trunc = run_build_tx_global(
+            Arc::clone(&store),
+            32_000,
+            33_999,
+            work_dir_trunc.clone(),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_trunc.contains("truncated or malformed"),
+            "expected truncated shard error, got: {err_trunc}"
+        );
+        assert!(
+            !work_dir_trunc.join(".scatter_done").exists(),
+            ".scatter_done must not be written on truncated shard"
+        );
+        assert!(
+            !store_dir.join("tx_global").exists(),
+            "no tx_global/*.idx objects may be published on truncated shard"
+        );
+
+        let _ = fs::remove_dir_all(&store_dir);
+        let _ = fs::remove_dir_all(&work_dir_missing);
+        let _ = fs::remove_dir_all(&work_dir_trunc);
+    }
+
+    #[tokio::test]
+    async fn run_build_tx_global_rejects_mismatched_scatter_done_and_missing_phase2_buckets() {
+        let store_dir = create_private_work_dir().expect("create local store dir");
+        let work_dir = create_private_work_dir().expect("create work dir");
+        let store = Arc::new(ObjectStore::Local(store_dir.clone()));
+
+        // 1. Mismatched .scatter_done range must fail closed before Phase 2.
+        let wrong_marker = serde_json::json!({
+            "from_seq": 32_000,
+            "to_seq": 32_999,
+            "expected_packs": 1,
+            "total_txs": 1,
+        })
+        .to_string();
+        fs::write(work_dir.join(".scatter_done"), &wrong_marker).unwrap();
+
+        let err_mismatch = run_build_tx_global(
+            Arc::clone(&store),
+            32_000,
+            33_999,
+            work_dir.clone(),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_mismatch.contains("range mismatch"),
+            "expected scatter_done mismatch error, got: {err_mismatch}"
+        );
+        assert!(!store_dir.join("tx_global").exists());
+
+        // 2. Matching .scatter_done with missing local bucket (00.raw) not in R2 must fail closed.
+        let matching_marker = serde_json::json!({
+            "from_seq": 32_000,
+            "to_seq": 33_999,
+            "expected_packs": 2,
+            "total_txs": 0,
+        })
+        .to_string();
+        fs::write(work_dir.join(".scatter_done"), &matching_marker).unwrap();
+
+        let err_bucket = run_build_tx_global(
+            Arc::clone(&store),
+            32_000,
+            33_999,
+            work_dir.clone(),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_bucket.contains("missing local scatter bucket"),
+            "expected missing bucket error, got: {err_bucket}"
+        );
+        assert!(!store_dir.join("tx_global").exists());
+
+        let _ = fs::remove_dir_all(&store_dir);
+        let _ = fs::remove_dir_all(&work_dir);
     }
 }

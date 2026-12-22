@@ -320,6 +320,7 @@ const CLIENT_HASH_CACHE_MAX = 4096;
 let clientHashDay = "";
 const clientHashCache = new Map();
 const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
 
 async function dailyClientHash(clientIp, env) {
   const salt = env && env.EDGE_SECRET ? env.EDGE_SECRET : null;
@@ -812,7 +813,26 @@ export default {
         ? "/ws"
         : normPath;
 
-function sanitizeWsUpgradeResponse(resp) {
+function safeWsCloseArgs(ev) {
+  const rawCode = ev && typeof ev.code === "number" ? ev.code : 1000;
+  if (rawCode !== 1000 && !(rawCode >= 3000 && rawCode <= 4999)) {
+    return [1000, ""];
+  }
+  let reason = "";
+  if (ev && typeof ev.reason === "string" && ev.reason.length > 0) {
+    const bytes = textEncoder.encode(ev.reason);
+    if (bytes.length <= 123) {
+      reason = ev.reason;
+    } else {
+      let end = 123;
+      while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
+      reason = textDecoder.decode(bytes.subarray(0, end));
+    }
+  }
+  return [rawCode, reason];
+}
+
+function sanitizeWsUpgradeResponse(resp, request) {
   const safeHeaders = new Headers();
   if (resp.headers) {
     const allowlist = [
@@ -836,6 +856,20 @@ function sanitizeWsUpgradeResponse(resp) {
     resp.webSocket &&
     typeof resp.webSocket.accept === "function"
   ) {
+    const pairHeaders = new Headers();
+    pairHeaders.set("X-Content-Type-Options", "nosniff");
+    const upstreamProto = resp.headers?.get("sec-websocket-protocol")?.trim();
+    const clientProtoHeader = request?.headers?.get("sec-websocket-protocol");
+    if (upstreamProto && clientProtoHeader) {
+      const requestedProtos = clientProtoHeader
+        .split(",")
+        .map((p) => p.trim())
+        .filter(Boolean);
+      if (requestedProtos.includes(upstreamProto)) {
+        pairHeaders.set("sec-websocket-protocol", upstreamProto);
+      }
+    }
+
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     const upstreamWs = resp.webSocket;
@@ -848,10 +882,12 @@ function sanitizeWsUpgradeResponse(resp) {
       try { upstreamWs.send(ev.data); } catch {}
     });
     upstreamWs.addEventListener("close", (ev) => {
-      try { server.close(ev.code || 1000, ev.reason || ""); } catch {}
+      const [code, reason] = safeWsCloseArgs(ev);
+      try { server.close(code, reason); } catch {}
     });
     server.addEventListener("close", (ev) => {
-      try { upstreamWs.close(ev.code || 1000, ev.reason || ""); } catch {}
+      const [code, reason] = safeWsCloseArgs(ev);
+      try { upstreamWs.close(code, reason); } catch {}
     });
     upstreamWs.addEventListener("error", () => {
       try { server.close(1011, "upstream error"); } catch {}
@@ -862,7 +898,7 @@ function sanitizeWsUpgradeResponse(resp) {
     return new Response(null, {
       status: 101,
       webSocket: client,
-      headers: safeHeaders,
+      headers: pairHeaders,
     });
   }
 
@@ -912,7 +948,7 @@ function sanitizeWsErrorResponse(resp) {
           if (resp.status === 101 || resp.webSocket) {
             const reward = clamp(1.0 - rtt / 1000, 0.05, 1.0);
             updateBandit(cand.node.id, cand.x, reward, rtt, true);
-            return trustedCore ? resp : sanitizeWsUpgradeResponse(resp);
+            return trustedCore ? resp : sanitizeWsUpgradeResponse(resp, request);
           }
           if (resp.status >= 300 && resp.status < 400) {
             try { await resp.body?.cancel(); } catch {}
@@ -1122,6 +1158,7 @@ function sanitizeWsErrorResponse(resp) {
 
     for (const cand of httpCandidates) {
       const base = cand.node.url.replace(/\/$/, "");
+      const trustedCore = isTrustedCoreOrigin(base);
       const t0 = Date.now();
       try {
         const resp = await fetch(`${base}${httpPath}${url.search}`, {
@@ -1142,10 +1179,18 @@ function sanitizeWsErrorResponse(resp) {
           updateBandit(cand.node.id, cand.x, -1.0, rtt, false);
           continue;
         }
+        if (resp.status >= 400 && resp.status < 500 && !trustedCore) {
+          try { await resp.body?.cancel(); } catch {}
+          updateBandit(cand.node.id, cand.x, -1.0, rtt, false);
+          continue;
+        }
         if (resp.ok || resp.status < 500) {
           if (!isJsonContentType(resp.headers.get("Content-Type"))) {
             try { await resp.body?.cancel(); } catch {}
             updateBandit(cand.node.id, cand.x, -1.0, rtt, false);
+            if (!trustedCore) {
+              continue;
+            }
             return new Response(
               JSON.stringify({ error: "invalid_upstream_content_type" }),
               {

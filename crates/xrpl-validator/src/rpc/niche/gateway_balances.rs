@@ -417,6 +417,7 @@ pub(super) struct IncrementalGatewayEntry {
 
 struct CachedGatewayState {
     account: AccountId,
+    ledger_seq: u32,
     ledger_hash: [u8; 32],
     /// Maps SLE key -> `owner_dir_rank`. Keeping the rank when a trustline's balance hits
     /// zero preserves its original `owner_dir` position if it becomes nonzero again.
@@ -453,12 +454,20 @@ impl IncrementalGatewayCache {
                 ranked_items.insert(r, CachedGatewayItem::Line(ex));
             }
         }
-        self.upsert_exact(entry.account, entry.ledger_hash, key_ranks, ranked_items, next_rank);
+        self.upsert_exact(
+            entry.account,
+            0,
+            entry.ledger_hash,
+            key_ranks,
+            ranked_items,
+            next_rank,
+        );
     }
 
     fn upsert_exact(
         &mut self,
         account: AccountId,
+        ledger_seq: u32,
         ledger_hash: [u8; 32],
         key_ranks: std::collections::HashMap<Hash256, u64>,
         ranked_items: BTreeMap<u64, CachedGatewayItem>,
@@ -469,6 +478,9 @@ impl IncrementalGatewayCache {
             return;
         }
         if let Some(pos) = self.entries.iter().position(|e| e.account == account) {
+            if ledger_seq < self.entries[pos].ledger_seq {
+                return;
+            }
             if let Some(old) = self.entries.remove(pos) {
                 self.total_lines = self.total_lines.saturating_sub(old.key_ranks.len());
             }
@@ -484,6 +496,7 @@ impl IncrementalGatewayCache {
         self.total_lines += item_count;
         self.entries.push_back(CachedGatewayState {
             account,
+            ledger_seq,
             ledger_hash,
             key_ranks,
             ranked_items,
@@ -855,6 +868,9 @@ pub(super) fn try_incremental_gateway_balances(
                 }
             }
             entry.ledger_hash = target_hash;
+            entry.ledger_seq = entry
+                .ledger_seq
+                .saturating_add(pending_deltas.len() as u32);
             entry.key_ranks.len()
         };
         if dir_order_invalidated || new_len > MAX_INCREMENTAL_TOTAL_LINES {
@@ -1741,7 +1757,14 @@ pub(super) fn gateway_balances_from_snapshot(
     }
     if let (Some(key_ranks), Some(ranked_items)) = (cached_key_ranks, cached_ranked_items) {
         if let Ok(mut guard) = gateway_incremental_cache().write() {
-            guard.upsert_exact(account, header.hash, key_ranks, ranked_items, next_rank);
+            guard.upsert_exact(
+                account,
+                header.ledger_seq,
+                header.hash,
+                key_ranks,
+                ranked_items,
+                next_rank,
+            );
         }
     }
     let result = finish_gateway_balances(account, total);
@@ -1933,6 +1956,7 @@ mod tests {
         ranked_items.insert(0, item1);
         gateway_incremental_cache().write().unwrap().upsert_exact(
             issuer,
+            0,
             h0,
             key_ranks,
             ranked_items,
@@ -2001,6 +2025,7 @@ mod tests {
         ranked_items.insert(0, item_xrp1);
         gateway_incremental_cache().write().unwrap().upsert_exact(
             gateway,
+            0,
             h0,
             key_ranks,
             ranked_items,
@@ -2152,6 +2177,7 @@ mod tests {
         );
         gateway_incremental_cache().write().unwrap().upsert_exact(
             issuer,
+            header.ledger_seq,
             h0,
             key_ranks,
             ranked_items,
@@ -2183,6 +2209,107 @@ mod tests {
             let val = t.join().unwrap().expect("incremental gateway_balances ok");
             assert_eq!(val["obligations"]["USD"], "100");
         }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn historical_gateway_balances_does_not_regress_incremental_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrpl_gw_hist_no_regress_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = xrpl_bonneville::FlatStateConfig::new(&dir);
+        cfg.sync = xrpl_bonneville::SyncMode::Never;
+        let mut flat = xrpl_bonneville::FlatState::create(cfg).unwrap();
+
+        let issuer = AccountId::from_bytes([0x66; 20]);
+        let holder = AccountId::from_bytes([0x67; 20]);
+        let usd = Currency::from_iso("USD").unwrap();
+
+        let mut acct_sle = STObject::new();
+        acct_sle
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        acct_sle.set_account(sf::ACCOUNT, issuer).unwrap();
+        acct_sle
+            .set_amount(sf::BALANCE, STAmount::xrp(10_000_000).unwrap())
+            .unwrap();
+        let raw_acct = serialize(&acct_sle).unwrap();
+        let acct_key = Keylet::account(&issuer).key.0;
+
+        let mut state_map = xrpl_shamap::SHAMap::new(xrpl_shamap::SHAMapKind::State);
+        state_map.insert(acct_key, raw_acct.clone()).unwrap();
+        state_map.set_immutable();
+        let mut header_90 = LedgerHeader {
+            ledger_seq: 90,
+            account_hash: state_map.root_hash(),
+            ..LedgerHeader::default()
+        };
+        header_90.update_hash();
+        let h90 = header_90.hash;
+
+        flat.apply_ledger(
+            90,
+            &header_90.encode_raw(false),
+            &[(acct_key, Some(raw_acct))],
+        )
+        .unwrap();
+        let snap_90 = flat.snapshot().unwrap();
+
+        // Seed incremental cache at tip ledger_seq = 100 (h100) with 500 USD obligation.
+        let h100 = [0xA0; 32];
+        assert_ne!(h90, h100);
+        let line_key = Hash256::from_bytes([0x88; 32]);
+        let mut key_ranks = std::collections::HashMap::new();
+        let mut ranked_items = BTreeMap::new();
+        key_ranks.insert(line_key, 0);
+        ranked_items.insert(
+            0,
+            CachedGatewayItem::Line(ExactGatewayLineContribution {
+                currency: usd,
+                peer: holder,
+                acct_bal: STAmount::iou_from_u64(500, 0, true, usd, AccountId::ZERO).unwrap(),
+                frozen: false,
+            }),
+        );
+        gateway_incremental_cache().write().unwrap().upsert_exact(
+            issuer,
+            100,
+            h100,
+            key_ranks,
+            ranked_items,
+            1,
+        );
+
+        // Run a validated cold scan against the older historical snapshot at ledger_seq = 90.
+        let hist_res = gateway_balances_from_snapshot(
+            &header_90,
+            &snap_90,
+            true,
+            &json!({ "account": issuer.to_base58() }),
+        )
+        .expect("historical gateway_balances should succeed");
+        assert!(hist_res.get("obligations").is_none());
+
+        // Incremental cache must stay anchored at ledger_seq 100 (h100), not regress to h90.
+        {
+            let guard = gateway_incremental_cache().read().unwrap();
+            let entry = guard
+                .entries
+                .iter()
+                .find(|e| e.account == issuer)
+                .expect("issuer remains cached");
+            assert_eq!(entry.ledger_seq, 100);
+            assert_eq!(entry.ledger_hash, h100);
+        }
+        let tip_res = try_incremental_gateway_balances(issuer, h100, &HashSet::new())
+            .expect("tip cache hit at h100 must remain warm");
+        assert_eq!(tip_res["obligations"]["USD"], "500");
 
         let _ = std::fs::remove_dir_all(dir);
     }

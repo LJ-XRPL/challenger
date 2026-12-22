@@ -96,6 +96,22 @@ pub struct AgentPolicy {
     /// `engine_result == "tesSUCCESS"`) before approving signing handoff.
     #[serde(default = "default_require_simulation")]
     pub require_simulation: bool,
+    /// When `false` (default, fail-closed), rejects `OfferCreate` transactions whose
+    /// `TakerGets` leg is a non-XRP IOU so default policies cannot spend uncapped IOUs.
+    #[serde(default)]
+    pub allow_iou_offers: bool,
+    /// Optional cap on the numeric `value` of an IOU `TakerGets` leg when `allow_iou_offers`
+    /// is `true`. When `Some(cap)`, any IOU `TakerGets.value > cap` is rejected.
+    #[serde(default)]
+    pub max_iou_taker_gets_value: Option<String>,
+    /// Optional allowlist of permitted IOU issuers (classic r-addresses) for `OfferCreate`.
+    /// Empty means any non-blocked issuer is permitted (subject to `allow_iou_offers`).
+    #[serde(default)]
+    pub allowed_iou_issuers: Vec<String>,
+    /// Explicit denylist of IOU issuers (classic r-addresses) for `OfferCreate`.
+    /// Always enforced, even if also present in `allowed_iou_issuers`.
+    #[serde(default)]
+    pub blocked_iou_issuers: Vec<String>,
 }
 
 impl Default for AgentPolicy {
@@ -107,6 +123,10 @@ impl Default for AgentPolicy {
             allowed_destinations: Vec::new(),
             blocked_destinations: Vec::new(),
             require_simulation: true,
+            allow_iou_offers: false,
+            max_iou_taker_gets_value: None,
+            allowed_iou_issuers: Vec::new(),
+            blocked_iou_issuers: Vec::new(),
         }
     }
 }
@@ -190,7 +210,7 @@ impl AgentPolicy {
 
         // 5. Amount / effective XRP value extraction & spend cap check.
         if let Some(tt) = tx_type {
-            match extract_effective_xrp_drops(tt, obj) {
+            match extract_effective_xrp_drops(tt, obj, self) {
                 Ok(drops) => {
                     effective_xrp_drops = drops;
                     if drops > self.max_xrp_per_tx_drops {
@@ -345,7 +365,104 @@ fn parse_positive_drops(val: &Value, field: &str) -> Result<u64, String> {
     Ok(drops)
 }
 
-fn validate_iou_object(val: &Value, field: &str) -> Result<(), String> {
+/// Exact normalized positive base-10 decimal (`d_0.d_1...d_k * 10^msb_exp` with
+/// `d_0 != '0'` and `d_k != '0'`). Avoids `f64` precision loss on 16+ digit IOU values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PositiveDecimal {
+    msb_exp: i64,
+    sig_digits: String,
+}
+
+impl Ord for PositiveDecimal {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.msb_exp
+            .cmp(&other.msb_exp)
+            .then_with(|| self.sig_digits.as_bytes().cmp(other.sig_digits.as_bytes()))
+    }
+}
+
+impl PartialOrd for PositiveDecimal {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_positive_decimal(raw: &str, field: &str) -> Result<PositiveDecimal, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(format!("`{field}` must be a finite positive decimal number"));
+    }
+    let s = if let Some(rest) = s.strip_prefix('+') {
+        rest
+    } else if s.starts_with('-') {
+        return Err(format!("`{field}` must be a finite positive decimal number"));
+    } else {
+        s
+    };
+
+    let (mantissa, exp_part) = match s.find(['e', 'E']) {
+        Some(idx) => {
+            let exp_str = &s[idx + 1..];
+            if exp_str.is_empty() {
+                return Err(format!("`{field}` has invalid scientific notation exponent"));
+            }
+            let exp_val: i64 = exp_str
+                .parse()
+                .map_err(|_| format!("`{field}` has invalid scientific notation exponent"))?;
+            if !(-10_000..=10_000).contains(&exp_val) {
+                return Err(format!("`{field}` exponent out of allowed range"));
+            }
+            (&s[..idx], exp_val)
+        }
+        None => (s, 0i64),
+    };
+
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => {
+            if f.contains('.') {
+                return Err(format!("`{field}` is not a valid decimal number"));
+            }
+            (i, f)
+        }
+        None => (mantissa, ""),
+    };
+
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(format!("`{field}` is not a valid decimal number"));
+    }
+
+    let mut all_digits = String::with_capacity(int_part.len() + frac_part.len());
+    all_digits.push_str(int_part);
+    all_digits.push_str(frac_part);
+
+    let Some(first_nz) = all_digits.bytes().position(|b| b != b'0') else {
+        return Err(format!("`{field}` must be a finite positive decimal number"));
+    };
+    let last_nz = all_digits
+        .bytes()
+        .rposition(|b| b != b'0')
+        .unwrap_or(first_nz);
+    let sig_digits = all_digits[first_nz..=last_nz].to_owned();
+
+    let msb_exp = exp_part
+        .checked_add(int_part.len() as i64)
+        .and_then(|v| v.checked_sub(1))
+        .and_then(|v| v.checked_sub(first_nz as i64))
+        .ok_or_else(|| format!("`{field}` decimal exponent overflow"))?;
+
+    Ok(PositiveDecimal {
+        msb_exp,
+        sig_digits,
+    })
+}
+
+fn validate_iou_object<'a>(
+    val: &'a Value,
+    field: &str,
+) -> Result<(&'a str, &'a str, PositiveDecimal), String> {
     let obj = val
         .as_object()
         .ok_or_else(|| format!("`{field}` must be an XRP drops string or IOU object"))?;
@@ -373,16 +490,33 @@ fn validate_iou_object(val: &Value, field: &str) -> Result<(), String> {
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| format!("`{field}.value` must be a numeric string"))?;
-    let parsed: f64 = value_str
-        .parse()
-        .map_err(|_| format!("`{field}.value` is not a valid number"))?;
-    if !parsed.is_finite() || parsed <= 0.0 {
-        return Err(format!("`{field}.value` must be a finite positive number"));
+    let parsed = parse_positive_decimal(value_str, &format!("{field}.value"))?;
+    Ok((issuer, value_str, parsed))
+}
+
+fn check_iou_issuer_policy(policy: &AgentPolicy, issuer: &str, field: &str) -> Result<(), String> {
+    if policy.blocked_iou_issuers.iter().any(|b| b == issuer)
+        || policy.blocked_destinations.iter().any(|b| b == issuer)
+    {
+        return Err(format!(
+            "`{field}.issuer` `{issuer}` is explicitly blocked by policy"
+        ));
+    }
+    if !policy.allowed_iou_issuers.is_empty()
+        && !policy.allowed_iou_issuers.iter().any(|a| a == issuer)
+    {
+        return Err(format!(
+            "`{field}.issuer` `{issuer}` is not in policy allowed_iou_issuers"
+        ));
     }
     Ok(())
 }
 
-fn extract_effective_xrp_drops(tx_type: &str, obj: &Map<String, Value>) -> Result<u64, String> {
+fn extract_effective_xrp_drops(
+    tx_type: &str,
+    obj: &Map<String, Value>,
+    policy: &AgentPolicy,
+) -> Result<u64, String> {
     // Reject conflicting Amount + DeliverMax aliases.
     if let (Some(amt), Some(dm)) = (obj.get("Amount"), obj.get("DeliverMax")) {
         if amt != dm {
@@ -428,12 +562,28 @@ fn extract_effective_xrp_drops(tx_type: &str, obj: &Map<String, Value>) -> Resul
                 .ok_or_else(|| "missing required `TakerGets` for OfferCreate".to_owned())?;
             let mut drops = 0u64;
             if taker_pays.is_object() {
-                validate_iou_object(taker_pays, "TakerPays")?;
+                let (issuer, _val_str, _val) = validate_iou_object(taker_pays, "TakerPays")?;
+                check_iou_issuer_policy(policy, issuer, "TakerPays")?;
             } else {
                 drops = drops.max(parse_strict_drops(taker_pays, "TakerPays")?);
             }
             if taker_gets.is_object() {
-                validate_iou_object(taker_gets, "TakerGets")?;
+                let (issuer, val_str, parsed_val) = validate_iou_object(taker_gets, "TakerGets")?;
+                if !policy.allow_iou_offers {
+                    return Err(
+                        "OfferCreate with non-XRP IOU `TakerGets` is rejected by policy (set `allow_iou_offers: true` to opt in)"
+                            .to_owned(),
+                    );
+                }
+                check_iou_issuer_policy(policy, issuer, "TakerGets")?;
+                if let Some(ref cap_str) = policy.max_iou_taker_gets_value {
+                    let cap = parse_positive_decimal(cap_str, "max_iou_taker_gets_value")?;
+                    if parsed_val > cap {
+                        return Err(format!(
+                            "OfferCreate IOU `TakerGets.value` ({val_str}) exceeds policy max_iou_taker_gets_value ({cap_str})"
+                        ));
+                    }
+                }
             } else {
                 drops = drops.max(parse_strict_drops(taker_gets, "TakerGets")?);
             }
@@ -1294,5 +1444,109 @@ mod tests {
         }))
         .unwrap_err()
         .contains("invalid XRPL classic address"));
+    }
+
+    #[test]
+    fn policy_rejects_iou_taker_gets_offer_create_by_default_and_enforces_opt_in_caps() {
+        let iou_sell_tx = json!({
+            "TransactionType": "OfferCreate",
+            "Account": ALICE,
+            "TakerGets": {
+                "currency": "USD",
+                "issuer": BOB,
+                "value": "1000000"
+            },
+            "TakerPays": "1",
+            "Fee": "12"
+        });
+
+        // 1. Default policy fails closed on non-XRP IOU TakerGets.
+        let default_verdict = AgentPolicy::default().evaluate(&iou_sell_tx, Some(&ok_sim()));
+        assert!(!default_verdict.allowed, "default policy must reject IOU TakerGets");
+        assert!(
+            default_verdict
+                .reasons
+                .iter()
+                .any(|r| r.contains("allow_iou_offers")),
+            "expected allow_iou_offers reason, got: {:?}",
+            default_verdict.reasons
+        );
+
+        // 2. Opt-in policy enforces max_iou_taker_gets_value and issuer allowlist/denylist.
+        let capped_policy = AgentPolicy {
+            allow_iou_offers: true,
+            max_iou_taker_gets_value: Some("500".to_owned()),
+            allowed_iou_issuers: vec![BOB.to_owned()],
+            ..AgentPolicy::default()
+        };
+        let over_cap = capped_policy.evaluate(&iou_sell_tx, Some(&ok_sim()));
+        assert!(!over_cap.allowed);
+        assert!(over_cap
+            .reasons
+            .iter()
+            .any(|r| r.contains("max_iou_taker_gets_value")));
+
+        let within_cap_tx = json!({
+            "TransactionType": "OfferCreate",
+            "Account": ALICE,
+            "TakerGets": {
+                "currency": "USD",
+                "issuer": BOB,
+                "value": "250"
+            },
+            "TakerPays": "1000000",
+            "Fee": "12"
+        });
+        assert!(capped_policy.evaluate(&within_cap_tx, Some(&ok_sim())).allowed);
+
+        // 3. Explicit issuer denylist overrides allowlist.
+        let blocked_issuer_policy = AgentPolicy {
+            blocked_iou_issuers: vec![BOB.to_owned()],
+            ..capped_policy
+        };
+        let v_blocked = blocked_issuer_policy.evaluate(&within_cap_tx, Some(&ok_sim()));
+        assert!(!v_blocked.allowed);
+        assert!(v_blocked.reasons.iter().any(|r| r.contains("blocked")));
+
+        // 4. Exact decimal comparison preserves 16-digit precision (where f64 rounds 9007199254740993 == 9007199254740992).
+        let precise_policy = AgentPolicy {
+            allow_iou_offers: true,
+            max_iou_taker_gets_value: Some("9007199254740992".to_owned()),
+            allowed_iou_issuers: vec![BOB.to_owned()],
+            ..AgentPolicy::default()
+        };
+        let exact_cap_tx = json!({
+            "TransactionType": "OfferCreate",
+            "Account": ALICE,
+            "TakerGets": {
+                "currency": "USD",
+                "issuer": BOB,
+                "value": "9007199254740992"
+            },
+            "TakerPays": "1000000",
+            "Fee": "12"
+        });
+        assert!(precise_policy.evaluate(&exact_cap_tx, Some(&ok_sim())).allowed);
+
+        let over_by_one_tx = json!({
+            "TransactionType": "OfferCreate",
+            "Account": ALICE,
+            "TakerGets": {
+                "currency": "USD",
+                "issuer": BOB,
+                "value": "9007199254740993"
+            },
+            "TakerPays": "1000000",
+            "Fee": "12"
+        });
+        let v_over_one = precise_policy.evaluate(&over_by_one_tx, Some(&ok_sim()));
+        assert!(
+            !v_over_one.allowed,
+            "9007199254740993 must exceed cap 9007199254740992 without f64 rounding"
+        );
+        assert!(v_over_one
+            .reasons
+            .iter()
+            .any(|r| r.contains("max_iou_taker_gets_value")));
     }
 }

@@ -208,12 +208,16 @@ impl SessionStore {
 
 /// RAII guard that rolls back a `Provisioning` reservation on ANY early return, error,
 /// semaphore failure, or task cancellation unless explicitly committed via `commit()`.
+/// If `wg_add_peer` was already started and the future is cancelled or times out, the session
+/// is transitioned to `SessionStatus::RemovalFailed` (instead of deleted) so `reap_expired()`
+/// confirms `wg set ... remove` and never leaks an orphaned WireGuard peer.
 struct ReservationGuard<'a> {
     store: &'a Mutex<SessionStore>,
     session_id: String,
     client_pubkey: String,
     replaced_session: Option<VpnSession>,
     committed: bool,
+    wg_started: bool,
 }
 
 impl<'a> ReservationGuard<'a> {
@@ -233,6 +237,12 @@ impl Drop for ReservationGuard<'_> {
             return;
         }
         if let Ok(mut st) = self.store.lock() {
+            if self.wg_started {
+                if let Some(sess) = st.sessions.get_mut(&self.session_id) {
+                    sess.status = SessionStatus::RemovalFailed;
+                }
+                return;
+            }
             st.sessions.remove(&self.session_id);
             if let Some(prev) = self.replaced_session.take() {
                 st.pubkey_index
@@ -502,12 +512,40 @@ impl VpnExitState {
             list
         };
 
+        struct ReapGuard<'a> {
+            store: &'a Mutex<SessionStore>,
+            remaining: Vec<String>,
+        }
+        impl Drop for ReapGuard<'_> {
+            fn drop(&mut self) {
+                if self.remaining.is_empty() {
+                    return;
+                }
+                if let Ok(mut st) = self.store.lock() {
+                    for sid in &self.remaining {
+                        if let Some(sess) = st.sessions.get_mut(sid) {
+                            if sess.status == SessionStatus::Revoking {
+                                sess.status = SessionStatus::RemovalFailed;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut reap_guard = ReapGuard {
+            store: &self.store,
+            remaining: candidates.iter().map(|(sid, _)| sid.clone()).collect(),
+        };
+
         let mut removed = 0usize;
         let mut failed = 0usize;
         for (sid, pubkey) in candidates {
             let wg_ok = if self.config.wg_manage {
-                let _permit = self.wg_sem.acquire().await;
-                self.wg_remove_peer(&pubkey).await.is_ok()
+                match self.wg_sem.acquire().await {
+                    Ok(_permit) => self.wg_remove_peer(&pubkey).await.is_ok(),
+                    Err(_) => false,
+                }
             } else {
                 true
             };
@@ -529,6 +567,9 @@ impl VpnExitState {
                     sess.status = SessionStatus::RemovalFailed;
                     failed += 1;
                 }
+            }
+            if let Some(pos) = reap_guard.remaining.iter().position(|id| id == &sid) {
+                reap_guard.remaining.swap_remove(pos);
             }
         }
         (removed, failed)
@@ -593,6 +634,13 @@ impl VpnExitState {
                 "exit node missing --vpn-wg-pubkey configuration".to_string(),
             )
         })?;
+        if client_pubkey == server_pubkey {
+            return Err((
+                400,
+                "INVALID_WG_PUBKEY",
+                "client_wg_pubkey must not equal exit server_wg_pubkey".to_string(),
+            ));
+        }
         let endpoint = self.config.endpoint.clone().ok_or_else(|| {
             (
                 503,
@@ -753,16 +801,18 @@ impl VpnExitState {
             }
         };
 
-        let guard = ReservationGuard {
+        let mut guard = ReservationGuard {
             store: &self.store,
             session_id: new_session_id.clone(),
             client_pubkey: client_pubkey.clone(),
             replaced_session,
             committed: false,
+            wg_started: false,
         };
 
         // Phase 2: Provision WireGuard peer (bounded concurrency + timeout).
-        // Any error or cancellation here drops `guard`, rolling back the reservation atomically.
+        // Any error or cancellation here drops `guard`, rolling back the reservation atomically
+        // (or marking RemovalFailed if `wg_add_peer` may have mutated kernel state).
         let mut wg_provisioned = false;
         if self.config.wg_manage {
             let _permit = self
@@ -771,15 +821,23 @@ impl VpnExitState {
                 .await
                 .map_err(|_| (503, "WG_BUSY", "WireGuard semaphore closed".to_string()))?;
             let psk_ref = wg_psk_for_install.as_deref().map(String::as_str);
-            if let Err(err) = self.wg_add_peer(&client_pubkey, assigned_ip, psk_ref).await {
-                tracing::warn!(session_id = %new_session_id, error = %err, "wg set peer failed; rolling back reservation");
-                return Err((
-                    500,
-                    "WG_PROVISION_FAILED",
-                    "failed to provision WireGuard peer on exit interface".to_string(),
-                ));
+            guard.wg_started = true;
+            match self.wg_add_peer(&client_pubkey, assigned_ip, psk_ref).await {
+                Ok(()) => {
+                    wg_provisioned = true;
+                }
+                Err((timed_out, err)) => {
+                    if !timed_out {
+                        guard.wg_started = false;
+                    }
+                    tracing::warn!(session_id = %new_session_id, timed_out, error = %err, "wg set peer failed; rolling back reservation");
+                    return Err((
+                        500,
+                        "WG_PROVISION_FAILED",
+                        "failed to provision WireGuard peer on exit interface".to_string(),
+                    ));
+                }
             }
-            wg_provisioned = true;
         }
         drop(wg_psk_for_install); // Zeroizing<String> wipes heap buffer on drop
 
@@ -809,9 +867,12 @@ impl VpnExitState {
 
     pub async fn revoke_session(
         &self,
+        peer_ip: IpAddr,
         session_id: &str,
         bearer_token: Option<&str>,
     ) -> Result<bool, (u16, &'static str, String)> {
+        self.check_rate_limit(peer_ip)?;
+
         let supplied = bearer_token.unwrap_or("");
         if supplied.is_empty() {
             return Err((
@@ -839,11 +900,14 @@ impl VpnExitState {
                     "invalid management_token for this session".to_string(),
                 ));
             }
-            if sess.status == SessionStatus::Provisioning {
+            if matches!(
+                sess.status,
+                SessionStatus::Provisioning | SessionStatus::Revoking
+            ) {
                 return Err((
                     409,
                     "SESSION_BUSY",
-                    "session is still provisioning; retry shortly".to_string(),
+                    "session is currently transitioning; retry shortly".to_string(),
                 ));
             }
             sess.status = SessionStatus::Revoking;
@@ -935,11 +999,12 @@ impl VpnExitState {
         client_pubkey: &str,
         assigned_ip: Ipv4Addr,
         psk: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<(), (bool, String)> {
         let allowed = format!("{assigned_ip}/32");
         let fut = async {
             if let Some(psk_val) = psk {
                 let mut child = Command::new(&self.config.wg_bin)
+                    .kill_on_drop(true)
                     .args([
                         "set",
                         &self.config.wg_interface,
@@ -954,27 +1019,31 @@ impl VpnExitState {
                     .stdout(Stdio::null())
                     .stderr(Stdio::piped())
                     .spawn()
-                    .map_err(|e| format!("spawn wg failed: {e}"))?;
+                    .map_err(|e| (false, format!("spawn wg failed: {e}")))?;
                 if let Some(mut stdin) = child.stdin.take() {
                     stdin
                         .write_all(psk_val.as_bytes())
                         .await
-                        .map_err(|e| format!("write psk failed: {e}"))?;
+                        .map_err(|e| (false, format!("write psk failed: {e}")))?;
                     stdin
                         .write_all(b"\n")
                         .await
-                        .map_err(|e| format!("write psk newline failed: {e}"))?;
+                        .map_err(|e| (false, format!("write psk newline failed: {e}")))?;
                 }
                 let out = child
                     .wait_with_output()
                     .await
-                    .map_err(|e| format!("wait wg failed: {e}"))?;
+                    .map_err(|e| (false, format!("wait wg failed: {e}")))?;
                 if !out.status.success() {
-                    return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+                    return Err((
+                        false,
+                        String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                    ));
                 }
             } else {
                 // Explicitly clear any prior PSK using `/dev/null` per wg(8).
                 let out = Command::new(&self.config.wg_bin)
+                    .kill_on_drop(true)
                     .args([
                         "set",
                         &self.config.wg_interface,
@@ -987,9 +1056,12 @@ impl VpnExitState {
                     ])
                     .output()
                     .await
-                    .map_err(|e| format!("exec wg failed: {e}"))?;
+                    .map_err(|e| (false, format!("exec wg failed: {e}")))?;
                 if !out.status.success() {
-                    return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+                    return Err((
+                        false,
+                        String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                    ));
                 }
             }
             Ok(())
@@ -997,12 +1069,13 @@ impl VpnExitState {
 
         tokio::time::timeout(WG_CMD_TIMEOUT, fut)
             .await
-            .map_err(|_| "wg set peer timed out".to_string())?
+            .map_err(|_| (true, "wg set peer timed out".to_string()))?
     }
 
     async fn wg_remove_peer(&self, client_pubkey: &str) -> Result<(), String> {
         let fut = async {
             let out = Command::new(&self.config.wg_bin)
+                .kill_on_drop(true)
                 .args([
                     "set",
                     &self.config.wg_interface,
@@ -1306,7 +1379,7 @@ mod tests {
         // Unauthenticated revocation MUST fail with 401; wrong token with 403
         assert_eq!(
             state
-                .revoke_session(&resp.session_id, None)
+                .revoke_session(peer_ip, &resp.session_id, None)
                 .await
                 .unwrap_err()
                 .0,
@@ -1314,7 +1387,7 @@ mod tests {
         );
         assert_eq!(
             state
-                .revoke_session(&resp.session_id, Some("deadbeef"))
+                .revoke_session(peer_ip, &resp.session_id, Some("deadbeef"))
                 .await
                 .unwrap_err()
                 .0,
@@ -1342,7 +1415,11 @@ mod tests {
         assert_ne!(renewed.management_token, resp.management_token);
 
         let revoked = state
-            .revoke_session(&renewed.session_id, Some(&renewed.management_token))
+            .revoke_session(
+                peer_ip,
+                &renewed.session_id,
+                Some(&renewed.management_token),
+            )
             .await
             .unwrap();
         assert!(revoked);
@@ -1517,8 +1594,13 @@ mod tests {
 
         // Hold all wg_sem permits so revoke_session suspends awaiting wg_sem.
         let permits = state.wg_sem.acquire_many(4).await.expect("acquire all wg_sem permits");
+        let peer_ip: IpAddr = "203.0.113.78".parse().unwrap();
         {
-            let fut = state.revoke_session(&created.session_id, Some(&created.management_token));
+            let fut = state.revoke_session(
+                peer_ip,
+                &created.session_id,
+                Some(&created.management_token),
+            );
             tokio::pin!(fut);
             let res = tokio::time::timeout(Duration::from_millis(20), &mut fut).await;
             assert!(res.is_err(), "revoke_session should be blocked on wg_sem");
@@ -1537,5 +1619,247 @@ mod tests {
         assert_eq!(failed, 0);
         assert_eq!(state.info(1).active_sessions, 0);
         assert!(state.store.lock().unwrap().sessions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn revoke_rejects_concurrent_revoking_and_enforces_rate_limit() {
+        let cfg = VpnExitConfig {
+            enabled: true,
+            free_preview: true,
+            wg_manage: true,
+            wg_bin: "/bin/true".to_string(),
+            endpoint: Some("vpn-ch.challenger.sh:51820".to_string()),
+            wg_pubkey: Some(random_valid_pubkey()),
+            ..VpnExitConfig::default()
+        };
+        let state = VpnExitState::new(cfg);
+        let created = state
+            .create_session(
+                "203.0.113.80".parse().unwrap(),
+                None,
+                CreateSessionRequest {
+                    client_wg_pubkey: random_valid_pubkey(),
+                    client_mlkem_ek: None,
+                    dns_adblock: true,
+                    full_tunnel_ipv6: false,
+                    pq_psk: false,
+                    split_lan: false,
+                },
+            )
+            .await
+            .expect("session created");
+
+        let permits = state.wg_sem.acquire_many(4).await.unwrap();
+        let fut1 = state.revoke_session(
+            "203.0.113.81".parse().unwrap(),
+            &created.session_id,
+            Some(&created.management_token),
+        );
+        tokio::pin!(fut1);
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut fut1)
+            .await
+            .is_err());
+
+        // Second concurrent revoke must return 409 SESSION_BUSY without clobbering status.
+        let err = state
+            .revoke_session(
+                "203.0.113.82".parse().unwrap(),
+                &created.session_id,
+                Some(&created.management_token),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, 409);
+        assert_eq!(err.1, "SESSION_BUSY");
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .sessions
+                .get(&created.session_id)
+                .unwrap()
+                .status,
+            SessionStatus::Revoking
+        );
+        drop(permits);
+        assert!(fut1.await.unwrap());
+
+        // Per-IP rate limit on revoke_session: 11th request from same IP returns 429.
+        let spam_ip: IpAddr = "203.0.113.83".parse().unwrap();
+        for _ in 0..10 {
+            let _ = state.revoke_session(spam_ip, "nonexistent", Some("tok")).await;
+        }
+        let rl = state
+            .revoke_session(spam_ip, "nonexistent", Some("tok"))
+            .await
+            .unwrap_err();
+        assert_eq!(rl.0, 429);
+        assert_eq!(rl.1, "RATE_LIMITED");
+    }
+
+    #[tokio::test]
+    async fn cancelled_reap_expired_transitions_remaining_to_removal_failed() {
+        let cfg = VpnExitConfig {
+            enabled: true,
+            free_preview: true,
+            wg_manage: true,
+            wg_bin: "/bin/true".to_string(),
+            endpoint: Some("vpn-ch.challenger.sh:51820".to_string()),
+            wg_pubkey: Some(random_valid_pubkey()),
+            ..VpnExitConfig::default()
+        };
+        let state = VpnExitState::new(cfg);
+        let created = state
+            .create_session(
+                "203.0.113.84".parse().unwrap(),
+                None,
+                CreateSessionRequest {
+                    client_wg_pubkey: random_valid_pubkey(),
+                    client_mlkem_ek: None,
+                    dns_adblock: true,
+                    full_tunnel_ipv6: false,
+                    pq_psk: false,
+                    split_lan: false,
+                },
+            )
+            .await
+            .expect("session created");
+        // Force expiry.
+        state
+            .store
+            .lock()
+            .unwrap()
+            .sessions
+            .get_mut(&created.session_id)
+            .unwrap()
+            .expires_at = Instant::now() - Duration::from_secs(1);
+
+        let permits = state.wg_sem.acquire_many(4).await.unwrap();
+        {
+            let fut = state.reap_expired();
+            tokio::pin!(fut);
+            assert!(tokio::time::timeout(Duration::from_millis(20), &mut fut)
+                .await
+                .is_err());
+        }
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .sessions
+                .get(&created.session_id)
+                .unwrap()
+                .status,
+            SessionStatus::RemovalFailed
+        );
+
+        drop(permits);
+        let (removed, failed) = state.reap_expired().await;
+        assert_eq!(removed, 1);
+        assert_eq!(failed, 0);
+        assert!(state.store.lock().unwrap().sessions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_session_rejects_client_pubkey_equal_to_server_pubkey() {
+        let server_pk = random_valid_pubkey();
+        let cfg = VpnExitConfig {
+            enabled: true,
+            free_preview: true,
+            endpoint: Some("vpn-ch.challenger.sh:51820".to_string()),
+            wg_pubkey: Some(server_pk.clone()),
+            ..VpnExitConfig::default()
+        };
+        let state = VpnExitState::new(cfg);
+        let err = state
+            .create_session(
+                "203.0.113.85".parse().unwrap(),
+                None,
+                CreateSessionRequest {
+                    client_wg_pubkey: server_pk,
+                    client_mlkem_ek: None,
+                    dns_adblock: true,
+                    full_tunnel_ipv6: false,
+                    pq_psk: false,
+                    split_lan: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, 400);
+        assert_eq!(err.1, "INVALID_WG_PUBKEY");
+        assert_eq!(state.info(1).active_sessions, 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_create_session_during_wg_add_tracks_removal_failed_and_reaps() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "xrpl-vpn-cancel-test-{}",
+            generate_session_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_file = dir.join("wg.log");
+        let wg_script = dir.join("mock-wg.sh");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> \"{}\"\nif echo \"$*\" | grep -q \" remove\"; then\n  exit 0\nfi\nsleep 0.2\nexit 0\n",
+            log_file.display()
+        );
+        std::fs::write(&wg_script, script).unwrap();
+        let mut perms = std::fs::metadata(&wg_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&wg_script, perms).unwrap();
+
+        let cfg = VpnExitConfig {
+            enabled: true,
+            free_preview: true,
+            wg_manage: true,
+            wg_bin: wg_script.to_string_lossy().to_string(),
+            endpoint: Some("vpn-ch.challenger.sh:51820".to_string()),
+            wg_pubkey: Some(random_valid_pubkey()),
+            ..VpnExitConfig::default()
+        };
+        let state = VpnExitState::new(cfg);
+        let client_pk = random_valid_pubkey();
+        {
+            let fut = state.create_session(
+                "203.0.113.86".parse().unwrap(),
+                None,
+                CreateSessionRequest {
+                    client_wg_pubkey: client_pk.clone(),
+                    client_mlkem_ek: None,
+                    dns_adblock: true,
+                    full_tunnel_ipv6: false,
+                    pq_psk: false,
+                    split_lan: false,
+                },
+            );
+            tokio::pin!(fut);
+            assert!(tokio::time::timeout(Duration::from_millis(50), &mut fut)
+                .await
+                .is_err());
+        }
+        {
+            let st = state.store.lock().unwrap();
+            assert_eq!(st.sessions.len(), 1);
+            let sess = st.sessions.values().next().unwrap();
+            assert_eq!(sess.status, SessionStatus::RemovalFailed);
+            assert_eq!(sess.client_wg_pubkey, client_pk);
+        }
+
+        let (removed, failed) = state.reap_expired().await;
+        assert_eq!(removed, 1);
+        assert_eq!(failed, 0);
+        assert!(state.store.lock().unwrap().sessions.is_empty());
+
+        let log = std::fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(
+            log.contains("remove"),
+            "expected reap_expired to invoke wg remove, log was: {log}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

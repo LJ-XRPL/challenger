@@ -3014,6 +3014,7 @@ async fn vpn_create_session_handler(
 
 async fn vpn_revoke_session_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
@@ -3029,8 +3030,14 @@ async fn vpn_revoke_session_handler(
         .unwrap_or_default();
         return vpn_json_response(StatusCode::NOT_FOUND, cors_origin.as_deref(), body);
     }
+    let (client_ip, _) = extract_client_ip_with_edge(
+        &headers,
+        addr.ip(),
+        state.config.trust_cf_headers,
+        state.config.edge_secret.as_deref(),
+    );
     let bearer = extract_bearer_token(&headers);
-    match state.vpn_exit.revoke_session(&id, bearer).await {
+    match state.vpn_exit.revoke_session(client_ip, &id, bearer).await {
         Ok(true) => vpn_json_response(
             StatusCode::OK,
             cors_origin.as_deref(),

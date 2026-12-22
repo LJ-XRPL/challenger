@@ -96,9 +96,17 @@ enum StateOp {
     Delete([u8; 32]),
 }
 
+#[derive(Debug)]
+struct DecodedLedgerOps {
+    seq: u32,
+    parent_hash: [u8; 32],
+    ledger_hash: [u8; 32],
+    ops: Vec<StateOp>,
+}
+
 struct DecodedPackOps {
     pack_base: u32,
-    ledgers: Vec<(u32, Vec<StateOp>)>,
+    ledgers: Vec<DecodedLedgerOps>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -167,7 +175,8 @@ pub async fn run_build_checkpoints(
     }
 
     // 2) Otherwise seed initial state from genesis #32,570
-    if !resumed && cur_start <= 32_570 {
+    let mut state_loaded = resumed;
+    if !state_loaded && cur_start <= 32_570 {
         info!(rpc = %genesis_rpc, "fetching genesis #32,570 state tree (260 objects)");
         state = fetch_genesis_state(&http, &genesis_rpc, 32_570).await?;
         info!(objects = state.len(), "loaded genesis #32,570 state");
@@ -180,6 +189,13 @@ pub async fn run_build_checkpoints(
         }
         checkpoints_done.push(32_570);
         cur_start = 32_571;
+        state_loaded = true;
+    }
+
+    if !state_loaded {
+        return Err(format!(
+            "refusing to build checkpoints from seq {cur_start} without a resumed baseline checkpoint in state_v3/manifest.json (start from <= 32570 or resume from an existing checkpoint)"
+        ));
     }
 
     let t_start = Instant::now();
@@ -236,14 +252,41 @@ pub async fn run_build_checkpoints(
         }
     });
 
+    let mut expected_seq = cur_start;
+    let mut prev_ledger: Option<(u32, [u8; 32])> = None;
+
     while let Some(pack_res) = rx.recv().await {
         let pack = pack_res?;
         let b = pack.pack_base;
-        for (seq, ops) in pack.ledgers {
-            if seq < cur_start || seq > to_seq {
+        for item in pack.ledgers {
+            let seq = item.seq;
+            if seq < cur_start {
+                if seq + 1 == cur_start {
+                    prev_ledger = Some((seq, item.ledger_hash));
+                }
                 continue;
             }
-            for op in ops {
+            if seq > to_seq {
+                continue;
+            }
+            if seq != expected_seq {
+                return Err(format!(
+                    "non-contiguous ledger replay in pack {b}: expected seq {expected_seq}, got {seq}"
+                ));
+            }
+            if let Some((prev_seq, prev_hash)) = prev_ledger {
+                if seq == prev_seq + 1 && item.parent_hash != prev_hash {
+                    return Err(format!(
+                        "ledger {seq} parent_hash chain broken across checkpoint replay: header has {}, expected {}",
+                        hex::encode_upper(item.parent_hash),
+                        hex::encode_upper(prev_hash)
+                    ));
+                }
+            }
+            expected_seq = seq.saturating_add(1);
+            prev_ledger = Some((seq, item.ledger_hash));
+
+            for op in item.ops {
                 match op {
                     StateOp::Insert(k, v) => {
                         state.insert(k, v);
@@ -322,6 +365,12 @@ pub async fn run_build_checkpoints(
     }
 
     let _ = producer.await;
+    if cur_start <= to_seq && expected_seq <= to_seq {
+        return Err(format!(
+            "incomplete checkpoint replay: expected through ledger {to_seq}, stopped at {}",
+            expected_seq.saturating_sub(1)
+        ));
+    }
     info!(
         total_ledgers = ledgers_processed,
         checkpoints = checkpoints_done.len(),
@@ -446,6 +495,7 @@ async fn fetch_genesis_state(
 ) -> Result<HashMap<[u8; 32], Vec<u8>>, String> {
     let mut map = HashMap::new();
     let mut marker: Option<Value> = None;
+    let mut seen_markers: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {
         let mut p = json!({
             "ledger_index": seq,
@@ -462,27 +512,77 @@ async fn fetch_genesis_state(
             .send()
             .await
             .map_err(|e| format!("genesis ledger_data RPC: {e}"))?;
-        let val: Value = resp.json().await.map_err(|e| e.to_string())?;
-        let res = val.get("result").ok_or("missing result")?;
-        if let Some(arr) = res.get("state").and_then(|s| s.as_array()) {
-            for item in arr {
-                let Some(idx_hex) = item.get("index").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let Some(data_hex) = item.get("data").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                if let (Ok(k), Ok(v)) = (hex::decode(idx_hex), hex::decode(data_hex)) {
-                    if let Ok(arr32) = <[u8; 32]>::try_from(k.as_slice()) {
-                        map.insert(arr32, v);
-                    }
-                }
-            }
+        if !resp.status().is_success() {
+            return Err(format!(
+                "genesis ledger_data RPC HTTP error: {}",
+                resp.status()
+            ));
         }
-        marker = res.get("marker").cloned();
+        let val: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("genesis ledger_data JSON decode: {e}"))?;
+        if let Some(top_err) = val.get("error") {
+            return Err(format!("genesis ledger_data RPC error: {top_err}"));
+        }
+        let res = val
+            .get("result")
+            .ok_or_else(|| "genesis ledger_data missing result".to_string())?;
+        if let Some(err) = res.get("error") {
+            return Err(format!("genesis ledger_data RPC result error: {err}"));
+        }
+        if res.get("status").and_then(Value::as_str) != Some("success") {
+            return Err(format!(
+                "genesis ledger_data RPC non-success status: {:?}",
+                res.get("status")
+            ));
+        }
+        if res.get("validated").and_then(Value::as_bool) != Some(true) {
+            return Err(format!(
+                "genesis ledger_data RPC response not validated (validated={:?})",
+                res.get("validated")
+            ));
+        }
+        let arr = res
+            .get("state")
+            .and_then(|s| s.as_array())
+            .ok_or_else(|| "genesis ledger_data missing state array".to_string())?;
+        for (idx, item) in arr.iter().enumerate() {
+            let idx_hex = item
+                .get("index")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("genesis state[{idx}] missing index"))?;
+            let data_hex = item
+                .get("data")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("genesis state[{idx}] missing data"))?;
+            let k = hex::decode(idx_hex)
+                .map_err(|e| format!("genesis state[{idx}] invalid index hex: {e}"))?;
+            let arr32 = <[u8; 32]>::try_from(k.as_slice())
+                .map_err(|_| format!("genesis state[{idx}] index length {} != 32", k.len()))?;
+            let v = hex::decode(data_hex)
+                .map_err(|e| format!("genesis state[{idx}] invalid data hex: {e}"))?;
+            map.insert(arr32, v);
+        }
+        marker = match res.get("marker") {
+            None | Some(Value::Null) => None,
+            Some(m) => {
+                let marker_key = serde_json::to_string(m)
+                    .map_err(|e| format!("genesis ledger_data marker serialize: {e}"))?;
+                if !seen_markers.insert(marker_key.clone()) {
+                    return Err(format!(
+                        "genesis ledger_data RPC returned repeated pagination marker: {marker_key}"
+                    ));
+                }
+                Some(m.clone())
+            }
+        };
         if marker.is_none() {
             break;
         }
+    }
+    if map.is_empty() {
+        return Err(format!("genesis ledger_data for ledger {seq} returned empty state"));
     }
     Ok(map)
 }
@@ -491,7 +591,7 @@ async fn fetch_r2_pack_with_retry(store: &ObjectStore, key: &str) -> Result<Vec<
     for attempt in 1..=5 {
         match store.get(key).await {
             Ok(Some(b)) => return Ok(b),
-            Ok(None) => return Ok(Vec::new()),
+            Ok(None) => return Err(format!("missing R2 pack {key} (404)")),
             Err(e) => warn!(attempt, key, err = %e, "R2 pack fetch error; retrying"),
         }
         tokio::time::sleep(std::time::Duration::from_millis(500 * attempt)).await;
@@ -499,7 +599,7 @@ async fn fetch_r2_pack_with_retry(store: &ObjectStore, key: &str) -> Result<Vec<
     Err(format!("failed to fetch R2 {key} after 5 attempts"))
 }
 
-fn decode_cpack_to_ops(pack: &[u8], dict: &[u8]) -> Result<Vec<(u32, Vec<StateOp>)>, String> {
+fn decode_cpack_to_ops(pack: &[u8], dict: &[u8]) -> Result<Vec<DecodedLedgerOps>, String> {
     decode_cpack_to_ops_with_limit(pack, dict, MAX_TOTAL_DECOMPRESSED_BYTES)
 }
 
@@ -507,14 +607,18 @@ fn decode_cpack_to_ops_with_limit(
     pack: &[u8],
     dict: &[u8],
     max_total_decompressed: usize,
-) -> Result<Vec<(u32, Vec<StateOp>)>, String> {
+) -> Result<Vec<DecodedLedgerOps>, String> {
     if pack.len() < TRAILER_BYTES {
-        return Ok(Vec::new());
+        return Err(format!(
+            "CHALPACK truncated: {} bytes < {TRAILER_BYTES} trailer bytes",
+            pack.len()
+        ));
     }
     let t_off = pack.len() - TRAILER_BYTES;
     if &pack[t_off..t_off + 8] != PACK_MAGIC {
         return Err("invalid CHALPACK magic".into());
     }
+    let base_seq = u32::from_le_bytes(pack[t_off + 12..t_off + 16].try_into().unwrap());
     let count = u32::from_le_bytes(pack[t_off + 16..t_off + 20].try_into().unwrap()) as usize;
     if count > MAX_ARCHIVE_BLOCKS {
         return Err(format!(
@@ -528,7 +632,7 @@ fn decode_cpack_to_ops_with_limit(
         return Err("CHALPACK directory truncated".into());
     }
     let dir_start = t_off - dir_bytes;
-    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(count);
+    let mut spans: Vec<(usize, usize, u32)> = Vec::with_capacity(count);
     for i in 0..count {
         let p = dir_start + i * DIR_ENTRY_BYTES;
         let off = usize::try_from(u64::from_le_bytes(pack[p..p + 8].try_into().unwrap()))
@@ -541,23 +645,29 @@ fn decode_cpack_to_ops_with_limit(
             if end > dir_start {
                 return Err("CHALPACK slot range out of bounds".into());
             }
-            spans.push((off, end));
+            let expected_seq = base_seq
+                .checked_add(i as u32)
+                .ok_or_else(|| "CHALPACK slot sequence overflow".to_string())?;
+            spans.push((off, end, expected_seq));
         }
     }
-    spans.sort_unstable_by_key(|&(off, _)| off);
+    spans.sort_unstable_by_key(|&(off, _, _)| off);
     for w in spans.windows(2) {
         if w[1].0 < w[0].1 {
             return Err("CHALPACK overlapping slot ranges".into());
         }
     }
-    let slices: Vec<&[u8]> = spans.iter().map(|&(off, end)| &pack[off..end]).collect();
+    let slices: Vec<(&[u8], u32)> = spans
+        .iter()
+        .map(|&(off, end, expected_seq)| (&pack[off..end], expected_seq))
+        .collect();
 
-    // Parallel zstd decompression + tx meta decode + SLE encode across all CPU cores!
+    // Parallel zstd decompression + cryptographic ledger verification + tx meta decode + SLE encode!
     let total_decompressed = AtomicUsize::new(0);
-    let ledgers: Result<Vec<(u32, Vec<StateOp>)>, String> = slices
+    let ledgers: Result<Vec<DecodedLedgerOps>, String> = slices
         .par_iter()
-        .map(|comp| {
-            let mut dec = zstd::stream::Decoder::with_dictionary(*comp, dict)
+        .map(|&(comp, expected_seq)| {
+            let mut dec = zstd::stream::Decoder::with_dictionary(comp, dict)
                 .map_err(|e| format!("zstd dict: {e}"))?;
             let raw = decompress_bounded(
                 &mut dec,
@@ -567,24 +677,39 @@ fn decode_cpack_to_ops_with_limit(
                 "CHALPACK",
             )?;
             let bl = decode_binary_ledger(&raw)?;
-            let ops = extract_ledger_ops(&bl);
-            Ok((bl.seq, ops))
+            let hdr = crate::export::verify_binary_ledger(&bl, expected_seq, None)?;
+            let ops = extract_ledger_ops(&bl)?;
+            Ok(DecodedLedgerOps {
+                seq: bl.seq,
+                parent_hash: hdr.parent_hash,
+                ledger_hash: hdr.ledger_hash,
+                ops,
+            })
         })
         .collect();
     let mut out = ledgers?;
-    out.sort_unstable_by_key(|(seq, _)| *seq);
+    out.sort_unstable_by_key(|item| item.seq);
+    for w in out.windows(2) {
+        if w[1].seq == w[0].seq + 1 && w[1].parent_hash != w[0].ledger_hash {
+            return Err(format!(
+                "CHALPACK ledger {} parent_hash chain broken: header has {}, expected {}",
+                w[1].seq,
+                hex::encode_upper(w[1].parent_hash),
+                hex::encode_upper(w[0].ledger_hash)
+            ));
+        }
+    }
     Ok(out)
 }
 
-fn extract_ledger_ops(bl: &crate::BinaryLedger) -> Vec<StateOp> {
+fn extract_ledger_ops(bl: &crate::BinaryLedger) -> Result<Vec<StateOp>, String> {
     if bl.txs.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut ordered: Vec<(u32, STObject)> = Vec::with_capacity(bl.txs.len());
     for (i, (_tx_b, meta_b)) in bl.txs.iter().enumerate() {
-        let Ok(meta) = decode_stobject(meta_b) else {
-            continue;
-        };
+        let meta = decode_stobject(meta_b)
+            .map_err(|e| format!("ledger {} tx[{i}] meta decode failed: {e}", bl.seq))?;
         let tx_idx = meta.get_u32(&sf::TRANSACTION_INDEX).unwrap_or(i as u32);
         ordered.push((tx_idx, meta));
     }
@@ -603,9 +728,10 @@ fn extract_ledger_ops(bl: &crate::BinaryLedger) -> Vec<StateOp> {
                         if let Some(let_val) = inner.get(&sf::LEDGER_ENTRY_TYPE) {
                             let _ = sle.insert(sf::LEDGER_ENTRY_TYPE, let_val.clone());
                         }
-                        if let Ok(bytes) = encode_stobject(&sle) {
-                            ops.push(StateOp::Insert(keylet, bytes));
-                        }
+                        let bytes = encode_stobject(&sle).map_err(|e| {
+                            format!("ledger {} CreatedNode SLE encode failed: {e}", bl.seq)
+                        })?;
+                        ops.push(StateOp::Insert(keylet, bytes));
                     }
                 }
             } else if *node_field == sf::MODIFIED_NODE {
@@ -615,9 +741,10 @@ fn extract_ledger_ops(bl: &crate::BinaryLedger) -> Vec<StateOp> {
                         if let Some(let_val) = inner.get(&sf::LEDGER_ENTRY_TYPE) {
                             let _ = sle.insert(sf::LEDGER_ENTRY_TYPE, let_val.clone());
                         }
-                        if let Ok(bytes) = encode_stobject(&sle) {
-                            ops.push(StateOp::Insert(keylet, bytes));
-                        }
+                        let bytes = encode_stobject(&sle).map_err(|e| {
+                            format!("ledger {} ModifiedNode SLE encode failed: {e}", bl.seq)
+                        })?;
+                        ops.push(StateOp::Insert(keylet, bytes));
                     }
                 }
             } else if *node_field == sf::DELETED_NODE {
@@ -627,7 +754,7 @@ fn extract_ledger_ops(bl: &crate::BinaryLedger) -> Vec<StateOp> {
             }
         }
     }
-    ops
+    Ok(ops)
 }
 
 fn extract_h256(obj: &STObject, field: &'static xrpl_codec::SField) -> Option<[u8; 32]> {
@@ -958,8 +1085,41 @@ mod tests {
 
     #[test]
     fn decode_cpack_rejects_cumulative_decompression_bomb() {
-        // 4 slots, each 32 KiB zeros (~128 KiB total decompressed, tiny when zstd-compressed).
-        let slots = vec![vec![0u8; 32 * 1024]; 4];
+        // 4 valid verified ledgers, each ~32 KiB (~128 KiB total decompressed, tiny when zstd-compressed).
+        let mut tx = STObject::new();
+        tx.insert(sf::TRANSACTION_TYPE, STValue::UInt16(0)).unwrap();
+        tx.insert(sf::MEMO_DATA, STValue::Vl(vec![0u8; 32 * 1024]))
+            .unwrap();
+        let tx_bytes = encode_stobject(&tx).unwrap();
+        let mut meta = STObject::new();
+        meta.insert(sf::TRANSACTION_RESULT, STValue::UInt8(0))
+            .unwrap();
+        let meta_bytes = encode_stobject(&meta).unwrap();
+        let tx_root =
+            crate::export::compute_tx_tree_root(&[(tx_bytes.clone(), meta_bytes.clone())]).unwrap();
+
+        let mut slots = Vec::with_capacity(4);
+        let mut prev_hash = [0x11; 32];
+        for i in 0..4u32 {
+            let seq = 32_000 + i;
+            let mut hdr = Vec::with_capacity(118);
+            hdr.extend_from_slice(&seq.to_be_bytes());
+            hdr.extend_from_slice(&100_000_000_000_000_000u64.to_be_bytes());
+            hdr.extend_from_slice(&prev_hash);
+            hdr.extend_from_slice(&tx_root);
+            hdr.extend_from_slice(&[0xAB; 32]);
+            hdr.extend_from_slice(&700_000_000u32.to_be_bytes());
+            hdr.extend_from_slice(&700_000_004u32.to_be_bytes());
+            hdr.push(10);
+            hdr.push(0);
+            prev_hash = crate::export::sha512_half_prefixed(b"LWR\0", &[&hdr]);
+            let bl = crate::BinaryLedger {
+                seq,
+                header: hdr,
+                txs: vec![(tx_bytes.clone(), meta_bytes.clone())],
+            };
+            slots.push(crate::encode_binary_ledger(&bl));
+        }
         let pack = build_synthetic_cpack(&slots);
 
         let err = decode_cpack_to_ops_with_limit(&pack, &[], 64 * 1024).unwrap_err();
@@ -994,5 +1154,198 @@ mod tests {
             err.contains("exceeds limit"),
             "expected CHALPACK count limit error, got: {err}"
         );
+    }
+
+    #[test]
+    fn decode_cpack_fails_closed_on_empty_or_truncated_pack() {
+        let err_empty = decode_cpack_to_ops_with_limit(&[], &[], 64 * 1024).unwrap_err();
+        assert!(
+            err_empty.contains("truncated"),
+            "expected truncated error on empty slice, got: {err_empty}"
+        );
+
+        let err_short =
+            decode_cpack_to_ops_with_limit(&[0u8; TRAILER_BYTES - 1], &[], 64 * 1024).unwrap_err();
+        assert!(
+            err_short.contains("truncated"),
+            "expected truncated error on short slice, got: {err_short}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_r2_pack_fails_closed_on_missing_404_pack() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "chal-cp-404-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let store = ObjectStore::Local(tmp_dir.clone());
+
+        let err = fetch_r2_pack_with_retry(&store, "ledgers_v3/000032000.cpack")
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("missing R2 pack") || err.contains("404"),
+            "expected missing pack error, got: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn fetch_genesis_state_fails_closed_on_rpc_error_or_unvalidated() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_mock_rpc(status_line: &'static str, body: &'static str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+            format!("http://{addr}")
+        }
+
+        let http = reqwest::Client::new();
+
+        // 1. HTTP 200 with XRPL RPC error (tooBusy) must fail closed.
+        let url_busy = spawn_mock_rpc(
+            "200 OK",
+            r#"{"result":{"status":"error","error":"tooBusy"}}"#,
+        )
+        .await;
+        let err_busy = fetch_genesis_state(&http, &url_busy, 32_570)
+            .await
+            .unwrap_err();
+        assert!(
+            err_busy.contains("tooBusy"),
+            "expected tooBusy error, got: {err_busy}"
+        );
+
+        // 2. HTTP 503 must fail closed.
+        let url_503 = spawn_mock_rpc("503 Service Unavailable", "overloaded").await;
+        let err_503 = fetch_genesis_state(&http, &url_503, 32_570)
+            .await
+            .unwrap_err();
+        assert!(
+            err_503.contains("503"),
+            "expected HTTP 503 error, got: {err_503}"
+        );
+
+        // 3. Unvalidated response (validated: false) must fail closed.
+        let url_unval = spawn_mock_rpc(
+            "200 OK",
+            r#"{"result":{"status":"success","validated":false,"state":[]}}"#,
+        )
+        .await;
+        let err_unval = fetch_genesis_state(&http, &url_unval, 32_570)
+            .await
+            .unwrap_err();
+        assert!(
+            err_unval.contains("not validated"),
+            "expected unvalidated error, got: {err_unval}"
+        );
+
+        // 4. Explicit JSON `marker: null` must terminate cleanly instead of looping forever.
+        let idx_hex = "01".repeat(32);
+        let null_marker_body = format!(
+            r#"{{"result":{{"status":"success","validated":true,"marker":null,"state":[{{"index":"{idx_hex}","data":"AABB"}}]}}}}"#
+        );
+        let listener_null = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_null = listener_null.local_addr().unwrap();
+        let body_null = null_marker_body.clone();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener_null.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_null}",
+                    body_null.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let state_null = fetch_genesis_state(&http, &format!("http://{addr_null}"), 32_570)
+            .await
+            .expect("marker: null should terminate cleanly");
+        assert_eq!(state_null.len(), 1);
+
+        // 5. Repeated pagination marker must fail closed instead of looping forever.
+        let repeat_body = format!(
+            r#"{{"result":{{"status":"success","validated":true,"marker":"stuck-token","state":[{{"index":"{idx_hex}","data":"AABB"}}]}}}}"#
+        );
+        let listener_rep = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_rep = listener_rep.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener_rep.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{repeat_body}",
+                    repeat_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let err_rep = fetch_genesis_state(&http, &format!("http://{addr_rep}"), 32_570)
+            .await
+            .unwrap_err();
+        assert!(
+            err_rep.contains("repeated pagination marker"),
+            "expected repeated marker error, got: {err_rep}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_build_checkpoints_fails_closed_when_from_seq_above_genesis_without_baseline() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "chal-cp-nobase-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let store = Arc::new(ObjectStore::Local(tmp_dir.clone()));
+
+        let err = run_build_checkpoints(
+            store,
+            "https://archive.example.com".to_owned(),
+            Vec::new(),
+            500_000,
+            501_000,
+            1_000_000,
+            1,
+            "http://127.0.0.1:1".to_owned(),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("without a resumed baseline checkpoint"),
+            "expected missing baseline error, got: {err}"
+        );
+        assert!(
+            !tmp_dir.join("state_v3").exists(),
+            "no state_v3 checkpoints may be published without a baseline"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

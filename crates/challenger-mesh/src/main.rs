@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -20,7 +20,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use openssl::pkey::{Id, PKey};
 use openssl::sign::Verifier;
-use openssl::ssl::{SslConnector, SslMethod};
+use openssl::ssl::{ErrorCode, HandshakeError, SslConnector, SslMethod};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Mutex, RwLock, Semaphore};
 use tracing::{debug, info, warn};
@@ -33,6 +33,7 @@ const REGISTER_BODY_CAP_BYTES: usize = 8 * 1024;
 const MAX_TIMESTAMP_SKEW_SECS: u64 = 300;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+const PROBE_CYCLE_TIMEOUT: Duration = Duration::from_secs(7);
 const PROBE_MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_PROBES: usize = 16;
 const MAX_CONCURRENT_SEED_PROBES: usize = 8;
@@ -194,6 +195,8 @@ struct MeshNode {
     unhealthy_since: Option<u64>,
     #[serde(skip)]
     last_signed_timestamp: u64,
+    #[serde(skip)]
+    url_generation: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -281,6 +284,7 @@ impl MeshNode {
             last_healthy_at: 0,
             unhealthy_since: Some(now_unix_secs()),
             last_signed_timestamp: 0,
+            url_generation: 0,
         }
     }
 
@@ -1000,7 +1004,7 @@ async fn register_handler(
     let normalized_pk = req.pub_key_hex.to_ascii_lowercase();
     let mut nodes = state.nodes.write().await;
 
-    if let Some(existing) = nodes.get_mut(&req.id) {
+    if let Some(existing) = nodes.get(&req.id) {
         match existing.pub_key_hex.as_deref() {
             Some(existing_pk) if existing_pk.eq_ignore_ascii_case(&normalized_pk) => {
                 if req.timestamp <= existing.last_signed_timestamp {
@@ -1010,6 +1014,44 @@ async fn register_handler(
                     );
                 }
                 let url_changed = req.url.trim_end_matches('/') != existing.url;
+                let existing_is_seed = existing.is_seed;
+                let existing_url = existing.url.clone();
+                let existing_healthy = existing.healthy;
+                let existing_peers = existing.peers;
+                let existing_clients = existing.clients;
+                let existing_latest_ledger_seq = existing.latest_ledger_seq;
+                let existing_last_checked_at = existing.last_checked_at;
+                let existing_last_healthy_at = existing.last_healthy_at;
+                let existing_registered_at = existing.registered_at;
+                let existing_unhealthy_since = existing.unhealthy_since;
+                let existing_url_generation = existing.url_generation;
+
+                if url_changed && !existing_is_seed {
+                    if let Some(new_apex) = extract_apex_domain(&req.url) {
+                        let apex_changed = extract_apex_domain(&existing_url).as_deref()
+                            != Some(new_apex.as_str());
+                        if apex_changed {
+                            let per_apex_count = nodes
+                                .values()
+                                .filter(|n| {
+                                    !n.is_seed
+                                        && n.id != req.id
+                                        && extract_apex_domain(&n.url).as_deref()
+                                            == Some(new_apex.as_str())
+                                })
+                                .count();
+                            if per_apex_count >= MAX_NODES_PER_APEX_DOMAIN {
+                                return json_error(
+                                    StatusCode::TOO_MANY_REQUESTS,
+                                    format!(
+                                        "domain '{new_apex}' reached maximum node limit ({MAX_NODES_PER_APEX_DOMAIN})"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+
                 let mut updated_node = MeshNode::from_parts(
                     req.id.clone(),
                     req.url,
@@ -1020,30 +1062,47 @@ async fn register_handler(
                     req.capabilities,
                     Some(normalized_pk),
                 );
-                updated_node.is_seed = existing.is_seed;
-                updated_node.registered_at = now;
+                updated_node.is_seed = existing_is_seed;
                 updated_node.last_signed_timestamp = req.timestamp;
                 if url_changed {
                     // MESH-CRIT-02: Always reset health telemetry when URL changes to
                     // prevent health-preservation URL swaps before probing the new target.
+                    updated_node.url_generation = existing_url_generation.saturating_add(1);
                     updated_node.healthy = false;
                     updated_node.peers = 0;
                     updated_node.clients = 0;
                     updated_node.latest_ledger_seq = 0;
                     updated_node.last_checked_at = 0;
                     updated_node.last_healthy_at = 0;
-                    updated_node.unhealthy_since = Some(now);
+                    if existing_healthy {
+                        // A verified-healthy node migrating URLs gets a fresh probe grace window.
+                        updated_node.registered_at = now;
+                        updated_node.unhealthy_since = Some(now);
+                    } else {
+                        // Preserve earliest eviction timers so URL toggling cannot defeat eviction.
+                        updated_node.registered_at = existing_registered_at;
+                        updated_node.unhealthy_since = Some(
+                            existing_unhealthy_since
+                                .unwrap_or(existing_registered_at)
+                                .min(now),
+                        );
+                    }
                 } else {
-                    // Preserve last observed health telemetry across operator metadata refreshes.
-                    updated_node.healthy = existing.healthy;
-                    updated_node.peers = existing.peers;
-                    updated_node.clients = existing.clients;
-                    updated_node.latest_ledger_seq = existing.latest_ledger_seq;
-                    updated_node.last_checked_at = existing.last_checked_at;
-                    updated_node.last_healthy_at = existing.last_healthy_at;
-                    updated_node.unhealthy_since = existing.unhealthy_since;
+                    // Preserve original registration time and last observed health telemetry
+                    // across operator metadata refreshes so re-registering cannot reset eviction.
+                    updated_node.url_generation = existing_url_generation;
+                    updated_node.registered_at = existing_registered_at;
+                    updated_node.healthy = existing_healthy;
+                    updated_node.peers = existing_peers;
+                    updated_node.clients = existing_clients;
+                    updated_node.latest_ledger_seq = existing_latest_ledger_seq;
+                    updated_node.last_checked_at = existing_last_checked_at;
+                    updated_node.last_healthy_at = existing_last_healthy_at;
+                    updated_node.unhealthy_since = existing_unhealthy_since;
                 }
-                *existing = updated_node;
+                if let Some(slot) = nodes.get_mut(&req.id) {
+                    *slot = updated_node;
+                }
                 info!(id = %req.id, url_changed, "updated registered mesh node");
                 return (
                     StatusCode::OK,
@@ -1280,23 +1339,65 @@ async fn resolve_probe_target(
     Ok((parsed, target_addr))
 }
 
-fn probe_https_health_resolved_blocking(
+struct TokioIoAdapter(tokio::net::TcpStream);
+
+impl Read for TokioIoAdapter {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.try_read(buf)
+    }
+}
+
+impl Write for TokioIoAdapter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.try_write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn probe_https_health_resolved_async(
+    connector: &SslConnector,
     parsed: &ParsedHttpsUrl,
     target_addr: SocketAddr,
 ) -> Result<ProbeOutcome, String> {
-    let tcp = TcpStream::connect_timeout(&target_addr, PROBE_TIMEOUT)
+    let tcp = tokio::net::TcpStream::connect(target_addr)
+        .await
         .map_err(|e| format!("tcp connect failed: {e}"))?;
-    tcp.set_read_timeout(Some(PROBE_TIMEOUT))
-        .map_err(|e| format!("set_read_timeout failed: {e}"))?;
-    tcp.set_write_timeout(Some(PROBE_TIMEOUT))
-        .map_err(|e| format!("set_write_timeout failed: {e}"))?;
 
-    let connector = SslConnector::builder(SslMethod::tls())
-        .map_err(|e| format!("tls connector init failed: {e}"))?
-        .build();
-    let mut tls = connector
-        .connect(&parsed.host, tcp)
-        .map_err(|e| format!("tls handshake failed: {e}"))?;
+    let mut handshake = connector.connect(&parsed.host, TokioIoAdapter(tcp));
+    let mut tls = loop {
+        match handshake {
+            Ok(stream) => break stream,
+            Err(HandshakeError::WouldBlock(mid)) => {
+                match mid.error().code() {
+                    ErrorCode::WANT_READ => {
+                        mid.get_ref()
+                            .0
+                            .readable()
+                            .await
+                            .map_err(|e| format!("tcp readable failed during tls handshake: {e}"))?;
+                    }
+                    ErrorCode::WANT_WRITE => {
+                        mid.get_ref()
+                            .0
+                            .writable()
+                            .await
+                            .map_err(|e| format!("tcp writable failed during tls handshake: {e}"))?;
+                    }
+                    _ => return Err(format!("tls handshake failed: {}", mid.error())),
+                }
+                handshake = mid.handshake();
+            }
+            Err(HandshakeError::Failure(mid)) => {
+                return Err(format!("tls handshake failed: {}", mid.error()));
+            }
+            Err(HandshakeError::SetupFailure(e)) => {
+                return Err(format!("tls handshake setup failed: {e}"));
+            }
+        }
+    };
 
     let host_header = if parsed.port == 443 {
         parsed.host.clone()
@@ -1307,21 +1408,36 @@ fn probe_https_health_resolved_blocking(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: challenger-mesh/0.1\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
         parsed.path_and_query, host_header
     );
-    tls.write_all(req.as_bytes())
-        .map_err(|e| format!("http write failed: {e}"))?;
+    let req_bytes = req.as_bytes();
+    let mut written = 0;
+    while written < req_bytes.len() {
+        match tls.ssl_write(&req_bytes[written..]) {
+            Ok(0) => return Err("http write closed early".to_string()),
+            Ok(n) => written += n,
+            Err(e) => match e.code() {
+                ErrorCode::WANT_READ => {
+                    tls.get_ref()
+                        .0
+                        .readable()
+                        .await
+                        .map_err(|e| format!("tcp readable failed during http write: {e}"))?;
+                }
+                ErrorCode::WANT_WRITE => {
+                    tls.get_ref()
+                        .0
+                        .writable()
+                        .await
+                        .map_err(|e| format!("tcp writable failed during http write: {e}"))?;
+                }
+                _ => return Err(format!("http write failed: {e}")),
+            },
+        }
+    }
 
-    let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 2048];
     loop {
-        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
-            return Err("http probe wall-clock deadline exceeded".to_string());
-        };
-        if rem.is_zero() {
-            return Err("http probe wall-clock deadline exceeded".to_string());
-        }
-        let _ = tls.get_ref().set_read_timeout(Some(rem));
-        match tls.read(&mut chunk) {
+        match tls.ssl_read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
                 if buf.len().saturating_add(n) > PROBE_MAX_RESPONSE_BYTES {
@@ -1329,13 +1445,25 @@ fn probe_https_health_resolved_blocking(
                 }
                 buf.extend_from_slice(&chunk[..n]);
             }
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                return Err("http probe read timed out".to_string());
-            }
-            Err(e) => return Err(format!("http read failed: {e}")),
+            Err(e) => match e.code() {
+                ErrorCode::WANT_READ => {
+                    tls.get_ref()
+                        .0
+                        .readable()
+                        .await
+                        .map_err(|e| format!("tcp readable failed during http read: {e}"))?;
+                }
+                ErrorCode::WANT_WRITE => {
+                    tls.get_ref()
+                        .0
+                        .writable()
+                        .await
+                        .map_err(|e| format!("tcp writable failed during http read: {e}"))?;
+                }
+                ErrorCode::ZERO_RETURN => break,
+                ErrorCode::SYSCALL if e.io_error().is_none() => break,
+                _ => return Err(format!("http read failed: {e}")),
+            },
         }
     }
 
@@ -1387,50 +1515,81 @@ fn decode_chunked_body(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-async fn run_probe_cycle(state: &Arc<AppState>) {
-    let targets: Vec<(String, String, bool)> = {
+enum ProbeTaskResult {
+    Completed(Result<ProbeOutcome, String>),
+    SkippedBusy,
+}
+
+async fn run_probe_cycle_with<R, RFut, P, PFut>(
+    state: &Arc<AppState>,
+    seed_sem: Arc<Semaphore>,
+    community_sem: Arc<Semaphore>,
+    probe_timeout: Duration,
+    cycle_timeout: Duration,
+    resolver: R,
+    prober: P,
+) where
+    R: Fn(String, bool) -> RFut + Send + Sync + 'static,
+    RFut: std::future::Future<Output = Result<(ParsedHttpsUrl, SocketAddr), String>> + Send + 'static,
+    P: Fn(ParsedHttpsUrl, SocketAddr) -> PFut + Send + Sync + 'static,
+    PFut: std::future::Future<Output = Result<ProbeOutcome, String>> + Send + 'static,
+{
+    let targets: Vec<(String, String, String, bool, u64)> = {
         let guard = state.nodes.read().await;
         guard
             .values()
-            .map(|n| (n.id.clone(), n.health_url.clone(), n.is_seed))
+            .map(|n| {
+                (
+                    n.id.clone(),
+                    n.url.clone(),
+                    n.health_url.clone(),
+                    n.is_seed,
+                    n.url_generation,
+                )
+            })
             .collect()
     };
 
-    let seed_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SEED_PROBES));
-    let community_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES));
+    let cycle_deadline = tokio::time::Instant::now() + cycle_timeout;
+    let resolver = Arc::new(resolver);
+    let prober = Arc::new(prober);
     let mut handles = Vec::with_capacity(targets.len());
-    for (id, health_url, is_seed) in targets {
+    for (id, probed_url, health_url, is_seed, probed_gen) in targets {
         let sem = if is_seed {
             Arc::clone(&seed_sem)
         } else {
             Arc::clone(&community_sem)
         };
+        let resolver = Arc::clone(&resolver);
+        let prober = Arc::clone(&prober);
         handles.push(tokio::spawn(async move {
-            // Resolve DNS asynchronously with a bounded timeout BEFORE acquiring any
-            // blocking probe slot so blackholed community domains cannot stall the prober.
-            let (parsed, target_addr) = match resolve_probe_target(&health_url, is_seed).await {
-                Ok(v) => v,
-                Err(e) => return (id, Err(e)),
+            // Acquire concurrency semaphore BEFORE DNS lookup so blackholed community
+            // domains cannot fan out unbounded tokio::net::lookup_host blocking threads.
+            // If waiting for a permit exceeds the cycle deadline, skip without marking
+            // the queued node unhealthy.
+            let _permit = match tokio::time::timeout_at(cycle_deadline, sem.acquire_owned()).await {
+                Ok(Ok(p)) => p,
+                Ok(Err(_)) | Err(_) => {
+                    return (id, probed_url, probed_gen, ProbeTaskResult::SkippedBusy);
+                }
             };
-            let permit = match sem.acquire_owned().await {
-                Ok(p) => p,
-                Err(e) => return (id, Err(format!("probe semaphore closed: {e}"))),
+
+            let probe_fut = async move {
+                let (parsed, target_addr) = resolver(health_url, is_seed).await?;
+                // Enforce a single strict wall-clock deadline over async TCP + TLS + HTTP
+                // so slow-loris handshakes immediately drop sockets and release permits.
+                tokio::time::timeout(probe_timeout, prober(parsed, target_addr))
+                    .await
+                    .map_err(|_| "http probe wall-clock deadline exceeded".to_string())?
             };
-            let res = tokio::time::timeout(
-                PROBE_TIMEOUT + Duration::from_secs(2),
-                tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    probe_https_health_resolved_blocking(&parsed, target_addr)
-                }),
-            )
-            .await;
-            let outcome = match res {
-                Ok(Ok(Ok(o))) => Ok(o),
-                Ok(Ok(Err(e))) => Err(e),
-                Ok(Err(e)) => Err(format!("probe task join error: {e}")),
-                Err(_) => Err("probe task wall-clock timeout".to_string()),
+
+            let task_result = match tokio::time::timeout_at(cycle_deadline, probe_fut).await {
+                Ok(res) => ProbeTaskResult::Completed(res),
+                // Cycle deadline fired before this node received its full probe_timeout:
+                // treat as skipped-busy so healthy queued nodes are not falsely marked unhealthy.
+                Err(_) => ProbeTaskResult::SkippedBusy,
             };
-            (id, outcome)
+            (id, probed_url, probed_gen, task_result)
         }));
     }
 
@@ -1444,8 +1603,21 @@ async fn run_probe_cycle(state: &Arc<AppState>) {
 
     {
         let mut guard = state.nodes.write().await;
-        for (id, outcome) in results {
+        for (id, probed_url, probed_gen, task_result) in results {
+            let ProbeTaskResult::Completed(outcome) = task_result else {
+                debug!(id = %id, "probe skipped due to cycle concurrency budget");
+                continue;
+            };
             if let Some(node) = guard.get_mut(&id) {
+                if node.url_generation != probed_gen || node.url != probed_url {
+                    debug!(
+                        id = %id,
+                        probed_gen,
+                        current_gen = node.url_generation,
+                        "discarding stale probe result after URL change"
+                    );
+                    continue;
+                }
                 node.last_checked_at = checked_at;
                 match outcome {
                     Ok(o) => {
@@ -1481,6 +1653,31 @@ async fn run_probe_cycle(state: &Arc<AppState>) {
     }
 
     state.probe_cycles_total.fetch_add(1, Ordering::Relaxed);
+}
+
+async fn run_probe_cycle(state: &Arc<AppState>) {
+    let connector = match SslConnector::builder(SslMethod::tls()) {
+        Ok(b) => Arc::new(b.build()),
+        Err(e) => {
+            warn!(error = %e, "failed to initialize TLS connector for probe cycle");
+            return;
+        }
+    };
+    let seed_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SEED_PROBES));
+    let community_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES));
+    run_probe_cycle_with(
+        state,
+        seed_sem,
+        community_sem,
+        PROBE_TIMEOUT,
+        PROBE_CYCLE_TIMEOUT,
+        |health_url, is_seed| async move { resolve_probe_target(&health_url, is_seed).await },
+        move |parsed, target_addr| {
+            let connector = Arc::clone(&connector);
+            async move { probe_https_health_resolved_async(&connector, &parsed, target_addr).await }
+        },
+    )
+    .await;
 }
 
 async fn prober_loop(
@@ -2433,5 +2630,570 @@ mod tests {
         let res = tokio::time::timeout(Duration::from_secs(5), run_probe_cycle(&state)).await;
         assert!(res.is_ok(), "probe cycle must complete within bounded timeout");
         assert_eq!(state.probe_cycles_total.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn existing_node_url_update_enforces_apex_domain_cap() {
+        let state = test_state();
+        let app = build_router(Arc::clone(&state));
+        let ts = now_unix_secs();
+
+        // Register MAX_NODES_PER_APEX_DOMAIN (8) nodes on victim.example using distinct keys.
+        let mut first_key_and_pk = None;
+        for i in 0..MAX_NODES_PER_APEX_DOMAIN {
+            let (key, pk_hex) = generate_ed25519_keypair();
+            let id = format!("apex-node-{i}");
+            let url = format!("https://n{i}.victim.example");
+            let sig = sign_registration(&key, &id, &url, "eu-central", "free", ts);
+            let payload = json!({
+                "id": id,
+                "url": url,
+                "region": "eu-central",
+                "kind": "relay",
+                "tier": "free",
+                "pub_key_hex": pk_hex,
+                "timestamp": ts,
+                "sig_hex": sig
+            });
+            let (status, body) = send_register(&app, &payload).await;
+            assert_eq!(status, StatusCode::OK, "i={i} body={body}");
+            if i == 0 {
+                first_key_and_pk = Some((key, pk_hex));
+            }
+        }
+
+        // Register a 9th node on a different apex domain under a new key.
+        let (key9, pk9) = generate_ed25519_keypair();
+        let id9 = "apex-node-other";
+        let url9 = "https://other.example.net";
+        let sig9 = sign_registration(&key9, id9, url9, "eu-central", "free", ts);
+        let payload9 = json!({
+            "id": id9,
+            "url": url9,
+            "region": "eu-central",
+            "kind": "relay",
+            "tier": "free",
+            "pub_key_hex": pk9,
+            "timestamp": ts,
+            "sig_hex": sig9
+        });
+        let (s9, b9) = send_register(&app, &payload9).await;
+        assert_eq!(s9, StatusCode::OK, "body: {b9}");
+
+        // Attempt to move the 9th node onto victim.example via update -> must be 429.
+        let ts_move = ts + 1;
+        let move_url = "https://n9.victim.example";
+        let sig_move = sign_registration(&key9, id9, move_url, "eu-central", "free", ts_move);
+        let payload_move = json!({
+            "id": id9,
+            "url": move_url,
+            "region": "eu-central",
+            "kind": "relay",
+            "tier": "free",
+            "pub_key_hex": pk9,
+            "timestamp": ts_move,
+            "sig_hex": sig_move
+        });
+        let (status_move, body_move) = send_register(&app, &payload_move).await;
+        assert_eq!(
+            status_move,
+            StatusCode::TOO_MANY_REQUESTS,
+            "expected 429 on apex bypass update, got {status_move}: {body_move}"
+        );
+        // Verify the 9th node's URL was NOT mutated.
+        {
+            let guard = state.nodes.read().await;
+            assert_eq!(guard.get(id9).unwrap().url, url9);
+        }
+
+        // Updating one of the existing 8 nodes within the SAME apex domain must still succeed.
+        let (key0, pk0) = first_key_and_pk.unwrap();
+        let same_apex_url = "https://n0-v2.victim.example";
+        let sig_same_apex =
+            sign_registration(&key0, "apex-node-0", same_apex_url, "eu-central", "free", ts + 1);
+        let payload_same_apex = json!({
+            "id": "apex-node-0",
+            "url": same_apex_url,
+            "region": "eu-central",
+            "kind": "relay",
+            "tier": "free",
+            "pub_key_hex": pk0,
+            "timestamp": ts + 1,
+            "sig_hex": sig_same_apex
+        });
+        let (status_same, body_same) = send_register(&app, &payload_same_apex).await;
+        assert_eq!(status_same, StatusCode::OK, "body: {body_same}");
+    }
+
+    #[tokio::test]
+    async fn existing_node_update_preserves_eviction_timers_for_unhealthy_nodes() {
+        let state = test_state();
+        let app = build_router(Arc::clone(&state));
+        let (key, pk_hex) = generate_ed25519_keypair();
+        let ts = now_unix_secs();
+        let id = "evict-timer-node";
+        let url1 = "https://dead1.example.com";
+
+        let sig1 = sign_registration(&key, id, url1, "eu-central", "free", ts);
+        let payload1 = json!({
+            "id": id,
+            "url": url1,
+            "region": "eu-central",
+            "kind": "relay",
+            "tier": "free",
+            "pub_key_hex": pk_hex,
+            "timestamp": ts,
+            "sig_hex": sig1
+        });
+        let (s1, _) = send_register(&app, &payload1).await;
+        assert_eq!(s1, StatusCode::OK);
+
+        // Age the never-healthy node to just before eviction.
+        let old_ts = ts.saturating_sub(EVICT_NEVER_HEALTHY_AFTER_SECS - 1);
+        {
+            let mut guard = state.nodes.write().await;
+            let n = guard.get_mut(id).unwrap();
+            n.healthy = false;
+            n.last_healthy_at = 0;
+            n.registered_at = old_ts;
+            n.unhealthy_since = Some(old_ts);
+        }
+
+        // Toggle URL path -> must NOT reset registered_at or unhealthy_since.
+        let ts2 = ts + 1;
+        let url2 = "https://dead1.example.com/v2";
+        let sig2 = sign_registration(&key, id, url2, "eu-central", "free", ts2);
+        let payload2 = json!({
+            "id": id,
+            "url": url2,
+            "region": "eu-central",
+            "kind": "relay",
+            "tier": "free",
+            "pub_key_hex": pk_hex,
+            "timestamp": ts2,
+            "sig_hex": sig2
+        });
+        let (s2, b2) = send_register(&app, &payload2).await;
+        assert_eq!(s2, StatusCode::OK, "body: {b2}");
+        {
+            let guard = state.nodes.read().await;
+            let n = guard.get(id).unwrap();
+            assert_eq!(n.registered_at, old_ts, "registered_at must not be reset on URL toggle");
+            assert_eq!(
+                n.unhealthy_since,
+                Some(old_ts),
+                "unhealthy_since must not be reset on URL toggle"
+            );
+            assert_eq!(n.last_healthy_at, 0);
+        }
+
+        // Same-URL metadata refresh while unhealthy -> also must NOT reset registered_at or unhealthy_since.
+        let ts3 = ts + 2;
+        let sig3 = sign_registration(&key, id, url2, "us-east", "free", ts3);
+        let payload3 = json!({
+            "id": id,
+            "url": url2,
+            "region": "us-east",
+            "kind": "relay",
+            "tier": "free",
+            "pub_key_hex": pk_hex,
+            "timestamp": ts3,
+            "sig_hex": sig3
+        });
+        let (s3, b3) = send_register(&app, &payload3).await;
+        assert_eq!(s3, StatusCode::OK, "body: {b3}");
+        {
+            let guard = state.nodes.read().await;
+            let n = guard.get(id).unwrap();
+            assert_eq!(n.registered_at, old_ts, "registered_at must not be reset on refresh");
+            assert_eq!(
+                n.unhealthy_since,
+                Some(old_ts),
+                "unhealthy_since must not be reset on refresh"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_cycle_bounds_community_dns_fanout_by_community_sem() {
+        use std::sync::atomic::AtomicUsize;
+
+        let mut seed = MeshNode::from_parts(
+            "seed-dns-isolated".to_string(),
+            "https://seed.challenger.sh".to_string(),
+            "relay".to_string(),
+            "eu-central".to_string(),
+            "free".to_string(),
+            None,
+            vec![],
+            None,
+        );
+        seed.is_seed = true;
+        let mut nodes = vec![seed];
+        for i in 0..64 {
+            nodes.push(MeshNode::from_parts(
+                format!("comm-dns-{i}"),
+                format!("https://slow-dns-{i}.example.com"),
+                "relay".to_string(),
+                "eu-central".to_string(),
+                "free".to_string(),
+                None,
+                vec![],
+                Some("22".repeat(32)),
+            ));
+        }
+
+        let state = Arc::new(AppState::new(Network::Mainnet, nodes));
+        let seed_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SEED_PROBES));
+        let community_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES));
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+
+        let in_flight_clone = Arc::clone(&in_flight);
+        let peak_clone = Arc::clone(&peak_in_flight);
+        let started = std::time::Instant::now();
+
+        run_probe_cycle_with(
+            &state,
+            Arc::clone(&seed_sem),
+            Arc::clone(&community_sem),
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            move |health_url, is_seed| {
+                let in_flight = Arc::clone(&in_flight_clone);
+                let peak = Arc::clone(&peak_clone);
+                async move {
+                    if !is_seed {
+                        let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(cur, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        return Err("simulated slow community dns failure".to_string());
+                    }
+                    let parsed = parse_and_validate_https_url_inner(&health_url, true)?;
+                    Ok((parsed, SocketAddr::from(([127, 0, 0, 1], 443))))
+                }
+            },
+            |_parsed, _addr| async move {
+                Ok(ProbeOutcome {
+                    healthy: true,
+                    peers: 10,
+                    clients: 2,
+                    latest_ledger_seq: 95_000_123,
+                })
+            },
+        )
+        .await;
+
+        let elapsed = started.elapsed();
+        let observed_peak = peak_in_flight.load(Ordering::SeqCst);
+        assert!(
+            observed_peak > 0 && observed_peak <= MAX_CONCURRENT_PROBES,
+            "peak concurrent community DNS lookups ({observed_peak}) must be in 1..={MAX_CONCURRENT_PROBES}"
+        );
+        assert!(
+            elapsed < PROBE_TIMEOUT,
+            "probe cycle with seed isolation should complete well within PROBE_TIMEOUT (took {elapsed:?})"
+        );
+        assert_eq!(
+            community_sem.available_permits(),
+            MAX_CONCURRENT_PROBES,
+            "all community_sem permits must be released"
+        );
+        let guard = state.nodes.read().await;
+        assert!(
+            guard.get("seed-dns-isolated").unwrap().healthy,
+            "seed node must be marked healthy"
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_loris_tls_handshake_does_not_stall_prober_or_leak_permits() {
+        use tokio::io::AsyncWriteExt;
+
+        // Spawn 20 local TCP servers that accept connections and trickle 1 byte every 500ms
+        // during TLS handshake to simulate a slow-loris TLS attack.
+        let mut addrs = Vec::with_capacity(20);
+        let mut server_tasks = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind slow-loris listener");
+            let addr = listener.local_addr().unwrap();
+            addrs.push(addr);
+            server_tasks.push(tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        for _ in 0..60 {
+                            if sock.write_all(&[0x16]).await.is_err() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                    });
+                }
+            }));
+        }
+
+        let mut seed = MeshNode::from_parts(
+            "seed-healthy".to_string(),
+            "https://seed.challenger.sh".to_string(),
+            "relay".to_string(),
+            "eu-central".to_string(),
+            "free".to_string(),
+            None,
+            vec![],
+            None,
+        );
+        seed.is_seed = true;
+        let mut nodes = vec![seed];
+        for i in 0..20 {
+            nodes.push(MeshNode::from_parts(
+                format!("slow-loris-{i}"),
+                format!("https://slow-{i}.example.com"),
+                "relay".to_string(),
+                "eu-central".to_string(),
+                "free".to_string(),
+                None,
+                vec![],
+                Some("33".repeat(32)),
+            ));
+        }
+
+        let state = Arc::new(AppState::new(Network::Mainnet, nodes));
+        let seed_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SEED_PROBES));
+        let community_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES));
+        let connector = Arc::new(SslConnector::builder(SslMethod::tls()).unwrap().build());
+        let addr_map: Arc<HashMap<String, SocketAddr>> = Arc::new(
+            addrs
+                .iter()
+                .enumerate()
+                .map(|(i, &a)| (format!("https://slow-{i}.example.com/health"), a))
+                .collect(),
+        );
+
+        let probe_timeout = Duration::from_secs(1);
+        let cycle_timeout = Duration::from_secs(2);
+        let started = std::time::Instant::now();
+
+        run_probe_cycle_with(
+            &state,
+            Arc::clone(&seed_sem),
+            Arc::clone(&community_sem),
+            probe_timeout,
+            cycle_timeout,
+            {
+                let addr_map = Arc::clone(&addr_map);
+                move |health_url, is_seed| {
+                    let addr_map = Arc::clone(&addr_map);
+                    async move {
+                        let parsed = parse_and_validate_https_url_inner(&health_url, is_seed)?;
+                        if is_seed {
+                            return Ok((parsed, SocketAddr::from(([127, 0, 0, 1], 443))));
+                        }
+                        let addr = *addr_map
+                            .get(&health_url)
+                            .ok_or_else(|| "missing slow-loris addr".to_string())?;
+                        Ok((parsed, addr))
+                    }
+                }
+            },
+            {
+                let connector = Arc::clone(&connector);
+                move |parsed, target_addr| {
+                    let connector = Arc::clone(&connector);
+                    async move {
+                        if parsed.host == "seed.challenger.sh" {
+                            return Ok(ProbeOutcome {
+                                healthy: true,
+                                peers: 15,
+                                clients: 4,
+                                latest_ledger_seq: 95_000_555,
+                            });
+                        }
+                        probe_https_health_resolved_async(&connector, &parsed, target_addr).await
+                    }
+                }
+            },
+        )
+        .await;
+
+        let elapsed = started.elapsed();
+        for t in server_tasks {
+            t.abort();
+        }
+
+        assert!(
+            elapsed <= cycle_timeout + Duration::from_secs(1),
+            "run_probe_cycle must complete within bounded cycle deadline (took {elapsed:?})"
+        );
+        assert_eq!(
+            community_sem.available_permits(),
+            MAX_CONCURRENT_PROBES,
+            "all community_sem permits must be released after slow-loris timeouts"
+        );
+        assert_eq!(
+            seed_sem.available_permits(),
+            MAX_CONCURRENT_SEED_PROBES,
+            "all seed_sem permits must be released"
+        );
+        let guard = state.nodes.read().await;
+        assert!(
+            guard.get("seed-healthy").unwrap().healthy,
+            "healthy seed must be marked healthy despite slow-loris community nodes"
+        );
+        for i in 0..20 {
+            assert!(
+                !guard.get(&format!("slow-loris-{i}")).unwrap().healthy,
+                "slow-loris-{i} must be marked unhealthy"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_probe_result_for_old_url_is_discarded_after_url_change() {
+        use tokio::sync::Notify;
+
+        let state = Arc::new(AppState::new(Network::Mainnet, vec![]));
+        let app = build_router(Arc::clone(&state));
+        let (key, pk_hex) = generate_ed25519_keypair();
+        let ts = now_unix_secs();
+        let id = "race-url-node";
+        let old_url = "https://old-healthy.example.com";
+
+        let sig1 = sign_registration(&key, id, old_url, "eu-central", "free", ts);
+        let payload1 = json!({
+            "id": id,
+            "url": old_url,
+            "region": "eu-central",
+            "kind": "relay",
+            "tier": "free",
+            "pub_key_hex": pk_hex,
+            "timestamp": ts,
+            "sig_hex": sig1
+        });
+        let (s1, b1) = send_register(&app, &payload1).await;
+        assert_eq!(s1, StatusCode::OK, "body: {b1}");
+
+        let probe_started = Arc::new(Notify::new());
+        let allow_probe_finish = Arc::new(Notify::new());
+        let state_for_probe = Arc::clone(&state);
+        let started_clone = Arc::clone(&probe_started);
+        let finish_clone = Arc::clone(&allow_probe_finish);
+
+        let probe_task = tokio::spawn(async move {
+            let seed_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SEED_PROBES));
+            let community_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES));
+            run_probe_cycle_with(
+                &state_for_probe,
+                seed_sem,
+                community_sem,
+                Duration::from_secs(5),
+                Duration::from_secs(7),
+                |health_url, is_seed| async move {
+                    let parsed = parse_and_validate_https_url_inner(&health_url, is_seed)?;
+                    Ok((parsed, SocketAddr::from(([127, 0, 0, 1], 443))))
+                },
+                move |_parsed, _addr| {
+                    let started = Arc::clone(&started_clone);
+                    let finish = Arc::clone(&finish_clone);
+                    async move {
+                        started.notify_one();
+                        finish.notified().await;
+                        Ok(ProbeOutcome {
+                            healthy: true,
+                            peers: 42,
+                            clients: 9,
+                            latest_ledger_seq: 95_123_456,
+                        })
+                    }
+                },
+            )
+            .await;
+        });
+
+        // Wait until the probe for old_url is in flight.
+        probe_started.notified().await;
+
+        // Swap the node's URL while the old_url probe is still in flight.
+        let new_url = "https://new-unverified.example.com";
+        let ts2 = ts + 1;
+        let sig2 = sign_registration(&key, id, new_url, "eu-central", "free", ts2);
+        let payload2 = json!({
+            "id": id,
+            "url": new_url,
+            "region": "eu-central",
+            "kind": "relay",
+            "tier": "free",
+            "pub_key_hex": pk_hex,
+            "timestamp": ts2,
+            "sig_hex": sig2
+        });
+        let (s2, b2) = send_register(&app, &payload2).await;
+        assert_eq!(s2, StatusCode::OK, "body: {b2}");
+
+        // Let the stale probe for old_url complete with healthy=true.
+        allow_probe_finish.notify_one();
+        probe_task.await.unwrap();
+
+        // Stale probe result MUST be discarded: new_url remains unhealthy with eviction timer intact.
+        let guard = state.nodes.read().await;
+        let node = guard.get(id).unwrap();
+        assert_eq!(node.url, new_url);
+        assert_eq!(node.url_generation, 1);
+        assert!(!node.healthy, "stale probe result must not mark new URL healthy");
+        assert_eq!(node.peers, 0);
+        assert_eq!(node.last_healthy_at, 0);
+        assert!(node.unhealthy_since.is_some());
+    }
+
+    #[tokio::test]
+    async fn queued_healthy_node_skipped_on_cycle_timeout_remains_healthy() {
+        let now = now_unix_secs();
+        let mut healthy_node = MeshNode::from_parts(
+            "queued-healthy-node".to_string(),
+            "https://healthy-queued.example.com".to_string(),
+            "relay".to_string(),
+            "eu-central".to_string(),
+            "free".to_string(),
+            None,
+            vec![],
+            Some("44".repeat(32)),
+        );
+        healthy_node.healthy = true;
+        healthy_node.peers = 7;
+        healthy_node.last_healthy_at = now;
+        healthy_node.unhealthy_since = None;
+
+        let state = Arc::new(AppState::new(Network::Mainnet, vec![healthy_node]));
+        let seed_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SEED_PROBES));
+        // Create a 1-permit community semaphore and hold its only permit to simulate
+        // all slots saturated by slow probes until cycle_timeout expires.
+        let community_sem = Arc::new(Semaphore::new(1));
+        let _held_permit = community_sem.clone().acquire_owned().await.unwrap();
+
+        run_probe_cycle_with(
+            &state,
+            seed_sem,
+            Arc::clone(&community_sem),
+            Duration::from_millis(500),
+            Duration::from_millis(100),
+            |health_url, is_seed| async move {
+                let parsed = parse_and_validate_https_url_inner(&health_url, is_seed)?;
+                Ok((parsed, SocketAddr::from(([127, 0, 0, 1], 443))))
+            },
+            |_parsed, _addr| async move { Err("should not run while semaphore saturated".to_string()) },
+        )
+        .await;
+
+        let guard = state.nodes.read().await;
+        let node = guard.get("queued-healthy-node").unwrap();
+        assert!(
+            node.healthy,
+            "queued healthy node skipped due to semaphore saturation must remain healthy"
+        );
+        assert_eq!(node.peers, 7);
+        assert_eq!(node.unhealthy_since, None);
     }
 }

@@ -1,6 +1,5 @@
 //! Challenger Mesh telemetry, relay health, join guide, and key-free submit pre-flight tools.
 
-use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::{Arc, OnceLock};
@@ -1136,13 +1135,36 @@ pub async fn tool_submit_preflight(rpc: Option<&RpcClient>, args: &Value) -> Res
     };
 
     let tx_hash = hex::encode_upper(sha512_half_prefixed(HashPrefix::TransactionId, &[&raw_tx]));
-    let tx_type = tx_obj
+    let tx_type_enum = tx_obj
         .get_u16(&sf::TRANSACTION_TYPE)
-        .and_then(TransactionType::from_u16)
-        .map(|t| t.name().to_owned());
+        .and_then(TransactionType::from_u16);
+    let tx_type = tx_type_enum.map(|t| t.name().to_owned());
     let sequence = tx_obj.get_u32(&sf::SEQUENCE);
     let ticket_sequence = tx_obj.get_u32(&sf::TICKET_SEQUENCE);
     let last_ledger_seq = tx_obj.get_u32(&sf::LAST_LEDGER_SEQUENCE);
+
+    if matches!(
+        tx_type_enum,
+        Some(TransactionType::EnableAmendment | TransactionType::SetFee | TransactionType::UNLModify)
+    ) {
+        return Ok(preflight_result(
+            false,
+            "temINVALID",
+            -271,
+            "Pseudo-transactions cannot be submitted by clients.",
+            Some(tx_hash),
+            tx_type,
+            tx_obj.get_account(&sf::ACCOUNT).map(|a| a.to_base58()),
+            None,
+            sequence,
+            json!({
+                "hex_decoded": true,
+                "canonical_stobject": true,
+                "signature_valid": false,
+                "rpc_checked": false,
+            }),
+        ));
+    }
 
     let Some(account_id) = tx_obj.get_account(&sf::ACCOUNT) else {
         return Ok(preflight_result(
@@ -1214,6 +1236,7 @@ pub async fn tool_submit_preflight(rpc: Option<&RpcClient>, args: &Value) -> Res
     // Signature verification: single-sig via `verify_transaction_signature`, or
     // multi-sig via cryptographic verification of every `Signer` entry against `HashPrefix::TxMultiSign`.
     let sig_mode: &str;
+    let mut multisig_signer_count: usize = 0;
     if let Some(sig) = tx_obj.get_vl(&sf::TXN_SIGNATURE) {
         sig_mode = "single_sig";
         let sig_invalid_msg = if tx_obj.contains(&sf::SIGNERS) {
@@ -1281,7 +1304,7 @@ pub async fn tool_submit_preflight(rpc: Option<&RpcClient>, args: &Value) -> Res
                     xrpl_tx_engine::K_MAX_MULTI_SIGNERS
                 ));
             }
-            let mut seen_signers = HashSet::with_capacity(signers.len());
+            let mut prev_signer: Option<[u8; 20]> = None;
             for (idx, (wrapper, signer)) in signers.iter().enumerate() {
                 if *wrapper != sf::SIGNER {
                     return Some(format!("Malformed: Signers[{idx}] is not a Signer object."));
@@ -1289,12 +1312,22 @@ pub async fn tool_submit_preflight(rpc: Option<&RpcClient>, args: &Value) -> Res
                 let Some(signer_acct) = signer.get_account(&sf::ACCOUNT) else {
                     return Some(format!("Malformed: Signers[{idx}] missing Account."));
                 };
-                if !seen_signers.insert(signer_acct) {
+                if signer_acct == account_id {
                     return Some(format!(
-                        "Malformed: Duplicate signer account {} in Signers array.",
+                        "Malformed: Signers[{idx}] ({}) cannot be the transaction Account itself.",
                         signer_acct.to_base58()
                     ));
                 }
+                let signer_bytes = *signer_acct.as_bytes();
+                if let Some(prev) = prev_signer {
+                    if signer_bytes <= prev {
+                        return Some(format!(
+                            "Malformed: Signers array must be strictly sorted by ascending AccountId with no duplicates (at Signers[{idx}] {}).",
+                            signer_acct.to_base58()
+                        ));
+                    }
+                }
+                prev_signer = Some(signer_bytes);
                 let Some(pk_bytes) = signer.get_vl(&sf::SIGNING_PUB_KEY) else {
                     return Some(format!("Malformed: Signers[{idx}] missing SigningPubKey."));
                 };
@@ -1344,6 +1377,7 @@ pub async fn tool_submit_preflight(rpc: Option<&RpcClient>, args: &Value) -> Res
                 }),
             ));
         }
+        multisig_signer_count = signers.len();
     } else {
         return Ok(preflight_result(
             false,
@@ -1411,6 +1445,12 @@ pub async fn tool_submit_preflight(rpc: Option<&RpcClient>, args: &Value) -> Res
         }
     }
 
+    let required_fee_drops = if multisig_signer_count > 0 {
+        open_ledger_fee.saturating_mul(1 + multisig_signer_count as u64)
+    } else {
+        open_ledger_fee
+    };
+
     let checks = json!({
         "hex_decoded": true,
         "canonical_stobject": true,
@@ -1418,6 +1458,7 @@ pub async fn tool_submit_preflight(rpc: Option<&RpcClient>, args: &Value) -> Res
         "signature_valid": true,
         "rpc_checked": rpc_checked,
         "open_ledger_fee_drops": open_ledger_fee,
+        "required_fee_drops": required_fee_drops,
         "validated_ledger_seq": validated_seq,
         "account_sequence": acct_seq,
         "account_balance_drops": acct_balance_drops,
@@ -1425,13 +1466,15 @@ pub async fn tool_submit_preflight(rpc: Option<&RpcClient>, args: &Value) -> Res
         "last_ledger_sequence": last_ledger_seq,
     });
 
-    // 1. Fee >= open_ledger_fee (always enforce at least DEFAULT_MIN_FEE_DROPS = 10).
-    if fee_drops < open_ledger_fee {
+    // 1. Fee >= required_fee_drops (for multi-sig: (1 + signers.len()) * open_ledger_fee).
+    if fee_drops < required_fee_drops {
         return Ok(preflight_result(
             false,
             "telINSUF_FEE_P",
             -394,
-            &format!("Fee of {fee_drops} drops is below minimum required {open_ledger_fee} drops."),
+            &format!(
+                "Fee of {fee_drops} drops is below minimum required {required_fee_drops} drops."
+            ),
             Some(tx_hash),
             tx_type,
             Some(account_str),
@@ -1441,14 +1484,17 @@ pub async fn tool_submit_preflight(rpc: Option<&RpcClient>, args: &Value) -> Res
         ));
     }
 
-    // 2. LastLedgerSequence >= validated_seq
+    // 2. LastLedgerSequence > validated_seq (next open ledger is validated_seq + 1).
     if let (Some(lls), Some(vseq)) = (last_ledger_seq, validated_seq) {
-        if u64::from(lls) < vseq {
+        if u64::from(lls) <= vseq {
             return Ok(preflight_result(
                 false,
                 "tefMAX_LEDGER",
                 -187,
-                &format!("LastLedgerSequence {lls} is less than latest validated ledger {vseq}."),
+                &format!(
+                    "LastLedgerSequence {lls} has already passed (latest closed ledger is {vseq}; next open ledger is {}).",
+                    vseq.saturating_add(1)
+                ),
                 Some(tx_hash),
                 tx_type,
                 Some(account_str),
@@ -2132,13 +2178,18 @@ mod tests {
             obj
         };
 
-        // 1. Valid 2-of-2 multisig (Ed25519 + secp256k1) passes
+        // 1. Valid 2-of-2 multisig (Ed25519 + secp256k1) in canonical ascending AccountId order passes
+        let mut ordered = vec![
+            (s1_acct, s1_pk.clone(), sig1.as_bytes().to_vec()),
+            (s2_acct, s2_pk.clone(), sig2.as_bytes().to_vec()),
+        ];
+        ordered.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+
         let mut valid_tx = base_tx.clone();
         let mut arr = STArray::new();
-        arr.push(sf::SIGNER, mk_signer(s1_acct, &s1_pk, sig1.as_bytes()))
-            .unwrap();
-        arr.push(sf::SIGNER, mk_signer(s2_acct, &s2_pk, sig2.as_bytes()))
-            .unwrap();
+        for (acct, pk, sig) in &ordered {
+            arr.push(sf::SIGNER, mk_signer(*acct, pk, sig)).unwrap();
+        }
         valid_tx.set_array(sf::SIGNERS, arr).unwrap();
         let valid_blob = hex::encode_upper(serialize(&valid_tx).unwrap());
         let res_ok = tool_submit_preflight(None, &json!({ "tx_blob": valid_blob }))
@@ -2148,6 +2199,59 @@ mod tests {
         assert_eq!(res_ok["engine_result"], "tesSUCCESS");
         assert_eq!(res_ok["checks"]["signature_mode"], "multi_sig");
         assert_eq!(res_ok["checks"]["signature_valid"], true);
+
+        // 1b. Reverse-sorted Signers array is rejected
+        let mut rev_tx = base_tx.clone();
+        let mut rev_arr = STArray::new();
+        for (acct, pk, sig) in ordered.iter().rev() {
+            rev_arr.push(sf::SIGNER, mk_signer(*acct, pk, sig)).unwrap();
+        }
+        rev_tx.set_array(sf::SIGNERS, rev_arr).unwrap();
+        let rev_blob = hex::encode_upper(serialize(&rev_tx).unwrap());
+        let res_rev = tool_submit_preflight(None, &json!({ "tx_blob": rev_blob }))
+            .await
+            .unwrap();
+        assert_eq!(res_rev["valid"], false, "{res_rev}");
+        assert_eq!(res_rev["engine_result"], "temBAD_SIGNATURE");
+
+        // 1c. Self-signing Account inside Signers is rejected
+        let self_sig = multisign_transaction(&base_tx, &owner, &owner_pk, &owner_sk).unwrap();
+        let mut self_tx = base_tx.clone();
+        let mut self_arr = STArray::new();
+        self_arr
+            .push(sf::SIGNER, mk_signer(owner, &owner_pk, self_sig.as_bytes()))
+            .unwrap();
+        self_tx.set_array(sf::SIGNERS, self_arr).unwrap();
+        let self_blob = hex::encode_upper(serialize(&self_tx).unwrap());
+        let res_self = tool_submit_preflight(None, &json!({ "tx_blob": self_blob }))
+            .await
+            .unwrap();
+        assert_eq!(res_self["valid"], false, "{res_self}");
+        assert_eq!(res_self["engine_result"], "temBAD_SIGNATURE");
+
+        // 1d. 2-signer multi-sig paying only 1 * open_ledger_fee (10 drops < 30 drops) is rejected as telINSUF_FEE_P
+        let mut low_fee_tx = base_tx.clone();
+        low_fee_tx
+            .set_amount(sf::FEE, STAmount::xrp(10).unwrap())
+            .unwrap();
+        let lf_sig1 = multisign_transaction(&low_fee_tx, &s1_acct, &s1_pk, &s1_sk).unwrap();
+        let lf_sig2 = multisign_transaction(&low_fee_tx, &s2_acct, &s2_pk, &s2_sk).unwrap();
+        let mut lf_ordered = vec![
+            (s1_acct, s1_pk.clone(), lf_sig1.as_bytes().to_vec()),
+            (s2_acct, s2_pk.clone(), lf_sig2.as_bytes().to_vec()),
+        ];
+        lf_ordered.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        let mut lf_arr = STArray::new();
+        for (acct, pk, sig) in &lf_ordered {
+            lf_arr.push(sf::SIGNER, mk_signer(*acct, pk, sig)).unwrap();
+        }
+        low_fee_tx.set_array(sf::SIGNERS, lf_arr).unwrap();
+        let low_fee_blob = hex::encode_upper(serialize(&low_fee_tx).unwrap());
+        let res_low_fee = tool_submit_preflight(None, &json!({ "tx_blob": low_fee_blob }))
+            .await
+            .unwrap();
+        assert_eq!(res_low_fee["valid"], false, "{res_low_fee}");
+        assert_eq!(res_low_fee["engine_result"], "telINSUF_FEE_P");
 
         // 2. Forged/bogus signature inside Signers is rejected
         let mut forged_tx = base_tx.clone();
@@ -2190,6 +2294,82 @@ mod tests {
             .unwrap();
         assert_eq!(res_empty["valid"], false, "{res_empty}");
         assert_eq!(res_empty["checks"]["signature_valid"], false);
+    }
+
+    #[tokio::test]
+    async fn submit_preflight_rejects_expired_last_ledger_sequence_equal_to_closed_seq() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use xrpl_codec::sign::sign_transaction;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..6 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("\"fee\"") {
+                        r#"{"result":{"status":"success","drops":{"open_ledger_fee":"12"}}}"#
+                    } else if req.contains("\"ledger_closed\"") {
+                        r#"{"result":{"status":"success","ledger_index":1000}}"#
+                    } else {
+                        r#"{"result":{"status":"success","account_data":{"Sequence":1,"Balance":"100000000"}}}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let rpc = RpcClient::new(&format!("http://{addr}")).unwrap();
+        let seed = Seed::from_passphrase("lls-owner");
+        let sk = seed.derive_secret_key(KeyType::Ed25519).unwrap();
+        let pk = sk.derive_public_key(KeyType::Ed25519).unwrap();
+        let owner = pk.account_id();
+        let dest = Seed::from_passphrase("lls-dest")
+            .derive_secret_key(KeyType::Ed25519)
+            .unwrap()
+            .derive_public_key(KeyType::Ed25519)
+            .unwrap()
+            .account_id();
+
+        let make_signed = |lls: u32| {
+            let mut tx = STObject::new();
+            tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+                .unwrap();
+            tx.set_account(sf::ACCOUNT, owner).unwrap();
+            tx.set_account(sf::DESTINATION, dest).unwrap();
+            tx.set_amount(sf::AMOUNT, STAmount::xrp(1_000_000).unwrap())
+                .unwrap();
+            tx.set_amount(sf::FEE, STAmount::xrp(12).unwrap()).unwrap();
+            tx.set_u32(sf::SEQUENCE, 1).unwrap();
+            tx.set_u32(sf::LAST_LEDGER_SEQUENCE, lls).unwrap();
+            sign_transaction(&mut tx, &pk, &sk).unwrap();
+            hex::encode_upper(serialize(&tx).unwrap())
+        };
+
+        // LastLedgerSequence == ledger_closed (1000) must be rejected as tefMAX_LEDGER.
+        let res_expired =
+            tool_submit_preflight(Some(&rpc), &json!({ "tx_blob": make_signed(1000) }))
+                .await
+                .unwrap();
+        assert_eq!(res_expired["valid"], false, "{res_expired}");
+        assert_eq!(res_expired["engine_result"], "tefMAX_LEDGER");
+
+        // LastLedgerSequence == ledger_closed + 1 (1001) must succeed.
+        let res_ok = tool_submit_preflight(Some(&rpc), &json!({ "tx_blob": make_signed(1001) }))
+            .await
+            .unwrap();
+        assert_eq!(res_ok["valid"], true, "{res_ok}");
+        assert_eq!(res_ok["engine_result"], "tesSUCCESS");
     }
 
     #[test]

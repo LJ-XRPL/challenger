@@ -2558,4 +2558,118 @@ mod tests {
         node_a.shutdown().await;
         node_b.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn writer_task_does_not_starve_short_id_rx_under_continuous_tx_or_bulk_traffic() {
+        let (pk_a, sk_a) = Seed::from_passphrase("writer-short-id-fairness-a")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (pk_b, sk_b) = Seed::from_passphrase("writer-short-id-fairness-b")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+
+        let mut cfg_a = OverlayConfig::new(pk_a, sk_a, "127.0.0.1:0".parse().unwrap());
+        cfg_a.tx_batch_linger = Duration::ZERO;
+        cfg_a.write_queue_capacity = 64;
+        let (node_a, mut rx_a) = OverlayManager::start(cfg_a).await.unwrap();
+        let (node_b, mut rx_b) = OverlayManager::start(OverlayConfig::new(
+            pk_b,
+            sk_b,
+            "127.0.0.1:0".parse().unwrap(),
+        ))
+        .await
+        .unwrap();
+
+        let a_to_b = node_a.connect(node_b.local_addr()).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx_a.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx_b.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Drain node_b's event receiver in the background so TCP backpressure does not stall.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_drain = Arc::clone(&stop);
+        let drain_b = tokio::spawn(async move {
+            while !stop_drain.load(Ordering::Relaxed) {
+                if tokio::time::timeout(Duration::from_millis(20), rx_b.recv())
+                    .await
+                    .is_ok_and(|ev| ev.is_none())
+                {
+                    break;
+                }
+            }
+        });
+
+        // Continuously saturate BOTH tx_batch_rx and bulk_write_rx on node A -> node B.
+        let stop_flood = Arc::clone(&stop);
+        let node_a_flood = node_a.clone();
+        let flood_task = tokio::spawn(async move {
+            let mut seq = 0u64;
+            while !stop_flood.load(Ordering::Relaxed) {
+                seq += 1;
+                let mut raw = vec![0xCD; 128];
+                raw[..8].copy_from_slice(&seq.to_le_bytes());
+                let tx = TMTransaction {
+                    raw_transaction: raw,
+                    status: crate::messages::TransactionStatus::TsNew,
+                    receive_timestamp: None,
+                    deferred: None,
+                };
+                let _ = node_a_flood.broadcast(&PeerMessage::Transaction(tx)).await;
+                let bulk_req = TMGetLedger {
+                    itype: crate::messages::TMLedgerInfoType::LiTxNode,
+                    ltype: None,
+                    ledger_hash: Some(Hash256([0x33; 32])),
+                    ledger_seq: Some(seq as u32),
+                    node_ids: vec![[0u8; 33]],
+                    request_cookie: Some(seq),
+                    query_type: None,
+                    query_depth: None,
+                };
+                let _ = node_a_flood.request_ledger(a_to_b, bulk_req).await;
+                tokio::task::yield_now().await;
+            }
+        });
+
+        // Let tx_batch_rx and bulk_write_rx saturate first.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let short_tx = TMTransaction {
+            raw_transaction: vec![0x77; 96],
+            status: crate::messages::TransactionStatus::TsNew,
+            receive_timestamp: None,
+            deferred: None,
+        };
+        assert!(
+            node_a.announce_short_tx(a_to_b, &short_tx),
+            "node A must be txrr2=1 and enqueue short tx announcement"
+        );
+
+        // Node A must flush the TMHaveShortTxs frame and node B must receive/pull it
+        // within 250ms while tx_batch_rx and bulk_write_rx traffic is still active.
+        tokio::time::timeout(Duration::from_millis(250), async {
+            loop {
+                if node_a.gossip_stats().txrr2_short_ids_sent_total >= 1
+                    && node_b.gossip_stats().txrr2_short_ids_pulled_total >= 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect(
+            "TMHaveShortTxs must be flushed and received promptly under continuous tx/bulk traffic",
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = flood_task.await;
+        let _ = drain_b.await;
+        node_a.shutdown().await;
+        node_b.shutdown().await;
+    }
 }

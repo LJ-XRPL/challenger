@@ -128,11 +128,11 @@ pub enum OverlayEvent {
 impl OverlayEvent {
     /// Returns `true` when this event belongs on the high-priority consensus/control lane.
     ///
-    /// Peer lifecycle events (`PeerConnected`, `PeerDisconnected`) and consensus/topology
-    /// messages (`ProposeSet`, `Validation`, `Manifests`, `StatusChange`,
-    /// `ValidatorListCollection`, `Endpoints`) are routed to the priority lane so bulk
-    /// traffic (`Transaction`, `LedgerData`, `GetLedger`, `HaveTransactionSet`, etc.)
-    /// cannot cause head-of-line blocking.
+    /// Peer lifecycle events (`PeerConnected`, `PeerDisconnected`) and consensus/control
+    /// messages (`ProposeSet`, `Validation`, `StatusChange`, `Endpoints`) are routed to
+    /// the priority lane so bulk traffic (`Transaction`, `LedgerData`, `GetLedger`,
+    /// `HaveTransactionSet`, `Manifests`, `ValidatorListCollection`, etc.) cannot cause
+    /// head-of-line blocking or exhaust the consensus `priority_byte_budget`.
     #[must_use]
     pub fn is_priority(&self) -> bool {
         match self {
@@ -141,9 +141,7 @@ impl OverlayEvent {
                 message,
                 PeerMessage::ProposeSet(_)
                     | PeerMessage::Validation(_)
-                    | PeerMessage::Manifests(_)
                     | PeerMessage::StatusChange(_)
-                    | PeerMessage::ValidatorListCollection(_)
                     | PeerMessage::Endpoints(_)
             ),
         }
@@ -669,11 +667,11 @@ impl PeerControlLimiter {
     }
 
     fn allow_manifests(&mut self) -> bool {
-        Self::check(&mut self.manifests_window, 8, Duration::from_secs(10))
+        Self::check(&mut self.manifests_window, 4, Duration::from_secs(10))
     }
 
     fn allow_validator_list_collection(&mut self) -> bool {
-        Self::check(&mut self.vl_window, 4, Duration::from_secs(10))
+        Self::check(&mut self.vl_window, 2, Duration::from_secs(10))
     }
 
     fn allow_propose_set(&mut self) -> bool {
@@ -1304,6 +1302,25 @@ impl RotatingTxMap {
         true
     }
 
+    /// Checks whether `hash` is already present in `current` or `previous`.
+    /// If present, records `peer_id` (if provided) and returns `true`; otherwise
+    /// returns `false` without inserting `hash`.
+    fn contains_and_record_peer(&mut self, hash: &[u8; 32], peer_id: Option<PeerId>) -> bool {
+        if let Some(seen) = self.current.get_mut(hash) {
+            if let Some(pid) = peer_id {
+                seen.insert(pid);
+            }
+            return true;
+        }
+        if let Some(seen) = self.previous.get_mut(hash) {
+            if let Some(pid) = peer_id {
+                seen.insert(pid);
+            }
+            return true;
+        }
+        false
+    }
+
     fn known_peers(&self, hash: &[u8; 32]) -> SeenPeers {
         self.current
             .get(hash)
@@ -1342,19 +1359,36 @@ impl TxDedupFilter {
         }
     }
 
-    /// Checks whether `tx_hash` has already been seen; if new, records it (along with
-    /// `peer_id`) and returns `true`. If already seen, still records `peer_id` for
-    /// outbound relay suppression, increments the dropped-duplicate counter, and returns `false`.
-    pub(crate) fn check_and_insert_from(&self, tx_hash: [u8; 32], peer_id: PeerId) -> bool {
+    /// Checks whether `tx_hash` has already been seen without inserting it if unseen.
+    /// If already seen, records `peer_id` for outbound relay suppression, increments the
+    /// dropped-duplicate counter, and returns `true`. If unseen, returns `false`.
+    pub(crate) fn check_seen_from(&self, tx_hash: &[u8; 32], peer_id: PeerId) -> bool {
         let shard_idx = (tx_hash[0] as usize) & (TX_DEDUP_SHARDS - 1);
-        let is_new = self.shards[shard_idx]
+        let is_seen = self.shards[shard_idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_and_record_peer(tx_hash, Some(peer_id));
+        if is_seen {
+            self.dropped_duplicates.fetch_add(1, Ordering::Relaxed);
+        }
+        is_seen
+    }
+
+    /// Marks `tx_hash` as seen from `peer_id` without incrementing the inbound duplicate
+    /// drop counter (called only after the transaction has been admitted to the overlay
+    /// event queue).
+    pub(crate) fn mark_seen_from(&self, tx_hash: [u8; 32], peer_id: PeerId) {
+        let shard_idx = (tx_hash[0] as usize) & (TX_DEDUP_SHARDS - 1);
+        let _ = self.shards[shard_idx]
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(tx_hash, Some(peer_id));
-        if !is_new {
-            self.dropped_duplicates.fetch_add(1, Ordering::Relaxed);
-        }
-        is_new
+    }
+
+    /// Increments the inbound duplicate drop counter (used for intra-batch duplicates
+    /// filtered at the peer edge before enqueue).
+    pub(crate) fn record_duplicate_drop(&self) {
+        self.dropped_duplicates.fetch_add(1, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -1714,7 +1748,24 @@ async fn run_peer_session<S>(
         let mut tx_linger_deadline: Option<tokio::time::Instant> = None;
         let mut pending_short_ids: Vec<u64> = Vec::new();
         let mut short_id_linger_deadline: Option<tokio::time::Instant> = None;
-        let mut prefer_bulk_next = false;
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum NonPriorityTurn {
+            TxBatch,
+            Bulk,
+            ShortId,
+        }
+
+        impl NonPriorityTurn {
+            fn next(self) -> Self {
+                match self {
+                    Self::TxBatch => Self::Bulk,
+                    Self::Bulk => Self::ShortId,
+                    Self::ShortId => Self::TxBatch,
+                }
+            }
+        }
+
+        let mut next_turn = NonPriorityTurn::TxBatch;
 
         async fn write_priority_coalesced<W: AsyncWrite + Unpin>(
             writer: &mut W,
@@ -1901,48 +1952,238 @@ async fn run_peer_session<S>(
             if *writer_shutdown_rx.borrow() || *writer_mgr_shutdown_rx.borrow() {
                 break;
             }
-            // Enforce round-robin fairness between `tx_batch_rx` and `bulk_write_rx`
-            // after each transaction batch flush while keeping `priority_write_rx`
-            // strictly highest priority.
-            if prefer_bulk_next {
-                match priority_write_rx.try_recv() {
-                    Ok(frame) => {
-                        if let Err(reason) = write_priority_coalesced(
-                            &mut writer,
-                            frame,
-                            &mut priority_write_rx,
-                            WRITE_TIMEOUT,
-                        )
-                        .await
-                        {
-                            exit_reason = Some(reason);
+            // Keep `priority_write_rx` strictly highest priority on every iteration.
+            match priority_write_rx.try_recv() {
+                Ok(frame) => {
+                    if let Err(reason) = write_priority_coalesced(
+                        &mut writer,
+                        frame,
+                        &mut priority_write_rx,
+                        WRITE_TIMEOUT,
+                    )
+                    .await
+                    {
+                        exit_reason = Some(reason);
+                        break;
+                    }
+                    continue;
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+                Err(mpsc::error::TryRecvError::Empty) => {}
+            }
+
+            // 3-way round-robin fairness across `tx_batch_rx`, `bulk_write_rx`, and
+            // `short_id_rx` (including expired linger deadlines) so continuous traffic
+            // on any one non-priority lane can never starve the others.
+            let mut serviced_non_priority = false;
+            let mut should_break = false;
+            let turn_order = [next_turn, next_turn.next(), next_turn.next().next()];
+            for turn in turn_order {
+                match turn {
+                    NonPriorityTurn::TxBatch => {
+                        let tx_deadline_expired = tx_linger_deadline
+                            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
+                        if tx_deadline_expired {
+                            while pending_txs.len() < MAX_OUTBOUND_TX_BATCH_COUNT
+                                && pending_tx_bytes < MAX_OUTBOUND_TX_BATCH_BYTES
+                            {
+                                let Ok(next_tx) = tx_batch_rx.try_recv() else {
+                                    break;
+                                };
+                                pending_tx_bytes =
+                                    pending_tx_bytes.saturating_add(next_tx.raw_transaction.len());
+                                pending_txs.push(next_tx);
+                            }
+                            if let Err(reason) = flush_tx_batch(
+                                peer_id,
+                                &mut writer,
+                                &mut pending_txs,
+                                &mut pending_tx_bytes,
+                                &mut tx_linger_deadline,
+                                peer_supports_tx_batch && !tx_batch_linger.is_zero(),
+                                WRITE_TIMEOUT,
+                                &writer_gossip_stats,
+                            )
+                            .await
+                            {
+                                exit_reason = Some(reason);
+                                should_break = true;
+                            }
+                            next_turn = NonPriorityTurn::Bulk;
+                            serviced_non_priority = true;
                             break;
                         }
-                        continue;
-                    }
-                    Err(mpsc::error::TryRecvError::Disconnected) => break,
-                    Err(mpsc::error::TryRecvError::Empty) => {}
-                }
-                prefer_bulk_next = false;
-                match bulk_write_rx.try_recv() {
-                    Ok(frame) => {
-                        if let Err(reason) = write_bulk_coalesced(
-                            &mut writer,
-                            frame,
-                            &mut priority_write_rx,
-                            &mut bulk_write_rx,
-                            WRITE_TIMEOUT,
-                        )
-                        .await
+                        if pending_txs.len() < MAX_OUTBOUND_TX_BATCH_COUNT
+                            && pending_tx_bytes < MAX_OUTBOUND_TX_BATCH_BYTES
                         {
-                            exit_reason = Some(reason);
+                            match tx_batch_rx.try_recv() {
+                                Ok(tx) => {
+                                    pending_tx_bytes =
+                                        pending_tx_bytes.saturating_add(tx.raw_transaction.len());
+                                    pending_txs.push(tx);
+                                    if !tx_batch_linger.is_zero() {
+                                        while pending_txs.len() < MAX_OUTBOUND_TX_BATCH_COUNT
+                                            && pending_tx_bytes < MAX_OUTBOUND_TX_BATCH_BYTES
+                                        {
+                                            let Ok(next_tx) = tx_batch_rx.try_recv() else {
+                                                break;
+                                            };
+                                            pending_tx_bytes = pending_tx_bytes
+                                                .saturating_add(next_tx.raw_transaction.len());
+                                            pending_txs.push(next_tx);
+                                        }
+                                    }
+                                    if tx_batch_linger.is_zero()
+                                        || pending_txs.len() >= MAX_OUTBOUND_TX_BATCH_COUNT
+                                        || pending_tx_bytes >= MAX_OUTBOUND_TX_BATCH_BYTES
+                                    {
+                                        if let Err(reason) = flush_tx_batch(
+                                            peer_id,
+                                            &mut writer,
+                                            &mut pending_txs,
+                                            &mut pending_tx_bytes,
+                                            &mut tx_linger_deadline,
+                                            peer_supports_tx_batch && !tx_batch_linger.is_zero(),
+                                            WRITE_TIMEOUT,
+                                            &writer_gossip_stats,
+                                        )
+                                        .await
+                                        {
+                                            exit_reason = Some(reason);
+                                            should_break = true;
+                                        }
+                                    } else if tx_linger_deadline.is_none() {
+                                        tx_linger_deadline =
+                                            Some(tokio::time::Instant::now() + tx_batch_linger);
+                                    }
+                                    next_turn = NonPriorityTurn::Bulk;
+                                    serviced_non_priority = true;
+                                    break;
+                                }
+                                Err(mpsc::error::TryRecvError::Disconnected) => {
+                                    if let Err(reason) = flush_tx_batch(
+                                        peer_id,
+                                        &mut writer,
+                                        &mut pending_txs,
+                                        &mut pending_tx_bytes,
+                                        &mut tx_linger_deadline,
+                                        peer_supports_tx_batch && !tx_batch_linger.is_zero(),
+                                        WRITE_TIMEOUT,
+                                        &writer_gossip_stats,
+                                    )
+                                    .await
+                                    {
+                                        exit_reason = Some(reason);
+                                    }
+                                    should_break = true;
+                                    break;
+                                }
+                                Err(mpsc::error::TryRecvError::Empty) => {}
+                            }
+                        }
+                    }
+                    NonPriorityTurn::Bulk => match bulk_write_rx.try_recv() {
+                        Ok(frame) => {
+                            if let Err(reason) = write_bulk_coalesced(
+                                &mut writer,
+                                frame,
+                                &mut priority_write_rx,
+                                &mut bulk_write_rx,
+                                WRITE_TIMEOUT,
+                            )
+                            .await
+                            {
+                                exit_reason = Some(reason);
+                                should_break = true;
+                            }
+                            next_turn = NonPriorityTurn::ShortId;
+                            serviced_non_priority = true;
                             break;
                         }
-                        continue;
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            should_break = true;
+                            break;
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => {}
+                    },
+                    NonPriorityTurn::ShortId => {
+                        let sid_deadline_expired = short_id_linger_deadline
+                            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
+                        if sid_deadline_expired {
+                            if let Some(rx) = short_id_rx.as_mut() {
+                                while pending_short_ids.len() < TXRR2_SHORT_ID_BATCH_MAX {
+                                    let Ok(next_sid) = rx.try_recv() else {
+                                        break;
+                                    };
+                                    pending_short_ids.push(next_sid);
+                                }
+                            }
+                            if let Err(reason) = flush_short_id_batch(
+                                peer_id,
+                                &mut writer,
+                                &mut pending_short_ids,
+                                &mut short_id_linger_deadline,
+                                WRITE_TIMEOUT,
+                                &writer_gossip_stats,
+                            )
+                            .await
+                            {
+                                exit_reason = Some(reason);
+                                should_break = true;
+                            }
+                            next_turn = NonPriorityTurn::TxBatch;
+                            serviced_non_priority = true;
+                            break;
+                        }
+                        if pending_short_ids.len() < TXRR2_SHORT_ID_BATCH_MAX {
+                            if let Some(rx) = short_id_rx.as_mut() {
+                                match rx.try_recv() {
+                                    Ok(sid) => {
+                                        pending_short_ids.push(sid);
+                                        while pending_short_ids.len() < TXRR2_SHORT_ID_BATCH_MAX {
+                                            let Ok(next_sid) = rx.try_recv() else {
+                                                break;
+                                            };
+                                            pending_short_ids.push(next_sid);
+                                        }
+                                        if pending_short_ids.len() >= TXRR2_SHORT_ID_BATCH_MAX {
+                                            if let Err(reason) = flush_short_id_batch(
+                                                peer_id,
+                                                &mut writer,
+                                                &mut pending_short_ids,
+                                                &mut short_id_linger_deadline,
+                                                WRITE_TIMEOUT,
+                                                &writer_gossip_stats,
+                                            )
+                                            .await
+                                            {
+                                                exit_reason = Some(reason);
+                                                should_break = true;
+                                            }
+                                        } else if short_id_linger_deadline.is_none() {
+                                            short_id_linger_deadline = Some(
+                                                tokio::time::Instant::now() + TXRR2_SHORT_ID_LINGER,
+                                            );
+                                        }
+                                        next_turn = NonPriorityTurn::TxBatch;
+                                        serviced_non_priority = true;
+                                        break;
+                                    }
+                                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                                        short_id_rx = None;
+                                    }
+                                    Err(mpsc::error::TryRecvError::Empty) => {}
+                                }
+                            }
+                        }
                     }
-                    Err(mpsc::error::TryRecvError::Disconnected) => break,
-                    Err(mpsc::error::TryRecvError::Empty) => {}
                 }
+            }
+            if should_break {
+                break;
+            }
+            if serviced_non_priority {
+                continue;
             }
             tokio::select! {
                 biased;
@@ -2023,10 +2264,10 @@ async fn run_peer_session<S>(
                             exit_reason = Some(reason);
                             break;
                         }
-                        prefer_bulk_next = true;
                     } else if tx_linger_deadline.is_none() {
                         tx_linger_deadline = Some(tokio::time::Instant::now() + tx_batch_linger);
                     }
+                    next_turn = NonPriorityTurn::Bulk;
                 }
                 _ = async {
                     if let Some(deadline) = tx_linger_deadline {
@@ -2058,7 +2299,7 @@ async fn run_peer_session<S>(
                         exit_reason = Some(reason);
                         break;
                     }
-                    prefer_bulk_next = true;
+                    next_turn = NonPriorityTurn::Bulk;
                 }
                 maybe_bulk = bulk_write_rx.recv() => {
                     let Some(frame) = maybe_bulk else {
@@ -2076,6 +2317,7 @@ async fn run_peer_session<S>(
                         exit_reason = Some(reason);
                         break;
                     }
+                    next_turn = NonPriorityTurn::ShortId;
                 }
                 maybe_sid = async {
                     match short_id_rx.as_mut() {
@@ -2114,6 +2356,7 @@ async fn run_peer_session<S>(
                         short_id_linger_deadline =
                             Some(tokio::time::Instant::now() + TXRR2_SHORT_ID_LINGER);
                     }
+                    next_turn = NonPriorityTurn::TxBatch;
                 }
                 _ = async {
                     if let Some(deadline) = short_id_linger_deadline {
@@ -2141,6 +2384,7 @@ async fn run_peer_session<S>(
                         exit_reason = Some(reason);
                         break;
                     }
+                    next_turn = NonPriorityTurn::TxBatch;
                 }
             }
         }
@@ -2375,10 +2619,21 @@ async fn finish_peer_session(
     .await;
 }
 
-/// Reserves a slot in the appropriate lane of `event_tx` (priority vs bulk) and sends
-/// `event`, cancelling immediately if either shutdown watch fires. If `try_on_shutdown`
-/// is true, attempts a non-blocking `try_send` when cancelled by shutdown. Returns `true`
-/// if `event` was sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendEventOutcome {
+    Sent,
+    Shed,
+    ClosedOrShutdown,
+}
+
+/// Reserves a slot in the appropriate lane of `event_tx` (lifecycle, priority, data, or
+/// bulk) and sends `event`, cancelling immediately if either shutdown watch fires.
+///
+/// Data and bulk lanes acquire their per-lane byte budgets and channel slots
+/// non-blockingly (`try_acquire_many_owned` / `try_send`) and shed when saturated so a
+/// full data/bulk lane can never park a FIFO semaphore waiter or freeze an honest peer's
+/// reader task. If `try_on_shutdown` is true, attempts a non-blocking `try_send` when
+/// cancelled by shutdown. Returns `true` if `event` was enqueued.
 pub(crate) async fn send_event_or_shutdown(
     event_tx: &OverlayEventSender,
     event: OverlayEvent,
@@ -2386,15 +2641,18 @@ pub(crate) async fn send_event_or_shutdown(
     manager_shutdown_rx: &mut watch::Receiver<bool>,
     try_on_shutdown: bool,
 ) -> bool {
-    send_event_with_wire_len_or_shutdown(
-        event_tx,
-        event,
-        0,
-        peer_shutdown_rx,
-        manager_shutdown_rx,
-        try_on_shutdown,
+    matches!(
+        send_event_with_wire_len_or_shutdown(
+            event_tx,
+            event,
+            0,
+            peer_shutdown_rx,
+            manager_shutdown_rx,
+            try_on_shutdown,
+        )
+        .await,
+        SendEventOutcome::Sent
     )
-    .await
 }
 
 async fn send_event_with_wire_len_or_shutdown(
@@ -2404,22 +2662,57 @@ async fn send_event_with_wire_len_or_shutdown(
     mut peer_shutdown_rx: Option<&mut watch::Receiver<bool>>,
     manager_shutdown_rx: &mut watch::Receiver<bool>,
     try_on_shutdown: bool,
-) -> bool {
+) -> SendEventOutcome {
     let lane_tx = event_tx.sender_for(&event);
+    let is_sheddable = !matches!(event, OverlayEvent::PeerConnected(_)) && !event.is_priority();
+
+    if is_sheddable {
+        let peer_down = peer_shutdown_rx.as_deref().is_some_and(|rx| *rx.borrow());
+        if peer_down || *manager_shutdown_rx.borrow() || lane_tx.is_closed() {
+            return SendEventOutcome::ClosedOrShutdown;
+        }
+        let byte_permits = if let Some((lane_budget, lane_max_kb)) = event_tx.budget_for(&event) {
+            let cost_kb = event_tx.permit_cost_kb(&event, wire_bytes, lane_max_kb);
+            if cost_kb > 0 {
+                match Arc::clone(lane_budget).try_acquire_many_owned(cost_kb) {
+                    Ok(permit) => Some(permit),
+                    Err(tokio::sync::TryAcquireError::NoPermits) => {
+                        return SendEventOutcome::Shed;
+                    }
+                    Err(tokio::sync::TryAcquireError::Closed) => {
+                        return SendEventOutcome::ClosedOrShutdown;
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        return match lane_tx.try_send(QueuedEvent {
+            event,
+            _byte_permits: byte_permits,
+        }) {
+            Ok(()) => SendEventOutcome::Sent,
+            Err(mpsc::error::TrySendError::Full(_)) => SendEventOutcome::Shed,
+            Err(mpsc::error::TrySendError::Closed(_)) => SendEventOutcome::ClosedOrShutdown,
+        };
+    }
+
     let mut byte_permits: Option<OwnedSemaphorePermit> = None;
 
-    // Acquire independent per-lane queued-byte budget for message payloads (lifecycle
-    // control events return None from budget_for and never block on byte pressure).
+    // Acquire independent per-lane queued-byte budget for priority message payloads
+    // (lifecycle control events return None from budget_for and never block on byte pressure).
     if let Some((lane_budget, lane_max_kb)) = event_tx.budget_for(&event) {
         let cost_kb = event_tx.permit_cost_kb(&event, wire_bytes, lane_max_kb);
         if cost_kb > 0 {
             let peer_down = peer_shutdown_rx.as_deref().is_some_and(|rx| *rx.borrow());
             if peer_down || *manager_shutdown_rx.borrow() {
-                return false;
+                return SendEventOutcome::ClosedOrShutdown;
             }
             let permit_res = tokio::select! {
                 biased;
-                _ = lane_tx.closed() => return false,
+                _ = lane_tx.closed() => return SendEventOutcome::ClosedOrShutdown,
                 changed = async {
                     match peer_shutdown_rx.as_deref_mut() {
                         Some(rx) => rx.changed().await,
@@ -2427,27 +2720,27 @@ async fn send_event_with_wire_len_or_shutdown(
                     }
                 } => {
                     if changed.is_err() || peer_shutdown_rx.as_deref().is_some_and(|rx| *rx.borrow()) {
-                        return false;
+                        return SendEventOutcome::ClosedOrShutdown;
                     }
                     None
                 }
                 changed = manager_shutdown_rx.changed() => {
                     if changed.is_err() || *manager_shutdown_rx.borrow() {
-                        return false;
+                        return SendEventOutcome::ClosedOrShutdown;
                     }
                     None
                 }
                 p = Arc::clone(lane_budget).acquire_many_owned(cost_kb) => {
                     match p {
                         Ok(permit) => Some(permit),
-                        Err(_) => return false,
+                        Err(_) => return SendEventOutcome::ClosedOrShutdown,
                     }
                 }
             };
             if let Some(permit) = permit_res {
                 byte_permits = Some(permit);
             } else {
-                return false;
+                return SendEventOutcome::ClosedOrShutdown;
             }
         }
     }
@@ -2461,10 +2754,14 @@ async fn send_event_with_wire_len_or_shutdown(
         if peer_down || *manager_shutdown_rx.borrow() {
             if try_on_shutdown {
                 if let Some(ev) = queued.take() {
-                    return lane_tx.try_send(ev).is_ok();
+                    return if lane_tx.try_send(ev).is_ok() {
+                        SendEventOutcome::Sent
+                    } else {
+                        SendEventOutcome::ClosedOrShutdown
+                    };
                 }
             }
-            return false;
+            return SendEventOutcome::ClosedOrShutdown;
         }
         tokio::select! {
             biased;
@@ -2477,30 +2774,38 @@ async fn send_event_with_wire_len_or_shutdown(
                 if changed.is_err() || peer_shutdown_rx.as_deref().is_some_and(|rx| *rx.borrow()) {
                     if try_on_shutdown {
                         if let Some(ev) = queued.take() {
-                            return lane_tx.try_send(ev).is_ok();
+                            return if lane_tx.try_send(ev).is_ok() {
+                                SendEventOutcome::Sent
+                            } else {
+                                SendEventOutcome::ClosedOrShutdown
+                            };
                         }
                     }
-                    return false;
+                    return SendEventOutcome::ClosedOrShutdown;
                 }
             }
             changed = manager_shutdown_rx.changed() => {
                 if changed.is_err() || *manager_shutdown_rx.borrow() {
                     if try_on_shutdown {
                         if let Some(ev) = queued.take() {
-                            return lane_tx.try_send(ev).is_ok();
+                            return if lane_tx.try_send(ev).is_ok() {
+                                SendEventOutcome::Sent
+                            } else {
+                                SendEventOutcome::ClosedOrShutdown
+                            };
                         }
                     }
-                    return false;
+                    return SendEventOutcome::ClosedOrShutdown;
                 }
             }
             permit = lane_tx.reserve() => {
                 if let Ok(permit) = permit {
                     if let Some(ev) = queued.take() {
                         permit.send(ev);
-                        return true;
+                        return SendEventOutcome::Sent;
                     }
                 }
-                return false;
+                return SendEventOutcome::ClosedOrShutdown;
             }
         }
     }
@@ -2553,6 +2858,13 @@ async fn process_buffered_frames(
             Ok(m) => m,
             Err(e) => return Err(format!("decode error for {}: {e}", msg_type.name())),
         };
+
+        enum PendingTxAdmit {
+            None,
+            Single { tx_hash: [u8; 32], raw_bytes: u64 },
+            Batch(Vec<([u8; 32], u64)>),
+        }
+        let mut pending_tx_admit = PendingTxAdmit::None;
 
         match &mut msg {
             PeerMessage::Ping(ping) => match ping.ping_type {
@@ -2642,7 +2954,7 @@ async fn process_buffered_frames(
                 let raw_bytes = tx.raw_transaction.len() as u64;
                 let tx_id = tx.transaction_id();
                 if let Some(dedup) = tx_dedup {
-                    if !dedup.check_and_insert_from(tx_id.0, peer_id) {
+                    if dedup.check_seen_from(&tx_id.0, peer_id) {
                         gossip_stats.record_rx_duplicate(raw_bytes);
                         tracing::trace!(
                             %peer_id,
@@ -2652,20 +2964,29 @@ async fn process_buffered_frames(
                         continue;
                     }
                 }
-                gossip_stats.record_rx_unique(raw_bytes);
+                pending_tx_admit = PendingTxAdmit::Single {
+                    tx_hash: tx_id.0,
+                    raw_bytes,
+                };
             }
             PeerMessage::Transactions(batch) => {
                 if let Some(dedup) = tx_dedup {
                     let before = batch.transactions.len();
+                    let mut seen_in_batch = HashSet::with_capacity(before);
+                    let mut admitted = Vec::with_capacity(before);
                     batch.transactions.retain(|tx| {
                         let raw_bytes = tx.raw_transaction.len() as u64;
                         let tx_id = tx.transaction_id();
-                        if dedup.check_and_insert_from(tx_id.0, peer_id) {
-                            gossip_stats.record_rx_unique(raw_bytes);
-                            true
-                        } else {
+                        if dedup.check_seen_from(&tx_id.0, peer_id) {
                             gossip_stats.record_rx_duplicate(raw_bytes);
                             false
+                        } else if !seen_in_batch.insert(tx_id.0) {
+                            dedup.record_duplicate_drop();
+                            gossip_stats.record_rx_duplicate(raw_bytes);
+                            false
+                        } else {
+                            admitted.push((tx_id.0, raw_bytes));
+                            true
                         }
                     });
                     let dropped = before - batch.transactions.len();
@@ -2680,10 +3001,14 @@ async fn process_buffered_frames(
                     if before > 0 && batch.transactions.is_empty() {
                         continue;
                     }
+                    pending_tx_admit = PendingTxAdmit::Batch(admitted);
                 } else {
-                    for tx in &batch.transactions {
-                        gossip_stats.record_rx_unique(tx.raw_transaction.len() as u64);
-                    }
+                    let admitted = batch
+                        .transactions
+                        .iter()
+                        .map(|tx| ([0u8; 32], tx.raw_transaction.len() as u64))
+                        .collect();
+                    pending_tx_admit = PendingTxAdmit::Batch(admitted);
                 }
             }
             PeerMessage::HaveShortTxs(have) => {
@@ -2867,7 +3192,7 @@ async fn process_buffered_frames(
             _ => {}
         }
 
-        if !send_event_with_wire_len_or_shutdown(
+        match send_event_with_wire_len_or_shutdown(
             event_tx,
             OverlayEvent::Message {
                 peer_id,
@@ -2881,10 +3206,37 @@ async fn process_buffered_frames(
         )
         .await
         {
-            if *shutdown_rx.borrow() || *manager_shutdown_rx.borrow() {
-                return Err("local shutdown".to_owned());
+            SendEventOutcome::Sent => match pending_tx_admit {
+                PendingTxAdmit::None => {}
+                PendingTxAdmit::Single { tx_hash, raw_bytes } => {
+                    if let Some(dedup) = tx_dedup {
+                        dedup.mark_seen_from(tx_hash, peer_id);
+                    }
+                    gossip_stats.record_rx_unique(raw_bytes);
+                }
+                PendingTxAdmit::Batch(admitted) => {
+                    for (tx_hash, raw_bytes) in admitted {
+                        if let Some(dedup) = tx_dedup {
+                            dedup.mark_seen_from(tx_hash, peer_id);
+                        }
+                        gossip_stats.record_rx_unique(raw_bytes);
+                    }
+                }
+            },
+            SendEventOutcome::Shed => {
+                tracing::trace!(
+                    %peer_id,
+                    msg_type = msg_type.name(),
+                    wire_bytes = payload.len(),
+                    "shedding inbound data/bulk overlay event under lane backpressure"
+                );
             }
-            return Err("overlay event channel closed".to_owned());
+            SendEventOutcome::ClosedOrShutdown => {
+                if *shutdown_rx.borrow() || *manager_shutdown_rx.borrow() {
+                    return Err("local shutdown".to_owned());
+                }
+                return Err("overlay event channel closed".to_owned());
+            }
         }
     }
 }
@@ -3069,15 +3421,6 @@ mod tests {
         assert!(OverlayEvent::Message {
             peer_id: PeerId(1),
             public_key: pk,
-            message: PeerMessage::Manifests(TMManifests {
-                list: Vec::new(),
-                history: None,
-            }),
-        }
-        .is_priority());
-        assert!(OverlayEvent::Message {
-            peer_id: PeerId(1),
-            public_key: pk,
             message: PeerMessage::StatusChange(TMStatusChange {
                 new_status: None,
                 new_event: None,
@@ -3093,22 +3436,36 @@ mod tests {
         assert!(OverlayEvent::Message {
             peer_id: PeerId(1),
             public_key: pk,
-            message: PeerMessage::ValidatorListCollection(TMValidatorListCollection {
-                version: 2,
-                manifest: Vec::new(),
-                blobs: Vec::new(),
-            }),
-        }
-        .is_priority());
-        assert!(OverlayEvent::Message {
-            peer_id: PeerId(1),
-            public_key: pk,
             message: PeerMessage::Endpoints(TMEndpoints {
                 version: 2,
                 endpoints_v2: Vec::new(),
             }),
         }
         .is_priority());
+
+        // Manifests and ValidatorListCollection allow up to 1 MiB unverified payloads and
+        // must route to the bulk lane rather than exhausting priority_byte_budget.
+        let manifests_ev = OverlayEvent::Message {
+            peer_id: PeerId(1),
+            public_key: pk,
+            message: PeerMessage::Manifests(TMManifests {
+                list: Vec::new(),
+                history: None,
+            }),
+        };
+        assert!(!manifests_ev.is_priority());
+        assert!(!manifests_ev.is_data_lane());
+        let vl_ev = OverlayEvent::Message {
+            peer_id: PeerId(1),
+            public_key: pk,
+            message: PeerMessage::ValidatorListCollection(TMValidatorListCollection {
+                version: 2,
+                manifest: Vec::new(),
+                blobs: Vec::new(),
+            }),
+        };
+        assert!(!vl_ev.is_priority());
+        assert!(!vl_ev.is_data_lane());
 
         // Bulk variants.
         assert!(!OverlayEvent::Message {
@@ -3703,23 +4060,25 @@ mod tests {
         let (tx, mut rx) = OverlayEventSender::channel_with_byte_budget(8, 8, 8);
         let (_shutdown_tx, mut mgr_shutdown_rx) = watch::channel(false);
 
-        let big_tx = move |tag: u8| OverlayEvent::Message {
+        // Priority lane still applies blocking byte-budget backpressure and must unblock
+        // promptly when the receiver closes.
+        let big_val = move |tag: u8| OverlayEvent::Message {
             peer_id: PeerId(1),
             public_key: pk,
-            message: PeerMessage::Transaction(TMTransaction {
-                raw_transaction: vec![tag; 8 * 1024],
-                status: TransactionStatus::TsNew,
-                receive_timestamp: None,
-                deferred: None,
+            message: PeerMessage::Validation(TMValidation {
+                validation: vec![tag; 8 * 1024],
+                checked_signature: None,
+                hops: None,
+                sig_preverified: false,
             }),
         };
 
-        assert!(send_event_or_shutdown(&tx, big_tx(1), None, &mut mgr_shutdown_rx, false).await);
+        assert!(send_event_or_shutdown(&tx, big_val(1), None, &mut mgr_shutdown_rx, false).await);
 
         let tx2 = tx.clone();
         let mut mgr_rx2 = mgr_shutdown_rx.clone();
         let blocked_task = tokio::spawn(async move {
-            send_event_or_shutdown(&tx2, big_tx(2), None, &mut mgr_rx2, false).await
+            send_event_or_shutdown(&tx2, big_val(2), None, &mut mgr_rx2, false).await
         });
 
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -3735,10 +4094,20 @@ mod tests {
     #[tokio::test]
     async fn event_channel_enforces_shared_byte_budget() {
         let pk = test_pubkey();
-        // 16 KiB shared byte budget across all lanes.
+        // 16 KiB per-lane byte budget.
         let (tx, mut rx) = OverlayEventSender::channel_with_byte_budget(32, 32, 16);
         let (_shutdown_tx, mut mgr_shutdown_rx) = watch::channel(false);
 
+        let big_val = move |tag: u8| OverlayEvent::Message {
+            peer_id: PeerId(1),
+            public_key: pk,
+            message: PeerMessage::Validation(TMValidation {
+                validation: vec![tag; 8 * 1024],
+                checked_signature: None,
+                hops: None,
+                sig_preverified: false,
+            }),
+        };
         let big_tx = move |tag: u8| OverlayEvent::Message {
             peer_id: PeerId(1),
             public_key: pk,
@@ -3750,20 +4119,31 @@ mod tests {
             }),
         };
 
-        // First two 8 KiB messages fill the 16 KiB budget.
-        assert!(send_event_or_shutdown(&tx, big_tx(1), None, &mut mgr_shutdown_rx, false).await);
-        assert!(send_event_or_shutdown(&tx, big_tx(2), None, &mut mgr_shutdown_rx, false).await);
+        // First two 8 KiB priority messages fill the 16 KiB priority budget.
+        assert!(send_event_or_shutdown(&tx, big_val(1), None, &mut mgr_shutdown_rx, false).await);
+        assert!(send_event_or_shutdown(&tx, big_val(2), None, &mut mgr_shutdown_rx, false).await);
 
-        // Third 8 KiB message must block on byte_budget even though mpsc count cap is 32.
+        // Third 8 KiB priority message must block on priority_byte_budget.
         let mut blocked = tokio::time::timeout(
             Duration::from_millis(40),
-            send_event_or_shutdown(&tx, big_tx(3), None, &mut mgr_shutdown_rx, false),
+            send_event_or_shutdown(&tx, big_val(3), None, &mut mgr_shutdown_rx, false),
         )
         .await;
         assert!(
             blocked.is_err(),
-            "enqueue exceeding shared byte budget must apply backpressure"
+            "priority enqueue exceeding byte budget must apply backpressure"
         );
+
+        // Bulk lane enforces its 16 KiB budget by shedding non-blockingly when full.
+        assert!(send_event_or_shutdown(&tx, big_tx(1), None, &mut mgr_shutdown_rx, false).await);
+        assert!(send_event_or_shutdown(&tx, big_tx(2), None, &mut mgr_shutdown_rx, false).await);
+        let shed_res = tokio::time::timeout(
+            Duration::from_millis(40),
+            send_event_or_shutdown(&tx, big_tx(3), None, &mut mgr_shutdown_rx, false),
+        )
+        .await
+        .expect("bulk enqueue exceeding byte budget must shed immediately without blocking");
+        assert!(!shed_res);
 
         // Control lifecycle events (PeerDisconnected) must NOT be blocked by byte_budget.
         assert!(
@@ -3781,12 +4161,13 @@ mod tests {
             .await
         );
 
-        // Drain the control event + one 8 KiB message -> releases 8 KiB permits.
+        // Drain the two 8 KiB priority messages + PeerDisconnected -> releases priority permits.
+        let _ = rx.recv().await.unwrap();
         let _ = rx.recv().await.unwrap();
         let _ = rx.recv().await.unwrap();
         blocked = tokio::time::timeout(
             Duration::from_millis(200),
-            send_event_or_shutdown(&tx, big_tx(3), None, &mut mgr_shutdown_rx, false),
+            send_event_or_shutdown(&tx, big_val(3), None, &mut mgr_shutdown_rx, false),
         )
         .await;
         assert!(blocked.unwrap());
@@ -4170,5 +4551,487 @@ mod tests {
         assert!(is_priority_outbound(&make_req(TMLedgerInfoType::LiBase)));
         assert!(!is_priority_outbound(&make_req(TMLedgerInfoType::LiTxNode)));
         assert!(!is_priority_outbound(&make_req(TMLedgerInfoType::LiAsNode)));
+    }
+
+    #[tokio::test]
+    async fn data_lane_byte_budget_exhaustion_sheds_without_blocking_honest_peer_reader() {
+        use crate::messages::TMLedgerNode;
+
+        let pk_a = test_pubkey();
+        let pk_b = Seed::from_passphrase("overlay-honest-peer-b")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0;
+        let (event_tx, mut event_rx) = OverlayEventSender::channel(64, 64);
+        let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
+
+        let make_16mib_ledger_data = |seq: u32| OverlayEvent::Message {
+            peer_id: PeerId(1),
+            public_key: pk_a,
+            message: PeerMessage::LedgerData(TMLedgerData {
+                ledger_hash: Hash256([0xAA; 32]),
+                ledger_seq: seq,
+                info_type: TMLedgerInfoType::LiAsNode,
+                nodes: vec![TMLedgerNode {
+                    nodedata: vec![0x55; 16 * 1024 * 1024 - 64],
+                    nodeid: None,
+                    id: None,
+                    depth: None,
+                }],
+                request_cookie: None,
+                error: None,
+            }),
+        };
+
+        // Peer A fills 16 MiB of the 28 MiB data_byte_budget, then sends a second 16 MiB
+        // TMLedgerData that exceeds the remaining 12 MiB. It must shed immediately without
+        // parking a FIFO semaphore waiter.
+        assert!(
+            send_event_or_shutdown(
+                &event_tx,
+                make_16mib_ledger_data(1),
+                None,
+                &mut mgr_sd_rx,
+                false,
+            )
+            .await
+        );
+        let second_sent = tokio::time::timeout(
+            Duration::from_millis(50),
+            send_event_or_shutdown(
+                &event_tx,
+                make_16mib_ledger_data(2),
+                None,
+                &mut mgr_sd_rx,
+                false,
+            ),
+        )
+        .await
+        .expect("second 16 MiB TMLedgerData must shed immediately instead of blocking");
+        assert!(!second_sent);
+
+        // Honest peer B's reader processes a 1 KiB TMHaveTransactionSet followed by a
+        // TMValidation. Neither may block behind Peer A, and peer B must not disconnect.
+        let mut peer_b_buf = BytesMut::new();
+        PeerMessage::HaveTransactionSet(TMHaveTransactionSet {
+            status: TxSetStatus::TsHave,
+            hash: Hash256([0xBB; 32]),
+        })
+        .encode_frame(&mut peer_b_buf)
+        .unwrap();
+        PeerMessage::Validation(TMValidation {
+            validation: vec![0xCC; 64],
+            checked_signature: None,
+            hops: None,
+            sig_preverified: false,
+        })
+        .encode_frame(&mut peer_b_buf)
+        .unwrap();
+
+        let info_b = Arc::new(RwLock::new(PeerInfo {
+            id: PeerId(2),
+            addr: "127.0.0.1:51235".parse().unwrap(),
+            direction: PeerDirection::Inbound,
+            tls: false,
+            tls_version: None,
+            user_agent: None,
+            state: PeerState::Active,
+            protocol_version: ProtocolVersion::V2_3,
+            public_key: pk_b,
+            closed_ledger: None,
+            previous_ledger: None,
+            ledger_seq: None,
+            node_status: None,
+            tracking: TrackingState::Unknown,
+            latency: None,
+        }));
+        let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
+        let (write_tx, _write_rx) = mpsc::channel::<Bytes>(16);
+        let (bulk_write_tx, _bulk_write_rx) = mpsc::channel::<Bytes>(16);
+        let (_peer_sd_tx, mut peer_sd_rx) = watch::channel(false);
+        let pings_sent = AtomicU64::new(0);
+        let gossip_stats = GossipStats::default();
+        let trusted = RwLock::new(None);
+        let mut pending_ping = None;
+        let mut limiter = PeerControlLimiter::default();
+        let mut oversized = false;
+
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            process_buffered_frames(
+                PeerId(2),
+                pk_b,
+                &mut peer_b_buf,
+                &mut oversized,
+                &mut pending_ping,
+                &mut limiter,
+                &info_b,
+                &write_tx,
+                &bulk_write_tx,
+                &event_tx,
+                &table,
+                &pings_sent,
+                &gossip_stats,
+                &mut peer_sd_rx,
+                &mut mgr_sd_rx,
+                false,
+                None,
+                None,
+                None,
+                &trusted,
+            ),
+        )
+        .await
+        .expect("honest peer B reader must not block behind Peer A's data_byte_budget")
+        .expect("honest peer B must remain connected");
+
+        // TMValidation must be delivered first on the priority lane.
+        let first = event_rx.try_recv().expect("expected TMValidation");
+        assert!(matches!(
+            first,
+            OverlayEvent::Message {
+                peer_id: PeerId(2),
+                message: PeerMessage::Validation(_),
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn unverified_manifests_and_vl_burst_does_not_exhaust_priority_byte_budget() {
+        use crate::messages::{TMManifest, ValidatorBlobInfo};
+
+        let pk_attacker = test_pubkey();
+        let pk_honest = Seed::from_passphrase("overlay-honest-val-peer")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0;
+        let (event_tx, mut event_rx) = OverlayEventSender::channel(64, 64);
+        let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
+
+        // Attacker Peer A sends 9 x ~1 MiB unverified TMManifests / TMValidatorListCollection
+        // frames (9 MiB > 8 MiB priority_byte_budget) while event_rx is paused.
+        for i in 0..6u8 {
+            let ev = OverlayEvent::Message {
+                peer_id: PeerId(1),
+                public_key: pk_attacker,
+                message: PeerMessage::Manifests(TMManifests {
+                    list: vec![TMManifest {
+                        stobject: vec![i; 1024 * 1024 - 64],
+                    }],
+                    history: None,
+                }),
+            };
+            assert!(!ev.is_priority());
+            let _ = send_event_or_shutdown(&event_tx, ev, None, &mut mgr_sd_rx, false).await;
+        }
+        for i in 0..3u8 {
+            let ev = OverlayEvent::Message {
+                peer_id: PeerId(1),
+                public_key: pk_attacker,
+                message: PeerMessage::ValidatorListCollection(TMValidatorListCollection {
+                    version: 2,
+                    manifest: vec![i; 64],
+                    blobs: vec![ValidatorBlobInfo {
+                        manifest: None,
+                        blob: vec![i; 1024 * 1024 - 128],
+                        signature: vec![i; 64],
+                    }],
+                }),
+            };
+            assert!(!ev.is_priority());
+            let _ = send_event_or_shutdown(&event_tx, ev, None, &mut mgr_sd_rx, false).await;
+        }
+
+        // Honest Peer B's TMValidation must enqueue immediately onto priority_tx without
+        // waiting for Peer A's 9 MiB burst to drain, and must be delivered first.
+        let honest_val = make_validation_event(pk_honest, 0x99);
+        let sent = tokio::time::timeout(
+            Duration::from_millis(50),
+            send_event_or_shutdown(&event_tx, honest_val.clone(), None, &mut mgr_sd_rx, false),
+        )
+        .await
+        .expect("TMValidation must not block behind unverified TMManifests/VL burst");
+        assert!(sent);
+
+        let first = event_rx.recv().await.expect("expected honest TMValidation");
+        assert_eq!(first, honest_val);
+    }
+
+    #[tokio::test]
+    async fn shed_transactions_are_not_marked_seen_and_deliver_on_retransmission() {
+        use crate::messages::TMTransactions;
+
+        let dedup = Arc::new(TxDedupFilter::new(1024));
+        let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
+        // Bulk queue capacity of 1 so a single queued tx saturates the bulk lane.
+        let (event_tx, mut event_rx) = OverlayEventSender::channel(4, 1);
+
+        let make_peer_info = |id: u64, pk: NodePublicKey| {
+            Arc::new(RwLock::new(PeerInfo {
+                id: PeerId(id),
+                addr: "127.0.0.1:51235".parse().unwrap(),
+                direction: PeerDirection::Outbound,
+                tls: false,
+                tls_version: None,
+                user_agent: None,
+                state: PeerState::Active,
+                protocol_version: ProtocolVersion::V2_3,
+                public_key: pk,
+                closed_ledger: None,
+                previous_ledger: None,
+                ledger_seq: None,
+                node_status: None,
+                tracking: TrackingState::Unknown,
+                latency: None,
+            }))
+        };
+
+        let tx_fill = vec![0x01, 0x02, 0x03, 0x04];
+        let tx_shed_single = vec![0x11, 0x22, 0x33, 0x44];
+        let tx_shed_batch = vec![0x55, 0x66, 0x77, 0x88];
+
+        let pk1 = test_pubkey();
+        let pk2 = Seed::from_passphrase("overlay-shed-retransmit-peer-2")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0;
+        let info1 = make_peer_info(1, pk1);
+        let info2 = make_peer_info(2, pk2);
+        let (wtx1, _wrx1) = mpsc::channel::<Bytes>(8);
+        let (wtx2, _wrx2) = mpsc::channel::<Bytes>(8);
+        let (_psd1_tx, mut psd1_rx) = watch::channel(false);
+        let (_psd2_tx, mut psd2_rx) = watch::channel(false);
+        let (_msd_tx, mut msd_rx) = watch::channel(false);
+        let pings_sent = AtomicU64::new(0);
+        let gossip_stats = GossipStats::default();
+        let trusted = RwLock::new(None);
+        let mut ping1 = None;
+        let mut ping2 = None;
+        let mut limiter1 = PeerControlLimiter::default();
+        let mut limiter2 = PeerControlLimiter::default();
+        let mut oversized1 = false;
+        let mut oversized2 = false;
+
+        // Peer 1 sends tx_fill (admitted, filling bulk_cap=1), followed by tx_shed_single
+        // and a TMTransactions batch containing tx_shed_batch (both shed due to full bulk queue).
+        let mut buf1 = BytesMut::new();
+        for raw in [&tx_fill, &tx_shed_single] {
+            PeerMessage::Transaction(TMTransaction {
+                raw_transaction: raw.clone(),
+                status: TransactionStatus::TsNew,
+                receive_timestamp: None,
+                deferred: None,
+            })
+            .encode_frame(&mut buf1)
+            .unwrap();
+        }
+        PeerMessage::Transactions(TMTransactions {
+            transactions: vec![TMTransaction {
+                raw_transaction: tx_shed_batch.clone(),
+                status: TransactionStatus::TsNew,
+                receive_timestamp: None,
+                deferred: None,
+            }],
+        })
+        .encode_frame(&mut buf1)
+        .unwrap();
+
+        process_buffered_frames(
+            PeerId(1),
+            pk1,
+            &mut buf1,
+            &mut oversized1,
+            &mut ping1,
+            &mut limiter1,
+            &info1,
+            &wtx1,
+            &wtx1,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut psd1_rx,
+            &mut msd_rx,
+            false,
+            Some(&dedup),
+            None,
+            None,
+            &trusted,
+        )
+        .await
+        .expect("peer 1 frames should succeed even when shedding");
+
+        // Only tx_fill was admitted; the shed transactions must not be marked seen or counted.
+        assert_eq!(dedup.dropped_duplicates(), 0);
+        let stats_after_shed = gossip_stats.snapshot();
+        assert_eq!(stats_after_shed.tx_rx_unique_total, 1);
+        assert_eq!(stats_after_shed.tx_rx_unique_bytes, 4);
+        assert_eq!(stats_after_shed.tx_rx_duplicate_total, 0);
+
+        // Drain tx_fill so bulk queue capacity recovers.
+        let ev = event_rx.try_recv().expect("expected tx_fill");
+        assert!(matches!(
+            ev,
+            OverlayEvent::Message {
+                peer_id: PeerId(1),
+                message: PeerMessage::Transaction(ref t),
+                ..
+            } if t.raw_transaction == tx_fill
+        ));
+        assert!(
+            matches!(event_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "bulk queue should now be empty"
+        );
+
+        // Peer 2 retransmits tx_fill (should be dropped as duplicate) and tx_shed_single
+        // (must be delivered now that bulk capacity recovered).
+        let mut buf2 = BytesMut::new();
+        for raw in [&tx_fill, &tx_shed_single] {
+            PeerMessage::Transaction(TMTransaction {
+                raw_transaction: raw.clone(),
+                status: TransactionStatus::TsNew,
+                receive_timestamp: None,
+                deferred: None,
+            })
+            .encode_frame(&mut buf2)
+            .unwrap();
+        }
+        process_buffered_frames(
+            PeerId(2),
+            pk2,
+            &mut buf2,
+            &mut oversized2,
+            &mut ping2,
+            &mut limiter2,
+            &info2,
+            &wtx2,
+            &wtx2,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut psd2_rx,
+            &mut msd_rx,
+            false,
+            Some(&dedup),
+            None,
+            None,
+            &trusted,
+        )
+        .await
+        .expect("peer 2 retransmission of single tx should succeed");
+
+        let ev = event_rx.try_recv().expect("expected retransmitted tx_shed_single");
+        assert!(matches!(
+            ev,
+            OverlayEvent::Message {
+                peer_id: PeerId(2),
+                message: PeerMessage::Transaction(ref t),
+                ..
+            } if t.raw_transaction == tx_shed_single
+        ));
+        assert_eq!(dedup.dropped_duplicates(), 1);
+
+        // Peer 2 retransmits the shed batch [tx_shed_batch] (must now be delivered).
+        PeerMessage::Transactions(TMTransactions {
+            transactions: vec![TMTransaction {
+                raw_transaction: tx_shed_batch.clone(),
+                status: TransactionStatus::TsNew,
+                receive_timestamp: None,
+                deferred: None,
+            }],
+        })
+        .encode_frame(&mut buf2)
+        .unwrap();
+        process_buffered_frames(
+            PeerId(2),
+            pk2,
+            &mut buf2,
+            &mut oversized2,
+            &mut ping2,
+            &mut limiter2,
+            &info2,
+            &wtx2,
+            &wtx2,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut psd2_rx,
+            &mut msd_rx,
+            false,
+            Some(&dedup),
+            None,
+            None,
+            &trusted,
+        )
+        .await
+        .expect("peer 2 retransmission of batch tx should succeed");
+
+        let ev = event_rx.try_recv().expect("expected retransmitted tx_shed_batch");
+        assert!(matches!(
+            ev,
+            OverlayEvent::Message {
+                peer_id: PeerId(2),
+                message: PeerMessage::Transactions(ref b),
+                ..
+            } if b.transactions.len() == 1 && b.transactions[0].raw_transaction == tx_shed_batch
+        ));
+
+        // Now that both have been admitted, subsequent copies must be dropped as duplicates.
+        PeerMessage::Transaction(TMTransaction {
+            raw_transaction: tx_shed_single.clone(),
+            status: TransactionStatus::TsNew,
+            receive_timestamp: None,
+            deferred: None,
+        })
+        .encode_frame(&mut buf1)
+        .unwrap();
+        PeerMessage::Transactions(TMTransactions {
+            transactions: vec![TMTransaction {
+                raw_transaction: tx_shed_batch.clone(),
+                status: TransactionStatus::TsNew,
+                receive_timestamp: None,
+                deferred: None,
+            }],
+        })
+        .encode_frame(&mut buf1)
+        .unwrap();
+        process_buffered_frames(
+            PeerId(1),
+            pk1,
+            &mut buf1,
+            &mut oversized1,
+            &mut ping1,
+            &mut limiter1,
+            &info1,
+            &wtx1,
+            &wtx1,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut psd1_rx,
+            &mut msd_rx,
+            false,
+            Some(&dedup),
+            None,
+            None,
+            &trusted,
+        )
+        .await
+        .expect("duplicate follow-up frames should succeed");
+
+        assert!(
+            matches!(event_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "duplicates of delivered txs must be dropped"
+        );
+        assert_eq!(dedup.dropped_duplicates(), 3);
+        let final_stats = gossip_stats.snapshot();
+        assert_eq!(final_stats.tx_rx_unique_total, 3);
+        assert_eq!(final_stats.tx_rx_unique_bytes, 12);
+        assert_eq!(final_stats.tx_rx_duplicate_total, 3);
+        assert_eq!(final_stats.tx_rx_duplicate_bytes, 12);
     }
 }

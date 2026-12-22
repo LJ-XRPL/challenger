@@ -685,6 +685,30 @@ impl LakehouseReader {
         binary: bool,
         api_version: u32,
     ) -> Result<Option<Value>, String> {
+        let _permit = self
+            .op_sem
+            .try_acquire()
+            .map_err(|_| "lakehouse concurrency limit".to_owned())?;
+        self.handle_tx_rpc_inner(
+            tx_hash_hex,
+            min_ledger,
+            max_ledger,
+            tip_seq,
+            binary,
+            api_version,
+        )
+        .await
+    }
+
+    async fn handle_tx_rpc_inner(
+        &self,
+        tx_hash_hex: &str,
+        min_ledger: Option<u32>,
+        max_ledger: Option<u32>,
+        tip_seq: u32,
+        binary: bool,
+        api_version: u32,
+    ) -> Result<Option<Value>, String> {
         self.stats.tx_lookups.fetch_add(1, Ordering::Relaxed);
         let cache_key = (tx_hash_hex.trim().to_ascii_uppercase(), binary, api_version);
         if let Some(hit) = self.tx_cache.write().await.get(&cache_key) {
@@ -933,14 +957,17 @@ impl LakehouseReader {
         tip_seq: u32,
         binary: bool,
         api_version: u32,
-    ) -> Option<Value> {
+    ) -> Result<Option<Value>, &'static str> {
+        let Ok(_permit) = self.op_sem.try_acquire() else {
+            return Err("lakehouse concurrency limit");
+        };
         let cache_key = (tx_hash_hex.trim().to_ascii_uppercase(), binary, api_version);
         if let Some(hit) = self.tx_cache.write().await.get(&cache_key) {
-            return Some(hit);
+            return Ok(Some(hit));
         }
         if min_ledger.is_some() || max_ledger.is_some() {
-            return self
-                .handle_tx_rpc(
+            return Ok(self
+                .handle_tx_rpc_inner(
                     tx_hash_hex,
                     min_ledger,
                     max_ledger,
@@ -950,14 +977,20 @@ impl LakehouseReader {
                 )
                 .await
                 .ok()
-                .flatten();
+                .flatten());
         }
         if let Ok(hash_bytes) = hex::decode(&cache_key.0) {
             if hash_bytes.len() == 32 {
                 let global_fut =
                     self.lookup_tx_global(&hash_bytes, &cache_key, binary, api_version);
-                let recent_fut =
-                    self.handle_tx_rpc(tx_hash_hex, None, None, tip_seq, binary, api_version);
+                let recent_fut = self.handle_tx_rpc_inner(
+                    tx_hash_hex,
+                    None,
+                    None,
+                    tip_seq,
+                    binary,
+                    api_version,
+                );
                 let hint_fut = async {
                     // Give local/R2 index a 35ms head start; if it hasn't hit, race the hint
                     // upstream in parallel instead of waiting 300ms+ for 8 shard misses.
@@ -976,28 +1009,29 @@ impl LakehouseReader {
                         g = &mut global_fut, if !g_done => {
                             g_done = true;
                             if let Some(v) = g {
-                                return Some(v);
+                                return Ok(Some(v));
                             }
                         }
                         r = &mut recent_fut, if !r_done => {
                             r_done = true;
                             if let Ok(Some(v)) = r {
-                                return Some(v);
+                                return Ok(Some(v));
                             }
                         }
                         h = &mut hint_fut, if !h_done => {
                             h_done = true;
                             if let Some(v) = h {
-                                return Some(v);
+                                return Ok(Some(v));
                             }
                         }
                     }
                 }
-                return None;
+                return Ok(None);
             }
         }
-        self.resolve_historical_tx_via_hint(tx_hash_hex, binary, api_version)
-            .await
+        Ok(self
+            .resolve_historical_tx_via_hint(tx_hash_hex, binary, api_version)
+            .await)
     }
 
     /// Resolves an unhinted historical `tx` (2013–present) by querying a full-history XRPL
@@ -1822,10 +1856,10 @@ impl LakehouseReader {
         }
         for attempt in 0..2 {
             let Some(idx) = self.get_state_index(cp_seq).await? else {
-                return Ok(None);
+                return Err(format!("missing state index for checkpoint {cp_seq}"));
             };
             if idx.is_empty() {
-                return Ok(None);
+                return Err(format!("empty state index for checkpoint {cp_seq}"));
             }
             let pos = idx.partition_point(|(first_k, _, _)| *first_k <= keylet);
             if pos == 0 {
@@ -1837,7 +1871,9 @@ impl LakehouseReader {
             }
             let (_, off, len) = idx[pos - 1];
             if len == 0 {
-                return Ok(None);
+                return Err(format!(
+                    "empty state block at offset {off} in checkpoint {cp_seq}"
+                ));
             }
             let disk_path = self
                 .disk_cache_dir
@@ -1848,7 +1884,16 @@ impl LakehouseReader {
                 .await
             {
                 Ok(Some(b)) => b,
-                Ok(None) => return Ok(None),
+                Ok(None) if attempt == 0 => {
+                    self.state_index_cache.write().await.remove(&cp_seq);
+                    *self.state_block_cache.write().await = BoundedLru::new(256);
+                    continue;
+                }
+                Ok(None) => {
+                    return Err(format!(
+                        "missing state block at offset {off} in checkpoint {cp_seq}"
+                    ));
+                }
                 Err(_e) if attempt == 0 => {
                     self.state_index_cache.write().await.remove(&cp_seq);
                     *self.state_block_cache.write().await = BoundedLru::new(256);
@@ -2361,7 +2406,10 @@ impl LakehouseReader {
 
             let dir_bytes = match self.get_checkpoint_entry(cp_seq, dir_keylet).await {
                 Ok(Some(b)) => b,
-                Ok(None) if page_num == 0 && owner_count == 0 => {
+                Ok(None) if page_num == 0 => {
+                    // Valid accounts can have OwnerCount > 0 with no OwnerDirectory (e.g. NFT-only
+                    // accounts where NFTokenPages are tracked outside OwnerDirectory).
+                    let _ = owner_count;
                     completed = true;
                     break;
                 }
@@ -2482,7 +2530,10 @@ impl LakehouseReader {
 
             let dir_bytes = match self.get_checkpoint_entry(cp_seq, dir_keylet).await? {
                 Some(b) => b,
-                None if step == 0 && owner_count == 0 => {
+                None if step == 0 => {
+                    // Valid accounts can have OwnerCount > 0 with no OwnerDirectory (e.g. NFT-only
+                    // accounts where NFTokenPages are tracked outside OwnerDirectory).
+                    let _ = owner_count;
                     completed = true;
                     break;
                 }
@@ -2645,7 +2696,10 @@ impl LakehouseReader {
                     if step == 0 && start_marker.is_some() {
                         return Err("invalidParams".to_owned());
                     }
-                    if step == 0 && owner_count == 0 {
+                    if step == 0 {
+                        // Valid accounts can have OwnerCount > 0 with no OwnerDirectory (e.g.
+                        // NFT-only accounts where NFTokenPages live outside OwnerDirectory).
+                        let _ = owner_count;
                         break;
                     }
                     return Err(format!(
@@ -4050,6 +4104,10 @@ impl LakehouseReader {
         seq: u32,
         tip_seq: u32,
     ) -> Result<Option<Value>, String> {
+        let _permit = self
+            .op_sem
+            .try_acquire()
+            .map_err(|_| "lakehouse concurrency limit".to_owned())?;
         if seq < 32_570 || (tip_seq > 0 && seq > tip_seq) {
             return Ok(None);
         }
@@ -4067,6 +4125,10 @@ impl LakehouseReader {
         api_version: u32,
         tip_seq: u32,
     ) -> Result<Option<Value>, String> {
+        let _permit = self
+            .op_sem
+            .try_acquire()
+            .map_err(|_| "lakehouse concurrency limit".to_owned())?;
         let hash_upper = tx_hash.trim().to_ascii_uppercase();
         if hash_upper.len() != 64 || !hash_upper.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalidParams".to_owned());
@@ -4097,6 +4159,10 @@ impl LakehouseReader {
         target_seq: u32,
         tip_seq: u32,
     ) -> Result<Option<Value>, String> {
+        let _permit = self
+            .op_sem
+            .try_acquire()
+            .map_err(|_| "lakehouse concurrency limit".to_owned())?;
         let acct = AccountId::from_base58(account_str).map_err(|_| "actMalformed".to_owned())?;
         let hi = if tip_seq > 0 {
             target_seq.min(tip_seq)
@@ -4224,18 +4290,14 @@ impl LakehouseReader {
         for chunk in parsed_oracles.chunks(32) {
             let futs = chunk.iter().map(|&(acct, doc_id)| async move {
                 let keylet = keylet_oracle(&acct, doc_id);
-                self.get_checkpoint_entry(cp_seq, keylet)
-                    .await
-                    .ok()
-                    .flatten()
+                self.get_checkpoint_entry(cp_seq, keylet).await
             });
-            for sle_opt in futures_util::future::join_all(futs).await {
-                let Some(sle_bytes) = sle_opt else {
+            for sle_res in futures_util::future::join_all(futs).await {
+                let Some(sle_bytes) = sle_res? else {
                     continue;
                 };
-                let Ok(sle) = decode_stobject(&sle_bytes) else {
-                    continue;
-                };
+                let sle = decode_stobject(&sle_bytes)
+                    .map_err(|e| format!("corrupt Oracle SLE in checkpoint {cp_seq}: {e}"))?;
                 let last_update = sle.get_u32(&xrpl_codec::sf::LAST_UPDATE_TIME).unwrap_or(0);
                 let Some(series) = sle.get_array(&xrpl_codec::sf::PRICE_DATA_SERIES) else {
                     continue;
@@ -4293,6 +4355,10 @@ impl LakehouseReader {
         target_seq: u32,
         tip_seq: u32,
     ) -> Result<Option<Value>, String> {
+        let _permit = self
+            .op_sem
+            .try_acquire()
+            .map_err(|_| "lakehouse concurrency limit".to_owned())?;
         let keylet = if let Some(vid) = req.get("vault_id").and_then(Value::as_str) {
             let b = hex::decode(vid.trim()).map_err(|_| "invalidParams".to_owned())?;
             <[u8; 32]>::try_from(b.as_slice()).map_err(|_| "invalidParams".to_owned())?
@@ -4575,10 +4641,11 @@ impl LakehouseReader {
         let mut visited_pages: HashSet<u64> = HashSet::new();
         const MAX_DIR_PAGES: usize = 64;
         let mut cur_bytes = Some(first_dir_bytes);
+        let mut completed = false;
 
         for _ in 0..MAX_DIR_PAGES {
             if !visited_pages.insert(page_num) {
-                break;
+                return Err("cycle detected in nft offer directory".to_owned());
             }
             let bytes = match cur_bytes.take() {
                 Some(b) => b,
@@ -4586,13 +4653,16 @@ impl LakehouseReader {
                     let dk = keylet_dir_page(&dir_root, page_num);
                     match self.get_checkpoint_entry(cp_seq, dk).await? {
                         Some(b) => b,
-                        None => break,
+                        None => {
+                            return Err(format!(
+                                "missing nft offer directory page {page_num} in checkpoint {cp_seq}"
+                            ));
+                        }
                     }
                 }
             };
-            let Ok(dir_obj) = decode_stobject(&bytes) else {
-                break;
-            };
+            let dir_obj = decode_stobject(&bytes)
+                .map_err(|e| format!("corrupt nft offer directory page {page_num}: {e}"))?;
             if let Some(indexes) = dir_obj.get_vector256(&xrpl_codec::sf::INDEXES) {
                 for idx in indexes {
                     offer_keys.push(idx.0);
@@ -4602,13 +4672,21 @@ impl LakehouseReader {
                 }
             }
             if offer_keys.len() > cap {
+                completed = true;
                 break;
             }
             let next_page = dir_obj.get_u64(&xrpl_codec::sf::INDEX_NEXT).unwrap_or(0);
-            if next_page == 0 || next_page == page_num {
+            if next_page == 0 {
+                completed = true;
                 break;
             }
+            if next_page == page_num {
+                return Err("self-referential nft offer directory page".to_owned());
+            }
             page_num = next_page;
+        }
+        if !completed {
+            return Ok(None);
         }
 
         let next_marker = if offer_keys.len() > cap {
@@ -4622,8 +4700,14 @@ impl LakehouseReader {
         let mut offers: Vec<Value> = Vec::with_capacity(offer_keys.len());
         for chunk in offer_keys.chunks(32) {
             let futs = chunk.iter().map(|&k| async move {
-                let raw = self.get_checkpoint_entry(cp_seq, k).await.ok().flatten()?;
-                let sle = decode_stobject(&raw).ok()?;
+                let raw = self.get_checkpoint_entry(cp_seq, k).await?.ok_or_else(|| {
+                    format!(
+                        "missing nft offer SLE {} in checkpoint {cp_seq}",
+                        hex::encode_upper(k)
+                    )
+                })?;
+                let sle = decode_stobject(&raw)
+                    .map_err(|e| format!("corrupt nft offer SLE in checkpoint {cp_seq}: {e}"))?;
                 let mut o = serde_json::Map::new();
                 if let Some(amt) = sle.get_amount(&xrpl_codec::sf::AMOUNT) {
                     o.insert("amount".to_owned(), xrpl_codec::amount_to_json(&amt));
@@ -4645,14 +4729,11 @@ impl LakehouseReader {
                 if let Some(exp) = sle.get_u32(&xrpl_codec::sf::EXPIRATION) {
                     o.insert("expiration".to_owned(), json!(exp));
                 }
-                Some(Value::Object(o))
+                Ok::<Value, String>(Value::Object(o))
             });
-            offers.extend(
-                futures_util::future::join_all(futs)
-                    .await
-                    .into_iter()
-                    .flatten(),
-            );
+            for item in futures_util::future::join_all(futs).await {
+                offers.push(item?);
+            }
         }
 
         let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
@@ -8904,6 +8985,42 @@ mod local_tests {
                 .unwrap_err(),
             "lakehouse concurrency limit"
         );
+        assert_eq!(
+            lh.handle_tx_rpc(&nft_id, Some(cp_seq), Some(cp_seq), tip_seq, false, 2)
+                .await
+                .unwrap_err(),
+            "lakehouse concurrency limit"
+        );
+        assert_eq!(
+            lh.handle_tx_rpc_fast(&nft_id, Some(cp_seq), Some(cp_seq), tip_seq, false, 2)
+                .await
+                .unwrap_err(),
+            "lakehouse concurrency limit"
+        );
+        assert_eq!(
+            lh.handle_book_changes_rpc(cp_seq, tip_seq)
+                .await
+                .unwrap_err(),
+            "lakehouse concurrency limit"
+        );
+        assert_eq!(
+            lh.handle_transaction_entry_rpc(&nft_id, cp_seq, 2, tip_seq)
+                .await
+                .unwrap_err(),
+            "lakehouse concurrency limit"
+        );
+        assert_eq!(
+            lh.handle_oracle_get_rpc(acct_str, 1, cp_seq, tip_seq)
+                .await
+                .unwrap_err(),
+            "lakehouse concurrency limit"
+        );
+        assert_eq!(
+            lh.handle_vault_info_rpc(&json!({ "vault_id": nft_id }), cp_seq, tip_seq)
+                .await
+                .unwrap_err(),
+            "lakehouse concurrency limit"
+        );
     }
 
     #[tokio::test]
@@ -9088,5 +9205,177 @@ mod local_tests {
             cycle_err.contains("cycle"),
             "expected cycle error, got: {cycle_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn nft_only_account_with_owner_count_gt_zero_and_missing_state_block_errors() {
+        use xrpl_codec::{serialize, sf, LedgerEntryType, STAmount, STObject};
+
+        let cp_seq = 90_000_000u32;
+        let tip_seq = 91_000_000u32;
+        let lh = make_test_reader_with_checkpoint(cp_seq);
+        let acct_str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let acct = AccountId::from_base58(acct_str).unwrap();
+
+        let mut acct_in = [0u8; 22];
+        acct_in[0] = 0x00;
+        acct_in[1] = b'a';
+        acct_in[2..22].copy_from_slice(acct.as_bytes());
+        let mut acct_keylet = [0u8; 32];
+        acct_keylet.copy_from_slice(&Sha512::digest(acct_in)[..32]);
+
+        let mut acct_root = STObject::new();
+        acct_root
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        acct_root.set_account(sf::ACCOUNT, acct).unwrap();
+        acct_root.set_u32(sf::OWNER_COUNT, 1).unwrap();
+        acct_root
+            .set_amount(sf::BALANCE, STAmount::xrp(100_000_000).unwrap())
+            .unwrap();
+        let acct_raw = serialize(&acct_root).unwrap();
+
+        // Seed a real checkpoint state block containing ONLY AccountRoot (no OwnerDirectory).
+        let mut block_raw = Vec::with_capacity(36 + acct_raw.len());
+        block_raw.extend_from_slice(&acct_keylet);
+        block_raw.extend_from_slice(&(acct_raw.len() as u32).to_le_bytes());
+        block_raw.extend_from_slice(&acct_raw);
+        let block_comp = zstd::bulk::compress(&block_raw, 1).unwrap();
+        lh.state_index_cache
+            .write()
+            .await
+            .insert(cp_seq, vec![([0u8; 32], 0, block_comp.len() as u32)]);
+        lh.state_block_cache
+            .write()
+            .await
+            .insert((cp_seq, 0), Arc::new(block_comp));
+
+        let objs = lh
+            .handle_account_objects_rpc(acct_str, cp_seq, None, 10, None, tip_seq)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(objs["account_objects"].as_array().unwrap().len(), 0);
+
+        let offers = lh
+            .handle_account_offers_rpc(acct_str, cp_seq, 10, None, tip_seq)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(offers["offers"].as_array().unwrap().len(), 0);
+
+        let lines = lh
+            .handle_account_lines_rpc(acct_str, cp_seq, 10, None, tip_seq)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lines["lines"].as_array().unwrap().len(), 0);
+
+        let channels = lh
+            .handle_account_channels_rpc(acct_str, None, cp_seq, 10, tip_seq)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(channels["channels"].as_array().unwrap().len(), 0);
+
+        // A missing state block must return Err(...) rather than Ok(None).
+        let missing_cp = 90_100_000u32;
+        lh.state_index_cache
+            .write()
+            .await
+            .insert(missing_cp, vec![([0u8; 32], 0, 128)]);
+        assert!(lh
+            .get_checkpoint_entry(missing_cp, [0x11u8; 32])
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn nft_offers_and_aggregate_price_fail_closed_on_missing_or_corrupt_entries() {
+        use xrpl_codec::{serialize, sf, LedgerEntryType, STAmount, STObject};
+
+        let cp_seq = 90_000_000u32;
+        let tip_seq = 91_000_000u32;
+        let lh = make_test_reader_with_checkpoint(cp_seq);
+        let acct = AccountId::from_base58("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh").unwrap();
+
+        let nft_bytes = [0xABu8; 32];
+        let nft_hex = hex::encode_upper(nft_bytes);
+        let dir_root = keylet_nft_buys(&nft_bytes);
+        let offer_present = [0x11u8; 32];
+        let offer_missing = [0x22u8; 32];
+
+        let mut dir_sle = STObject::new();
+        dir_sle
+            .set_u16(
+                sf::LEDGER_ENTRY_TYPE,
+                LedgerEntryType::DirectoryNode.as_u16(),
+            )
+            .unwrap();
+        dir_sle
+            .set_vector256(
+                sf::INDEXES,
+                vec![
+                    xrpl_crypto::Hash256(offer_present),
+                    xrpl_crypto::Hash256(offer_missing),
+                ],
+            )
+            .unwrap();
+
+        let mut offer_sle = STObject::new();
+        offer_sle
+            .set_u16(
+                sf::LEDGER_ENTRY_TYPE,
+                LedgerEntryType::NFTokenOffer.as_u16(),
+            )
+            .unwrap();
+        offer_sle.set_account(sf::OWNER, acct).unwrap();
+        offer_sle
+            .set_amount(sf::AMOUNT, STAmount::xrp(1_000_000).unwrap())
+            .unwrap();
+
+        {
+            let mut cache = lh.state_entry_cache.write().await;
+            cache.insert((cp_seq, dir_root), Some(serialize(&dir_sle).unwrap()));
+            cache.insert(
+                (cp_seq, offer_present),
+                Some(serialize(&offer_sle).unwrap()),
+            );
+            cache.insert((cp_seq, offer_missing), None);
+        }
+
+        // Missing referenced offer SLE must fail closed with Err (not partial validated:true).
+        assert!(lh
+            .handle_nft_offers_rpc(&nft_hex, true, 50, cp_seq, tip_seq)
+            .await
+            .is_err());
+
+        // Corrupt Oracle SLE in get_aggregate_price must fail closed with Err.
+        let oracle_k1 = keylet_oracle(&acct, 1);
+        let oracle_k2 = keylet_oracle(&acct, 2);
+        let mut good_oracle = STObject::new();
+        good_oracle
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Oracle.as_u16())
+            .unwrap();
+        good_oracle.set_account(sf::OWNER, acct).unwrap();
+        good_oracle.set_u32(sf::LAST_UPDATE_TIME, 1_700_000_000).unwrap();
+        {
+            let mut cache = lh.state_entry_cache.write().await;
+            cache.insert((cp_seq, oracle_k1), Some(serialize(&good_oracle).unwrap()));
+            // Corrupt bytes that cannot decode as an STObject.
+            cache.insert((cp_seq, oracle_k2), Some(vec![0xff, 0xff, 0xff]));
+        }
+        let agg_req = json!({
+            "base_asset": "XRP",
+            "quote_asset": "USD",
+            "oracles": [
+                { "account": acct.to_base58(), "oracle_document_id": 1 },
+                { "account": acct.to_base58(), "oracle_document_id": 2 }
+            ]
+        });
+        assert!(lh
+            .handle_get_aggregate_price_rpc(&agg_req, cp_seq, tip_seq)
+            .await
+            .is_err());
     }
 }

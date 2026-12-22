@@ -1616,3 +1616,182 @@ fn rippled_parity_fixes_transaction_entry_ledger_tx_account_tx_and_account_info_
     .unwrap();
     assert_eq!(q_ok["queue_data"]["txn_count"], 0);
 }
+
+#[test]
+fn transaction_entry_unvalidated_does_not_poison_recent_tx_cache() {
+    let store = MemoryNodeStore::new();
+    let cache = RecentTxCache::default();
+    let acct = AccountId([0x44; 20]);
+    let (tx_key, payload) = make_tx_with_meta(acct, 0, 1);
+    let tx_hash = Hash256(tx_key);
+
+    // Persist an unvalidated/forked closed ledger containing tx_hash.
+    let mut unval_map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+    unval_map.put(tx_key, payload.clone()).unwrap();
+    let mut unval_header = LedgerHeader {
+        ledger_seq: 201,
+        tx_hash: unval_map.root_hash(),
+        validated: false,
+        ..Default::default()
+    };
+    unval_header.hash = compute_ledger_header_hash(&unval_header);
+    let unval_hash = Hash256(unval_header.hash);
+    save_ledger_header_and_tx_map(&store, &unval_header, &unval_map).unwrap();
+
+    // Querying transaction_entry with validated = false (even with a dummy tx_hash)
+    // must NOT insert the unvalidated ledger into RecentTxCache.
+    let dummy_tx = Hash256([0xAA; 32]);
+    let err = transaction_entry_from_store(&store, &cache, unval_hash, dummy_tx, false, &json!({}))
+        .unwrap_err();
+    assert_eq!(err.error, "transactionNotFound");
+    assert!(
+        try_tx_lookup_cached(&cache, &json!({ "transaction": tx_hash.to_string() })).is_none(),
+        "unvalidated transaction_entry miss must not populate RecentTxCache tx_index"
+    );
+
+    // Querying the actual tx with validated = false succeeds with validated: false
+    // and still must NOT populate RecentTxCache.
+    let ok = transaction_entry_from_store(&store, &cache, unval_hash, tx_hash, false, &json!({}))
+        .unwrap();
+    assert_eq!(ok["validated"], false);
+    assert_eq!(ok["ledger_index"], 201);
+    assert!(
+        try_tx_lookup_cached(&cache, &json!({ "transaction": tx_hash.to_string() })).is_none(),
+        "unvalidated transaction_entry hit must not populate RecentTxCache tx_index"
+    );
+
+    // Same for ledger_with_txs_from_store with validated = false.
+    let lgr = ledger_with_txs_from_store(
+        &store,
+        unval_hash,
+        &cache,
+        false,
+        0,
+        &json!({ "transactions": true }),
+    )
+    .unwrap()
+    .expect("unvalidated ledger present");
+    assert_eq!(lgr["validated"], false);
+    assert!(
+        try_tx_lookup_cached(&cache, &json!({ "transaction": tx_hash.to_string() })).is_none(),
+        "unvalidated ledger_with_txs_from_store must not populate RecentTxCache tx_index"
+    );
+
+    // Now cache the canonical validated ledger containing tx_hash at ledger_seq 200,
+    // then query the unvalidated forked ledger at 201 and ensure the validated entry is preserved.
+    let mut val_map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+    val_map.put(tx_key, payload).unwrap();
+    let mut val_header = LedgerHeader {
+        ledger_seq: 200,
+        tx_hash: val_map.root_hash(),
+        validated: true,
+        ..Default::default()
+    };
+    val_header.hash = compute_ledger_header_hash(&val_header);
+    let val_hash = Hash256(val_header.hash);
+    cache.insert(val_hash, val_header, val_map);
+
+    let _ = transaction_entry_from_store(&store, &cache, unval_hash, tx_hash, false, &json!({}))
+        .unwrap();
+    let cached_tx = try_tx_lookup_cached(&cache, &json!({ "transaction": tx_hash.to_string() }))
+        .expect("validated tx remains cached")
+        .unwrap();
+    assert_eq!(cached_tx["validated"], true);
+    assert_eq!(cached_tx["ledger_index"], 200);
+}
+
+#[test]
+fn account_tx_non_matching_marker_respects_limit_and_resumes_cleanly() {
+    let store = MemoryNodeStore::new();
+    let cache = RecentTxCache::default();
+    let acct = AccountId([0x55; 20]);
+
+    // Persist ledgers 10..=12, each with a matching tx for `acct` (ledger 12 has two txs at index 2 and 5).
+    let mut recent = Vec::new();
+    for (seq, indices) in [(10u32, vec![1u32]), (11, vec![3]), (12, vec![2, 5])] {
+        let mut tx_map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        for (i, tx_idx) in indices.into_iter().enumerate() {
+            let (k, payload) = make_tx_with_meta(acct, tx_idx, seq * 10 + i as u32);
+            tx_map.put(k, payload).unwrap();
+        }
+        let mut header = LedgerHeader {
+            ledger_seq: seq,
+            tx_hash: tx_map.root_hash(),
+            validated: true,
+            ..Default::default()
+        };
+        header.hash = compute_ledger_header_hash(&header);
+        save_ledger_header_and_tx_map(&store, &header, &tx_map).unwrap();
+        recent.push((seq, Hash256(header.hash)));
+    }
+
+    // 1. Reverse scan (forward: false, limit: 1) with non-matching high marker seq=999999 in ledger 12:
+    //    must immediately return ledger 12's highest-index tx (index 5) and set marker (12, 2),
+    //    never truncating to empty or scanning past limit.
+    let rev_high = account_tx_from_store(
+        0,
+        &store,
+        &cache,
+        &recent,
+        &json!({
+            "account": acct.to_base58(),
+            "ledger_index_min": 10,
+            "ledger_index_max": 12,
+            "forward": false,
+            "limit": 1,
+            "marker": { "ledger": 12, "seq": 999999 }
+        }),
+    )
+    .unwrap();
+    let txs = rev_high["transactions"].as_array().unwrap();
+    assert_eq!(txs.len(), 1);
+    assert_eq!(txs[0]["tx"]["inLedger"], 12);
+    assert_eq!(txs[0]["meta"]["TransactionIndex"], 5);
+    assert_eq!(rev_high["marker"], json!({ "ledger": 12, "seq": 2 }));
+
+    // 2. Reverse scan with marker seq=0 in ledger 12 (all txs in ledger 12 have index > 0):
+    //    must skip ledger 12's txs and resume cleanly at ledger 11 (index 3), respecting limit: 1.
+    let rev_low = account_tx_from_store(
+        0,
+        &store,
+        &cache,
+        &recent,
+        &json!({
+            "account": acct.to_base58(),
+            "ledger_index_min": 10,
+            "ledger_index_max": 12,
+            "forward": false,
+            "limit": 1,
+            "marker": { "ledger": 12, "seq": 0 }
+        }),
+    )
+    .unwrap();
+    let txs = rev_low["transactions"].as_array().unwrap();
+    assert_eq!(txs.len(), 1);
+    assert_eq!(txs[0]["tx"]["inLedger"], 11);
+    assert_eq!(txs[0]["meta"]["TransactionIndex"], 3);
+    assert_eq!(rev_low["marker"], json!({ "ledger": 10, "seq": 1 }));
+
+    // 3. Forward scan (forward: true, limit: 1) with marker seq=999999 in ledger 10:
+    //    must skip ledger 10's tx (index 1 < 999999) and resume cleanly at ledger 11 (index 3).
+    let fwd_high = account_tx_from_store(
+        0,
+        &store,
+        &cache,
+        &recent,
+        &json!({
+            "account": acct.to_base58(),
+            "ledger_index_min": 10,
+            "ledger_index_max": 12,
+            "forward": true,
+            "limit": 1,
+            "marker": { "ledger": 10, "seq": 999999 }
+        }),
+    )
+    .unwrap();
+    let txs = fwd_high["transactions"].as_array().unwrap();
+    assert_eq!(txs.len(), 1);
+    assert_eq!(txs[0]["tx"]["inLedger"], 11);
+    assert_eq!(txs[0]["meta"]["TransactionIndex"], 3);
+    assert_eq!(fwd_high["marker"], json!({ "ledger": 12, "seq": 2 }));
+}

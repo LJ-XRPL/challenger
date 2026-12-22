@@ -376,3 +376,148 @@ test('community relay WebSocket 403 fails over to trusted core and core 403 is s
   assert.equal(coreResp.headers.get('Content-Security-Policy'), "default-src 'none'")
 })
 
+test('sanitizeWsUpgradeResponse sanitizes reserved close codes and omits upstream WS handshake headers', async () => {
+  function makeMockWs() {
+    const listeners = new Map()
+    const closed = []
+    return {
+      accepted: false,
+      closed,
+      accept() { this.accepted = true },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, [])
+        listeners.get(type).push(fn)
+      },
+      dispatch(type, ev) {
+        for (const fn of listeners.get(type) || []) fn(ev)
+      },
+      send() {},
+      close(code, reason) {
+        if (code === 1005 || code === 1006 || code === 1015) {
+          throw new Error(`InvalidAccessError: reserved close code ${code}`)
+        }
+        if (Buffer.byteLength(reason || '', 'utf8') > 123) {
+          throw new Error('SyntaxError: close reason exceeds 123 bytes')
+        }
+        closed.push({ code, reason })
+      },
+    }
+  }
+
+  let lastPair = null
+  class MockWebSocketPair {
+    constructor() {
+      this[0] = makeMockWs()
+      this[1] = makeMockWs()
+      lastPair = this
+    }
+  }
+  class WsAwareResponse extends Response {
+    constructor(body, init) {
+      if (init && init.status === 101) {
+        return {
+          status: 101,
+          webSocket: init.webSocket,
+          headers: new Headers(init.headers),
+        }
+      }
+      super(body, init)
+    }
+  }
+
+  const upstreamWs = makeMockWs()
+  const writes = new Map(), pending = []
+  const worker = runInNewContext(source.replace('export default {', 'globalThis.worker = {'), {
+    URL, Headers, Request, Response: WsAwareResponse, WebSocketPair: MockWebSocketPair,
+    TextEncoder, TextDecoder, crypto, AbortSignal, DecompressionStream,
+    caches: { default: {
+      match: async key => writes.get(key.url)?.clone(),
+      put: async (key, response) => writes.set(key.url, response),
+    }},
+    fetch: async (url) => {
+      if (new URL(url).pathname === '/network.json') return Response.json({ nodes: [community] })
+      return {
+        status: 101,
+        webSocket: upstreamWs,
+        headers: new Headers({
+          'Sec-WebSocket-Accept': 's3pPLMBiTxaQ9kYGzzhZRbK+xOo=',
+          'Sec-WebSocket-Extensions': 'permessage-deflate',
+          'Sec-WebSocket-Protocol': 'xrpl-light-v1',
+          'Upgrade': 'websocket',
+          'Connection': 'Upgrade',
+          'Set-Cookie': 'sid=evil',
+        }),
+      }
+    },
+  }, { filename: 'worker.js' })
+
+  const send = async (path, options) => {
+    const req = new Request('https://mesh.example' + path, options)
+    const res = await worker.fetch(req, { EDGE_SECRET: 'fixture-only' }, { waitUntil: p => pending.push(p) })
+    await Promise.all(pending.splice(0))
+    return res
+  }
+  await send('/router/stats')
+
+  const resp = await send('/ws', {
+    headers: { Upgrade: 'websocket', 'Sec-WebSocket-Protocol': 'xrpl-light-v1, other' },
+  })
+  assert.equal(resp.status, 101)
+  assert.equal(resp.headers.has('sec-websocket-accept'), false)
+  assert.equal(resp.headers.has('sec-websocket-extensions'), false)
+  assert.equal(resp.headers.has('upgrade'), false)
+  assert.equal(resp.headers.has('connection'), false)
+  assert.equal(resp.headers.has('set-cookie'), false)
+  assert.equal(resp.headers.get('sec-websocket-protocol'), 'xrpl-light-v1')
+  assert.equal(resp.headers.get('x-content-type-options'), 'nosniff')
+
+  const serverWs = lastPair[1]
+  upstreamWs.dispatch('close', { code: 1006, reason: 'abnormal' })
+  assert.deepEqual(serverWs.closed, [{ code: 1000, reason: '' }])
+
+  serverWs.dispatch('close', { code: 1005, reason: '' })
+  serverWs.dispatch('close', { code: 1015, reason: 'tls' })
+  serverWs.dispatch('close', { code: 4001, reason: 'é'.repeat(80) })
+  assert.equal(upstreamWs.closed.length, 3)
+  assert.deepEqual(upstreamWs.closed[0], { code: 1000, reason: '' })
+  assert.deepEqual(upstreamWs.closed[1], { code: 1000, reason: '' })
+  assert.equal(upstreamWs.closed[2].code, 4001)
+  assert.ok(Buffer.byteLength(upstreamWs.closed[2].reason, 'utf8') <= 123)
+})
+
+test('HTTP failover penalizes community relay returning 4xx or non-JSON and fails over to core', async () => {
+  // Case 1: community relay returns 403 application/json -> failover to core returning 200 JSON
+  const f1 = await fixture([community], n => {
+    if (n === 1) {
+      return new Response(JSON.stringify({ error: 'forbidden' }), {
+        status: 403,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+    return Response.json({ ready: true, from: 'core' })
+  })
+  const r1 = await f1.send('/ready')
+  assert.equal(r1.status, 200)
+  assert.deepEqual(await r1.json(), { ready: true, from: 'core' })
+  assert.equal(f1.calls.length, 2)
+  assert.equal(f1.calls[0].url.origin, community.url)
+  assert.match(f1.calls[1].url.hostname, /\.lukejudges\.com$/)
+
+  // Case 2: community relay returns 200 text/html -> failover to core returning 200 JSON
+  const f2 = await fixture([community], n => {
+    if (n === 1) {
+      return new Response('<html>oops</html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+      })
+    }
+    return Response.json({ ready: true, from: 'core-after-html' })
+  })
+  const r2 = await f2.send('/ready')
+  assert.equal(r2.status, 200)
+  assert.deepEqual(await r2.json(), { ready: true, from: 'core-after-html' })
+  assert.equal(f2.calls.length, 2)
+  assert.equal(f2.calls[0].url.origin, community.url)
+  assert.match(f2.calls[1].url.hostname, /\.lukejudges\.com$/)
+})
+

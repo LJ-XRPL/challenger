@@ -1460,6 +1460,352 @@ fn ledger_json_to_struct(val: &Value, seq: u32) -> Result<BinaryLedger, String> 
     Ok(bl)
 }
 
+/// Storage abstraction for `run_live_tail` pack flushes so unit tests can inject
+/// targeted PUT/GET/EXISTS failures without real R2 network calls.
+trait TailPackStore {
+    fn get(
+        &self,
+        key: &str,
+    ) -> impl std::future::Future<Output = Result<Option<Vec<u8>>, String>> + Send;
+    fn exists(
+        &self,
+        key: &str,
+    ) -> impl std::future::Future<Output = Result<bool, String>> + Send;
+    fn put(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send;
+}
+
+impl TailPackStore for ObjectStore {
+    fn get(
+        &self,
+        key: &str,
+    ) -> impl std::future::Future<Output = Result<Option<Vec<u8>>, String>> + Send {
+        ObjectStore::get(self, key)
+    }
+
+    fn exists(
+        &self,
+        key: &str,
+    ) -> impl std::future::Future<Output = Result<bool, String>> + Send {
+        ObjectStore::exists(self, key)
+    }
+
+    fn put(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        ObjectStore::put(self, key, body, content_type)
+    }
+}
+
+async fn persist_cursor_atomic(cursor_path: &std::path::Path, next_seq: u32) -> Result<(), String> {
+    let tmp_path = cursor_path.with_extension(format!("txt.tmp.{}", std::process::id()));
+    tokio::fs::write(&tmp_path, format!("{next_seq}\n"))
+        .await
+        .map_err(|e| format!("write temp cursor {}: {e}", tmp_path.display()))?;
+    tokio::fs::rename(&tmp_path, cursor_path)
+        .await
+        .map_err(|e| format!("rename cursor {}: {e}", cursor_path.display()))?;
+    Ok(())
+}
+
+/// Checks whether a pack and ALL of its companion index shards already exist in the store
+/// (for active-active idempotency). Fails closed on store errors or any missing shard.
+async fn pack_already_complete_in_store<S: TailPackStore>(
+    store: &S,
+    pack_key: &str,
+    idx_key: &str,
+    tx_key: &str,
+    nft_key: Option<&str>,
+) -> Result<bool, String> {
+    let pack_ok = store
+        .get(pack_key)
+        .await?
+        .is_some_and(|b| b.len() > 100_000);
+    if !pack_ok {
+        return Ok(false);
+    }
+    if !store.exists(idx_key).await? {
+        return Ok(false);
+    }
+    if !store.exists(tx_key).await? {
+        return Ok(false);
+    }
+    if let Some(nk) = nft_key {
+        if !store.exists(nk).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Verifies staged pack completeness, flushes `cpack` + `acct_idx` + `tx_idx` (+ post-XLS-20
+/// `nft_idx`) to the store at pack boundaries, and ONLY advances `cursor.txt` atomically
+/// (and cleans staged `.bin` files) AFTER every required upload succeeds.
+#[allow(clippy::too_many_arguments)]
+async fn complete_live_tail_ledger<S: TailPackStore>(
+    store: &S,
+    staging_dir: &std::path::Path,
+    cursor_path: &std::path::Path,
+    progress_file: Option<&std::path::Path>,
+    codec: &Arc<PackCodec>,
+    pack_size: u32,
+    zstd_level: i32,
+    overwrite: bool,
+    cur_seq: u32,
+) -> Result<(), String> {
+    let next_seq = cur_seq
+        .checked_add(1)
+        .ok_or_else(|| format!("ledger sequence overflow at {cur_seq}"))?;
+
+    if !next_seq.is_multiple_of(pack_size) {
+        persist_cursor_atomic(cursor_path, next_seq).await?;
+        return Ok(());
+    }
+
+    let (pack_prefix, acct_prefix, tx_prefix) = match codec.as_ref() {
+        PackCodec::ZstdDict(_, _) => ("ledgers_v3", "acct_idx_v3", "tx_idx_v3"),
+        _ => ("ledgers_v2", "acct_idx_v2", "tx_idx_v2"),
+    };
+
+    let base = (cur_seq / pack_size) * pack_size;
+    let end_seq = base
+        .checked_add(pack_size - 1)
+        .ok_or_else(|| format!("pack end overflow for base {base}"))?;
+    let mut bucket = Vec::with_capacity(pack_size as usize);
+    for s in base..=end_seq {
+        let p = staging_dir.join(format!("{s:09}.bin"));
+        let raw = tokio::fs::read(&p)
+            .await
+            .map_err(|e| format!("missing staged ledger {s} ({}): {e}", p.display()))?;
+        let bl = match decode_binary_ledger(&raw) {
+            Ok(bl) => bl,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&p).await;
+                return Err(format!("corrupt staged ledger {s}: {e}"));
+            }
+        };
+        if let Err(e) = challenger_archive::export::verify_binary_ledger(&bl, s, None) {
+            let _ = tokio::fs::remove_file(&p).await;
+            return Err(format!("staged ledger {s} failed cryptographic verification: {e}"));
+        }
+        bucket.push(bl);
+    }
+
+    let pack_key = format!("{pack_prefix}/{base:09}.cpack");
+    let idx_key = format!("{acct_prefix}/{base:09}.roar.zst");
+    let tx_key = format!("{tx_prefix}/{base:09}.txfp.zst");
+    let emit_nft = base.saturating_add(pack_size) > XLS20_ACTIVATION_LEDGER;
+    let nft_key = format!("nft_idx_v1/{base:09}.roar.zst");
+
+    // Active-active idempotency: only skip upload if the full pack AND all companion
+    // index shards already exist in the store.
+    let already_full = !overwrite
+        && pack_already_complete_in_store(
+            store,
+            &pack_key,
+            &idx_key,
+            &tx_key,
+            emit_nft.then_some(nft_key.as_str()),
+        )
+        .await?;
+    if already_full {
+        persist_cursor_atomic(cursor_path, next_seq).await?;
+        for s in base..=end_seq {
+            let _ = tokio::fs::remove_file(staging_dir.join(format!("{s:09}.bin"))).await;
+        }
+        info!(pack = %pack_key, "pack and all companion shards already uploaded by peer tailer; cleaned staging");
+        return Ok(());
+    }
+
+    let codec_c = Arc::clone(codec);
+    let build_res = tokio::task::spawn_blocking(
+        move || -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>, usize, usize, u64), String> {
+            verify_binary_header_chain(&bucket)?;
+            let mut entries = Vec::with_capacity(bucket.len());
+            let mut roar_idx: BTreeMap<[u8; 20], RoaringBitmap> = BTreeMap::new();
+            let mut nft_map: BTreeMap<[u8; 32], RoaringBitmap> = BTreeMap::new();
+            let mut all_fps: Vec<([u8; 8], u32)> = Vec::new();
+            let mut raw_sum = 0u64;
+            for bl in &bucket {
+                let mut seen: BTreeSet<[u8; 20]> = BTreeSet::new();
+                let mut seen_nfts: BTreeSet<[u8; 32]> = BTreeSet::new();
+                let scan_nfts = emit_nft && bl.seq >= XLS20_ACTIVATION_LEDGER;
+                for (tx_b, meta_b) in &bl.txs {
+                    let txh = sha512_half_prefixed(b"TXN\0", tx_b);
+                    let mut p8 = [0u8; 8];
+                    p8.copy_from_slice(&txh[..8]);
+                    all_fps.push((p8, bl.seq));
+                    collect_tx_affected_accounts(tx_b, meta_b, &mut seen);
+                    if scan_nfts {
+                        collect_tx_affected_nfts(tx_b, meta_b, &mut seen_nfts);
+                    }
+                }
+                for acct in seen {
+                    roar_idx.entry(acct).or_default().insert(bl.seq);
+                }
+                for nft in seen_nfts {
+                    nft_map.entry(nft).or_default().insert(bl.seq);
+                }
+                let encoded = encode_binary_ledger(bl);
+                raw_sum += encoded.len() as u64;
+                entries.push(PackEntry {
+                    seq: bl.seq,
+                    json_bytes: encoded,
+                });
+            }
+            all_fps.sort_unstable_by_key(|(p8, _)| *p8);
+            let mut txfp_raw = Vec::with_capacity(12 + all_fps.len() * 12);
+            txfp_raw.extend_from_slice(b"CHALTXFP");
+            txfp_raw.extend_from_slice(&(all_fps.len() as u32).to_le_bytes());
+            for (p8, seq) in &all_fps {
+                txfp_raw.extend_from_slice(p8);
+                txfp_raw.extend_from_slice(&seq.to_le_bytes());
+            }
+            let pack_blob = encode_pack_with_codec(base, pack_size, &entries, &codec_c)?;
+            let roar_raw = encode_roaring_account_index(&roar_idx)?;
+            let roar_zst =
+                zstd::encode_all(roar_raw.as_slice(), zstd_level).map_err(|e| e.to_string())?;
+            let txfp_zst =
+                zstd::encode_all(txfp_raw.as_slice(), zstd_level).map_err(|e| e.to_string())?;
+            let nfts_cnt = nft_map.len();
+            // Always emit a CHALNFT1 shard (even with count = 0) for post-XLS-20
+            // packs so presence unambiguously proves "indexed & empty" vs 404.
+            let nft_zst = if emit_nft {
+                let nft_raw = encode_roaring_nft_index(&nft_map)?;
+                Some(
+                    zstd::encode_all(nft_raw.as_slice(), zstd_level)
+                        .map_err(|e| e.to_string())?,
+                )
+            } else {
+                None
+            };
+            Ok((
+                pack_blob,
+                roar_zst,
+                txfp_zst,
+                nft_zst,
+                roar_idx.len(),
+                nfts_cnt,
+                raw_sum,
+            ))
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let (pack_blob, roar_zst, txfp_zst, nft_zst, accounts_cnt, nfts_cnt, raw_sum) = match build_res
+    {
+        Ok(v) => v,
+        Err(e) => {
+            // Invalidate staged files in this pack on header-chain / verification failure so the
+            // retry loop re-fetches a clean, consistent chain instead of stalling forever.
+            for s in base..=end_seq {
+                let _ = tokio::fs::remove_file(staging_dir.join(format!("{s:09}.bin"))).await;
+            }
+            return Err(e);
+        }
+    };
+
+    let comp_kb = pack_blob.len() / 1024;
+    let ratio = raw_sum as f64 / (pack_blob.len().max(1) as f64);
+    let (r1, r2, r3, r4) = tokio::join!(
+        store.put(&pack_key, pack_blob, "application/octet-stream"),
+        store.put(&idx_key, roar_zst, "application/zstd"),
+        store.put(&tx_key, txfp_zst, "application/zstd"),
+        async {
+            if let Some(blob) = nft_zst {
+                store.put(&nft_key, blob, "application/zstd").await
+            } else {
+                Ok(())
+            }
+        }
+    );
+    r1?;
+    r2?;
+    r3?;
+    r4?;
+
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let manifest = serde_json::to_vec_pretty(&json!({
+        "schema": "challenger-archive-v3",
+        "codec": "zstd-dict",
+        "dict": "dicts/xrpl-v1.zdict",
+        "pack_size": pack_size,
+        "latest_pack_seq": base,
+        "latest_ledger_seq": cur_seq,
+        "updated_at": now_ts,
+    }))
+    .unwrap_or_default();
+    let _ = store
+        .put("manifest_v3.json", manifest.clone(), "application/json")
+        .await;
+    if let Some(pf) = progress_file {
+        let _ = tokio::fs::write(pf, &manifest).await;
+    }
+
+    // Persist cursor atomically ONLY after all pack & shard PUTs succeeded.
+    persist_cursor_atomic(cursor_path, next_seq).await?;
+
+    // Clean up staged .bin files now that R2 has the immutable pack and cursor has advanced.
+    for s in base..=end_seq {
+        let _ = tokio::fs::remove_file(staging_dir.join(format!("{s:09}.bin"))).await;
+    }
+
+    info!(
+        pack = %pack_key,
+        accounts = accounts_cnt,
+        nfts = nfts_cnt,
+        comp_kb,
+        ratio = format!("{ratio:.2}x"),
+        latest_seq = cur_seq,
+        "flushed live pack to R2 Lakehouse v3"
+    );
+    Ok(())
+}
+
+/// Ensures a single ledger is durably staged on disk, fetching and verifying it via RPC if absent
+/// or corrupt (including decodable-but-invalid `tx_root`/header corruption).
+async fn ensure_staged_ledger(
+    http: &reqwest::Client,
+    rpcs: &[String],
+    staging_dir: &std::path::Path,
+    seq: u32,
+) -> Result<(), String> {
+    let bin_path = staging_dir.join(format!("{seq:09}.bin"));
+    if let Ok(raw) = tokio::fs::read(&bin_path).await {
+        match decode_binary_ledger(&raw)
+            .and_then(|bl| challenger_archive::export::verify_binary_ledger(&bl, seq, None))
+        {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                warn!(seq, err = %e, "staged ledger file failed verification; removing and re-fetching from RPC");
+                let _ = tokio::fs::remove_file(&bin_path).await;
+            }
+        }
+    }
+    let ledger_val = fetch_ledger_rpc(http, rpcs, seq, true).await?;
+    let bl = ledger_json_to_struct(&ledger_val, seq)?;
+    let encoded = encode_binary_ledger(&bl);
+    let tmp = bin_path.with_extension("tmp");
+    tokio::fs::write(&tmp, &encoded)
+        .await
+        .map_err(|e| format!("write staging {seq}: {e}"))?;
+    tokio::fs::rename(&tmp, &bin_path)
+        .await
+        .map_err(|e| format!("rename staging {seq}: {e}"))?;
+    Ok(())
+}
+
 /// Continuous live tip tailer: polls `--rpc` for newly closed ledgers, stages each
 /// verified binary ledger durably on disk, and flushes complete 1,000-ledger `CHALPACK v3`
 /// + `RoaringBitmap` + `txfp` shards to R2 as each 1,000-ledger boundary closes.
@@ -1480,10 +1826,6 @@ async fn run_live_tail(
     let cursor_path = state_dir.join("cursor.txt");
 
     let codec = Arc::new(codec);
-    let (pack_prefix, acct_prefix, tx_prefix) = match codec.as_ref() {
-        PackCodec::ZstdDict(_, _) => ("ledgers_v3", "acct_idx_v3", "tx_idx_v3"),
-        _ => ("ledgers_v2", "acct_idx_v2", "tx_idx_v2"),
-    };
 
     let mut next_seq: u32 = if let Ok(txt) = tokio::fs::read_to_string(&cursor_path).await {
         txt.trim().parse::<u32>().unwrap_or(0)
@@ -1524,228 +1866,56 @@ async fn run_live_tail(
             continue;
         }
 
-        // Catch up closed ledgers one by one (or up to 16 per loop iteration).
+        // Catch up closed ledgers one by one.
         while next_seq <= tip_seq {
-            let bin_path = staging_dir.join(format!("{next_seq:09}.bin"));
-            if !bin_path.exists() {
-                match fetch_ledger_rpc(http, &cfg.rpcs, next_seq, true).await {
-                    Ok(ledger_val) => match ledger_json_to_struct(&ledger_val, next_seq) {
-                        Ok(bl) => {
-                            let encoded = encode_binary_ledger(&bl);
-                            let tmp = bin_path.with_extension("tmp");
-                            tokio::fs::write(&tmp, &encoded)
-                                .await
-                                .map_err(|e| format!("write staging {next_seq}: {e}"))?;
-                            tokio::fs::rename(&tmp, &bin_path)
-                                .await
-                                .map_err(|e| format!("rename staging {next_seq}: {e}"))?;
-                        }
-                        Err(e) => {
-                            warn!(seq = next_seq, err = %e, "bad binary ledger from RPC; retrying in 3s");
-                            tokio::time::sleep(Duration::from_secs(3)).await;
-                            break;
-                        }
-                    },
-                    Err(e) => {
-                        warn!(seq = next_seq, err = %e, "RPC fetch failed; retrying in 3s");
-                        tokio::time::sleep(Duration::from_secs(3)).await;
+            let cur_seq = next_seq;
+            if let Err(e) = ensure_staged_ledger(http, &cfg.rpcs, &staging_dir, cur_seq).await {
+                warn!(seq = cur_seq, err = %e, "failed to stage ledger from RPC; retrying in 3s");
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                break;
+            }
+
+            // At a pack boundary, repair any missing/corrupt earlier staged files before flushing.
+            if (cur_seq + 1).is_multiple_of(cfg.pack_size) {
+                let base = (cur_seq / cfg.pack_size) * cfg.pack_size;
+                let mut repair_failed = false;
+                for s in base..cur_seq {
+                    if let Err(e) = ensure_staged_ledger(http, &cfg.rpcs, &staging_dir, s).await {
+                        warn!(seq = s, err = %e, "failed to repair missing/corrupt staged ledger; retrying in 3s");
+                        repair_failed = true;
                         break;
                     }
                 }
+                if repair_failed {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    break;
+                }
             }
 
-            let cur_seq = next_seq;
-            next_seq += 1;
-            let _ = tokio::fs::write(&cursor_path, format!("{next_seq}\n")).await;
-
-            // If we just completed a pack boundary [base .. base + pack_size - 1], flush to R2!
-            if (cur_seq + 1).is_multiple_of(cfg.pack_size) {
-                let base = (cur_seq / cfg.pack_size) * cfg.pack_size;
-                let mut bucket = Vec::with_capacity(cfg.pack_size as usize);
-                let mut complete = true;
-                for s in base..=(base + cfg.pack_size - 1) {
-                    let p = staging_dir.join(format!("{s:09}.bin"));
-                    match tokio::fs::read(&p).await {
-                        Ok(raw) => match decode_binary_ledger(&raw) {
-                            Ok(bl) => bucket.push(bl),
-                            Err(e) => {
-                                warn!(seq = s, err = %e, "corrupt staged ledger");
-                                complete = false;
-                                break;
-                            }
-                        },
-                        Err(_) => {
-                            complete = false;
-                            break;
-                        }
-                    }
+            match complete_live_tail_ledger(
+                store,
+                &staging_dir,
+                &cursor_path,
+                cfg.progress_file.as_deref(),
+                &codec,
+                cfg.pack_size,
+                cfg.zstd_level,
+                cfg.overwrite,
+                cur_seq,
+            )
+            .await
+            {
+                Ok(()) => {
+                    next_seq = cur_seq + 1;
                 }
-
-                if complete {
-                    let pack_key = format!("{pack_prefix}/{base:09}.cpack");
-                    let idx_key = format!("{acct_prefix}/{base:09}.roar.zst");
-                    let tx_key = format!("{tx_prefix}/{base:09}.txfp.zst");
-                    // Active-active idempotency: if peer archiver already uploaded this full pack
-                    // (> 100 KB so a partial 1-ledger bootstrap boundary is still replaced), skip.
-                    let already_full = !cfg.overwrite
-                        && store
-                            .get(&pack_key)
-                            .await
-                            .ok()
-                            .flatten()
-                            .is_some_and(|b| b.len() > 100_000);
-                    if already_full {
-                        for s in base..=(base + cfg.pack_size - 1) {
-                            let _ = tokio::fs::remove_file(staging_dir.join(format!("{s:09}.bin")))
-                                .await;
-                        }
-                        info!(pack = %pack_key, "pack already uploaded by peer tailer; cleaned staging");
-                        continue;
-                    }
-                    let pack_size = cfg.pack_size;
-                    let zstd_level = cfg.zstd_level;
-                    let codec_c = Arc::clone(&codec);
-
-                    let (pack_blob, roar_zst, txfp_zst, nft_zst, accounts_cnt, nfts_cnt, raw_sum) =
-                        tokio::task::spawn_blocking(
-                            move || -> Result<
-                                (Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>, usize, usize, u64),
-                                String,
-                            > {
-                                verify_binary_header_chain(&bucket)?;
-                                let mut entries = Vec::with_capacity(bucket.len());
-                                let mut roar_idx: BTreeMap<[u8; 20], RoaringBitmap> =
-                                    BTreeMap::new();
-                                let mut nft_map: BTreeMap<[u8; 32], RoaringBitmap> =
-                                    BTreeMap::new();
-                                let emit_nft =
-                                    base.saturating_add(pack_size) > XLS20_ACTIVATION_LEDGER;
-                                let mut all_fps: Vec<([u8; 8], u32)> = Vec::new();
-                                let mut raw_sum = 0u64;
-                                for bl in &bucket {
-                                    let mut seen: BTreeSet<[u8; 20]> = BTreeSet::new();
-                                    let mut seen_nfts: BTreeSet<[u8; 32]> = BTreeSet::new();
-                                    let scan_nfts = emit_nft && bl.seq >= XLS20_ACTIVATION_LEDGER;
-                                    for (tx_b, meta_b) in &bl.txs {
-                                        let txh = sha512_half_prefixed(b"TXN\0", tx_b);
-                                        let mut p8 = [0u8; 8];
-                                        p8.copy_from_slice(&txh[..8]);
-                                        all_fps.push((p8, bl.seq));
-                                        collect_tx_affected_accounts(tx_b, meta_b, &mut seen);
-                                        if scan_nfts {
-                                            collect_tx_affected_nfts(tx_b, meta_b, &mut seen_nfts);
-                                        }
-                                    }
-                                    for acct in seen {
-                                        roar_idx.entry(acct).or_default().insert(bl.seq);
-                                    }
-                                    for nft in seen_nfts {
-                                        nft_map.entry(nft).or_default().insert(bl.seq);
-                                    }
-                                    let encoded = encode_binary_ledger(bl);
-                                    raw_sum += encoded.len() as u64;
-                                    entries.push(PackEntry {
-                                        seq: bl.seq,
-                                        json_bytes: encoded,
-                                    });
-                                }
-                                all_fps.sort_unstable_by_key(|(p8, _)| *p8);
-                                let mut txfp_raw = Vec::with_capacity(12 + all_fps.len() * 12);
-                                txfp_raw.extend_from_slice(b"CHALTXFP");
-                                txfp_raw.extend_from_slice(&(all_fps.len() as u32).to_le_bytes());
-                                for (p8, seq) in &all_fps {
-                                    txfp_raw.extend_from_slice(p8);
-                                    txfp_raw.extend_from_slice(&seq.to_le_bytes());
-                                }
-                                let pack_blob =
-                                    encode_pack_with_codec(base, pack_size, &entries, &codec_c)?;
-                                let roar_raw = encode_roaring_account_index(&roar_idx)?;
-                                let roar_zst = zstd::encode_all(roar_raw.as_slice(), zstd_level)
-                                    .map_err(|e| e.to_string())?;
-                                let txfp_zst = zstd::encode_all(txfp_raw.as_slice(), zstd_level)
-                                    .map_err(|e| e.to_string())?;
-                                let nfts_cnt = nft_map.len();
-                                // Always emit a CHALNFT1 shard (even with count = 0) for post-XLS-20
-                                // packs so presence unambiguously proves "indexed & empty" vs 404.
-                                let nft_zst = if emit_nft {
-                                    let nft_raw = encode_roaring_nft_index(&nft_map)?;
-                                    Some(
-                                        zstd::encode_all(nft_raw.as_slice(), zstd_level)
-                                            .map_err(|e| e.to_string())?,
-                                    )
-                                } else {
-                                    None
-                                };
-                                Ok((
-                                    pack_blob,
-                                    roar_zst,
-                                    txfp_zst,
-                                    nft_zst,
-                                    roar_idx.len(),
-                                    nfts_cnt,
-                                    raw_sum,
-                                ))
-                            },
-                        )
-                        .await
-                        .map_err(|e| e.to_string())??;
-
-                    let comp_kb = pack_blob.len() / 1024;
-                    let ratio = raw_sum as f64 / (pack_blob.len().max(1) as f64);
-                    let nft_key = format!("nft_idx_v1/{base:09}.roar.zst");
-                    let (r1, r2, r3, r4) = tokio::join!(
-                        store.put(&pack_key, pack_blob, "application/octet-stream"),
-                        store.put(&idx_key, roar_zst, "application/zstd"),
-                        store.put(&tx_key, txfp_zst, "application/zstd"),
-                        async {
-                            if let Some(blob) = nft_zst {
-                                store.put(&nft_key, blob, "application/zstd").await
-                            } else {
-                                Ok(())
-                            }
-                        }
+                Err(e) => {
+                    warn!(
+                        seq = cur_seq,
+                        err = %e,
+                        "pack flush failed; cursor.txt and staged .bin files preserved for retry in 3s"
                     );
-                    r1?;
-                    r2?;
-                    r3?;
-                    r4?;
-
-                    let now_ts = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let manifest = serde_json::to_vec_pretty(&json!({
-                        "schema": "challenger-archive-v3",
-                        "codec": "zstd-dict",
-                        "dict": "dicts/xrpl-v1.zdict",
-                        "pack_size": cfg.pack_size,
-                        "latest_pack_seq": base,
-                        "latest_ledger_seq": cur_seq,
-                        "updated_at": now_ts,
-                    }))
-                    .unwrap_or_default();
-                    let _ = store
-                        .put("manifest_v3.json", manifest.clone(), "application/json")
-                        .await;
-                    if let Some(pf) = &cfg.progress_file {
-                        let _ = tokio::fs::write(pf, &manifest).await;
-                    }
-
-                    // Clean up the 1,000 staged .bin files now that R2 has the immutable pack.
-                    for s in base..=(base + cfg.pack_size - 1) {
-                        let _ =
-                            tokio::fs::remove_file(staging_dir.join(format!("{s:09}.bin"))).await;
-                    }
-
-                    info!(
-                        pack = %pack_key,
-                        accounts = accounts_cnt,
-                        nfts = nfts_cnt,
-                        comp_kb,
-                        ratio = format!("{ratio:.2}x"),
-                        latest_seq = cur_seq,
-                        "flushed live 1,000-ledger pack to R2 Lakehouse v3"
-                    );
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    break;
                 }
             }
         }
@@ -2103,5 +2273,283 @@ mod tests {
             chain_err.contains("tx-tree root mismatch"),
             "expected tx-tree root mismatch in chain verify, got: {chain_err}"
         );
+    }
+
+    struct MockTailStore {
+        objects: std::sync::Mutex<BTreeMap<String, Vec<u8>>>,
+        fail_put_prefix: std::sync::Mutex<Option<String>>,
+    }
+
+    impl MockTailStore {
+        fn new(fail_put_prefix: Option<&str>) -> Self {
+            Self {
+                objects: std::sync::Mutex::new(BTreeMap::new()),
+                fail_put_prefix: std::sync::Mutex::new(fail_put_prefix.map(str::to_owned)),
+            }
+        }
+    }
+
+    impl TailPackStore for MockTailStore {
+        async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok(self.objects.lock().unwrap().get(key).cloned())
+        }
+
+        async fn exists(&self, key: &str) -> Result<bool, String> {
+            Ok(self.objects.lock().unwrap().contains_key(key))
+        }
+
+        async fn put(&self, key: &str, body: Vec<u8>, _content_type: &str) -> Result<(), String> {
+            if let Some(ref prefix) = *self.fail_put_prefix.lock().unwrap() {
+                if key.starts_with(prefix) {
+                    return Err(format!("injected PUT failure for {key}"));
+                }
+            }
+            self.objects
+                .lock()
+                .unwrap()
+                .insert(key.to_owned(), body);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn live_tail_pack_flush_fails_closed_preserves_cursor_and_retries_cleanly() {
+        let base: u32 = 80_000_000; // post-XLS-20 so nft_idx_v1 is also required
+        let pack_size: u32 = 4;
+        let tmp_root = std::env::temp_dir().join(format!(
+            "chal-tail-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let staging_dir = tmp_root.join("staging");
+        let cursor_path = tmp_root.join("cursor.txt");
+        tokio::fs::create_dir_all(&staging_dir).await.unwrap();
+        persist_cursor_atomic(&cursor_path, base + pack_size - 1)
+            .await
+            .unwrap();
+
+        // Build a valid 4-ledger parent_hash chain with empty tx sets.
+        let empty_tx_root = challenger_archive::export::compute_tx_tree_root(&[]).unwrap();
+        let mut prev_hash = [0x11; 32];
+        for s in base..(base + pack_size) {
+            let hdr = build_valid_header_bytes(s, prev_hash, empty_tx_root);
+            prev_hash = sha512_half_prefixed(b"LWR\0", &hdr);
+            let bl = BinaryLedger {
+                seq: s,
+                header: hdr,
+                txs: Vec::new(),
+            };
+            let p = staging_dir.join(format!("{s:09}.bin"));
+            tokio::fs::write(&p, encode_binary_ledger(&bl))
+                .await
+                .unwrap();
+        }
+
+        let codec = Arc::new(PackCodec::ZstdDict(1, Vec::new()));
+
+        // 1. Missing staged file must fail closed without advancing cursor.
+        let missing_path = staging_dir.join(format!("{:09}.bin", base + 1));
+        let saved_missing = tokio::fs::read(&missing_path).await.unwrap();
+        tokio::fs::remove_file(&missing_path).await.unwrap();
+        let store_clean = MockTailStore::new(None);
+        let miss_err = complete_live_tail_ledger(
+            &store_clean,
+            &staging_dir,
+            &cursor_path,
+            None,
+            &codec,
+            pack_size,
+            1,
+            false,
+            base + pack_size - 1,
+        )
+        .await
+        .unwrap_err();
+        assert!(miss_err.contains("missing staged ledger"), "{miss_err}");
+        assert_eq!(
+            tokio::fs::read_to_string(&cursor_path).await.unwrap().trim(),
+            (base + pack_size - 1).to_string()
+        );
+        tokio::fs::write(&missing_path, &saved_missing)
+            .await
+            .unwrap();
+
+        // 2. Inject PUT failure on tx_idx_v3 -> cursor must NOT advance and staged files stay.
+        let store = MockTailStore::new(Some("tx_idx_v3/"));
+        let err = complete_live_tail_ledger(
+            &store,
+            &staging_dir,
+            &cursor_path,
+            None,
+            &codec,
+            pack_size,
+            1,
+            false,
+            base + pack_size - 1,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("injected PUT failure"), "{err}");
+        assert_eq!(
+            tokio::fs::read_to_string(&cursor_path).await.unwrap().trim(),
+            (base + pack_size - 1).to_string(),
+            "cursor.txt must not advance past failed pack boundary"
+        );
+        for s in base..(base + pack_size) {
+            assert!(
+                staging_dir.join(format!("{s:09}.bin")).exists(),
+                "staged ledger {s} must be retained on PUT failure"
+            );
+        }
+
+        // 3. Even if ledgers_v3/*.cpack (> 100 KB) already exists from a peer, missing tx_idx_v3
+        //    must NOT trigger active-active skip.
+        store
+            .objects
+            .lock()
+            .unwrap()
+            .insert(format!("ledgers_v3/{base:09}.cpack"), vec![0u8; 150_000]);
+        *store.fail_put_prefix.lock().unwrap() = None;
+
+        complete_live_tail_ledger(
+            &store,
+            &staging_dir,
+            &cursor_path,
+            None,
+            &codec,
+            pack_size,
+            1,
+            false,
+            base + pack_size - 1,
+        )
+        .await
+        .expect("retry flush should upload all 4 objects and advance cursor");
+
+        let objs = store.objects.lock().unwrap();
+        assert!(objs.contains_key(&format!("ledgers_v3/{base:09}.cpack")));
+        assert!(objs.contains_key(&format!("acct_idx_v3/{base:09}.roar.zst")));
+        assert!(objs.contains_key(&format!("tx_idx_v3/{base:09}.txfp.zst")));
+        assert!(objs.contains_key(&format!("nft_idx_v1/{base:09}.roar.zst")));
+        assert_eq!(
+            tokio::fs::read_to_string(&cursor_path).await.unwrap().trim(),
+            (base + pack_size).to_string(),
+            "cursor.txt must advance only after all 4 objects are flushed"
+        );
+        for s in base..(base + pack_size) {
+            assert!(
+                !staging_dir.join(format!("{s:09}.bin")).exists(),
+                "staged ledger {s} should be cleaned up after successful flush"
+            );
+        }
+
+        let _ = tokio::fs::remove_dir_all(&tmp_root).await;
+    }
+
+    #[tokio::test]
+    async fn live_tail_invalidates_decodable_corrupt_staged_ledgers_on_tx_root_and_chain_error() {
+        let base: u32 = 80_000_000;
+        let pack_size: u32 = 2;
+        let tmp_root = std::env::temp_dir().join(format!(
+            "chal-tail-corrupt-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let staging_dir = tmp_root.join("staging");
+        let cursor_path = tmp_root.join("cursor.txt");
+        tokio::fs::create_dir_all(&staging_dir).await.unwrap();
+        persist_cursor_atomic(&cursor_path, base + 1).await.unwrap();
+
+        let empty_tx_root = challenger_archive::export::compute_tx_tree_root(&[]).unwrap();
+        let bad_tx_root = [0xFF; 32];
+
+        // 1. Decodable-but-corrupt staged ledger (wrong tx_root) must be rejected & deleted by
+        //    ensure_staged_ledger (so it tries to re-fetch instead of caching corruption forever).
+        let bad_bl = BinaryLedger {
+            seq: base,
+            header: build_valid_header_bytes(base, [0x11; 32], bad_tx_root),
+            txs: Vec::new(),
+        };
+        let p0 = staging_dir.join(format!("{base:09}.bin"));
+        tokio::fs::write(&p0, encode_binary_ledger(&bad_bl))
+            .await
+            .unwrap();
+        assert!(p0.exists());
+        let http = reqwest::Client::new();
+        let ensure_err = ensure_staged_ledger(
+            &http,
+            &["http://127.0.0.1:1".to_owned()],
+            &staging_dir,
+            base,
+        )
+        .await
+        .unwrap_err();
+        assert!(!ensure_err.is_empty());
+        assert!(
+            !p0.exists(),
+            "ensure_staged_ledger must remove decodable-but-corrupt staged ledger"
+        );
+
+        // 2. Two individually valid ledgers with a broken parent_hash chain must fail
+        //    complete_live_tail_ledger, preserve cursor.txt, and remove staged files for re-fetch.
+        let hdr0 = build_valid_header_bytes(base, [0x11; 32], empty_tx_root);
+        let hdr1 = build_valid_header_bytes(base + 1, [0x99; 32], empty_tx_root); // wrong parent_hash
+        let p1 = staging_dir.join(format!("{:09}.bin", base + 1));
+        tokio::fs::write(
+            &p0,
+            encode_binary_ledger(&BinaryLedger {
+                seq: base,
+                header: hdr0,
+                txs: Vec::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            &p1,
+            encode_binary_ledger(&BinaryLedger {
+                seq: base + 1,
+                header: hdr1,
+                txs: Vec::new(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let codec = Arc::new(PackCodec::ZstdDict(1, Vec::new()));
+        let store = MockTailStore::new(None);
+        let chain_err = complete_live_tail_ledger(
+            &store,
+            &staging_dir,
+            &cursor_path,
+            None,
+            &codec,
+            pack_size,
+            1,
+            false,
+            base + 1,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            chain_err.contains("parent_hash"),
+            "expected parent_hash error, got: {chain_err}"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&cursor_path).await.unwrap().trim(),
+            (base + 1).to_string(),
+            "cursor.txt must not advance on chain verification failure"
+        );
+        assert!(
+            !p0.exists() && !p1.exists(),
+            "staged files must be invalidated on chain verification failure"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&tmp_root).await;
     }
 }
