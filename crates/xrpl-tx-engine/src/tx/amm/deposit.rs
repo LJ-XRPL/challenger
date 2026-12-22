@@ -265,6 +265,24 @@ impl Transactor for AMMDeposit {
             }
         }
 
+        // Check the reserve for LPToken trustline if not currently an LP
+        // (`AMMDeposit.cpp::preclaim`). Even if a zero-balance LP trustline
+        // already exists, rippled requires positive liquid XRP for +1 owner
+        // reserve whenever `ammLPHolds == 0` (e.g. IOU-only or `tfLPToken`
+        // deposits).
+        let Ok(lp_holds) = amm_lp_holds(ctx.view, &asset1, &asset2, &amm_acct, &account, false)
+        else {
+            return TER::TefInternal;
+        };
+        if lp_holds.is_zero() {
+            let Ok(xrp_bal) = xrp_liquid(ctx.view, &account, 1) else {
+                return TER::TefInternal;
+            };
+            if xrp_bal == 0 {
+                return TER::TecInsufReserveLine;
+            }
+        }
+
         TER::TesSuccess
     }
 

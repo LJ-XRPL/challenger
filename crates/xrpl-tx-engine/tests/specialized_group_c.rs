@@ -758,6 +758,164 @@ fn amm_deposit_all_six_modes_and_errors() {
     );
 }
 
+#[test]
+fn amm_deposit_iou_zero_lp_balance_requires_line_reserve() {
+    let (gw_pk, gw_sk, gw) = keypair(25);
+    let (alice_pk, alice_sk, alice) = keypair(26);
+    let (bob_pk, bob_sk, bob) = keypair(27);
+    let usd = Currency::from_iso("USD").unwrap();
+    let usd_issue = Issue::Iou {
+        currency: usd,
+        issuer: gw,
+    };
+    let mut view = setup_ledger(
+        &[
+            (gw, 1000 * XRP, 1),
+            (alice, 5000 * XRP, 1),
+            (bob, 100 * XRP, 1),
+        ],
+        amm_rules(),
+    );
+    set_account_flags(&mut view, gw, ASF_DEFAULT_RIPPLE, &gw_pk, &gw_sk, 1);
+    trust_and_fund(
+        &mut view, alice, &alice_pk, &alice_sk, 1, gw, &gw_pk, &gw_sk, 2, usd, 10_000_000, 100_000,
+    );
+    trust_and_fund(
+        &mut view, bob, &bob_pk, &bob_sk, 1, gw, &gw_pk, &gw_sk, 3, usd, 10_000_000, 50_000,
+    );
+
+    // Alice creates the XRP/USD AMM
+    let inc = view.fees().reserve_increment_drops;
+    let mut create = base_tx(
+        TransactionType::AMMCreate,
+        alice,
+        next_seq(&view, &alice),
+        inc,
+    );
+    create
+        .set_amount(sf::AMOUNT, STAmount::xrp(100 * XRP).unwrap())
+        .unwrap();
+    create
+        .set_amount(sf::AMOUNT2, STAmount::iou(10_000, 0, usd, gw).unwrap())
+        .unwrap();
+    create.set_u16(sf::TRADING_FEE, 500).unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(create, &alice_pk, &alice_sk)).ter,
+        TER::TesSuccess
+    );
+
+    let amm_kl = Keylet::amm(&Issue::Xrp, &usd_issue);
+    let amm_sle = view.read(&amm_kl).unwrap().unwrap();
+    let amm_acct = amm_sle.get_account(&sf::ACCOUNT).unwrap();
+    let lp_cur = amm_sle
+        .get_amount(&sf::LP_TOKEN_BALANCE)
+        .unwrap()
+        .currency()
+        .unwrap();
+
+    // Bob opens a zero-balance LP token trustline to the AMM
+    let mut ts = base_tx(TransactionType::TrustSet, bob, next_seq(&view, &bob), 10);
+    ts.set_amount(
+        sf::LIMIT_AMOUNT,
+        STAmount::iou(1_000_000, 0, lp_cur, amm_acct).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(ts, &bob_pk, &bob_sk)).ter,
+        TER::TesSuccess
+    );
+
+    // Set Bob's XRP balance to exactly the reserve for (owner_count + 1):
+    // xrpLiquid(bob, 1) == 0, while Bob already has a zero-balance LP trustline.
+    let mut bob_root = read_account(&view, &bob).unwrap().unwrap();
+    let owner_count = bob_root.get_u32(&sf::OWNER_COUNT).unwrap();
+    let reserve_plus_one = view.fees().account_reserve(owner_count + 1, 1);
+    bob_root
+        .set_amount(sf::BALANCE, STAmount::xrp(reserve_plus_one).unwrap())
+        .unwrap();
+    view.raw_replace(Keylet::account(&bob).key, &bob_root)
+        .unwrap();
+
+    // IOU-only single-asset deposit must return tecINSUF_RESERVE_LINE (matching
+    // `AMMDeposit.cpp::preclaim` when `ammLPHolds == 0` and `xrpLiquid(1) <= 0`).
+    let mut dep_fail = base_tx(TransactionType::AMMDeposit, bob, next_seq(&view, &bob), 10);
+    dep_fail
+        .set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_SINGLE_ASSET)
+        .unwrap();
+    dep_fail.set_issue(sf::ASSET, usd_issue).unwrap();
+    dep_fail.set_issue(sf::ASSET2, Issue::Xrp).unwrap();
+    dep_fail
+        .set_amount(sf::AMOUNT, STAmount::iou(100, 0, usd, gw).unwrap())
+        .unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(dep_fail, &bob_pk, &bob_sk)).ter,
+        TER::TecInsufReserveLine
+    );
+
+    // tfLPToken deposit when `ammLPHolds == 0` and `xrpLiquid(1) == 0` also returns tecINSUF_RESERVE_LINE.
+    let mut lpt_fail = base_tx(TransactionType::AMMDeposit, bob, next_seq(&view, &bob), 10);
+    lpt_fail
+        .set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_LP_TOKEN)
+        .unwrap();
+    lpt_fail.set_issue(sf::ASSET, usd_issue).unwrap();
+    lpt_fail.set_issue(sf::ASSET2, Issue::Xrp).unwrap();
+    lpt_fail
+        .set_amount(
+            sf::LP_TOKEN_OUT,
+            STAmount::iou(100, 0, lp_cur, amm_acct).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(lpt_fail, &bob_pk, &bob_sk)).ter,
+        TER::TecInsufReserveLine
+    );
+
+    // Give Bob +1 XRP above reserve(owner_count + 1); the same IOU-only deposit now succeeds.
+    let mut bob_root = read_account(&view, &bob).unwrap().unwrap();
+    bob_root
+        .set_amount(sf::BALANCE, STAmount::xrp(reserve_plus_one + XRP).unwrap())
+        .unwrap();
+    view.raw_replace(Keylet::account(&bob).key, &bob_root)
+        .unwrap();
+
+    let mut dep_ok = base_tx(TransactionType::AMMDeposit, bob, next_seq(&view, &bob), 10);
+    dep_ok
+        .set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_SINGLE_ASSET)
+        .unwrap();
+    dep_ok.set_issue(sf::ASSET, usd_issue).unwrap();
+    dep_ok.set_issue(sf::ASSET2, Issue::Xrp).unwrap();
+    dep_ok
+        .set_amount(sf::AMOUNT, STAmount::iou(100, 0, usd, gw).unwrap())
+        .unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(dep_ok, &bob_pk, &bob_sk)).ter,
+        TER::TesSuccess
+    );
+
+    // Now Bob holds positive LP tokens (`ammLPHolds > 0`): even with balance <= reserve(owner_count + 1),
+    // an IOU-only deposit must NOT fail with tecINSUF_RESERVE_LINE.
+    let mut bob_root = read_account(&view, &bob).unwrap().unwrap();
+    bob_root
+        .set_amount(sf::BALANCE, STAmount::xrp(reserve_plus_one).unwrap())
+        .unwrap();
+    view.raw_replace(Keylet::account(&bob).key, &bob_root)
+        .unwrap();
+
+    let mut dep_existing_lp = base_tx(TransactionType::AMMDeposit, bob, next_seq(&view, &bob), 10);
+    dep_existing_lp
+        .set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_SINGLE_ASSET)
+        .unwrap();
+    dep_existing_lp.set_issue(sf::ASSET, usd_issue).unwrap();
+    dep_existing_lp.set_issue(sf::ASSET2, Issue::Xrp).unwrap();
+    dep_existing_lp
+        .set_amount(sf::AMOUNT, STAmount::iou(100, 0, usd, gw).unwrap())
+        .unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(dep_existing_lp, &bob_pk, &bob_sk)).ter,
+        TER::TesSuccess
+    );
+}
+
 // ===========================================================================
 // 3. AMMWithdraw All 7 Modes + Full Delete Tests
 // ===========================================================================
