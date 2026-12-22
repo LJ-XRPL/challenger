@@ -1549,6 +1549,7 @@ mod tests {
             proof_rr: AtomicUsize::new(0),
             discovered_peers: Mutex::new(VecDeque::new()),
             rpc_requests: AtomicU64::new(0),
+            header_requests: crate::HeaderRequestStats::default(),
             started_at: Instant::now(),
             ledger_tx: broadcast::channel(16).0,
             last_broadcast_seq: AtomicU32::new(0),
