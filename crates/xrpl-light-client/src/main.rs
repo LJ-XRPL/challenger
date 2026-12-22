@@ -54,6 +54,10 @@ const UNL_REFRESH_INTERVAL: Duration = Duration::from_secs(3600);
 const UNL_REFRESH_JITTER_MAX_SECS: u64 = 300;
 const UNL_RETRY_BASE_SECS: u64 = 5;
 const UNL_RETRY_MAX_SECS: u64 = 60;
+/// Minimum gap before the same peer is asked again for the same ledger header.
+const HEADER_REREQUEST_INTERVAL: Duration = Duration::from_millis(500);
+/// Ledger hashes remembered by the header-request tracker before it resets.
+const MAX_TRACKED_HEADER_REQUESTS: usize = 512;
 const DEFAULT_MAX_PEERS: usize = 2;
 const DEFAULT_MESH_MAX_PEERS: usize = 6;
 const MAX_UNL_BYTES: usize = 2 * 1024 * 1024;
@@ -725,6 +729,7 @@ struct ClientState {
     proof_rr: AtomicUsize,
     discovered_peers: Mutex<VecDeque<SocketAddr>>,
     rpc_requests: AtomicU64,
+    header_requests: HeaderRequestStats,
     started_at: Instant,
     ledger_tx: tokio::sync::broadcast::Sender<wallet_ws::LedgerClosedEvent>,
     last_broadcast_seq: AtomicU32,
@@ -876,6 +881,7 @@ async fn main() {
         proof_rr: AtomicUsize::new(0),
         discovered_peers: Mutex::new(VecDeque::with_capacity(64)),
         rpc_requests: AtomicU64::new(0),
+        header_requests: HeaderRequestStats::default(),
         started_at: Instant::now(),
         ledger_tx,
         last_broadcast_seq: AtomicU32::new(0),
@@ -1178,7 +1184,7 @@ async fn run_overlay_loop(
     state: Arc<ClientState>,
     mut event_rx: xrpl_overlay::OverlayEventReceiver,
 ) {
-    let mut requested_headers: HashSet<Hash256> = HashSet::new();
+    let mut header_requests = HeaderRequestTracker::default();
     let mut first_quorum_logged = false;
     while let Some(event) = event_rx.recv().await {
         match event {
@@ -1230,13 +1236,23 @@ async fn run_overlay_loop(
                         if let Ok(lh_bytes) = hex::decode(&vr.ledger_hash) {
                             if let Ok(arr) = <[u8; 32]>::try_from(lh_bytes) {
                                 let lh = Hash256(arr);
-                                if requested_headers.len() > 512 {
-                                    requested_headers.clear();
-                                }
                                 let need_header =
                                     state.verifier.read().await.header_by_hash(&arr).is_none();
-                                if need_header && (requested_headers.insert(lh) || vr.quorum_met) {
-                                    request_ledger_header(&state.overlay, peer_id, lh).await;
+                                if need_header {
+                                    if header_requests.should_request(
+                                        lh,
+                                        peer_id,
+                                        vr.quorum_met,
+                                        Instant::now(),
+                                    ) {
+                                        state.header_requests.sent.fetch_add(1, Ordering::Relaxed);
+                                        request_ledger_header(&state.overlay, peer_id, lh).await;
+                                    } else if vr.quorum_met {
+                                        state
+                                            .header_requests
+                                            .deduplicated
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    }
                                 } else if vr.quorum_met {
                                     maybe_broadcast_quorum_ledger(&state).await;
                                     if state.config.stateless_verify {
@@ -1276,10 +1292,8 @@ async fn run_overlay_loop(
                 }
                 PeerMessage::StatusChange(st) => {
                     if let Some(lh) = st.ledger_hash {
-                        if requested_headers.len() > 512 {
-                            requested_headers.clear();
-                        }
-                        if requested_headers.insert(lh) {
+                        if header_requests.should_request(lh, peer_id, false, Instant::now()) {
+                            state.header_requests.sent.fetch_add(1, Ordering::Relaxed);
                             request_ledger_header(&state.overlay, peer_id, lh).await;
                         }
                     }
@@ -1388,6 +1402,60 @@ async fn run_overlay_loop(
                 _ => {}
             },
             _ => {}
+        }
+    }
+}
+
+/// Counters for ledger-header requests, reported by `/health`.
+#[derive(Default)]
+struct HeaderRequestStats {
+    sent: AtomicU64,
+    deduplicated: AtomicU64,
+}
+
+/// Decides when a ledger-header request (`TMGetLedger liBase`) goes to a peer.
+#[derive(Default)]
+struct HeaderRequestTracker {
+    asked: HashMap<Hash256, Vec<(PeerId, Instant)>>,
+}
+
+impl HeaderRequestTracker {
+    /// Returns `true` if `peer` should be asked for the header of `hash` now.
+    ///
+    /// The first sighting of a hash always asks. After that nothing is sent until the ledger
+    /// reaches quorum; from then on each peer is asked at most once per
+    /// [`HEADER_REREQUEST_INTERVAL`], so a burst of validations that lands while the header is
+    /// still in flight no longer turns into a burst of identical requests.
+    fn should_request(
+        &mut self,
+        hash: Hash256,
+        peer: PeerId,
+        quorum_met: bool,
+        now: Instant,
+    ) -> bool {
+        if self.asked.len() >= MAX_TRACKED_HEADER_REQUESTS && !self.asked.contains_key(&hash) {
+            self.asked.clear();
+        }
+        let asked = self.asked.entry(hash).or_default();
+        if asked.is_empty() {
+            asked.push((peer, now));
+            return true;
+        }
+        if !quorum_met {
+            return false;
+        }
+        match asked.iter_mut().find(|(p, _)| *p == peer) {
+            Some((_, last)) if now.saturating_duration_since(*last) < HEADER_REREQUEST_INTERVAL => {
+                false
+            }
+            Some((_, last)) => {
+                *last = now;
+                true
+            }
+            None => {
+                asked.push((peer, now));
+                true
+            }
         }
     }
 }
@@ -2255,6 +2323,10 @@ async fn health_handler(State(state): State<Arc<ClientState>>, headers: HeaderMa
             "stateless_proposer": proposer_status,
             "stateless_verifier": verifier_status,
             "validated_ledger": tip,
+            "header_requests": {
+                "sent": state.header_requests.sent.load(Ordering::Relaxed),
+                "deduplicated": state.header_requests.deduplicated.load(Ordering::Relaxed),
+            },
             "uptime_secs": state.started_at.elapsed().as_secs(),
         }),
     )
@@ -3430,6 +3502,52 @@ fn is_public_ip(ip: IpAddr) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn header_request_before_quorum_goes_out_once() {
+        let mut t = HeaderRequestTracker::default();
+        let (h, now) = (Hash256([7; 32]), Instant::now());
+        assert!(t.should_request(h, PeerId(1), false, now));
+        assert!(!t.should_request(h, PeerId(1), false, now));
+        assert!(!t.should_request(h, PeerId(2), false, now));
+    }
+
+    #[test]
+    fn header_request_after_quorum_is_limited_to_one_per_peer_per_interval() {
+        let mut t = HeaderRequestTracker::default();
+        let (h, t0) = (Hash256([8; 32]), Instant::now());
+        assert!(t.should_request(h, PeerId(1), false, t0));
+        // Quorum reached, header still in flight: a burst of later validations arrives.
+        let burst = t0 + Duration::from_millis(50);
+        assert!(
+            !t.should_request(h, PeerId(1), true, burst),
+            "peer 1 was asked 50ms ago"
+        );
+        assert!(
+            t.should_request(h, PeerId(2), true, burst),
+            "peer 2 not asked yet"
+        );
+        for _ in 0..20 {
+            assert!(!t.should_request(h, PeerId(1), true, burst));
+            assert!(!t.should_request(h, PeerId(2), true, burst));
+        }
+        // Still missing after the retry interval: each peer may be asked again, once.
+        let later = burst + HEADER_REREQUEST_INTERVAL;
+        assert!(t.should_request(h, PeerId(2), true, later));
+        assert!(!t.should_request(h, PeerId(2), true, later));
+    }
+
+    #[test]
+    fn header_request_tracker_stays_bounded() {
+        let mut t = HeaderRequestTracker::default();
+        let now = Instant::now();
+        for i in 0..(MAX_TRACKED_HEADER_REQUESTS as u32 * 3) {
+            let mut b = [0u8; 32];
+            b[..4].copy_from_slice(&i.to_be_bytes());
+            assert!(t.should_request(Hash256(b), PeerId(1), false, now));
+        }
+        assert!(t.asked.len() <= MAX_TRACKED_HEADER_REQUESTS + 1);
+    }
+
     #[tokio::test]
     async fn cancelled_raw_ledger_request_leaves_no_pending_cookie() {
         let map: Arc<PendingRawLedgerData> = Arc::new(Mutex::new(HashMap::new()));
@@ -4027,6 +4145,7 @@ mod tests {
             proof_rr: AtomicUsize::new(0),
             discovered_peers: Mutex::new(VecDeque::new()),
             rpc_requests: AtomicU64::new(0),
+            header_requests: HeaderRequestStats::default(),
             started_at: Instant::now(),
             ledger_tx: tokio::sync::broadcast::channel(16).0,
             last_broadcast_seq: AtomicU32::new(0),
@@ -4311,6 +4430,7 @@ mod tests {
             proof_rr: AtomicUsize::new(0),
             discovered_peers: Mutex::new(VecDeque::new()),
             rpc_requests: AtomicU64::new(0),
+            header_requests: HeaderRequestStats::default(),
             started_at: Instant::now(),
             ledger_tx: tokio::sync::broadcast::channel(16).0,
             last_broadcast_seq: AtomicU32::new(0),

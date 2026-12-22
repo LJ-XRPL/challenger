@@ -548,6 +548,9 @@ pub struct LightVerifier {
     unvalidated_headers_order: VecDeque<[u8; 32]>,
     latest_quorum_hash: Option<[u8; 32]>,
     latest_quorum_seq: u32,
+    /// Newest quorum-validated ledger whose header is already in `headers`. Lags
+    /// `latest_quorum_hash` only while that ledger's header is still in flight.
+    latest_quorum_header_hash: Option<[u8; 32]>,
     total_verified_sigs: u64,
     proposals_by_prev: HashMap<[u8; 32], ProposalRoundMap>,
     proposals_order: VecDeque<[u8; 32]>,
@@ -582,6 +585,7 @@ impl LightVerifier {
             unvalidated_headers_order: VecDeque::new(),
             latest_quorum_hash: None,
             latest_quorum_seq: 0,
+            latest_quorum_header_hash: None,
             total_verified_sigs: 0,
             proposals_by_prev: HashMap::new(),
             proposals_order: VecDeque::new(),
@@ -1155,6 +1159,7 @@ impl LightVerifier {
                     }
                     self.headers.insert(lh, hdr);
                 }
+                self.note_quorum_header(lh);
                 let verified_seq = self
                     .headers
                     .get(&lh)
@@ -1213,6 +1218,7 @@ impl LightVerifier {
                 self.headers_order.push_back(header.hash);
             }
             self.headers.insert(header.hash, header.clone());
+            self.note_quorum_header(header.hash);
             if header.ledger_seq > 0 && header.ledger_seq >= self.latest_quorum_seq {
                 self.latest_quorum_seq = header.ledger_seq;
                 self.latest_quorum_hash = Some(header.hash);
@@ -1640,9 +1646,32 @@ impl LightVerifier {
     }
 
     /// Returns the latest verified `LedgerHeader` that has achieved >= 80% UNL quorum (if available).
+    ///
+    /// While the newest quorum ledger's header is still in flight from a peer, this keeps
+    /// returning the previous quorum-validated header instead of `None`.
     #[must_use]
     pub fn latest_quorum_header(&self) -> Option<&LedgerHeader> {
-        self.latest_quorum_hash.and_then(|h| self.headers.get(&h))
+        self.latest_quorum_hash
+            .and_then(|h| self.headers.get(&h))
+            .or_else(|| {
+                self.latest_quorum_header_hash
+                    .and_then(|h| self.headers.get(&h))
+            })
+    }
+
+    /// Records `hash` as the newest quorum header on hand if it is in `headers` and not older
+    /// than the one currently recorded.
+    fn note_quorum_header(&mut self, hash: [u8; 32]) {
+        let Some(seq) = self.headers.get(&hash).map(|h| h.ledger_seq) else {
+            return;
+        };
+        let current = self
+            .latest_quorum_header_hash
+            .and_then(|h| self.headers.get(&h))
+            .map(|h| h.ledger_seq);
+        if current.is_none_or(|c| seq >= c) {
+            self.latest_quorum_header_hash = Some(hash);
+        }
     }
 
     /// Returns the latest quorum-validated ledger hash and sequence (even if its header is still in flight).
@@ -1723,6 +1752,7 @@ impl LightVerifier {
         self.unvalidated_headers_order.clear();
         self.latest_quorum_hash = None;
         self.latest_quorum_seq = 0;
+        self.latest_quorum_header_hash = None;
         self.proposals_by_prev.clear();
         self.proposals_order.clear();
         self.latest_proposal_round = None;
@@ -2923,6 +2953,81 @@ mod tests {
             .unwrap();
         assert!(tx_res.quorum_validated);
         assert!(tx_res.tx.is_none());
+    }
+
+    #[test]
+    fn latest_quorum_header_keeps_previous_tip_while_new_header_is_in_flight() {
+        let pub_m = make_keypair(111);
+        let pub_e = make_keypair(112);
+        let val = (make_keypair(113), make_keypair(114));
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+        let man = make_manifest_bytes(&val.0 .0, &val.0 .1, Some((&val.1 .0, &val.1 .1)), 1);
+        let unl = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            1,
+            1,
+            1000,
+            &[(&val.0 .1, Some(man))],
+        );
+        verifier.ingest_unl(&unl, 200).unwrap();
+
+        // Ledger A: header known, then quorum.
+        let (hdr_a, raw_a) = make_test_header(500, [0xA1; 32], [0xA2; 32], 210);
+        verifier.verify_ledger_header_bytes(&raw_a).unwrap();
+        let va = make_validation_bytes(
+            &val.1 .0,
+            &val.1 .1,
+            hdr_a.hash,
+            500,
+            VF_FULL_VALIDATION,
+            210,
+        );
+        assert!(
+            verifier
+                .verify_validation_bytes_at(&va, 300)
+                .unwrap()
+                .quorum_met
+        );
+        assert_eq!(
+            verifier.latest_quorum_header().map(|h| h.hash),
+            Some(hdr_a.hash)
+        );
+
+        // Ledger B reaches quorum before its header has arrived from the peer.
+        let (hdr_b, raw_b) = make_test_header(501, [0xB1; 32], [0xB2; 32], 214);
+        let vb = make_validation_bytes(
+            &val.1 .0,
+            &val.1 .1,
+            hdr_b.hash,
+            501,
+            VF_FULL_VALIDATION,
+            214,
+        );
+        assert!(
+            verifier
+                .verify_validation_bytes_at(&vb, 300)
+                .unwrap()
+                .quorum_met
+        );
+        assert_eq!(verifier.latest_quorum_tip(), Some((hdr_b.hash, 501)));
+        assert_eq!(
+            verifier.latest_quorum_header().map(|h| h.hash),
+            Some(hdr_a.hash),
+            "previous quorum header must keep serving until the new header lands"
+        );
+
+        // Header B arrives: the tip header advances.
+        assert!(
+            verifier
+                .verify_ledger_header_bytes(&raw_b)
+                .unwrap()
+                .quorum_validated
+        );
+        assert_eq!(
+            verifier.latest_quorum_header().map(|h| h.hash),
+            Some(hdr_b.hash)
+        );
     }
 
     #[test]
