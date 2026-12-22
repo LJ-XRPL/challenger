@@ -29,8 +29,10 @@ pub const MAX_PING_MESSAGE_SIZE: usize = 1_024;
 pub const fn max_payload_len(msg_type: MessageType) -> usize {
     match msg_type {
         MessageType::MtPing | MessageType::MtReplayDeltaReq => MAX_PING_MESSAGE_SIZE,
-        MessageType::MtHaveShortTxs => 8 * 1024,
-        MessageType::MtGetShortTxs => 4 * 1024,
+        MessageType::MtGetShortTxs
+        | MessageType::MtStatusChange
+        | MessageType::MtProposeLedger => 4 * 1024,
+        MessageType::MtHaveShortTxs | MessageType::MtValidation => 8 * 1024,
         MessageType::MtLedgerData
         | MessageType::MtTransactions
         | MessageType::MtGetObjects
@@ -44,10 +46,7 @@ pub const fn max_payload_len(msg_type: MessageType) -> usize {
         MessageType::MtHello
         | MessageType::MtCluster
         | MessageType::MtEndpoints
-        | MessageType::MtProposeLedger
-        | MessageType::MtStatusChange
         | MessageType::MtHaveSet
-        | MessageType::MtValidation
         | MessageType::MtSquelch
         | MessageType::MtProofPathReq
         | MessageType::Unknown(_) => 64 * 1024,
@@ -475,36 +474,45 @@ mod tests {
         assert_eq!(max_payload_len(MessageType::MtReplayDeltaReq), 1_024);
         assert_eq!(max_payload_len(MessageType::MtHaveShortTxs), 8 * 1024);
         assert_eq!(max_payload_len(MessageType::MtGetShortTxs), 4 * 1024);
-        assert_eq!(max_payload_len(MessageType::MtValidation), 64 * 1024);
+        assert_eq!(max_payload_len(MessageType::MtStatusChange), 4 * 1024);
+        assert_eq!(max_payload_len(MessageType::MtProposeLedger), 4 * 1024);
+        assert_eq!(max_payload_len(MessageType::MtValidation), 8 * 1024);
         assert_eq!(max_payload_len(MessageType::MtTransaction), 1024 * 1024);
         assert_eq!(max_payload_len(MessageType::MtLedgerData), 16 * 1024 * 1024);
         assert_eq!(max_payload_len(MessageType::Unknown(999)), 64 * 1024);
 
-        // Header claiming 64 KiB + 1 for MtValidation rejected before buffering body
-        let over_64k = (64 * 1024u32 + 1).to_be_bytes();
+        // Header claiming 8 KiB + 1 for MtValidation rejected before buffering body
+        let over_8k = (8 * 1024u32 + 1).to_be_bytes();
         let mut hdr = [0u8; 6];
-        hdr[0..4].copy_from_slice(&over_64k);
+        hdr[0..4].copy_from_slice(&over_8k);
         hdr[4..6].copy_from_slice(&MessageType::MtValidation.as_u16().to_be_bytes());
         assert!(matches!(
             try_decode_header(&hdr).unwrap_err(),
             OverlayError::PayloadTooLarge {
-                size: 65_537,
-                max: 65_536
+                size: 8_193,
+                max: 8_192
             }
         ));
 
-        // Same size is accepted for MtTransaction (1 MiB cap) and MtLedgerData (64 MiB cap)
+        // Same size is accepted for MtTransaction (1 MiB cap) and MtLedgerData (16 MiB cap)
         hdr[4..6].copy_from_slice(&MessageType::MtTransaction.as_u16().to_be_bytes());
         assert!(try_decode_header(&hdr).unwrap().is_some());
 
         // encode_frame also enforces per-type cap
         let mut dst = BytesMut::new();
-        let big = vec![0u8; 64 * 1024 + 1];
+        let big = vec![0u8; 4 * 1024 + 1];
         assert!(matches!(
             encode_frame(MessageType::MtStatusChange, &big, &mut dst).unwrap_err(),
             OverlayError::PayloadTooLarge {
-                size: 65_537,
-                max: 65_536
+                size: 4_097,
+                max: 4_096
+            }
+        ));
+        assert!(matches!(
+            encode_frame(MessageType::MtProposeLedger, &big, &mut dst).unwrap_err(),
+            OverlayError::PayloadTooLarge {
+                size: 4_097,
+                max: 4_096
             }
         ));
     }

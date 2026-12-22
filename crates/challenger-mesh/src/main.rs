@@ -5,7 +5,9 @@
 //! SSRF guards and anti-hijack key pinning), actively probes registered nodes in
 //! the background, and exposes `/health` and private-only Prometheus `/metrics`.
 
+use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
@@ -197,6 +199,10 @@ struct MeshNode {
     last_signed_timestamp: u64,
     #[serde(skip)]
     url_generation: u64,
+    #[serde(skip)]
+    last_probe_attempt_at: u64,
+    #[serde(skip)]
+    last_probe_cycle: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -285,6 +291,8 @@ impl MeshNode {
             unhealthy_since: Some(now_unix_secs()),
             last_signed_timestamp: 0,
             url_generation: 0,
+            last_probe_attempt_at: 0,
+            last_probe_cycle: 0,
         }
     }
 
@@ -359,6 +367,7 @@ struct AppState {
     nodes: RwLock<HashMap<String, MeshNode>>,
     probe_cycles_total: AtomicU64,
     register_rate_limits: Mutex<HashMap<IpAddr, (u64, u32)>>,
+    probe_tie_hasher: RandomState,
 }
 
 impl AppState {
@@ -372,7 +381,15 @@ impl AppState {
             nodes: RwLock::new(map),
             probe_cycles_total: AtomicU64::new(0),
             register_rate_limits: Mutex::new(HashMap::new()),
+            probe_tie_hasher: RandomState::new(),
         }
+    }
+
+    fn probe_tie_key(&self, cycle_seq: u64, id: &str) -> u64 {
+        let mut hasher = self.probe_tie_hasher.build_hasher();
+        cycle_seq.hash(&mut hasher);
+        id.hash(&mut hasher);
+        hasher.finish()
     }
 
     async fn check_register_rate_limit(&self, ip: IpAddr, now: u64) -> bool {
@@ -1025,6 +1042,8 @@ async fn register_handler(
                 let existing_registered_at = existing.registered_at;
                 let existing_unhealthy_since = existing.unhealthy_since;
                 let existing_url_generation = existing.url_generation;
+                let existing_last_probe_attempt_at = existing.last_probe_attempt_at;
+                let existing_last_probe_cycle = existing.last_probe_cycle;
 
                 if url_changed && !existing_is_seed {
                     if let Some(new_apex) = extract_apex_domain(&req.url) {
@@ -1067,12 +1086,17 @@ async fn register_handler(
                 if url_changed {
                     // MESH-CRIT-02: Always reset health telemetry when URL changes to
                     // prevent health-preservation URL swaps before probing the new target.
+                    // Preserve probe scheduling timestamps (last_checked_at, last_probe_attempt_at,
+                    // last_probe_cycle) so URL toggling cannot jump to the front of probe admission.
                     updated_node.url_generation = existing_url_generation.saturating_add(1);
                     updated_node.healthy = false;
                     updated_node.peers = 0;
                     updated_node.clients = 0;
                     updated_node.latest_ledger_seq = 0;
-                    updated_node.last_checked_at = 0;
+                    updated_node.last_checked_at = existing_last_checked_at;
+                    updated_node.last_probe_attempt_at =
+                        existing_last_probe_attempt_at.max(existing_last_checked_at);
+                    updated_node.last_probe_cycle = existing_last_probe_cycle;
                     updated_node.last_healthy_at = 0;
                     if existing_healthy {
                         // A verified-healthy node migrating URLs gets a fresh probe grace window.
@@ -1097,6 +1121,8 @@ async fn register_handler(
                     updated_node.clients = existing_clients;
                     updated_node.latest_ledger_seq = existing_latest_ledger_seq;
                     updated_node.last_checked_at = existing_last_checked_at;
+                    updated_node.last_probe_attempt_at = existing_last_probe_attempt_at;
+                    updated_node.last_probe_cycle = existing_last_probe_cycle;
                     updated_node.last_healthy_at = existing_last_healthy_at;
                     updated_node.unhealthy_since = existing_unhealthy_since;
                 }
@@ -1529,19 +1555,31 @@ async fn run_probe_cycle_with<R, RFut, P, PFut>(
     P: Fn(ParsedHttpsUrl, SocketAddr) -> PFut + Send + Sync + 'static,
     PFut: std::future::Future<Output = Result<ProbeOutcome, String>> + Send + 'static,
 {
+    struct ProbeTarget {
+        priority: (u64, u64, u64),
+        id: String,
+        url: String,
+        health_url: String,
+        is_seed: bool,
+        url_generation: u64,
+    }
+
+    let cycle_seq = state.probe_cycles_total.load(Ordering::Relaxed);
     let mut seed_targets = Vec::new();
     let mut community_targets = Vec::new();
     {
         let guard = state.nodes.read().await;
         for n in guard.values() {
-            let item = (
-                n.last_checked_at,
-                n.id.clone(),
-                n.url.clone(),
-                n.health_url.clone(),
-                n.is_seed,
-                n.url_generation,
-            );
+            let attempt_ts = n.last_probe_attempt_at.max(n.last_checked_at);
+            let tie_key = state.probe_tie_key(cycle_seq, &n.id);
+            let item = ProbeTarget {
+                priority: (attempt_ts, n.last_probe_cycle, tie_key),
+                id: n.id.clone(),
+                url: n.url.clone(),
+                health_url: n.health_url.clone(),
+                is_seed: n.is_seed,
+                url_generation: n.url_generation,
+            };
             if n.is_seed {
                 seed_targets.push(item);
             } else {
@@ -1549,21 +1587,30 @@ async fn run_probe_cycle_with<R, RFut, P, PFut>(
             }
         }
     }
-    // Probe least-recently-checked (and newly registered, last_checked_at == 0) nodes
-    // first so slow-loris community nodes cannot monopolize FIFO semaphore permits every cycle.
-    seed_targets.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    community_targets.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    // Probe least-recently-attempted (and newly registered, attempt_ts == 0) nodes
+    // first, breaking ties with a per-cycle keyed hash so slow-loris community nodes
+    // with lexically minimal IDs or URL toggles cannot monopolize FIFO semaphore permits.
+    seed_targets.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+    community_targets.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
 
     let cycle_deadline = tokio::time::Instant::now() + cycle_timeout;
     let resolver = Arc::new(resolver);
     let prober = Arc::new(prober);
 
-    let dispatch_pool = |pool_targets: Vec<(u64, String, String, String, bool, u64)>,
+    let dispatch_pool = |pool_targets: Vec<ProbeTarget>,
                          sem: Arc<Semaphore>,
                          resolver: Arc<R>,
                          prober: Arc<P>| async move {
         let mut handles = Vec::with_capacity(pool_targets.len());
-        for (_last_checked_at, id, probed_url, health_url, is_seed, probed_gen) in pool_targets {
+        for ProbeTarget {
+            priority: _,
+            id,
+            url: probed_url,
+            health_url,
+            is_seed,
+            url_generation: probed_gen,
+        } in pool_targets
+        {
             // Explicitly check deadline BEFORE and AFTER acquiring the permit because
             // tokio::time::timeout_at polls the inner future first even if already expired.
             if tokio::time::Instant::now() >= cycle_deadline {
@@ -1618,6 +1665,10 @@ async fn run_probe_cycle_with<R, RFut, P, PFut>(
         let mut guard = state.nodes.write().await;
         for (id, probed_url, probed_gen, outcome) in results {
             if let Some(node) = guard.get_mut(&id) {
+                // Always advance probe scheduling state even when discarding a stale result
+                // after an in-flight URL change, so URL toggling cannot keep a node at priority 0.
+                node.last_probe_attempt_at = node.last_probe_attempt_at.max(checked_at);
+                node.last_probe_cycle = node.last_probe_cycle.max(cycle_seq.saturating_add(1));
                 if node.url_generation != probed_gen || node.url != probed_url {
                     debug!(
                         id = %id,
@@ -3334,5 +3385,253 @@ mod tests {
             "newly registered community node must be prioritized by last_checked_at and marked healthy"
         );
         assert_eq!(fresh_node.peers, 15);
+    }
+
+    #[tokio::test]
+    async fn url_toggle_and_stale_discard_cannot_starve_sorted_probe_admission() {
+        use tokio::sync::Notify;
+
+        let state = Arc::new(AppState::new(Network::Mainnet, vec![]));
+        let app = build_router(Arc::clone(&state));
+        let (slow_key, slow_pk) = generate_ed25519_keypair();
+        let (legit_key, legit_pk) = generate_ed25519_keypair();
+        let base_ts = now_unix_secs();
+
+        // Register 4 slow-loris community nodes with lexically minimal IDs and 1 fast legit node.
+        for i in 0..4u32 {
+            let id = format!("---slow-{i}");
+            let url = format!("https://slow-{i}.example.com/v0");
+            let sig = sign_registration(&slow_key, &id, &url, "eu-central", "free", base_ts);
+            let payload = json!({
+                "id": id,
+                "url": url,
+                "region": "eu-central",
+                "kind": "relay",
+                "tier": "free",
+                "pub_key_hex": slow_pk,
+                "timestamp": base_ts,
+                "sig_hex": sig
+            });
+            let (status, body) = send_register(&app, &payload).await;
+            assert_eq!(status, StatusCode::OK, "register {id}: {body}");
+        }
+
+        let legit_id = "zzz-legit";
+        let legit_url = "https://legit.example.com";
+        let legit_sig =
+            sign_registration(&legit_key, legit_id, legit_url, "eu-central", "free", base_ts);
+        let legit_payload = json!({
+            "id": legit_id,
+            "url": legit_url,
+            "region": "eu-central",
+            "kind": "relay",
+            "tier": "free",
+            "pub_key_hex": legit_pk,
+            "timestamp": base_ts,
+            "sig_hex": legit_sig
+        });
+        let (status, body) = send_register(&app, &legit_payload).await;
+        assert_eq!(status, StatusCode::OK, "register {legit_id}: {body}");
+
+        // Cycle 1: 2 community permits. While slow probes are in flight, toggle all 4 slow
+        // nodes' URLs (triggering stale-result discard), then toggle them again post-cycle.
+        let slow_started = Arc::new(Notify::new());
+        let state_c1 = Arc::clone(&state);
+        let slow_started_c1 = Arc::clone(&slow_started);
+        let c1_task = tokio::spawn(async move {
+            let seed_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SEED_PROBES));
+            let community_sem = Arc::new(Semaphore::new(2));
+            run_probe_cycle_with(
+                &state_c1,
+                seed_sem,
+                community_sem,
+                Duration::from_millis(120),
+                Duration::from_millis(80),
+                |health_url, is_seed| async move {
+                    let parsed = parse_and_validate_https_url_inner(&health_url, is_seed)?;
+                    Ok((parsed, SocketAddr::from(([127, 0, 0, 1], 443))))
+                },
+                move |parsed, _addr| {
+                    let slow_started = Arc::clone(&slow_started_c1);
+                    async move {
+                        if parsed.host.starts_with("slow-") {
+                            slow_started.notify_one();
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                        Ok(ProbeOutcome {
+                            healthy: true,
+                            peers: 15,
+                            clients: 2,
+                            latest_ledger_seq: 110_000_000,
+                        })
+                    }
+                },
+            )
+            .await;
+        });
+
+        slow_started.notified().await;
+
+        // In-flight URL toggle on all 4 slow nodes.
+        let ts_inflight = base_ts + 1;
+        for i in 0..4u32 {
+            let id = format!("---slow-{i}");
+            let url = format!("https://slow-{i}.example.com/v1");
+            let sig = sign_registration(&slow_key, &id, &url, "eu-central", "free", ts_inflight);
+            let payload = json!({
+                "id": id,
+                "url": url,
+                "region": "eu-central",
+                "kind": "relay",
+                "tier": "free",
+                "pub_key_hex": slow_pk,
+                "timestamp": ts_inflight,
+                "sig_hex": sig
+            });
+            let (status, body) = send_register(&app, &payload).await;
+            assert_eq!(status, StatusCode::OK, "in-flight toggle {id}: {body}");
+        }
+
+        c1_task.await.unwrap();
+
+        // Post-cycle URL toggle on all 4 slow nodes.
+        let ts_post1 = base_ts + 2;
+        for i in 0..4u32 {
+            let id = format!("---slow-{i}");
+            let url = format!("https://slow-{i}.example.com/v2");
+            let sig = sign_registration(&slow_key, &id, &url, "eu-central", "free", ts_post1);
+            let payload = json!({
+                "id": id,
+                "url": url,
+                "region": "eu-central",
+                "kind": "relay",
+                "tier": "free",
+                "pub_key_hex": slow_pk,
+                "timestamp": ts_post1,
+                "sig_hex": sig
+            });
+            let (status, body) = send_register(&app, &payload).await;
+            assert_eq!(status, StatusCode::OK, "post-cycle toggle {id}: {body}");
+        }
+
+        // Verify that slow nodes probed in cycle 1 kept their non-zero probe scheduling state
+        // even after stale-result discard and post-cycle URL toggle.
+        {
+            let guard = state.nodes.read().await;
+            let advanced_slow = (0..4u32)
+                .filter(|i| {
+                    let n = guard.get(&format!("---slow-{i}")).unwrap();
+                    n.last_probe_attempt_at > 0 && n.last_probe_cycle >= 1
+                })
+                .count();
+            assert!(
+                advanced_slow >= 1,
+                "at least one slow node probed in cycle 1 must retain advanced probe scheduling state"
+            );
+        }
+
+        // Run up to 2 more cycles (total 3 cycles x 2 permits = 6 slots for 5 nodes),
+        // toggling slow URLs again after cycle 2. Legit node MUST be admitted and marked healthy.
+        for cycle in 2..=3u64 {
+            let seed_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SEED_PROBES));
+            let community_sem = Arc::new(Semaphore::new(2));
+            run_probe_cycle_with(
+                &state,
+                seed_sem,
+                community_sem,
+                Duration::from_millis(120),
+                Duration::from_millis(80),
+                |health_url, is_seed| async move {
+                    let parsed = parse_and_validate_https_url_inner(&health_url, is_seed)?;
+                    Ok((parsed, SocketAddr::from(([127, 0, 0, 1], 443))))
+                },
+                |parsed, _addr| async move {
+                    if parsed.host.starts_with("slow-") {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                    Ok(ProbeOutcome {
+                        healthy: true,
+                        peers: 15,
+                        clients: 2,
+                        latest_ledger_seq: 110_000_000,
+                    })
+                },
+            )
+            .await;
+
+            if cycle == 2 {
+                let ts_post2 = base_ts + 3;
+                for i in 0..4u32 {
+                    let id = format!("---slow-{i}");
+                    let url = format!("https://slow-{i}.example.com/v3");
+                    let sig =
+                        sign_registration(&slow_key, &id, &url, "eu-central", "free", ts_post2);
+                    let payload = json!({
+                        "id": id,
+                        "url": url,
+                        "region": "eu-central",
+                        "kind": "relay",
+                        "tier": "free",
+                        "pub_key_hex": slow_pk,
+                        "timestamp": ts_post2,
+                        "sig_hex": sig
+                    });
+                    let (status, body) = send_register(&app, &payload).await;
+                    assert_eq!(status, StatusCode::OK, "cycle 2 toggle {id}: {body}");
+                }
+            }
+        }
+
+        let guard = state.nodes.read().await;
+        let legit = guard.get(legit_id).unwrap();
+        assert!(
+            legit.healthy,
+            "legitimate node zzz-legit must be admitted and marked healthy despite slow-loris URL toggles"
+        );
+        assert_eq!(legit.peers, 15);
+        assert!(legit.last_checked_at > 0);
+        for i in 0..4u32 {
+            assert!(
+                !guard.get(&format!("---slow-{i}")).unwrap().healthy,
+                "slow-loris node ---slow-{i} must remain unhealthy"
+            );
+        }
+        drop(guard);
+
+        // Also verify URL toggle on an already-checked node preserves last_checked_at.
+        let prev_checked_at = state.nodes.read().await.get(legit_id).unwrap().last_checked_at;
+        let ts_legit_swap = base_ts + 4;
+        let legit_url2 = "https://legit.example.com/v2";
+        let legit_sig2 = sign_registration(
+            &legit_key,
+            legit_id,
+            legit_url2,
+            "eu-central",
+            "free",
+            ts_legit_swap,
+        );
+        let legit_payload2 = json!({
+            "id": legit_id,
+            "url": legit_url2,
+            "region": "eu-central",
+            "kind": "relay",
+            "tier": "free",
+            "pub_key_hex": legit_pk,
+            "timestamp": ts_legit_swap,
+            "sig_hex": legit_sig2
+        });
+        let (status, body) = send_register(&app, &legit_payload2).await;
+        assert_eq!(status, StatusCode::OK, "legit url toggle: {body}");
+        let guard = state.nodes.read().await;
+        let legit_after = guard.get(legit_id).unwrap();
+        assert!(!legit_after.healthy, "URL change still resets healthy flag");
+        assert_eq!(
+            legit_after.last_checked_at, prev_checked_at,
+            "URL change must not reset last_checked_at to 0"
+        );
+        assert!(
+            legit_after.last_probe_attempt_at >= prev_checked_at,
+            "URL change must preserve last_probe_attempt_at"
+        );
     }
 }

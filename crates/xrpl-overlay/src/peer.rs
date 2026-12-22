@@ -129,10 +129,10 @@ impl OverlayEvent {
     /// Returns `true` when this event belongs on the high-priority consensus/control lane.
     ///
     /// Peer lifecycle events (`PeerConnected`, `PeerDisconnected`) and consensus/control
-    /// messages (`ProposeSet`, `Validation`, `StatusChange`, `Endpoints`) are routed to
-    /// the priority lane so bulk traffic (`Transaction`, `LedgerData`, `GetLedger`,
-    /// `HaveTransactionSet`, `Manifests`, `ValidatorListCollection`, etc.) cannot cause
-    /// head-of-line blocking or exhaust the consensus `priority_byte_budget`.
+    /// messages (`ProposeSet`, `Validation`, `StatusChange`) are routed to the priority
+    /// lane so bulk traffic (`Transaction`, `LedgerData`, `GetLedger`,
+    /// `HaveTransactionSet`, `Endpoints`, `Manifests`, `ValidatorListCollection`, etc.)
+    /// cannot cause head-of-line blocking or exhaust the consensus `priority_byte_budget`.
     #[must_use]
     pub fn is_priority(&self) -> bool {
         match self {
@@ -142,7 +142,6 @@ impl OverlayEvent {
                 PeerMessage::ProposeSet(_)
                     | PeerMessage::Validation(_)
                     | PeerMessage::StatusChange(_)
-                    | PeerMessage::Endpoints(_)
             ),
         }
     }
@@ -175,6 +174,12 @@ const DEFAULT_PRIORITY_MAX_QUEUED_KB: usize = 8 * 1024;
 const DEFAULT_DATA_MAX_QUEUED_KB: usize = 28 * 1024;
 /// Default bulk-lane queued payload budget (28 MiB in KiB permits).
 const DEFAULT_BULK_MAX_QUEUED_KB: usize = 28 * 1024;
+/// Default per-peer priority-lane queued payload budget (512 KiB in KiB permits).
+const DEFAULT_PER_PEER_PRIORITY_MAX_QUEUED_KB: usize = 512;
+/// Default per-peer data-lane queued payload budget (8 MiB in KiB permits).
+const DEFAULT_PER_PEER_DATA_MAX_QUEUED_KB: usize = 8 * 1024;
+/// Default per-peer bulk-lane queued payload budget (4 MiB in KiB permits).
+const DEFAULT_PER_PEER_BULK_MAX_QUEUED_KB: usize = 4 * 1024;
 /// Maximum single-event permit charge (16 MiB in KiB) so a single max-size frame
 /// can never exceed its lane semaphore capacity.
 const MAX_SINGLE_EVENT_KB: u32 = 16 * 1024;
@@ -183,6 +188,7 @@ const MAX_SINGLE_EVENT_KB: u32 = 16 * 1024;
 pub(crate) struct QueuedEvent {
     pub(crate) event: OverlayEvent,
     _byte_permits: Option<OwnedSemaphorePermit>,
+    _peer_byte_permits: Option<OwnedSemaphorePermit>,
 }
 
 #[cfg(test)]
@@ -191,6 +197,7 @@ impl QueuedEvent {
         Self {
             event,
             _byte_permits: None,
+            _peer_byte_permits: None,
         }
     }
 }
@@ -251,11 +258,20 @@ fn estimate_event_bytes(event: &OverlayEvent) -> usize {
     }
 }
 
+/// Per-peer in-flight byte budgets across the three message lanes so no single peer
+/// can exhaust a shared global lane budget or starve honest peers.
+#[derive(Debug)]
+struct PeerLaneBudgets {
+    priority: Arc<Semaphore>,
+    data: Arc<Semaphore>,
+    bulk: Arc<Semaphore>,
+}
+
 /// Internal four-lane sender splitting peer-connect lifecycle events (strictly ordered
 /// ahead of all peer messages), priority consensus/control events, ledger-data replies,
 /// and low-priority bulk traffic (`Transaction`, `GetLedger`, etc.), guarded by independent
-/// per-lane queued-byte budget semaphores so bulk/data pressure can never FIFO-block
-/// priority consensus events.
+/// per-lane and per-peer queued-byte budget semaphores so bulk/data pressure or a single
+/// misbehaving peer can never FIFO-block or starve honest peers.
 #[derive(Debug, Clone)]
 pub(crate) struct OverlayEventSender {
     lifecycle_tx: mpsc::Sender<QueuedEvent>,
@@ -264,10 +280,14 @@ pub(crate) struct OverlayEventSender {
     bulk_tx: mpsc::Sender<QueuedEvent>,
     priority_byte_budget: Arc<Semaphore>,
     priority_max_queued_kb: u32,
+    per_peer_priority_max_queued_kb: u32,
     data_byte_budget: Arc<Semaphore>,
     data_max_queued_kb: u32,
+    per_peer_data_max_queued_kb: u32,
     bulk_byte_budget: Arc<Semaphore>,
     bulk_max_queued_kb: u32,
+    per_peer_bulk_max_queued_kb: u32,
+    peer_budgets: Arc<StdMutex<HashMap<PeerId, PeerLaneBudgets>>>,
 }
 
 impl OverlayEventSender {
@@ -309,6 +329,12 @@ impl OverlayEventSender {
         let priority_max_queued_kb = priority_max_queued_kb.max(1);
         let data_max_queued_kb = data_max_queued_kb.max(1);
         let bulk_max_queued_kb = bulk_max_queued_kb.max(1);
+        let per_peer_priority_max_queued_kb =
+            priority_max_queued_kb.min(DEFAULT_PER_PEER_PRIORITY_MAX_QUEUED_KB);
+        let per_peer_data_max_queued_kb =
+            data_max_queued_kb.min(DEFAULT_PER_PEER_DATA_MAX_QUEUED_KB);
+        let per_peer_bulk_max_queued_kb =
+            bulk_max_queued_kb.min(DEFAULT_PER_PEER_BULK_MAX_QUEUED_KB);
         let (lifecycle_tx, lifecycle_rx) = mpsc::channel(priority_capacity.max(64));
         let (priority_tx, priority_rx) = mpsc::channel(priority_capacity);
         let (data_tx, data_rx) = mpsc::channel(priority_capacity);
@@ -321,10 +347,17 @@ impl OverlayEventSender {
                 bulk_tx,
                 priority_byte_budget: Arc::new(Semaphore::new(priority_max_queued_kb)),
                 priority_max_queued_kb: u32::try_from(priority_max_queued_kb).unwrap_or(u32::MAX),
+                per_peer_priority_max_queued_kb: u32::try_from(per_peer_priority_max_queued_kb)
+                    .unwrap_or(u32::MAX),
                 data_byte_budget: Arc::new(Semaphore::new(data_max_queued_kb)),
                 data_max_queued_kb: u32::try_from(data_max_queued_kb).unwrap_or(u32::MAX),
+                per_peer_data_max_queued_kb: u32::try_from(per_peer_data_max_queued_kb)
+                    .unwrap_or(u32::MAX),
                 bulk_byte_budget: Arc::new(Semaphore::new(bulk_max_queued_kb)),
                 bulk_max_queued_kb: u32::try_from(bulk_max_queued_kb).unwrap_or(u32::MAX),
+                per_peer_bulk_max_queued_kb: u32::try_from(per_peer_bulk_max_queued_kb)
+                    .unwrap_or(u32::MAX),
+                peer_budgets: Arc::new(StdMutex::new(HashMap::new())),
             },
             OverlayEventReceiver {
                 lifecycle_rx,
@@ -340,6 +373,13 @@ impl OverlayEventSender {
                 stashed_event: None,
             },
         )
+    }
+
+    pub(crate) fn remove_peer_budget(&self, peer_id: PeerId) {
+        self.peer_budgets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&peer_id);
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -376,14 +416,43 @@ impl OverlayEventSender {
         }
     }
 
+    fn peer_budget_for(&self, event: &OverlayEvent) -> Option<(Arc<Semaphore>, u32)> {
+        let OverlayEvent::Message { peer_id, .. } = event else {
+            return None;
+        };
+        let mut guard = self.peer_budgets.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(*peer_id).or_insert_with(|| PeerLaneBudgets {
+            priority: Arc::new(Semaphore::new(
+                self.per_peer_priority_max_queued_kb as usize,
+            )),
+            data: Arc::new(Semaphore::new(self.per_peer_data_max_queued_kb as usize)),
+            bulk: Arc::new(Semaphore::new(self.per_peer_bulk_max_queued_kb as usize)),
+        });
+        if event.is_priority() {
+            Some((
+                Arc::clone(&entry.priority),
+                self.per_peer_priority_max_queued_kb,
+            ))
+        } else if event.is_data_lane() {
+            Some((Arc::clone(&entry.data), self.per_peer_data_max_queued_kb))
+        } else {
+            Some((Arc::clone(&entry.bulk), self.per_peer_bulk_max_queued_kb))
+        }
+    }
+
     fn permit_cost_kb(&self, event: &OverlayEvent, wire_bytes: usize, lane_max_kb: u32) -> u32 {
         match event {
             OverlayEvent::PeerConnected(_) | OverlayEvent::PeerDisconnected { .. } => 0,
             OverlayEvent::Message { .. } => {
-                // Charge at least the exact wire payload length (when decoded from
-                // the socket) and the structural estimate so no dynamic field
-                // (strings, signatures, node IDs, etc.) can ever be undercounted.
-                let bytes = estimate_event_bytes(event).max(wire_bytes);
+                // For priority-lane messages (ProposeSet, Validation, StatusChange),
+                // `estimate_event_bytes` accounts for all retained fields; do not charge
+                // discarded unknown Protobuf wire padding against `priority_byte_budget`.
+                // For data/bulk lanes, charge at least `wire_bytes` as a conservative upper bound.
+                let bytes = if event.is_priority() {
+                    estimate_event_bytes(event)
+                } else {
+                    estimate_event_bytes(event).max(wire_bytes)
+                };
                 let kb = bytes.div_ceil(1024).max(1);
                 let kb_u32 = u32::try_from(kb).unwrap_or(MAX_SINGLE_EVENT_KB);
                 kb_u32.min(MAX_SINGLE_EVENT_KB).min(lane_max_kb)
@@ -625,9 +694,50 @@ impl PeerTable {
     }
 }
 
-/// Per-peer rate limiter for unauthenticated control messages (`TMStatusChange`,
-/// `TMEndpoints`) so a single peer cannot starve the priority lane while preserving
-/// strict in-order delivery of legitimate status updates for validator peer sync.
+/// Bounded two-generation rotating set for per-peer consensus message deduplication
+/// (`TMValidation` and `TMProposeSet` suppression IDs).
+const PEER_CONSENSUS_DEDUP_CAP: usize = 4_096;
+
+#[derive(Debug)]
+struct ConsensusDedupCache {
+    current: HashSet<[u8; 32]>,
+    previous: HashSet<[u8; 32]>,
+    max_gen: usize,
+}
+
+impl Default for ConsensusDedupCache {
+    fn default() -> Self {
+        Self::new(PEER_CONSENSUS_DEDUP_CAP)
+    }
+}
+
+impl ConsensusDedupCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            current: HashSet::new(),
+            previous: HashSet::new(),
+            max_gen: (cap / 2).max(1),
+        }
+    }
+
+    fn contains(&self, key: &[u8; 32]) -> bool {
+        self.current.contains(key) || self.previous.contains(key)
+    }
+
+    fn insert(&mut self, key: [u8; 32]) {
+        if self.current.contains(&key) || self.previous.contains(&key) {
+            return;
+        }
+        if self.current.len() >= self.max_gen {
+            self.previous = std::mem::take(&mut self.current);
+        }
+        self.current.insert(key);
+    }
+}
+
+/// Per-peer rate limiter and consensus suppression dedup cache for inbound control,
+/// consensus, and large-response frames so a single peer cannot starve shared lane
+/// budgets while preserving in-order delivery of legitimate peer sync traffic.
 #[derive(Debug, Default)]
 struct PeerControlLimiter {
     status_window: Option<(Instant, u32)>,
@@ -638,6 +748,10 @@ struct PeerControlLimiter {
     validation_window: Option<(Instant, u32)>,
     have_tx_set_window: Option<(Instant, u32)>,
     have_short_txs_window: Option<(Instant, u32)>,
+    ledger_data_window: Option<(Instant, u32, usize)>,
+    get_object_by_hash_window: Option<(Instant, u32, usize)>,
+    replay_delta_response_window: Option<(Instant, u32, usize)>,
+    consensus_dedup: ConsensusDedupCache,
 }
 
 impl PeerControlLimiter {
@@ -653,6 +767,33 @@ impl PeerControlLimiter {
             }
             _ => {
                 *slot = Some((now, 1));
+                true
+            }
+        }
+    }
+
+    fn check_frames_and_bytes(
+        slot: &mut Option<(Instant, u32, usize)>,
+        bytes: usize,
+        max_frames: u32,
+        max_bytes: usize,
+        window: Duration,
+    ) -> bool {
+        if bytes > max_bytes {
+            return false;
+        }
+        let now = Instant::now();
+        match slot {
+            Some((start, frames, total_bytes)) if now.duration_since(*start) < window => {
+                if *frames >= max_frames || total_bytes.saturating_add(bytes) > max_bytes {
+                    return false;
+                }
+                *frames += 1;
+                *total_bytes = total_bytes.saturating_add(bytes);
+                true
+            }
+            _ => {
+                *slot = Some((now, 1, bytes));
                 true
             }
         }
@@ -688,6 +829,44 @@ impl PeerControlLimiter {
 
     fn allow_have_short_txs(&mut self) -> bool {
         Self::check(&mut self.have_short_txs_window, 64, Duration::from_secs(1))
+    }
+
+    fn allow_ledger_data(&mut self, bytes: usize) -> bool {
+        Self::check_frames_and_bytes(
+            &mut self.ledger_data_window,
+            bytes,
+            128,
+            16 * 1024 * 1024,
+            Duration::from_secs(1),
+        )
+    }
+
+    fn allow_get_object_by_hash(&mut self, bytes: usize) -> bool {
+        Self::check_frames_and_bytes(
+            &mut self.get_object_by_hash_window,
+            bytes,
+            64,
+            4 * 1024 * 1024,
+            Duration::from_secs(1),
+        )
+    }
+
+    fn allow_replay_delta_response(&mut self, bytes: usize) -> bool {
+        Self::check_frames_and_bytes(
+            &mut self.replay_delta_response_window,
+            bytes,
+            16,
+            4 * 1024 * 1024,
+            Duration::from_secs(1),
+        )
+    }
+
+    fn has_seen_consensus(&self, key: &[u8; 32]) -> bool {
+        self.consensus_dedup.contains(key)
+    }
+
+    fn mark_seen_consensus(&mut self, key: [u8; 32]) {
+        self.consensus_dedup.insert(key);
     }
 }
 
@@ -1699,6 +1878,18 @@ async fn run_peer_session<S>(
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     if ready_rx.await.is_err() {
+        if let Ok(mut guard) = info.write() {
+            guard.state = PeerState::Disconnected;
+        }
+        if let Ok(mut tbl) = table.write() {
+            if let Some(removed) = tbl.by_id.remove(&peer_id) {
+                removed.close();
+            }
+            if tbl.by_pubkey.get(&public_key) == Some(&peer_id) {
+                tbl.by_pubkey.remove(&public_key);
+            }
+        }
+        event_tx.remove_peer_budget(peer_id);
         return;
     }
 
@@ -1731,6 +1922,7 @@ async fn run_peer_session<S>(
                 tbl.by_pubkey.remove(&public_key);
             }
         }
+        event_tx.remove_peer_budget(peer_id);
         return;
     }
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -2597,6 +2789,7 @@ async fn finish_peer_session(
             tbl.by_pubkey.remove(&public_key);
         }
     }
+    event_tx.remove_peer_budget(peer_id);
     if tokio::time::timeout(Duration::from_millis(25), &mut writer_task)
         .await
         .is_err()
@@ -2671,27 +2864,50 @@ async fn send_event_with_wire_len_or_shutdown(
         if peer_down || *manager_shutdown_rx.borrow() || lane_tx.is_closed() {
             return SendEventOutcome::ClosedOrShutdown;
         }
-        let byte_permits = if let Some((lane_budget, lane_max_kb)) = event_tx.budget_for(&event) {
-            let cost_kb = event_tx.permit_cost_kb(&event, wire_bytes, lane_max_kb);
-            if cost_kb > 0 {
-                match Arc::clone(lane_budget).try_acquire_many_owned(cost_kb) {
-                    Ok(permit) => Some(permit),
-                    Err(tokio::sync::TryAcquireError::NoPermits) => {
-                        return SendEventOutcome::Shed;
-                    }
-                    Err(tokio::sync::TryAcquireError::Closed) => {
-                        return SendEventOutcome::ClosedOrShutdown;
-                    }
+        let (byte_permits, peer_byte_permits) =
+            if let Some((lane_budget, lane_max_kb)) = event_tx.budget_for(&event) {
+                let cost_kb = event_tx.permit_cost_kb(&event, wire_bytes, lane_max_kb);
+                if cost_kb > 0 {
+                    // Enforce per-peer in-flight byte quota before touching the shared lane budget
+                    // so a single peer cannot starve honest peers' data_tx/bulk_tx capacity.
+                    let peer_permit =
+                        if let Some((peer_budget, peer_max_kb)) = event_tx.peer_budget_for(&event) {
+                            if cost_kb > peer_max_kb {
+                                return SendEventOutcome::Shed;
+                            }
+                            match peer_budget.try_acquire_many_owned(cost_kb) {
+                                Ok(permit) => Some(permit),
+                                Err(tokio::sync::TryAcquireError::NoPermits) => {
+                                    return SendEventOutcome::Shed;
+                                }
+                                Err(tokio::sync::TryAcquireError::Closed) => {
+                                    return SendEventOutcome::ClosedOrShutdown;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                    let global_permit = match Arc::clone(lane_budget).try_acquire_many_owned(cost_kb)
+                    {
+                        Ok(permit) => Some(permit),
+                        Err(tokio::sync::TryAcquireError::NoPermits) => {
+                            return SendEventOutcome::Shed;
+                        }
+                        Err(tokio::sync::TryAcquireError::Closed) => {
+                            return SendEventOutcome::ClosedOrShutdown;
+                        }
+                    };
+                    (global_permit, peer_permit)
+                } else {
+                    (None, None)
                 }
             } else {
-                None
-            }
-        } else {
-            None
-        };
+                (None, None)
+            };
         return match lane_tx.try_send(QueuedEvent {
             event,
             _byte_permits: byte_permits,
+            _peer_byte_permits: peer_byte_permits,
         }) {
             Ok(()) => SendEventOutcome::Sent,
             Err(mpsc::error::TrySendError::Full(_)) => SendEventOutcome::Shed,
@@ -2700,15 +2916,55 @@ async fn send_event_with_wire_len_or_shutdown(
     }
 
     let mut byte_permits: Option<OwnedSemaphorePermit> = None;
+    let mut peer_byte_permits: Option<OwnedSemaphorePermit> = None;
 
-    // Acquire independent per-lane queued-byte budget for priority message payloads
+    // Acquire per-peer priority budget FIRST, then shared priority lane budget
     // (lifecycle control events return None from budget_for and never block on byte pressure).
+    // Acquiring the per-peer semaphore first ensures a single flooding peer blocks on its
+    // own quota rather than parking a FIFO waiter on the shared `priority_byte_budget`.
     if let Some((lane_budget, lane_max_kb)) = event_tx.budget_for(&event) {
         let cost_kb = event_tx.permit_cost_kb(&event, wire_bytes, lane_max_kb);
         if cost_kb > 0 {
             let peer_down = peer_shutdown_rx.as_deref().is_some_and(|rx| *rx.borrow());
             if peer_down || *manager_shutdown_rx.borrow() {
                 return SendEventOutcome::ClosedOrShutdown;
+            }
+            if let Some((peer_budget, peer_max_kb)) = event_tx.peer_budget_for(&event) {
+                if cost_kb > peer_max_kb {
+                    return SendEventOutcome::Shed;
+                }
+                let peer_permit_res = tokio::select! {
+                    biased;
+                    _ = lane_tx.closed() => return SendEventOutcome::ClosedOrShutdown,
+                    changed = async {
+                        match peer_shutdown_rx.as_deref_mut() {
+                            Some(rx) => rx.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if changed.is_err() || peer_shutdown_rx.as_deref().is_some_and(|rx| *rx.borrow()) {
+                            return SendEventOutcome::ClosedOrShutdown;
+                        }
+                        None
+                    }
+                    changed = manager_shutdown_rx.changed() => {
+                        if changed.is_err() || *manager_shutdown_rx.borrow() {
+                            return SendEventOutcome::ClosedOrShutdown;
+                        }
+                        None
+                    }
+                    p = peer_budget.acquire_many_owned(cost_kb) => {
+                        match p {
+                            Ok(permit) => Some(permit),
+                            Err(_) => return SendEventOutcome::ClosedOrShutdown,
+                        }
+                    }
+                };
+                if let Some(permit) = peer_permit_res {
+                    peer_byte_permits = Some(permit);
+                } else {
+                    return SendEventOutcome::ClosedOrShutdown;
+                }
             }
             let permit_res = tokio::select! {
                 biased;
@@ -2748,6 +3004,7 @@ async fn send_event_with_wire_len_or_shutdown(
     let mut queued = Some(QueuedEvent {
         event,
         _byte_permits: byte_permits,
+        _peer_byte_permits: peer_byte_permits,
     });
     loop {
         let peer_down = peer_shutdown_rx.as_deref().is_some_and(|rx| *rx.borrow());
@@ -2865,6 +3122,7 @@ async fn process_buffered_frames(
             Batch(Vec<([u8; 32], u64)>),
         }
         let mut pending_tx_admit = PendingTxAdmit::None;
+        let mut pending_consensus_key: Option<[u8; 32]> = None;
 
         match &mut msg {
             PeerMessage::Ping(ping) => match ping.ping_type {
@@ -3108,9 +3366,48 @@ async fn process_buffered_frames(
                     continue;
                 }
             }
+            PeerMessage::LedgerData(_) => {
+                if !control_limiter.allow_ledger_data(payload.len()) {
+                    tracing::trace!(
+                        %peer_id,
+                        wire_bytes = payload.len(),
+                        "rate-limiting excess TMLedgerData at peer edge"
+                    );
+                    continue;
+                }
+            }
+            PeerMessage::GetObjectByHash(_) => {
+                if !control_limiter.allow_get_object_by_hash(payload.len()) {
+                    tracing::trace!(
+                        %peer_id,
+                        wire_bytes = payload.len(),
+                        "rate-limiting excess TMGetObjectByHash at peer edge"
+                    );
+                    continue;
+                }
+            }
+            PeerMessage::ReplayDeltaResponse(_) => {
+                if !control_limiter.allow_replay_delta_response(payload.len()) {
+                    tracing::trace!(
+                        %peer_id,
+                        wire_bytes = payload.len(),
+                        "rate-limiting excess TMReplayDeltaResponse at peer edge"
+                    );
+                    continue;
+                }
+            }
             PeerMessage::ProposeSet(prop) => {
                 if !control_limiter.allow_propose_set() {
                     tracing::trace!(%peer_id, "rate-limiting excess TMProposeSet at peer edge");
+                    continue;
+                }
+                let suppression_key = prop.suppression_id().0;
+                if control_limiter.has_seen_consensus(&suppression_key) {
+                    tracing::trace!(
+                        %peer_id,
+                        propose_seq = prop.propose_seq,
+                        "dropping duplicate TMProposeSet at peer edge"
+                    );
                     continue;
                 }
                 if verify_consensus_signatures {
@@ -3144,10 +3441,16 @@ async fn process_buffered_frames(
                         }
                     }
                 }
+                pending_consensus_key = Some(suppression_key);
             }
             PeerMessage::Validation(val) => {
                 if !control_limiter.allow_validation() {
                     tracing::trace!(%peer_id, "rate-limiting excess TMValidation at peer edge");
+                    continue;
+                }
+                let val_key = val.key().0;
+                if control_limiter.has_seen_consensus(&val_key) {
+                    tracing::trace!(%peer_id, "dropping duplicate TMValidation at peer edge");
                     continue;
                 }
                 if verify_consensus_signatures {
@@ -3188,6 +3491,7 @@ async fn process_buffered_frames(
                         }
                     }
                 }
+                pending_consensus_key = Some(val_key);
             }
             _ => {}
         }
@@ -3206,23 +3510,28 @@ async fn process_buffered_frames(
         )
         .await
         {
-            SendEventOutcome::Sent => match pending_tx_admit {
-                PendingTxAdmit::None => {}
-                PendingTxAdmit::Single { tx_hash, raw_bytes } => {
-                    if let Some(dedup) = tx_dedup {
-                        dedup.mark_seen_from(tx_hash, peer_id);
-                    }
-                    gossip_stats.record_rx_unique(raw_bytes);
+            SendEventOutcome::Sent => {
+                if let Some(key) = pending_consensus_key {
+                    control_limiter.mark_seen_consensus(key);
                 }
-                PendingTxAdmit::Batch(admitted) => {
-                    for (tx_hash, raw_bytes) in admitted {
+                match pending_tx_admit {
+                    PendingTxAdmit::None => {}
+                    PendingTxAdmit::Single { tx_hash, raw_bytes } => {
                         if let Some(dedup) = tx_dedup {
                             dedup.mark_seen_from(tx_hash, peer_id);
                         }
                         gossip_stats.record_rx_unique(raw_bytes);
                     }
+                    PendingTxAdmit::Batch(admitted) => {
+                        for (tx_hash, raw_bytes) in admitted {
+                            if let Some(dedup) = tx_dedup {
+                                dedup.mark_seen_from(tx_hash, peer_id);
+                            }
+                            gossip_stats.record_rx_unique(raw_bytes);
+                        }
+                    }
                 }
-            },
+            }
             SendEventOutcome::Shed => {
                 tracing::trace!(
                     %peer_id,
@@ -3433,18 +3742,18 @@ mod tests {
             }),
         }
         .is_priority());
-        assert!(OverlayEvent::Message {
+        // Endpoints, Manifests, and ValidatorListCollection must route to the sheddable
+        // bulk lane rather than exhausting priority_byte_budget.
+        let endpoints_ev = OverlayEvent::Message {
             peer_id: PeerId(1),
             public_key: pk,
             message: PeerMessage::Endpoints(TMEndpoints {
                 version: 2,
                 endpoints_v2: Vec::new(),
             }),
-        }
-        .is_priority());
-
-        // Manifests and ValidatorListCollection allow up to 1 MiB unverified payloads and
-        // must route to the bulk lane rather than exhausting priority_byte_budget.
+        };
+        assert!(!endpoints_ev.is_priority());
+        assert!(!endpoints_ev.is_data_lane());
         let manifests_ev = OverlayEvent::Message {
             peer_id: PeerId(1),
             public_key: pk,
@@ -4565,7 +4874,7 @@ mod tests {
         let (event_tx, mut event_rx) = OverlayEventSender::channel(64, 64);
         let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
 
-        let make_16mib_ledger_data = |seq: u32| OverlayEvent::Message {
+        let make_8mib_ledger_data = |seq: u32| OverlayEvent::Message {
             peer_id: PeerId(1),
             public_key: pk_a,
             message: PeerMessage::LedgerData(TMLedgerData {
@@ -4573,7 +4882,7 @@ mod tests {
                 ledger_seq: seq,
                 info_type: TMLedgerInfoType::LiAsNode,
                 nodes: vec![TMLedgerNode {
-                    nodedata: vec![0x55; 16 * 1024 * 1024 - 64],
+                    nodedata: vec![0x55; 8 * 1024 * 1024 - 64],
                     nodeid: None,
                     id: None,
                     depth: None,
@@ -4583,13 +4892,12 @@ mod tests {
             }),
         };
 
-        // Peer A fills 16 MiB of the 28 MiB data_byte_budget, then sends a second 16 MiB
-        // TMLedgerData that exceeds the remaining 12 MiB. It must shed immediately without
-        // parking a FIFO semaphore waiter.
+        // Peer A fills its 8 MiB per-peer data quota, then sends a second 8 MiB
+        // TMLedgerData. It must shed immediately without parking a FIFO semaphore waiter.
         assert!(
             send_event_or_shutdown(
                 &event_tx,
-                make_16mib_ledger_data(1),
+                make_8mib_ledger_data(1),
                 None,
                 &mut mgr_sd_rx,
                 false,
@@ -4600,14 +4908,14 @@ mod tests {
             Duration::from_millis(50),
             send_event_or_shutdown(
                 &event_tx,
-                make_16mib_ledger_data(2),
+                make_8mib_ledger_data(2),
                 None,
                 &mut mgr_sd_rx,
                 false,
             ),
         )
         .await
-        .expect("second 16 MiB TMLedgerData must shed immediately instead of blocking");
+        .expect("second 8 MiB TMLedgerData must shed immediately instead of blocking");
         assert!(!second_sent);
 
         // Honest peer B's reader processes a 1 KiB TMHaveTransactionSet followed by a
@@ -5033,5 +5341,449 @@ mod tests {
         assert_eq!(final_stats.tx_rx_unique_bytes, 12);
         assert_eq!(final_stats.tx_rx_duplicate_total, 3);
         assert_eq!(final_stats.tx_rx_duplicate_bytes, 12);
+    }
+
+    #[tokio::test]
+    async fn priority_lane_padded_replay_and_status_burst_do_not_starve_honest_propose() {
+        use crate::framing::{encode_frame, MessageType};
+        use crate::messages::ProtoMessage;
+        use crate::wire::ProtoWriter;
+        use xrpl_codec::{serialize, sf, sign_validation, STObject};
+
+        let (val_pk, val_sk) = Seed::from_passphrase("unl-validator-poc")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let mut st_val = STObject::new();
+        st_val.set_u32(sf::FLAGS, 0).unwrap();
+        st_val.set_u32(sf::LEDGER_SEQUENCE, 90_000_001).unwrap();
+        st_val.set_u32(sf::SIGNING_TIME, 780_000_000).unwrap();
+        st_val
+            .set_h256(sf::LEDGER_HASH, Hash256([0x42; 32]))
+            .unwrap();
+        sign_validation(&mut st_val, val_pk.as_public_key(), val_sk.as_secret_key()).unwrap();
+        let val_blob = serialize(&st_val).unwrap();
+        let base_val = TMValidation {
+            validation: val_blob,
+            checked_signature: None,
+            hops: None,
+            sig_preverified: false,
+        };
+
+        // 1. A 63 KiB unknown-field-padded TMValidation (64 KiB total) is rejected at framing.
+        let mut padded_63k = ProtoWriter::new();
+        base_val.encode_proto(&mut padded_63k);
+        padded_63k.write_bytes(99, &vec![0xAB; 63 * 1024]);
+        let mut bad_buf = BytesMut::new();
+        assert!(matches!(
+            encode_frame(
+                MessageType::MtValidation,
+                padded_63k.as_slice(),
+                &mut bad_buf
+            ),
+            Err(OverlayError::PayloadTooLarge { .. })
+        ));
+
+        let mut trusted_set = HashSet::new();
+        trusted_set.insert(val_pk.as_bytes().to_vec());
+        let trusted = RwLock::new(Some(trusted_set));
+
+        let (event_tx, mut event_rx) = OverlayEventSender::channel(512, 512);
+        let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
+        let (write_tx, _write_rx) = mpsc::channel::<Bytes>(16);
+        let (bulk_write_tx, _bulk_write_rx) = mpsc::channel::<Bytes>(16);
+        let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
+        let pings_sent = AtomicU64::new(0);
+        let gossip_stats = GossipStats::default();
+
+        let make_info = |id: u64, pk: NodePublicKey| {
+            Arc::new(RwLock::new(PeerInfo {
+                id: PeerId(id),
+                addr: "127.0.0.1:51235".parse().unwrap(),
+                direction: PeerDirection::Inbound,
+                tls: false,
+                tls_version: None,
+                user_agent: None,
+                state: PeerState::Active,
+                protocol_version: ProtocolVersion::V2_3,
+                public_key: pk,
+                closed_ledger: None,
+                previous_ledger: None,
+                ledger_seq: None,
+                node_status: None,
+                tracking: TrackingState::Unknown,
+                latency: None,
+            }))
+        };
+
+        // 2. Peer 1 replays 150 copies of the valid signed UNL TMValidation padded with a
+        // 7 KiB unknown Protobuf field (within the tightened 8 KiB wire limit) while event_rx
+        // is paused. Consensus dedup drops copies 2..150 and estimate_event_bytes avoids
+        // charging discarded wire padding.
+        let mut padded_7k = ProtoWriter::new();
+        base_val.encode_proto(&mut padded_7k);
+        padded_7k.write_bytes(99, &vec![0xCD; 7 * 1024]);
+        let mut peer1_buf = BytesMut::new();
+        for _ in 0..150 {
+            encode_frame(
+                MessageType::MtValidation,
+                padded_7k.as_slice(),
+                &mut peer1_buf,
+            )
+            .unwrap();
+        }
+        let pk1 = test_pubkey();
+        let info1 = make_info(1, pk1);
+        let (_p1_sd_tx, mut p1_sd_rx) = watch::channel(false);
+        let mut p1_ping = None;
+        let mut p1_limiter = PeerControlLimiter::default();
+        let mut p1_oversized = false;
+
+        process_buffered_frames(
+            PeerId(1),
+            pk1,
+            &mut peer1_buf,
+            &mut p1_oversized,
+            &mut p1_ping,
+            &mut p1_limiter,
+            &info1,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut p1_sd_rx,
+            &mut mgr_sd_rx,
+            true,
+            None,
+            None,
+            None,
+            &trusted,
+        )
+        .await
+        .expect("replayed padded TMValidations should be deduplicated cleanly");
+
+        // 3. Seven unauthenticated peers each send 16 x ~4 KiB padded TMStatusChange frames
+        // while event_rx remains paused.
+        let mut padded_status = ProtoWriter::new();
+        TMStatusChange {
+            new_status: Some(NodeStatus::NsValidating),
+            new_event: None,
+            ledger_seq: Some(90_000_001),
+            ledger_hash: Some(Hash256([0x11; 32])),
+            ledger_hash_previous: None,
+            network_time: None,
+            first_seq: None,
+            last_seq: None,
+        }
+        .encode_proto(&mut padded_status);
+        padded_status.write_bytes(99, &vec![0xEF; 3800]);
+
+        for peer_idx in 2u64..9 {
+            let pk = Seed::from_passphrase(&format!("status-burst-peer-{peer_idx}"))
+                .derive_node_keypair(KeyType::Secp256k1)
+                .unwrap()
+                .0;
+            let info = make_info(peer_idx, pk);
+            let (_sd_tx, mut sd_rx) = watch::channel(false);
+            let mut ping = None;
+            let mut limiter = PeerControlLimiter::default();
+            let mut oversized = false;
+            let mut buf = BytesMut::new();
+            for _ in 0..16 {
+                encode_frame(
+                    MessageType::MtStatusChange,
+                    padded_status.as_slice(),
+                    &mut buf,
+                )
+                .unwrap();
+            }
+            process_buffered_frames(
+                PeerId(peer_idx),
+                pk,
+                &mut buf,
+                &mut oversized,
+                &mut ping,
+                &mut limiter,
+                &info,
+                &write_tx,
+                &bulk_write_tx,
+                &event_tx,
+                &table,
+                &pings_sent,
+                &gossip_stats,
+                &mut sd_rx,
+                &mut mgr_sd_rx,
+                true,
+                None,
+                None,
+                None,
+                &trusted,
+            )
+            .await
+            .expect("status burst peer should process without blocking");
+        }
+
+        // 4. Honest peer's valid 1 KiB TMProposeSet must enqueue immediately without timing
+        // out or blocking on priority_byte_budget.
+        let honest_pk = Seed::from_passphrase("honest-propose-peer")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0;
+        let mut honest_prop = TMProposeSet {
+            propose_seq: 1,
+            current_tx_hash: Hash256([0x33; 32]),
+            node_pub_key: Vec::new(),
+            close_time: 780_000_005,
+            signature: Vec::new(),
+            previous_ledger: Hash256([0x42; 32]),
+            checked_signature: None,
+            added_transactions: Vec::new(),
+            removed_transactions: Vec::new(),
+            hops: None,
+            sig_preverified: false,
+        };
+        honest_prop.sign(&val_sk, KeyType::Secp256k1).unwrap();
+        let honest_ev = OverlayEvent::Message {
+            peer_id: PeerId(99),
+            public_key: honest_pk,
+            message: PeerMessage::ProposeSet(honest_prop),
+        };
+
+        let enqueued = tokio::time::timeout(
+            Duration::from_millis(50),
+            send_event_with_wire_len_or_shutdown(
+                &event_tx,
+                honest_ev,
+                1024,
+                None,
+                &mut mgr_sd_rx,
+                false,
+            ),
+        )
+        .await
+        .expect("honest 1 KiB TMProposeSet must not block on priority_byte_budget");
+        assert_eq!(enqueued, SendEventOutcome::Sent);
+
+        // Verify only 1 validation (not 150) + 7*16 status changes + 1 honest proposal queued.
+        let mut val_count = 0usize;
+        let mut status_count = 0usize;
+        let mut prop_count = 0usize;
+        while let Ok(ev) = event_rx.try_recv() {
+            match ev {
+                OverlayEvent::Message {
+                    message: PeerMessage::Validation(_),
+                    ..
+                } => val_count += 1,
+                OverlayEvent::Message {
+                    message: PeerMessage::StatusChange(_),
+                    ..
+                } => status_count += 1,
+                OverlayEvent::Message {
+                    peer_id: PeerId(99),
+                    message: PeerMessage::ProposeSet(_),
+                    ..
+                } => prop_count += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(val_count, 1, "replayed TMValidations must be deduplicated");
+        assert_eq!(status_count, 7 * 16);
+        assert_eq!(prop_count, 1, "honest TMProposeSet must be delivered");
+    }
+
+    #[tokio::test]
+    async fn single_peer_large_data_and_bulk_frames_cannot_starve_honest_peer() {
+        use crate::messages::{TMLedgerNode, TMManifest, TMReplayDeltaResponse};
+
+        let pk_malicious = test_pubkey();
+        let pk_honest = Seed::from_passphrase("overlay-honest-data-bulk-peer")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0;
+        let (event_tx, mut event_rx) = OverlayEventSender::channel(64, 64);
+        let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
+
+        // 1. Malicious peer attempts to enqueue two 14 MiB TMLedgerData frames while
+        // event_rx is undrained. Per-peer 8 MiB data quota sheds them immediately without
+        // draining the 28 MiB global data_byte_budget.
+        for seq in 1..=2u32 {
+            let giant_ld = OverlayEvent::Message {
+                peer_id: PeerId(1),
+                public_key: pk_malicious,
+                message: PeerMessage::LedgerData(TMLedgerData {
+                    ledger_hash: Hash256([0xAA; 32]),
+                    ledger_seq: seq,
+                    info_type: TMLedgerInfoType::LiAsNode,
+                    nodes: vec![TMLedgerNode {
+                        nodedata: vec![0x55; 14 * 1024 * 1024],
+                        nodeid: None,
+                        id: None,
+                        depth: None,
+                    }],
+                    request_cookie: None,
+                    error: None,
+                }),
+            };
+            let outcome = send_event_with_wire_len_or_shutdown(
+                &event_tx,
+                giant_ld,
+                14 * 1024 * 1024,
+                None,
+                &mut mgr_sd_rx,
+                false,
+            )
+            .await;
+            assert_eq!(outcome, SendEventOutcome::Shed);
+        }
+
+        // A legitimate 8 MiB TMLedgerData reply is admitted (up to the 8 MiB per-peer quota),
+        // while a second 8 MiB frame from the same peer is shed and honest Peer 2's LiBase
+        // TMLedgerData is still admitted.
+        let make_8mib_ld = |seq: u32| OverlayEvent::Message {
+            peer_id: PeerId(1),
+            public_key: pk_malicious,
+            message: PeerMessage::LedgerData(TMLedgerData {
+                ledger_hash: Hash256([0xAB; 32]),
+                ledger_seq: seq,
+                info_type: TMLedgerInfoType::LiAsNode,
+                nodes: vec![TMLedgerNode {
+                    nodedata: vec![0x44; 8 * 1024 * 1024 - 64],
+                    nodeid: None,
+                    id: None,
+                    depth: None,
+                }],
+                request_cookie: None,
+                error: None,
+            }),
+        };
+        assert_eq!(
+            send_event_with_wire_len_or_shutdown(
+                &event_tx,
+                make_8mib_ld(10),
+                8 * 1024 * 1024 - 64,
+                None,
+                &mut mgr_sd_rx,
+                false,
+            )
+            .await,
+            SendEventOutcome::Sent,
+            "legitimate 8 MiB TMLedgerData reply must be admitted"
+        );
+        assert_eq!(
+            send_event_with_wire_len_or_shutdown(
+                &event_tx,
+                make_8mib_ld(11),
+                8 * 1024 * 1024 - 64,
+                None,
+                &mut mgr_sd_rx,
+                false,
+            )
+            .await,
+            SendEventOutcome::Shed
+        );
+
+        let honest_li_base = OverlayEvent::Message {
+            peer_id: PeerId(2),
+            public_key: pk_honest,
+            message: PeerMessage::LedgerData(TMLedgerData {
+                ledger_hash: Hash256([0xCC; 32]),
+                ledger_seq: 90_000_002,
+                info_type: TMLedgerInfoType::LiBase,
+                nodes: vec![TMLedgerNode {
+                    nodedata: vec![0x77; 1024],
+                    nodeid: None,
+                    id: None,
+                    depth: None,
+                }],
+                request_cookie: Some(7),
+                error: None,
+            }),
+        };
+        assert_eq!(
+            send_event_with_wire_len_or_shutdown(
+                &event_tx,
+                honest_li_base,
+                1024,
+                None,
+                &mut mgr_sd_rx,
+                false,
+            )
+            .await,
+            SendEventOutcome::Sent,
+            "honest peer's LiBase TMLedgerData must be admitted"
+        );
+
+        // 2. Bulk lane: malicious Peer 1 attempts to enqueue two 14 MiB TMReplayDeltaResponse
+        // frames while event_rx is undrained. Honest Peer 2's TMManifests must still be admitted.
+        for _ in 0..2 {
+            let giant_replay = OverlayEvent::Message {
+                peer_id: PeerId(1),
+                public_key: pk_malicious,
+                message: PeerMessage::ReplayDeltaResponse(TMReplayDeltaResponse {
+                    ledger_hash: Hash256([0xDD; 32]),
+                    ledger_header: Some(vec![0x11; 128]),
+                    transactions: vec![vec![0x22; 14 * 1024 * 1024]],
+                    error: None,
+                }),
+            };
+            let outcome = send_event_with_wire_len_or_shutdown(
+                &event_tx,
+                giant_replay,
+                14 * 1024 * 1024,
+                None,
+                &mut mgr_sd_rx,
+                false,
+            )
+            .await;
+            assert_eq!(outcome, SendEventOutcome::Shed);
+        }
+
+        let honest_manifests = OverlayEvent::Message {
+            peer_id: PeerId(2),
+            public_key: pk_honest,
+            message: PeerMessage::Manifests(TMManifests {
+                list: vec![TMManifest {
+                    stobject: vec![0x88; 512],
+                }],
+                history: None,
+            }),
+        };
+        assert_eq!(
+            send_event_with_wire_len_or_shutdown(
+                &event_tx,
+                honest_manifests,
+                512,
+                None,
+                &mut mgr_sd_rx,
+                false,
+            )
+            .await,
+            SendEventOutcome::Sent,
+            "honest peer's TMManifests must be admitted"
+        );
+
+        // 3. PeerControlLimiter enforces per-peer frame and byte rate limits for
+        // TMLedgerData (16 MiB/s), TMGetObjectByHash (4 MiB/s), and TMReplayDeltaResponse (4 MiB/s).
+        let mut lim = PeerControlLimiter::default();
+        assert!(!lim.allow_ledger_data(17 * 1024 * 1024));
+        assert!(lim.allow_ledger_data(8 * 1024 * 1024));
+        assert!(lim.allow_ledger_data(8 * 1024 * 1024));
+        assert!(!lim.allow_ledger_data(1024));
+
+        assert!(!lim.allow_get_object_by_hash(14 * 1024 * 1024));
+        assert!(lim.allow_get_object_by_hash(4 * 1024 * 1024));
+        assert!(!lim.allow_get_object_by_hash(1024));
+
+        assert!(!lim.allow_replay_delta_response(14 * 1024 * 1024));
+        assert!(lim.allow_replay_delta_response(4 * 1024 * 1024));
+        assert!(!lim.allow_replay_delta_response(1024));
+
+        // Drain queued events so permits release cleanly.
+        let mut drained = 0usize;
+        while event_rx.try_recv().is_ok() {
+            drained += 1;
+        }
+        assert_eq!(drained, 3);
     }
 }

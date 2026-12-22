@@ -1367,14 +1367,42 @@ async fn register_authenticated_peer(
         (peer_id, handle, initial_info, ready_tx, session_join)
     };
 
-    if inner.event_tx.is_closed() || *inner.shutdown_tx.borrow() {
-        handle.close();
-        if let Ok(mut tbl) = inner.table.write() {
-            tbl.by_id.remove(&peer_id);
-            if tbl.by_pubkey.get(&initial_info.public_key) == Some(&peer_id) {
-                tbl.by_pubkey.remove(&initial_info.public_key);
+    struct PeerRegistrationGuard {
+        peer_id: PeerId,
+        public_key: NodePublicKey,
+        handle: PeerHandle,
+        table: Arc<RwLock<PeerTable>>,
+        event_tx: OverlayEventSender,
+        armed: bool,
+    }
+
+    impl Drop for PeerRegistrationGuard {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
             }
+            self.handle.close();
+            if let Ok(mut tbl) = self.table.write() {
+                tbl.by_id.remove(&self.peer_id);
+                if tbl.by_pubkey.get(&self.public_key) == Some(&self.peer_id) {
+                    tbl.by_pubkey.remove(&self.public_key);
+                }
+            }
+            self.event_tx.remove_peer_budget(self.peer_id);
         }
+    }
+
+    let mut reg_guard = PeerRegistrationGuard {
+        peer_id,
+        public_key: initial_info.public_key,
+        handle: handle.clone(),
+        table: Arc::clone(&inner.table),
+        event_tx: inner.event_tx.clone(),
+        armed: true,
+    };
+
+    if inner.event_tx.is_closed() || *inner.shutdown_tx.borrow() {
+        drop(reg_guard);
         drop(ready_tx);
         let _ = session_join.await;
         return Err(OverlayError::ChannelClosed);
@@ -1383,13 +1411,7 @@ async fn register_authenticated_peer(
     let mut tasks = inner.tasks.lock().await;
     if *inner.shutdown_tx.borrow() {
         drop(tasks);
-        handle.close();
-        if let Ok(mut tbl) = inner.table.write() {
-            tbl.by_id.remove(&peer_id);
-            if tbl.by_pubkey.get(&initial_info.public_key) == Some(&peer_id) {
-                tbl.by_pubkey.remove(&initial_info.public_key);
-            }
-        }
+        drop(reg_guard);
         drop(ready_tx);
         let _ = session_join.await;
         return Err(OverlayError::ChannelClosed);
@@ -1397,6 +1419,10 @@ async fn register_authenticated_peer(
     tasks.retain(|t| !t.is_finished());
     tasks.push(session_join);
     drop(tasks);
+
+    // Disarm the cancellation guard right before releasing the peer session task;
+    // from this point `run_peer_session` owns table cleanup on exit.
+    reg_guard.armed = false;
 
     // Release the peer session task; it emits OverlayEvent::PeerConnected first
     // before reading or emitting any peer messages, preventing self-deadlock on a
@@ -2671,5 +2697,124 @@ mod tests {
         let _ = drain_b.await;
         node_a.shutdown().await;
         node_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_register_authenticated_peer_does_not_leak_peer_slot() {
+        let (local_pk, local_sk) = Seed::from_passphrase("cancel-reg-local")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (remote_pk, _) = Seed::from_passphrase("cancel-reg-remote")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+
+        let mut cfg =
+            OverlayConfig::new(local_pk, local_sk, "127.0.0.1:0".parse().unwrap());
+        cfg.transport_mode = TransportMode::Plain;
+        cfg.max_peers = 1;
+        let (handle, _events) = OverlayManager::start(cfg).await.unwrap();
+
+        // Hold `inner.tasks` so `register_authenticated_peer` inserts the peer into
+        // `by_id` / `by_pubkey` and then suspends at `inner.tasks.lock().await`.
+        let tasks_guard = handle.inner.tasks.lock().await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_fut = tokio::net::TcpStream::connect(addr);
+        let (server_res, client_res) = tokio::join!(listener.accept(), client_fut);
+        let (_server_stream, _) = server_res.unwrap();
+        let client_stream = client_res.unwrap();
+
+        let handshake = crate::handshake::PeerHandshakeInfo {
+            protocol_version: crate::handshake::ProtocolVersion::V2_3,
+            public_key: remote_pk,
+            closed_ledger: None,
+            previous_ledger: None,
+            user_agent: Some("test-peer/1.0".to_owned()),
+            network_id: None,
+            network_time: None,
+            instance_cookie: None,
+            txrr2_enabled: false,
+            shared_cookie: Hash256([0x11; 32]),
+        };
+
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(25),
+            register_authenticated_peer(
+                &handle.inner,
+                PeerStream::Plain(client_stream),
+                None,
+                addr,
+                PeerDirection::Outbound,
+                handshake.clone(),
+                BytesMut::new(),
+                None,
+            ),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "register_authenticated_peer should have timed out while tasks mutex was held"
+        );
+
+        // Dropping the cancelled future must immediately clean up `by_id` and `by_pubkey`.
+        {
+            let tbl = handle.inner.table.read().unwrap();
+            assert!(
+                tbl.by_id.is_empty(),
+                "cancelled registration must not leak peer slot in by_id"
+            );
+            assert!(
+                tbl.by_pubkey.is_empty(),
+                "cancelled registration must not leak peer slot in by_pubkey"
+            );
+        }
+
+        // Also verify `run_peer_session` itself cleans up if `ready_tx` is dropped directly.
+        let (srv2_res, cli2_res) =
+            tokio::join!(listener.accept(), tokio::net::TcpStream::connect(addr));
+        let (_srv2, _) = srv2_res.unwrap();
+        let cli2 = cli2_res.unwrap();
+        let (peer_id, ready_tx, join) = {
+            let mut tbl = handle.inner.table.write().unwrap();
+            let pid = PeerId(tbl.next_id);
+            tbl.next_id += 1;
+            let (ph, info, rtx, jh) = create_and_spawn_peer(PeerSessionArgs {
+                peer_id: pid,
+                addr,
+                direction: PeerDirection::Outbound,
+                tls: false,
+                tls_version: None,
+                handshake,
+                leftover: BytesMut::new(),
+                stream: PeerStream::Plain(cli2),
+                ping_interval: handle.inner.config.ping_interval,
+                ping_timeout: handle.inner.config.ping_timeout,
+                write_queue_capacity: handle.inner.config.write_queue_capacity,
+                tx_batch_linger: handle.inner.config.tx_batch_linger,
+                event_tx: handle.inner.event_tx.clone(),
+                table: Arc::clone(&handle.inner.table),
+                pings_sent: Arc::clone(&handle.inner.pings_sent),
+                gossip_stats: Arc::clone(&handle.inner.gossip_stats),
+                manager_shutdown_rx: handle.inner.shutdown_tx.subscribe(),
+                verify_consensus_signatures: false,
+                tx_dedup: None,
+                recent_tx_cache: Arc::clone(&handle.inner.recent_tx_cache),
+                trusted_signers: Arc::clone(&handle.inner.trusted_signers),
+            });
+            tbl.by_pubkey.insert(info.public_key, pid);
+            tbl.by_id.insert(pid, ph);
+            (pid, rtx, jh)
+        };
+        drop(ready_tx);
+        join.await.unwrap();
+        {
+            let tbl = handle.inner.table.read().unwrap();
+            assert!(!tbl.by_id.contains_key(&peer_id));
+            assert!(!tbl.by_pubkey.contains_key(&remote_pk));
+        }
+
+        drop(tasks_guard);
+        handle.shutdown().await;
     }
 }

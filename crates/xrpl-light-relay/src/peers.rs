@@ -2,144 +2,476 @@
 
 use super::*;
 
-pub(super) async fn run_peer_connector(state: Arc<AppState>) {
-    let mut attempt: u64 = 0;
-    let mut seed_peer_ids: HashSet<PeerId> = HashSet::new();
-    loop {
-        let current = state.overlay.peers().await;
-        // Prune disconnected PeerIds from seed_peer_ids so seed tracking never goes stale.
-        let live_ids: HashSet<PeerId> = current.iter().map(|p| p.id).collect();
-        seed_peer_ids.retain(|id| live_ids.contains(id));
-        let connected_seed_count = current
-            .iter()
-            .filter(|p| seed_peer_ids.contains(&p.id) || is_local_peer_ip(p.addr.ip()))
-            .count();
+const DISCOVERED_MAX_DIALS_PER_CYCLE: usize = 3;
+const DISCOVERED_DIAL_CONCURRENCY: usize = 2;
+const DISCOVERED_DIAL_TIMEOUT: Duration = Duration::from_secs(4);
+const DISCOVERED_CYCLE_BUDGET: Duration = Duration::from_secs(8);
+const FAILED_IP_BACKOFF_BASE: Duration = Duration::from_secs(60);
+const FAILED_IP_BACKOFF_MAX: Duration = Duration::from_secs(15 * 60);
+const FAILED_SUBNET_BACKOFF_BASE: Duration = Duration::from_secs(30);
+const FAILED_SUBNET_BACKOFF_MAX: Duration = Duration::from_secs(10 * 60);
+const FAILED_SUBNET_FAILURE_THRESHOLD: u32 = 2;
+const FAILED_BACKOFF_HISTORY_TTL: Duration = Duration::from_secs(30 * 60);
+const FAILED_BACKOFF_CAPACITY: usize = 512;
 
-        // If peer table is full but all configured seed hubs disconnected, free one non-seed slot.
-        if current.len() >= state.config.max_peers
-            && !state.config.peers.is_empty()
-            && connected_seed_count == 0
-        {
-            if let Some(victim) = current
-                .iter()
-                .find(|p| !is_local_peer_ip(p.addr.ip()) && !seed_peer_ids.contains(&p.id))
-            {
-                let _ = state.overlay.disconnect(victim.id).await;
-                if let Ok(mut pm) = state.peer_model.lock() {
-                    pm.remove_peer(victim.id);
+#[derive(Clone, Copy, Debug)]
+struct PeerConnectorPolicy {
+    max_discovered_dials_per_cycle: usize,
+    discovered_dial_concurrency: usize,
+    discovered_dial_timeout: Duration,
+    discovered_cycle_budget: Duration,
+    failed_ip_backoff_base: Duration,
+    failed_ip_backoff_max: Duration,
+    failed_subnet_backoff_base: Duration,
+    failed_subnet_backoff_max: Duration,
+    failed_subnet_threshold: u32,
+    failure_history_ttl: Duration,
+}
+
+impl Default for PeerConnectorPolicy {
+    fn default() -> Self {
+        Self {
+            max_discovered_dials_per_cycle: DISCOVERED_MAX_DIALS_PER_CYCLE,
+            discovered_dial_concurrency: DISCOVERED_DIAL_CONCURRENCY,
+            discovered_dial_timeout: DISCOVERED_DIAL_TIMEOUT,
+            discovered_cycle_budget: DISCOVERED_CYCLE_BUDGET,
+            failed_ip_backoff_base: FAILED_IP_BACKOFF_BASE,
+            failed_ip_backoff_max: FAILED_IP_BACKOFF_MAX,
+            failed_subnet_backoff_base: FAILED_SUBNET_BACKOFF_BASE,
+            failed_subnet_backoff_max: FAILED_SUBNET_BACKOFF_MAX,
+            failed_subnet_threshold: FAILED_SUBNET_FAILURE_THRESHOLD,
+            failure_history_ttl: FAILED_BACKOFF_HISTORY_TTL,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BackoffEntry {
+    failures: u32,
+    until: Instant,
+    retain_until: Instant,
+}
+
+#[derive(Default)]
+struct PeerConnectorState {
+    seed_peer_ids: HashSet<PeerId>,
+    failed_ips: HashMap<IpAddr, BackoffEntry>,
+    failed_subnets: HashMap<IpAddr, BackoffEntry>,
+}
+
+impl PeerConnectorState {
+    fn prune_seed_ids(&mut self, live_peers: &[xrpl_overlay::PeerInfo]) -> usize {
+        let live_ids: HashSet<PeerId> = live_peers.iter().map(|p| p.id).collect();
+        self.seed_peer_ids.retain(|id| live_ids.contains(id));
+        live_peers
+            .iter()
+            .filter(|p| self.seed_peer_ids.contains(&p.id) || is_local_peer_ip(p.addr.ip()))
+            .count()
+    }
+
+    fn prune_backoffs(&mut self, now: Instant) {
+        self.failed_ips.retain(|_, e| e.retain_until > now);
+        self.failed_subnets.retain(|_, e| e.retain_until > now);
+    }
+
+    fn insert_capped(
+        map: &mut HashMap<IpAddr, BackoffEntry>,
+        key: IpAddr,
+        entry: BackoffEntry,
+        now: Instant,
+    ) {
+        if !map.contains_key(&key) && map.len() >= FAILED_BACKOFF_CAPACITY {
+            map.retain(|_, e| e.retain_until > now);
+            if map.len() >= FAILED_BACKOFF_CAPACITY {
+                if let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, e)| (e.until > now, e.retain_until))
+                    .map(|(k, _)| *k)
+                {
+                    map.remove(&oldest_key);
                 }
             }
         }
+        map.insert(key, entry);
+    }
 
-        let current = state.overlay.peers().await;
-        if current.len() < state.config.max_peers {
-            // 1. Dial configured seed hubs if needed (always ensure seed hubs stay connected).
-            if current.len() < state.config.peers.len().min(state.config.max_peers)
-                || (!state.config.peers.is_empty() && connected_seed_count == 0)
-            {
-                for target in &state.config.peers {
-                    let connected_addrs: HashSet<SocketAddr> = state
-                        .overlay
-                        .peers()
-                        .await
-                        .into_iter()
-                        .map(|p| p.addr)
-                        .collect();
-                    match lookup_host(target).await {
-                        Ok(addrs) => {
-                            for addr in addrs {
-                                if connected_addrs.contains(&addr) {
-                                    continue;
+    fn is_backed_off(
+        &self,
+        ip: IpAddr,
+        subnet: IpAddr,
+        now: Instant,
+        policy: &PeerConnectorPolicy,
+    ) -> bool {
+        self.failed_ips.get(&ip).is_some_and(|e| e.until > now)
+            || self
+                .failed_subnets
+                .get(&subnet)
+                .is_some_and(|e| e.failures >= policy.failed_subnet_threshold && e.until > now)
+    }
+
+    fn record_failure(
+        &mut self,
+        ip: IpAddr,
+        subnet: IpAddr,
+        now: Instant,
+        policy: &PeerConnectorPolicy,
+    ) {
+        let ip_failures = self
+            .failed_ips
+            .get(&ip)
+            .filter(|e| e.retain_until > now)
+            .map_or(0, |e| e.failures)
+            .saturating_add(1);
+        let ip_backoff = policy
+            .failed_ip_backoff_base
+            .saturating_mul(1u32 << ip_failures.saturating_sub(1).min(4))
+            .min(policy.failed_ip_backoff_max);
+        let ip_until = now + ip_backoff;
+        Self::insert_capped(
+            &mut self.failed_ips,
+            ip,
+            BackoffEntry {
+                failures: ip_failures,
+                until: ip_until,
+                retain_until: ip_until + policy.failure_history_ttl,
+            },
+            now,
+        );
+
+        let sub_failures = self
+            .failed_subnets
+            .get(&subnet)
+            .filter(|e| e.retain_until > now)
+            .map_or(0, |e| e.failures)
+            .saturating_add(1);
+        let sub_shift = sub_failures
+            .saturating_sub(policy.failed_subnet_threshold)
+            .min(4);
+        let sub_backoff = policy
+            .failed_subnet_backoff_base
+            .saturating_mul(1u32 << sub_shift)
+            .min(policy.failed_subnet_backoff_max);
+        let sub_until = now + sub_backoff;
+        Self::insert_capped(
+            &mut self.failed_subnets,
+            subnet,
+            BackoffEntry {
+                failures: sub_failures,
+                until: sub_until,
+                retain_until: sub_until + policy.failure_history_ttl,
+            },
+            now,
+        );
+    }
+
+    fn record_success(&mut self, ip: IpAddr, subnet: IpAddr) {
+        self.failed_ips.remove(&ip);
+        self.failed_subnets.remove(&subnet);
+    }
+}
+
+struct DiscoveredDialOutcome {
+    addr: SocketAddr,
+    target_ip: IpAddr,
+    target_subnet: IpAddr,
+    elapsed_ms: u64,
+    result: Result<Result<PeerId, xrpl_overlay::OverlayError>, tokio::time::error::Elapsed>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ConnectorCycleStats {
+    discovered_dials_attempted: usize,
+    seed_lost_mid_cycle: bool,
+}
+
+async fn dial_discovered_peers_bounded(
+    state: &Arc<AppState>,
+    connector: &mut PeerConnectorState,
+    policy: &PeerConnectorPolicy,
+    had_seed_at_start: bool,
+) -> ConnectorCycleStats {
+    let cycle_started = Instant::now();
+    let deadline = tokio::time::Instant::now() + policy.discovered_cycle_budget;
+    let max_dials = policy.max_discovered_dials_per_cycle;
+    let max_concurrency = policy
+        .discovered_dial_concurrency
+        .max(1)
+        .min(max_dials.max(1));
+
+    let mut stats = ConnectorCycleStats::default();
+    let mut inflight_ips: HashSet<IpAddr> = HashSet::new();
+    let mut inflight_subnets: HashMap<IpAddr, usize> = HashMap::new();
+    let mut join_set: tokio::task::JoinSet<DiscoveredDialOutcome> = tokio::task::JoinSet::new();
+
+    loop {
+        while join_set.len() < max_concurrency && stats.discovered_dials_attempted < max_dials {
+            let remaining_budget = policy
+                .discovered_cycle_budget
+                .saturating_sub(cycle_started.elapsed());
+            if remaining_budget.is_zero() {
+                break;
+            }
+
+            // Re-check live peer table and seed connectivity before each dial.
+            let live_peers = state.overlay.peers().await;
+            let live_seed_count = connector.prune_seed_ids(&live_peers);
+            if !state.config.peers.is_empty() && had_seed_at_start && live_seed_count == 0 {
+                stats.seed_lost_mid_cycle = true;
+                break;
+            }
+            if live_peers.len().saturating_add(join_set.len()) >= state.config.max_peers {
+                break;
+            }
+
+            let next_addr = { state.discovered_peers.lock().await.pop_front() };
+            let Some(addr) = next_addr else {
+                break;
+            };
+
+            let now = Instant::now();
+            let target_ip = addr.ip().to_canonical();
+            let target_subnet = peer_subnet_key(target_ip);
+            if connector.is_backed_off(target_ip, target_subnet, now, policy) {
+                debug!(addr = %addr, "skipping backed-off discovered peer");
+                continue;
+            }
+            let already_same_ip = inflight_ips.contains(&target_ip)
+                || live_peers
+                    .iter()
+                    .any(|p| p.addr.ip().to_canonical() == target_ip);
+            let same_subnet_count = live_peers
+                .iter()
+                .filter(|p| peer_subnet_key(p.addr.ip()) == target_subnet)
+                .count()
+                + inflight_subnets.get(&target_subnet).copied().unwrap_or(0);
+            if already_same_ip || same_subnet_count >= 2 {
+                continue;
+            }
+
+            stats.discovered_dials_attempted += 1;
+            inflight_ips.insert(target_ip);
+            *inflight_subnets.entry(target_subnet).or_insert(0) += 1;
+
+            let dial_timeout = policy.discovered_dial_timeout.min(remaining_budget);
+            let st = Arc::clone(state);
+            debug!(
+                addr = %addr,
+                timeout_ms = dial_timeout.as_millis() as u64,
+                "dialing discovered XRPL peer"
+            );
+            join_set.spawn(async move {
+                let dial_t0 = Instant::now();
+                let result = tokio::time::timeout(
+                    dial_timeout,
+                    st.overlay.connect_with_mode(addr, TransportMode::Tls),
+                )
+                .await;
+                DiscoveredDialOutcome {
+                    addr,
+                    target_ip,
+                    target_subnet,
+                    elapsed_ms: dial_t0.elapsed().as_millis() as u64,
+                    result,
+                }
+            });
+        }
+
+        if stats.seed_lost_mid_cycle {
+            join_set.abort_all();
+            break;
+        }
+        if join_set.is_empty() {
+            break;
+        }
+
+        match tokio::time::timeout_at(deadline, join_set.join_next()).await {
+            Ok(Some(Ok(outcome))) => {
+                inflight_ips.remove(&outcome.target_ip);
+                if let Some(cnt) = inflight_subnets.get_mut(&outcome.target_subnet) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        inflight_subnets.remove(&outcome.target_subnet);
+                    }
+                }
+                match outcome.result {
+                    Ok(Ok(peer_id)) => {
+                        connector.record_success(outcome.target_ip, outcome.target_subnet);
+                        if let Ok(mut pm) = state.peer_model.lock() {
+                            pm.observe_connect_rtt(peer_id, outcome.elapsed_ms);
+                        }
+                        info!(
+                            peer_id = %peer_id,
+                            addr = %outcome.addr,
+                            connect_ms = outcome.elapsed_ms,
+                            "connected to discovered peer"
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        connector.record_failure(
+                            outcome.target_ip,
+                            outcome.target_subnet,
+                            Instant::now(),
+                            policy,
+                        );
+                        debug!(
+                            addr = %outcome.addr,
+                            error = %e,
+                            "discovered peer dial failed"
+                        );
+                    }
+                    Err(_) => {
+                        connector.record_failure(
+                            outcome.target_ip,
+                            outcome.target_subnet,
+                            Instant::now(),
+                            policy,
+                        );
+                        debug!(
+                            addr = %outcome.addr,
+                            elapsed_ms = outcome.elapsed_ms,
+                            "discovered peer dial timed out"
+                        );
+                    }
+                }
+            }
+            Ok(Some(Err(_))) => {}
+            Ok(None) => break,
+            Err(_) => {
+                let now = Instant::now();
+                for ip in inflight_ips.drain() {
+                    connector.record_failure(ip, peer_subnet_key(ip), now, policy);
+                }
+                inflight_subnets.clear();
+                join_set.abort_all();
+                break;
+            }
+        }
+    }
+
+    stats
+}
+
+async fn run_peer_connector_cycle(
+    state: &Arc<AppState>,
+    connector: &mut PeerConnectorState,
+    policy: &PeerConnectorPolicy,
+) -> ConnectorCycleStats {
+    connector.prune_backoffs(Instant::now());
+    let current = state.overlay.peers().await;
+    // Prune disconnected PeerIds from seed_peer_ids so seed tracking never goes stale.
+    let connected_seed_count = connector.prune_seed_ids(&current);
+
+    // If peer table is full but all configured seed hubs disconnected, free one non-seed slot.
+    if current.len() >= state.config.max_peers
+        && !state.config.peers.is_empty()
+        && connected_seed_count == 0
+    {
+        if let Some(victim) = current
+            .iter()
+            .find(|p| !is_local_peer_ip(p.addr.ip()) && !connector.seed_peer_ids.contains(&p.id))
+        {
+            let _ = state.overlay.disconnect(victim.id).await;
+            if let Ok(mut pm) = state.peer_model.lock() {
+                pm.remove_peer(victim.id);
+            }
+        }
+    }
+
+    let current = state.overlay.peers().await;
+    let connected_seed_count = connector.prune_seed_ids(&current);
+    if current.len() < state.config.max_peers {
+        // 1. Dial configured seed hubs if needed (always ensure seed hubs stay connected).
+        if current.len() < state.config.peers.len().min(state.config.max_peers)
+            || (!state.config.peers.is_empty() && connected_seed_count == 0)
+        {
+            for target in &state.config.peers {
+                let connected_addrs: HashSet<SocketAddr> = state
+                    .overlay
+                    .peers()
+                    .await
+                    .into_iter()
+                    .map(|p| p.addr)
+                    .collect();
+                match lookup_host(target).await {
+                    Ok(addrs) => {
+                        for addr in addrs {
+                            if connected_addrs.contains(&addr) {
+                                continue;
+                            }
+                            info!(target = %target, addr = %addr, "dialing XRPL hub");
+                            let dial_t0 = Instant::now();
+                            match state
+                                .overlay
+                                .connect_with_mode(addr, TransportMode::Tls)
+                                .await
+                            {
+                                Ok(peer_id) => {
+                                    connector.seed_peer_ids.insert(peer_id);
+                                    let connect_ms = dial_t0.elapsed().as_millis() as u64;
+                                    if let Ok(mut pm) = state.peer_model.lock() {
+                                        pm.observe_connect_rtt(peer_id, connect_ms);
+                                    }
+                                    info!(peer_id = %peer_id, addr = %addr, connect_ms, "connected to XRPL hub");
+                                    break;
                                 }
-                                info!(target = %target, addr = %addr, "dialing XRPL hub");
-                                let dial_t0 = Instant::now();
-                                match state
-                                    .overlay
-                                    .connect_with_mode(addr, TransportMode::Tls)
-                                    .await
-                                {
-                                    Ok(peer_id) => {
-                                        seed_peer_ids.insert(peer_id);
-                                        let connect_ms = dial_t0.elapsed().as_millis() as u64;
-                                        if let Ok(mut pm) = state.peer_model.lock() {
-                                            pm.observe_connect_rtt(peer_id, connect_ms);
-                                        }
-                                        info!(peer_id = %peer_id, addr = %addr, connect_ms, "connected to XRPL hub");
-                                        break;
-                                    }
-                                    Err(e) => {
-                                        warn!(target = %target, addr = %addr, error = %e, "hub dial failed");
-                                    }
+                                Err(e) => {
+                                    warn!(target = %target, addr = %addr, error = %e, "hub dial failed");
                                 }
                             }
                         }
-                        Err(e) => warn!(target = %target, error = %e, "DNS lookup failed"),
                     }
-                }
-            }
-
-            // 2. Top up remaining slots from mtENDPOINTS-discovered public peers with
-            //    per-IP (max 1) and per-/24 (/48 IPv6) subnet (max 2) diversity caps.
-            while state.overlay.peers().await.len() < state.config.max_peers {
-                let next_addr = { state.discovered_peers.lock().await.pop_front() };
-                let Some(addr) = next_addr else {
-                    break;
-                };
-                let target_ip = addr.ip().to_canonical();
-                let target_subnet = peer_subnet_key(target_ip);
-                let live_peers = state.overlay.peers().await;
-                let already_same_ip = live_peers
-                    .iter()
-                    .any(|p| p.addr.ip().to_canonical() == target_ip);
-                let same_subnet_count = live_peers
-                    .iter()
-                    .filter(|p| peer_subnet_key(p.addr.ip()) == target_subnet)
-                    .count();
-                if already_same_ip || same_subnet_count >= 2 {
-                    continue;
-                }
-                debug!(addr = %addr, "dialing discovered XRPL peer");
-                let dial_t0 = Instant::now();
-                match state
-                    .overlay
-                    .connect_with_mode(addr, TransportMode::Tls)
-                    .await
-                {
-                    Ok(peer_id) => {
-                        let connect_ms = dial_t0.elapsed().as_millis() as u64;
-                        if let Ok(mut pm) = state.peer_model.lock() {
-                            pm.observe_connect_rtt(peer_id, connect_ms);
-                        }
-                        info!(peer_id = %peer_id, addr = %addr, connect_ms, "connected to discovered peer");
-                    }
-                    Err(e) => {
-                        debug!(addr = %addr, error = %e, "discovered peer dial failed");
-                    }
-                }
-            }
-        } else {
-            // Regional convergence: when peer slots are full and fresher discovered peers exist,
-            // evict the single worst toxic or high-RTT (>110ms) non-local, non-seed peer so the
-            // next cycle dials a potentially closer regional XRPL peer without risking seed eclipse.
-            let has_candidates = !state.discovered_peers.lock().await.is_empty();
-            if has_candidates && current.len() >= 4 {
-                let candidate = state.peer_model.lock().ok().and_then(|pm| {
-                    pm.worst_eviction_candidate(&current, 110.0, |p| {
-                        is_local_peer_ip(p.addr.ip()) || seed_peer_ids.contains(&p.id)
-                    })
-                });
-                if let Some((worst_id, rtt_ms)) = candidate {
-                    info!(peer_id = %worst_id, rtt_ms = rtt_ms.round() as u64, "evicting slow/toxic peer to seek lower-RTT regional peer");
-                    let _ = state.overlay.disconnect(worst_id).await;
-                    if let Ok(mut pm) = state.peer_model.lock() {
-                        pm.remove_peer(worst_id);
-                    }
+                    Err(e) => warn!(target = %target, error = %e, "DNS lookup failed"),
                 }
             }
         }
+
+        // 2. Top up remaining slots from mtENDPOINTS-discovered public peers with
+        //    per-IP (max 1) and per-/24 (/48 IPv6) subnet (max 2) diversity caps,
+        //    strict per-cycle dial/time bounds, shorter dial timeouts, and failure backoff.
+        let post_seed_peers = state.overlay.peers().await;
+        let post_seed_count = connector.prune_seed_ids(&post_seed_peers);
+        if post_seed_peers.len() < state.config.max_peers {
+            return dial_discovered_peers_bounded(state, connector, policy, post_seed_count > 0)
+                .await;
+        }
+    } else {
+        // Regional convergence: when peer slots are full and fresher discovered peers exist,
+        // evict the single worst toxic or high-RTT (>110ms) non-local, non-seed peer so the
+        // next cycle dials a potentially closer regional XRPL peer without risking seed eclipse.
+        let has_candidates = !state.discovered_peers.lock().await.is_empty();
+        if has_candidates && current.len() >= 4 {
+            let candidate = state.peer_model.lock().ok().and_then(|pm| {
+                pm.worst_eviction_candidate(&current, 110.0, |p| {
+                    is_local_peer_ip(p.addr.ip()) || connector.seed_peer_ids.contains(&p.id)
+                })
+            });
+            if let Some((worst_id, rtt_ms)) = candidate {
+                info!(peer_id = %worst_id, rtt_ms = rtt_ms.round() as u64, "evicting slow/toxic peer to seek lower-RTT regional peer");
+                let _ = state.overlay.disconnect(worst_id).await;
+                if let Ok(mut pm) = state.peer_model.lock() {
+                    pm.remove_peer(worst_id);
+                }
+            }
+        }
+    }
+
+    ConnectorCycleStats::default()
+}
+
+pub(super) async fn run_peer_connector(state: Arc<AppState>) {
+    let mut attempt: u64 = 0;
+    let mut connector = PeerConnectorState::default();
+    let policy = PeerConnectorPolicy::default();
+    loop {
+        let stats = run_peer_connector_cycle(&state, &mut connector, &policy).await;
         attempt += 1;
         let cur_peers = state.overlay.peers().await;
-        let sleep_secs = if cur_peers.is_empty() {
+        let connected_seed_count = connector.prune_seed_ids(&cur_peers);
+        let sleep_secs = if stats.seed_lost_mid_cycle {
+            1
+        } else if cur_peers.is_empty()
+            || (!state.config.peers.is_empty() && connected_seed_count == 0)
+        {
             (attempt * 2).min(15)
         } else {
             attempt = 0;
@@ -909,5 +1241,376 @@ mod tests {
             ..ok_resp
         };
         assert!(!check_proof_response_bounds(&too_many_bytes));
+    }
+
+    async fn make_test_relay_state(
+        seed_peers: Vec<String>,
+        max_peers: usize,
+    ) -> (Arc<AppState>, xrpl_overlay::OverlayEventReceiver) {
+        let mut cfg = parse_args_from(std::iter::empty::<&str>()).unwrap();
+        cfg.peers = seed_peers;
+        cfg.max_peers = max_peers;
+
+        let node_sk = NodePrivateKey::from_secret_key(SecretKey::random());
+        let node_pk = node_sk.derive_public_key(KeyType::Secp256k1).unwrap();
+        let mut overlay_cfg =
+            OverlayConfig::new(node_pk, node_sk, "127.0.0.1:0".parse().unwrap());
+        overlay_cfg.max_peers = max_peers;
+        overlay_cfg.transport_mode = TransportMode::Tls;
+        let (overlay, rx) = OverlayManager::start(overlay_cfg).await.unwrap();
+        let (broadcast_tx, _) = broadcast::channel::<BroadcastItem>(16);
+        let edge_verifier = LightVerifier::new(&cfg.publisher_key).unwrap();
+
+        let state = Arc::new(AppState {
+            config: cfg.clone(),
+            overlay,
+            broadcast_tx,
+            pending_proofs: std::sync::Mutex::new(HashMap::new()),
+            cookie_to_proof: std::sync::Mutex::new(HashMap::new()),
+            peer_model: std::sync::Mutex::new(PeerDecisionModel::new()),
+            next_cookie: AtomicU64::new(1),
+            cookie_secret: 0x1234_5678,
+            proof_cache: RwLock::new(HashMap::new()),
+            proof_neg_cache: RwLock::new(HashMap::new()),
+            hot_state_keys: std::sync::Mutex::new(HashMap::new()),
+            hot_hub_rpcs: std::sync::Mutex::new(HashMap::new()),
+            recent_tx_hashes: Mutex::new(HashMap::new()),
+            banned_ips: Mutex::new(HashMap::new()),
+            proof_rr: AtomicUsize::new(0),
+            discovered_peers: Mutex::new(VecDeque::new()),
+            cached_unl: RwLock::new(None),
+            edge_verifier: RwLock::new(edge_verifier),
+            verified_fee_cache: std::sync::Mutex::new(None),
+            live_fee_cache: RwLock::new(None),
+            recent_headers: RwLock::new(VecDeque::new()),
+            recent_validations: RwLock::new(VecDeque::new()),
+            latest_ledger_seq: AtomicU64::new(0),
+            active_clients: AtomicUsize::new(0),
+            compact_clients: AtomicUsize::new(0),
+            mesh_clients: AtomicUsize::new(0),
+            rpc_stream_subscribers: AtomicUsize::new(0),
+            mesh_connections_total: AtomicU64::new(0),
+            rpc_telemetry: RpcTelemetry::new(),
+            active_per_ip: std::sync::Mutex::new(HashMap::new()),
+            validations_relayed: AtomicU64::new(0),
+            proposals_relayed: AtomicU64::new(0),
+            non_unl_filtered: AtomicU64::new(0),
+            proofs_served: AtomicU64::new(0),
+            bytes_served_total: AtomicU64::new(0),
+            bandwidth_bucket: std::sync::Mutex::new((0.0, Instant::now())),
+            proof_cache_hits: AtomicU64::new(0),
+            proof_coalesced: AtomicU64::new(0),
+            rejected_connections: AtomicU64::new(0),
+            reject_counters: RejectCounters::default(),
+            rate_limited_requests: AtomicU64::new(0),
+            rate_limits: Mutex::new(RateLimitMap::new()),
+            rpc_rate_limits: Mutex::new(RateLimitMap::new()),
+            submit_rate_limits: Mutex::new(RateLimitMap::new()),
+            connect_rate_limits: Mutex::new(RateLimitMap::new()),
+            global_proof_window: Mutex::new(VecDeque::new()),
+            inflight_upstream: Arc::new(Semaphore::new(cfg.max_inflight_proofs.max(1))),
+            hub_rpc_sem: Arc::new(Semaphore::new(192)),
+            heavy_hub_sem: Arc::new(Semaphore::new(8)),
+            hub_read_cache: RwLock::new(rpc::HubReadCache::new()),
+            hub_read_inflight: std::sync::Mutex::new(HashMap::new()),
+            hub_inflight_gen: AtomicU64::new(1),
+            cheap_rpc_cache: std::sync::RwLock::new(None),
+            inflight_per_ip: std::sync::Mutex::new(HashMap::new()),
+            rpc_http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(8))
+                .build()
+                .unwrap(),
+            lakehouse: None,
+            vpn_exit: vpn::VpnExitState::new(vpn::VpnExitConfig::default()),
+            started_at: Instant::now(),
+        });
+        (state, rx)
+    }
+
+    async fn spawn_tarpit_listeners(
+        count: usize,
+    ) -> (Vec<SocketAddr>, Vec<tokio::task::JoinHandle<()>>) {
+        let mut addrs = Vec::with_capacity(count);
+        let mut tasks = Vec::with_capacity(count);
+        for i in 1..=count {
+            let bind_addr: SocketAddr = format!("127.0.{i}.1:0").parse().unwrap();
+            let listener = tokio::net::TcpListener::bind(bind_addr).await.unwrap();
+            let local_addr = listener.local_addr().unwrap();
+            addrs.push(local_addr);
+            tasks.push(tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((stream, _)) = listener.accept().await {
+                    // Hold accepted socket open without writing bytes (TCP tarpit).
+                    held.push(stream);
+                }
+            }));
+        }
+        (addrs, tasks)
+    }
+
+    #[tokio::test]
+    async fn connector_cycle_bounds_tarpit_dials_and_redials_reachable_seed_hub() {
+        // Start a reachable TLS seed hub.
+        let seed_sk = NodePrivateKey::from_secret_key(SecretKey::random());
+        let seed_pk = seed_sk.derive_public_key(KeyType::Secp256k1).unwrap();
+        let mut seed_cfg =
+            OverlayConfig::new(seed_pk, seed_sk, "127.0.0.1:0".parse().unwrap());
+        seed_cfg.transport_mode = TransportMode::Tls;
+        let (seed_overlay, _seed_rx) = OverlayManager::start(seed_cfg).await.unwrap();
+        let seed_addr = seed_overlay.local_addr();
+
+        // Spawn 8 distinct-/24 TCP tarpit listeners.
+        let (tarpit_addrs, tarpit_tasks) = spawn_tarpit_listeners(8).await;
+
+        let policy = PeerConnectorPolicy {
+            max_discovered_dials_per_cycle: 3,
+            discovered_dial_concurrency: 2,
+            discovered_dial_timeout: Duration::from_millis(150),
+            discovered_cycle_budget: Duration::from_millis(450),
+            failed_ip_backoff_base: Duration::from_secs(60),
+            failed_ip_backoff_max: Duration::from_secs(300),
+            failed_subnet_backoff_base: Duration::from_secs(30),
+            failed_subnet_backoff_max: Duration::from_secs(300),
+            failed_subnet_threshold: 2,
+            ..PeerConnectorPolicy::default()
+        };
+
+        // 1. With connected_seed_count == 0 and 8 blackhole/stalling sockets queued in
+        //    discovered_peers, a discovered-peer pass must bound dials & wall-clock time
+        //    instead of draining all 8 sockets at 15s each.
+        let (state, _relay_rx) = make_test_relay_state(vec![seed_addr.to_string()], 8).await;
+        {
+            let mut q = state.discovered_peers.lock().await;
+            for addr in &tarpit_addrs {
+                q.push_back(*addr);
+            }
+        }
+        let mut connector = PeerConnectorState::default();
+        assert_eq!(connector.prune_seed_ids(&state.overlay.peers().await), 0);
+
+        let t0 = Instant::now();
+        let first_stats = dial_discovered_peers_bounded(&state, &mut connector, &policy, false).await;
+        let elapsed = t0.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "tarpit pass took too long: {elapsed:?}"
+        );
+        assert!(
+            first_stats.discovered_dials_attempted >= 1
+                && first_stats.discovered_dials_attempted <= policy.max_discovered_dials_per_cycle,
+            "expected bounded discovered dials <= {}, got {}",
+            policy.max_discovered_dials_per_cycle,
+            first_stats.discovered_dials_attempted
+        );
+        assert_eq!(
+            state.discovered_peers.lock().await.len(),
+            8 - first_stats.discovered_dials_attempted,
+            "unattempted discovered peers should remain queued"
+        );
+        assert!(
+            !connector.failed_ips.is_empty(),
+            "timed-out tarpit IPs must be recorded in failure backoff"
+        );
+
+        // 2. Returning to a full connector cycle while remaining tarpits are still queued
+        //    and connected_seed_count == 0 must promptly redial and connect to the reachable
+        //    configured seed hub within a short deterministic timeout.
+        let t1 = Instant::now();
+        let cycle_stats = run_peer_connector_cycle(&state, &mut connector, &policy).await;
+        let cycle_elapsed = t1.elapsed();
+
+        assert!(
+            cycle_elapsed < Duration::from_secs(3),
+            "connector cycle with reachable seed + tarpits took too long: {cycle_elapsed:?}"
+        );
+        assert!(
+            cycle_stats.discovered_dials_attempted <= policy.max_discovered_dials_per_cycle,
+            "discovered dials exceeded per-cycle cap: {}",
+            cycle_stats.discovered_dials_attempted
+        );
+        let live_peers = state.overlay.peers().await;
+        assert_eq!(
+            connector.prune_seed_ids(&live_peers),
+            1,
+            "connector must reconnect to the reachable configured seed hub"
+        );
+        assert_eq!(connector.seed_peer_ids.len(), 1);
+
+        // Clean up background tarpits and overlays.
+        for t in tarpit_tasks {
+            t.abort();
+        }
+        state.overlay.shutdown().await;
+        seed_overlay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn connector_aborts_discovered_dials_when_seed_disconnects_mid_cycle() {
+        let seed_sk = NodePrivateKey::from_secret_key(SecretKey::random());
+        let seed_pk = seed_sk.derive_public_key(KeyType::Secp256k1).unwrap();
+        let mut seed_cfg =
+            OverlayConfig::new(seed_pk, seed_sk, "127.0.0.1:0".parse().unwrap());
+        seed_cfg.transport_mode = TransportMode::Tls;
+        let (seed_overlay, _seed_rx) = OverlayManager::start(seed_cfg).await.unwrap();
+        let seed_addr = seed_overlay.local_addr();
+
+        let (tarpit_addrs, tarpit_tasks) = spawn_tarpit_listeners(6).await;
+
+        let (state, _relay_rx) = make_test_relay_state(vec![seed_addr.to_string()], 8).await;
+        let mut connector = PeerConnectorState::default();
+        let seed_peer_id = state
+            .overlay
+            .connect_with_mode(seed_addr, TransportMode::Tls)
+            .await
+            .unwrap();
+        connector.seed_peer_ids.insert(seed_peer_id);
+        assert_eq!(connector.prune_seed_ids(&state.overlay.peers().await), 1);
+
+        {
+            let mut q = state.discovered_peers.lock().await;
+            for addr in &tarpit_addrs {
+                q.push_back(*addr);
+            }
+        }
+
+        // Disconnect the seed while the first sequential tarpit dial is in flight.
+        let disconnect_overlay = state.overlay.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = disconnect_overlay.disconnect(seed_peer_id).await;
+        });
+
+        let policy = PeerConnectorPolicy {
+            max_discovered_dials_per_cycle: 4,
+            discovered_dial_concurrency: 1,
+            discovered_dial_timeout: Duration::from_millis(150),
+            discovered_cycle_budget: Duration::from_secs(2),
+            ..PeerConnectorPolicy::default()
+        };
+
+        let stats = dial_discovered_peers_bounded(&state, &mut connector, &policy, true).await;
+        assert!(
+            stats.seed_lost_mid_cycle,
+            "connector must detect seed disconnection before dialing remaining discovered peers"
+        );
+        assert_eq!(
+            stats.discovered_dials_attempted, 1,
+            "should abort immediately after first dial once seed connectivity drops to 0"
+        );
+
+        for t in tarpit_tasks {
+            t.abort();
+        }
+        state.overlay.shutdown().await;
+        seed_overlay.shutdown().await;
+    }
+
+    #[test]
+    fn connector_backoff_tracks_failed_ips_subnets_and_caps_memory() {
+        let policy = PeerConnectorPolicy::default();
+        let mut connector = PeerConnectorState::default();
+        let now = Instant::now();
+
+        let ip1: IpAddr = "203.0.113.10".parse().unwrap();
+        let ip2: IpAddr = "203.0.113.20".parse().unwrap();
+        let ip3: IpAddr = "203.0.113.30".parse().unwrap();
+        let subnet = peer_subnet_key(ip1);
+
+        assert!(!connector.is_backed_off(ip1, subnet, now, &policy));
+
+        // 1st failure backs off ip1 only, not the entire /24 yet.
+        connector.record_failure(ip1, subnet, now, &policy);
+        assert!(connector.is_backed_off(ip1, subnet, now, &policy));
+        assert!(!connector.is_backed_off(ip2, subnet, now, &policy));
+
+        // 2nd failure in the same /24 triggers subnet-level backoff.
+        connector.record_failure(ip2, subnet, now, &policy);
+        assert!(connector.is_backed_off(ip3, subnet, now, &policy));
+
+        // Success clears IP and subnet backoff.
+        connector.record_success(ip1, subnet);
+        assert!(!connector.is_backed_off(ip1, subnet, now, &policy));
+        assert!(!connector.is_backed_off(ip3, subnet, now, &policy));
+
+        // Backoff tables remain strictly capped under a flood of distinct IPs.
+        for i in 0..(FAILED_BACKOFF_CAPACITY + 64) {
+            let a = ((i / 256) % 200) as u8 + 1;
+            let b = (i % 256) as u8;
+            let ip: IpAddr = format!("198.{a}.{b}.1").parse().unwrap();
+            connector.record_failure(ip, peer_subnet_key(ip), now, &policy);
+        }
+        assert!(connector.failed_ips.len() <= FAILED_BACKOFF_CAPACITY);
+        assert!(connector.failed_subnets.len() <= FAILED_BACKOFF_CAPACITY);
+    }
+
+    #[test]
+    fn connector_backoff_escalates_exponentially_across_expirations() {
+        let policy = PeerConnectorPolicy::default();
+        let mut connector = PeerConnectorState::default();
+        let ip: IpAddr = "203.0.113.42".parse().unwrap();
+        let other_ip_same_subnet: IpAddr = "203.0.113.99".parse().unwrap();
+        let subnet = peer_subnet_key(ip);
+
+        // Failure #1 -> 60s IP backoff.
+        let t0 = Instant::now();
+        connector.record_failure(ip, subnet, t0, &policy);
+        assert_eq!(connector.failed_ips[&ip].failures, 1);
+        assert!(connector.is_backed_off(ip, subnet, t0 + Duration::from_secs(59), &policy));
+        assert!(!connector.is_backed_off(ip, subnet, t0 + Duration::from_secs(60), &policy));
+
+        // Prune after backoff #1 expires (within failure_history_ttl) -> history must persist.
+        let t1 = t0 + Duration::from_secs(61);
+        connector.prune_backoffs(t1);
+        assert!(connector.failed_ips.contains_key(&ip));
+
+        // Failure #2 -> escalates to 120s IP backoff (and 30s subnet backoff at threshold=2).
+        connector.record_failure(ip, subnet, t1, &policy);
+        assert_eq!(connector.failed_ips[&ip].failures, 2);
+        assert!(connector.is_backed_off(ip, subnet, t1 + Duration::from_secs(119), &policy));
+        assert!(!connector.is_backed_off(ip, subnet, t1 + Duration::from_secs(120), &policy));
+        assert!(connector.is_backed_off(
+            other_ip_same_subnet,
+            subnet,
+            t1 + Duration::from_secs(29),
+            &policy
+        ));
+        assert!(!connector.is_backed_off(
+            other_ip_same_subnet,
+            subnet,
+            t1 + Duration::from_secs(30),
+            &policy
+        ));
+
+        // Prune after backoff #2 expires -> Failure #3 escalates to 240s IP backoff (60s subnet).
+        let t2 = t1 + Duration::from_secs(121);
+        connector.prune_backoffs(t2);
+        connector.record_failure(ip, subnet, t2, &policy);
+        assert_eq!(connector.failed_ips[&ip].failures, 3);
+        assert!(connector.is_backed_off(ip, subnet, t2 + Duration::from_secs(239), &policy));
+        assert!(!connector.is_backed_off(ip, subnet, t2 + Duration::from_secs(240), &policy));
+        assert!(connector.is_backed_off(
+            other_ip_same_subnet,
+            subnet,
+            t2 + Duration::from_secs(59),
+            &policy
+        ));
+        assert!(!connector.is_backed_off(
+            other_ip_same_subnet,
+            subnet,
+            t2 + Duration::from_secs(60),
+            &policy
+        ));
+
+        // After until + failure_history_ttl elapses, prune_backoffs reclaims the entry and
+        // a subsequent failure resets to 60s.
+        let t3 = t2 + Duration::from_secs(240) + policy.failure_history_ttl + Duration::from_secs(1);
+        connector.prune_backoffs(t3);
+        assert!(!connector.failed_ips.contains_key(&ip));
+        assert!(!connector.failed_subnets.contains_key(&subnet));
+        connector.record_failure(ip, subnet, t3, &policy);
+        assert_eq!(connector.failed_ips[&ip].failures, 1);
+        assert!(connector.is_backed_off(ip, subnet, t3 + Duration::from_secs(59), &policy));
+        assert!(!connector.is_backed_off(ip, subnet, t3 + Duration::from_secs(60), &policy));
     }
 }
