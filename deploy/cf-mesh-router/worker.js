@@ -290,6 +290,25 @@ function rankCandidates(nodes, cf) {
   return eligible;
 }
 
+function buildBoundedFailoverCandidates(ranked, { coreOnly = false, maxCommunity = 3 } = {}) {
+  const out = [];
+  const seenCoreOrigins = new Set();
+  let communityCount = 0;
+  for (const cand of ranked) {
+    if (isTrustedCoreOrigin(cand.node.url)) {
+      const origin = new URL(cand.node.url).origin.toLowerCase();
+      if (!seenCoreOrigins.has(origin) && seenCoreOrigins.size < TRUSTED_CORE_HOSTS.size) {
+        seenCoreOrigins.add(origin);
+        out.push(cand);
+      }
+    } else if (!coreOnly && communityCount < maxCommunity) {
+      out.push(cand);
+      communityCount++;
+    }
+  }
+  return out;
+}
+
 const TRUSTED_CORE_HOSTS = new Set([
   "light.challenger.sh",
   "light.lukejudges.com",
@@ -558,6 +577,8 @@ async function handleR2ArchiveLedger(request, env, ctx, seq) {
       "Access-Control-Allow-Origin": "*",
       "X-Challenger-Archive": "r2-range",
       "X-Challenger-Pack": key,
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'",
     },
   });
   ctx.waitUntil(cache.put(cacheKey, resp.clone()));
@@ -568,6 +589,25 @@ function isJsonContentType(contentType) {
   if (!contentType) return false;
   const mediaType = contentType.split(";", 1)[0].trim().toLowerCase();
   return mediaType === "application/json" || /^application\/[a-z0-9.+-]+\+json$/.test(mediaType);
+}
+
+function finalizeSafeResponse(request, resp) {
+  const headers = new Headers(resp.headers);
+  headers.set("X-Content-Type-Options", "nosniff");
+  headers.set("Content-Security-Policy", "default-src 'none'");
+  if (request.method === "HEAD") {
+    try { resp.body?.cancel().catch(() => {}); } catch {}
+    return new Response(null, {
+      status: resp.status,
+      statusText: resp.statusText,
+      headers,
+    });
+  }
+  return new Response(resp.body, {
+    status: resp.status,
+    statusText: resp.statusText,
+    headers,
+  });
 }
 
 export default {
@@ -653,45 +693,123 @@ export default {
           "Access-Control-Allow-Origin": "*",
           "Cache-Control": "no-store",
           "X-Content-Type-Options": "nosniff",
+          "Content-Security-Policy": "default-src 'none'",
+        },
+      });
+    }
+
+    // Enforce WebSocket-only RPC on mesh.challenger.sh so Worker invocations stay at 1 per WS connection (0 per RPC message).
+    if (request.method === "POST" && (normPath === "/" || normPath === "/rpc" || normPath === "/rpc/")) {
+      return new Response(
+        JSON.stringify({
+          result: {
+            status: "error",
+            error: "websocketRequired",
+            error_message:
+              "mesh.challenger.sh is WebSocket-only. Connect via wss://mesh.challenger.sh/.",
+          },
+        }),
+        {
+          status: 426,
+          headers: {
+            "Content-Type": "application/json",
+            "Upgrade": "websocket",
+            "Access-Control-Allow-Origin": "*",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'",
+          },
+        },
+      );
+    }
+
+    // Enforce GET/HEAD allowlist before /archive/*, /router/stats, and relay routes.
+    const ALLOWED_HTTP_METHODS = new Set(["GET", "HEAD"]);
+    if (!ALLOWED_HTTP_METHODS.has(request.method)) {
+      return new Response(JSON.stringify({ error: "method_not_allowed" }), {
+        status: 405,
+        headers: {
+          "Content-Type": "application/json",
+          "Allow": "GET, HEAD, OPTIONS",
+          "Access-Control-Allow-Origin": "*",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+          "Content-Security-Policy": "default-src 'none'",
         },
       });
     }
 
     // Native Cloudflare R2 Lakehouse edge endpoints (zero origin hops!)
-    if (url.pathname === "/archive/manifest" && env && env.ARCHIVE) {
+    if (normPath === "/archive/manifest" && env && env.ARCHIVE) {
       const m = (await env.ARCHIVE.get("manifest_v3.json")) || (await env.ARCHIVE.get("manifest.json"));
-      if (!m) return new Response(JSON.stringify({ error: "manifest_not_found" }), { status: 404 });
-      return new Response(m.body, {
-        headers: {
-          "Content-Type": "application/json",
-          "Cache-Control": "public, max-age=30",
-          "Access-Control-Allow-Origin": "*",
-        },
-      });
+      if (!m) {
+        return finalizeSafeResponse(
+          request,
+          new Response(JSON.stringify({ error: "manifest_not_found" }), {
+            status: 404,
+            headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+          })
+        );
+      }
+      return finalizeSafeResponse(
+        request,
+        new Response(m.body, {
+          headers: {
+            "Content-Type": "application/json",
+            "Cache-Control": "public, max-age=30",
+            "Access-Control-Allow-Origin": "*",
+          },
+        })
+      );
     }
     // Public read-only CHALPACK v3 pack & dictionary mirror routes (for `challenger-archive --from-archive`)
-    if (url.pathname === "/archive/dicts/xrpl-v1.zdict" && env && env.ARCHIVE) {
+    if (normPath === "/archive/dicts/xrpl-v1.zdict" && env && env.ARCHIVE) {
       const obj = await env.ARCHIVE.get("dicts/xrpl-v1.zdict");
-      if (!obj) return new Response(JSON.stringify({ error: "dict_not_found" }), { status: 404 });
-      return new Response(obj.body, {
-        headers: {
-          "Content-Type": "application/octet-stream",
-          "Cache-Control": "public, max-age=31536000, immutable",
-          "Access-Control-Allow-Origin": "*",
-        },
-      });
+      if (!obj) {
+        return finalizeSafeResponse(
+          request,
+          new Response(JSON.stringify({ error: "dict_not_found" }), {
+            status: 404,
+            headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+          })
+        );
+      }
+      return finalizeSafeResponse(
+        request,
+        new Response(obj.body, {
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "Access-Control-Allow-Origin": "*",
+          },
+        })
+      );
     }
-    if (url.pathname.startsWith("/archive/ledgers_v3/") && env && env.ARCHIVE) {
-      const name = url.pathname.slice("/archive/ledgers_v3/".length);
+    if (normPath.startsWith("/archive/ledgers_v3/") && env && env.ARCHIVE) {
+      const name = normPath.slice("/archive/ledgers_v3/".length);
       if (!/^[0-9]{9}\.cpack$/.test(name)) {
-        return new Response(JSON.stringify({ error: "invalid_pack_name" }), { status: 400 });
+        return finalizeSafeResponse(
+          request,
+          new Response(JSON.stringify({ error: "invalid_pack_name" }), {
+            status: 400,
+            headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+          })
+        );
       }
       const key = `ledgers_v3/${name}`;
       const rangeHeader = request.headers.get("Range");
       const obj = rangeHeader
         ? await env.ARCHIVE.get(key, { range: request.headers })
         : await env.ARCHIVE.get(key);
-      if (!obj) return new Response(JSON.stringify({ error: "pack_not_found" }), { status: 404 });
+      if (!obj) {
+        return finalizeSafeResponse(
+          request,
+          new Response(JSON.stringify({ error: "pack_not_found" }), {
+            status: 404,
+            headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+          })
+        );
+      }
       const headers = new Headers({
         "Content-Type": "application/octet-stream",
         "Accept-Ranges": "bytes",
@@ -702,27 +820,44 @@ export default {
         const end = obj.range.offset + obj.range.length - 1;
         headers.set("Content-Range", `bytes ${obj.range.offset}-${end}/${obj.size}`);
         headers.set("Content-Length", String(obj.range.length));
-        return new Response(obj.body, { status: 206, headers });
+        return finalizeSafeResponse(request, new Response(obj.body, { status: 206, headers }));
       }
       headers.set("Content-Length", String(obj.size));
-      return new Response(obj.body, { status: 200, headers });
+      return finalizeSafeResponse(request, new Response(obj.body, { status: 200, headers }));
     }
     // Direct Edge-Native CHALSTATE v1 & CHALBLOOM v1 R2 routes (zero origin hops!)
-    if (url.pathname === "/archive/state_v3/manifest.json" && env && env.ARCHIVE) {
+    if (normPath === "/archive/state_v3/manifest.json" && env && env.ARCHIVE) {
       const m = await env.ARCHIVE.get("state_v3/manifest.json");
-      if (!m) return new Response(JSON.stringify({ error: "state_manifest_not_found" }), { status: 404 });
-      return new Response(m.body, {
-        headers: {
-          "Content-Type": "application/json",
-          "Cache-Control": "public, max-age=60",
-          "Access-Control-Allow-Origin": "*",
-        },
-      });
+      if (!m) {
+        return finalizeSafeResponse(
+          request,
+          new Response(JSON.stringify({ error: "state_manifest_not_found" }), {
+            status: 404,
+            headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+          })
+        );
+      }
+      return finalizeSafeResponse(
+        request,
+        new Response(m.body, {
+          headers: {
+            "Content-Type": "application/json",
+            "Cache-Control": "public, max-age=60",
+            "Access-Control-Allow-Origin": "*",
+          },
+        })
+      );
     }
-    if (url.pathname.startsWith("/archive/state_v3/") && env && env.ARCHIVE) {
-      const name = url.pathname.slice("/archive/state_v3/".length);
+    if (normPath.startsWith("/archive/state_v3/") && env && env.ARCHIVE) {
+      const name = normPath.slice("/archive/state_v3/".length);
       if (!/^[0-9]{9}\.(cstate|bloom\.zst)$/.test(name)) {
-        return new Response(JSON.stringify({ error: "invalid_state_name" }), { status: 400 });
+        return finalizeSafeResponse(
+          request,
+          new Response(JSON.stringify({ error: "invalid_state_name" }), {
+            status: 400,
+            headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+          })
+        );
       }
       const key = `state_v3/${name}`;
       const rangeHeader = request.headers.get("Range");
@@ -736,71 +871,90 @@ export default {
         if (hit) {
           const out = new Response(hit.body, hit);
           out.headers.set("X-Challenger-Edge-Cache", "HIT");
-          return out;
+          return finalizeSafeResponse(request, out);
         }
       }
       const obj = rangeHeader
         ? await env.ARCHIVE.get(key, { range: request.headers })
         : await env.ARCHIVE.get(key);
-      if (!obj) return new Response(JSON.stringify({ error: "state_object_not_found" }), { status: 404 });
+      if (!obj) {
+        return finalizeSafeResponse(
+          request,
+          new Response(JSON.stringify({ error: "state_object_not_found" }), {
+            status: 404,
+            headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+          })
+        );
+      }
       const headers = new Headers({
         "Content-Type": "application/octet-stream",
         "Accept-Ranges": "bytes",
         "Cache-Control": "public, max-age=31536000, immutable",
         "Access-Control-Allow-Origin": "*",
         "X-Challenger-Edge-Cache": "MISS",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'",
       });
       if (obj.range && typeof obj.range.offset === "number" && typeof obj.range.length === "number") {
         const end = obj.range.offset + obj.range.length - 1;
         headers.set("Content-Range", `bytes ${obj.range.offset}-${end}/${obj.size}`);
         headers.set("Content-Length", String(obj.range.length));
-        return new Response(obj.body, { status: 206, headers });
+        return finalizeSafeResponse(request, new Response(obj.body, { status: 206, headers }));
       }
       headers.set("Content-Length", String(obj.size));
       const resp = new Response(obj.body, { status: 200, headers });
       if (bloomCacheKey && ctx?.waitUntil) {
         ctx.waitUntil(cache.put(bloomCacheKey, resp.clone()));
       }
-      return resp;
+      return finalizeSafeResponse(request, resp);
     }
-    if (url.pathname.startsWith("/archive/ledger/")) {
-      const seq = Number(url.pathname.slice("/archive/ledger/".length));
+    if (normPath.startsWith("/archive/ledger/")) {
+      const seq = Number(normPath.slice("/archive/ledger/".length));
       if (Number.isInteger(seq) && seq >= 32570) {
-        return handleR2ArchiveLedger(request, env, ctx, seq);
+        return finalizeSafeResponse(request, await handleR2ArchiveLedger(request, env, ctx, seq));
       }
-      return new Response(JSON.stringify({ error: "invalid_ledger_seq" }), { status: 400 });
+      return finalizeSafeResponse(
+        request,
+        new Response(JSON.stringify({ error: "invalid_ledger_seq" }), {
+          status: 400,
+          headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+        })
+      );
     }
     const nodes = await getNodes(ctx);
     const ranked = rankCandidates(nodes, request.cf);
 
     // Diagnostic endpoint showing live Mini-Jev bandit weights & ranked pool for caller.
-    if (url.pathname === "/router/stats") {
-      return new Response(
-        JSON.stringify({
-          ok: true,
-          router: "mini-jev-ucb-geo-v1",
-          manifest_age_ms: cachedAt ? Date.now() - cachedAt : null,
-          weights: banditWeights.map((v) => Number(v.toFixed(4))),
-          caller_region: request.cf?.country || "unknown",
-          candidates: ranked.map((c) => ({
-            id: c.node.id,
-            region: c.node.region,
-            kind: c.node.kind,
-            tier: c.node.tier,
-            geo_km: Math.round(c.geoKm),
-            rtt_ewma_ms: Math.round(c.st.rttEwmaMs),
-            err_ewma: Number(c.st.errEwma.toFixed(3)),
-            obs: c.st.obs,
-            score: Number(c.score.toFixed(4)),
-          })),
-        }, null, 2),
-        {
-          headers: {
-            "Content-Type": "application/json",
-            "Access-Control-Allow-Origin": "*",
-            "Cache-Control": "no-store",
-          },
-        }
+    if (normPath === "/router/stats") {
+      return finalizeSafeResponse(
+        request,
+        new Response(
+          JSON.stringify({
+            ok: true,
+            router: "mini-jev-ucb-geo-v1",
+            manifest_age_ms: cachedAt ? Date.now() - cachedAt : null,
+            weights: banditWeights.map((v) => Number(v.toFixed(4))),
+            caller_region: request.cf?.country || "unknown",
+            candidates: ranked.map((c) => ({
+              id: c.node.id,
+              region: c.node.region,
+              kind: c.node.kind,
+              tier: c.node.tier,
+              geo_km: Math.round(c.geoKm),
+              rtt_ewma_ms: Math.round(c.st.rttEwmaMs),
+              err_ewma: Number(c.st.errEwma.toFixed(3)),
+              obs: c.st.obs,
+              score: Number(c.score.toFixed(4)),
+            })),
+          }, null, 2),
+          {
+            headers: {
+              "Content-Type": "application/json",
+              "Access-Control-Allow-Origin": "*",
+              "Cache-Control": "no-store",
+            },
+          }
+        )
       );
     }
 
@@ -930,10 +1084,12 @@ function sanitizeWsErrorResponse(resp) {
       }
       // MESH-CRIT-01: Restrict /rpc strictly to trusted core origins; community relays
       // may only serve /ws (and /light -> /ws) where clients verify UNL quorum + Merkle proofs.
-      const wsCandidates = targetPath === "/rpc"
-        ? ranked.filter((c) => isTrustedCoreOrigin(c.node.url))
-        : ranked;
-      for (const cand of wsCandidates.slice(0, 8)) {
+      // Cap community relay attempts so trusted core FALLBACK_NODES are always reachable.
+      const wsCandidates = buildBoundedFailoverCandidates(ranked, {
+        coreOnly: targetPath === "/rpc",
+        maxCommunity: 3,
+      });
+      for (const cand of wsCandidates) {
         const base = cand.node.url.replace(/\/$/, "");
         const trustedCore = isTrustedCoreOrigin(base);
         const t0 = Date.now();
@@ -976,47 +1132,11 @@ function sanitizeWsErrorResponse(resp) {
       return new Response("All Challenger Mesh relays unreachable", { status: 503 });
     }
 
-    // Standard HTTP (/health, /ready, /unl, etc.) with bandit geo-failover.
-    // Enforce WebSocket-only RPC on mesh.challenger.sh so Worker invocations stay at 1 per WS connection (0 per RPC message).
+    // Standard HTTP (/health, /ready, /unl, /vpn/info) with bounded bandit geo-failover.
     const httpPath =
       normPath === "/"
-        ? (request.method === "POST" ? "/rpc" : "/health")
+        ? "/health"
         : (normPath === "/rpc/" ? "/rpc" : normPath);
-    if (request.method === "POST" && (httpPath === "/rpc" || httpPath === "/rpc/")) {
-      return new Response(
-        JSON.stringify({
-          result: {
-            status: "error",
-            error: "websocketRequired",
-            error_message:
-              "mesh.challenger.sh is WebSocket-only. Connect via wss://mesh.challenger.sh/.",
-          },
-        }),
-        {
-          status: 426,
-          headers: {
-            "Content-Type": "application/json",
-            "Upgrade": "websocket",
-            "Access-Control-Allow-Origin": "*",
-            "Cache-Control": "no-store",
-          },
-        },
-      );
-    }
-    const ALLOWED_HTTP_METHODS = new Set(["GET", "HEAD"]);
-    if (!ALLOWED_HTTP_METHODS.has(request.method)) {
-      return new Response(JSON.stringify({ error: "method_not_allowed" }), {
-        status: 405,
-        headers: {
-          "Content-Type": "application/json",
-          "Allow": "GET, HEAD, OPTIONS",
-          "Access-Control-Allow-Origin": "*",
-          "Cache-Control": "no-store",
-          "X-Content-Type-Options": "nosniff",
-          "Content-Security-Policy": "default-src 'none'",
-        },
-      });
-    }
     const ALLOWED_HTTP_PATHS = new Set(["/health", "/ready", "/unl", "/vpn/info"]);
     if (!ALLOWED_HTTP_PATHS.has(httpPath)) {
       return new Response(JSON.stringify({ error: "not_found" }), {
@@ -1035,9 +1155,10 @@ function sanitizeWsErrorResponse(resp) {
       httpPath.startsWith("/rpc/") ||
       httpPath === "/unl" ||
       httpPath.startsWith("/unl/");
-    const httpCandidates = isCoreOnlyHttp
-      ? ranked.filter((c) => isTrustedCoreOrigin(c.node.url))
-      : ranked;
+    const httpCandidates = buildBoundedFailoverCandidates(ranked, {
+      coreOnly: isCoreOnlyHttp,
+      maxCommunity: 3,
+    });
     let bodyText = null;
     let rpcCacheKey = null;
     let rpcCacheMode = null;
@@ -1209,9 +1330,19 @@ function sanitizeWsErrorResponse(resp) {
             const reward = clamp(1.0 - rtt / 1000, 0.05, 1.0);
             updateBandit(cand.node.id, cand.x, reward, rtt, true);
           }
-          const outHeaders = new Headers(resp.headers);
-          outHeaders.delete("Set-Cookie");
-          outHeaders.delete("Set-Cookie2");
+          let outHeaders;
+          if (trustedCore) {
+            outHeaders = new Headers(resp.headers);
+            outHeaders.delete("Set-Cookie");
+            outHeaders.delete("Set-Cookie2");
+          } else {
+            outHeaders = new Headers();
+            for (const name of ["content-type", "etag", "last-modified"]) {
+              const val = resp.headers.get(name);
+              if (val !== null) outHeaders.set(name, val);
+            }
+            outHeaders.set("Cache-Control", "no-store");
+          }
           outHeaders.set("X-Content-Type-Options", "nosniff");
           outHeaders.set("Content-Security-Policy", "default-src 'none'");
           let out;

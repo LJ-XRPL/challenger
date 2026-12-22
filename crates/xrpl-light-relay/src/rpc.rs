@@ -23,6 +23,7 @@ pub(crate) fn rippled_error_code(code: &str) -> Option<i32> {
         "srcActMalformed" => Some(65),
         "srcActNotFound" => Some(67),
         "internal" => Some(73),
+        "excessiveLgrRange" => Some(78),
         "invalidLgrRange" => Some(79),
         "objectNotFound" => Some(92),
         "transactionSigned" => Some(96),
@@ -859,6 +860,7 @@ fn is_client_validation_rpc_error(err_resp: &serde_json::Value) -> bool {
             | "actMalformed"
             | "lgrIdxMalformed"
             | "lgrIdxsInvalid"
+            | "excessiveLgrRange"
             | "invalidLgrRange"
             | "badSyntax"
             | "malformedMarker"
@@ -945,6 +947,107 @@ fn parse_account_tx_params(
         forward,
         api_version,
         marker,
+    })
+}
+
+const MAX_GATEWAY_HOTWALLETS: usize = 64;
+
+fn parse_gateway_balances_hotwallets(
+    ws_req: &serde_json::Value,
+) -> Result<Vec<String>, (&'static str, &'static str)> {
+    let Some(hw) = ws_req.get("hotwallet") else {
+        return Ok(Vec::new());
+    };
+    if let Some(s) = hw.as_str() {
+        if xrpl_crypto::AccountId::from_base58(s).is_err() {
+            return Err(("invalidHotwallet", "Invalid hotwallet."));
+        }
+        return Ok(vec![s.to_owned()]);
+    }
+    if let Some(arr) = hw.as_array() {
+        if arr.len() > MAX_GATEWAY_HOTWALLETS {
+            return Err(("invalidHotwallet", "Too many hotwallet entries."));
+        }
+        let mut seen = std::collections::HashSet::with_capacity(arr.len());
+        let mut out = Vec::with_capacity(arr.len());
+        for elem in arr {
+            let Some(s) = elem.as_str() else {
+                return Err(("invalidHotwallet", "Invalid hotwallet."));
+            };
+            if xrpl_crypto::AccountId::from_base58(s).is_err() {
+                return Err(("invalidHotwallet", "Invalid hotwallet."));
+            }
+            if seen.insert(s) {
+                out.push(s.to_owned());
+            }
+        }
+        return Ok(out);
+    }
+    Err(("invalidHotwallet", "Invalid hotwallet."))
+}
+
+struct ParsedTxParams {
+    min_ledger: Option<u32>,
+    max_ledger: Option<u32>,
+    binary: bool,
+}
+
+fn parse_tx_rpc_params(
+    ws_req: &serde_json::Value,
+) -> Result<ParsedTxParams, (&'static str, &'static str)> {
+    let has_tx = ws_req.get("transaction").is_some() || ws_req.get("tx_hash").is_some();
+    let has_ctid = ws_req.get("ctid").is_some();
+    if has_tx && has_ctid {
+        return Err(("invalidParams", "Cannot specify both 'transaction' and 'ctid'."));
+    }
+    if let Some(tx_val) = ws_req.get("transaction").or_else(|| ws_req.get("tx_hash")) {
+        let Some(txh) = tx_val.as_str() else {
+            return Err(("invalidParams", "Malformed 'transaction' hash."));
+        };
+        if txh.len() != 64 || !txh.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(("invalidParams", "Malformed 'transaction' hash."));
+        }
+    }
+    if let Some(ctid_val) = ws_req.get("ctid") {
+        let Some(ctid) = ctid_val.as_str() else {
+            return Err(("invalidParams", "Malformed 'ctid'."));
+        };
+        if ctid.len() != 16 || !ctid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(("invalidParams", "Malformed 'ctid'."));
+        }
+    }
+    let binary = match ws_req.get("binary") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or(("invalidParams", "Invalid 'binary' parameter."))?,
+    };
+    let parse_strict_u32 = |key: &str| -> Result<Option<u32>, (&'static str, &'static str)> {
+        let Some(v) = ws_req.get(key) else {
+            return Ok(None);
+        };
+        let Some(n) = v.as_u64().and_then(|n| u32::try_from(n).ok()) else {
+            return Err(("invalidLgrRange", "Invalid ledger range."));
+        };
+        Ok(Some(n))
+    };
+    let min_ledger = parse_strict_u32("min_ledger")?;
+    let max_ledger = parse_strict_u32("max_ledger")?;
+    if let (Some(lo), Some(hi)) = (min_ledger, max_ledger) {
+        if lo > hi {
+            return Err((
+                "invalidLgrRange",
+                "Invalid ledger range: min_ledger > max_ledger.",
+            ));
+        }
+        if hi.saturating_sub(lo) > 1000 {
+            return Err(("excessiveLgrRange", "Ledger range exceeds 1000 ledgers."));
+        }
+    }
+    Ok(ParsedTxParams {
+        min_ledger,
+        max_ledger,
+        binary,
     })
 }
 
@@ -1133,16 +1236,15 @@ async fn try_lakehouse_state_rpc(
         }
         "gateway_balances" => {
             let acct = ws_req.get("account").and_then(|v| v.as_str())?;
-            let mut hws: Vec<String> = Vec::new();
-            if let Some(s) = ws_req.get("hotwallet").and_then(|v| v.as_str()) {
-                hws.push(s.to_owned());
-            } else if let Some(arr) = ws_req.get("hotwallet").and_then(|v| v.as_array()) {
-                for x in arr {
-                    if let Some(s) = x.as_str() {
-                        hws.push(s.to_owned());
-                    }
+            let hws = match parse_gateway_balances_hotwallets(ws_req) {
+                Ok(hws) => hws,
+                Err((code, msg)) => {
+                    return Some((
+                        build_rpc_error_envelope(id, code, msg, None),
+                        RpcBackend::Relay,
+                    ));
                 }
-            }
+            };
             lh.handle_gateway_balances_rpc(acct, &hws, seq, tip_seq)
                 .await
                 .ok()
@@ -1347,6 +1449,181 @@ fn extract_account_tx_hash(entry: &serde_json::Value) -> Option<&str> {
         })
 }
 
+fn allowed_cache_param_keys(cmd: &str) -> Option<&'static [&'static str]> {
+    match cmd {
+        "account_info" => Some(&["account", "ledger_index", "signer_lists", "strict", "api_version"]),
+        "account_lines" => Some(&[
+            "account",
+            "ledger_index",
+            "peer",
+            "limit",
+            "marker",
+            "ignore_default",
+            "api_version",
+        ]),
+        "book_offers" => Some(&[
+            "taker_gets",
+            "taker_pays",
+            "taker",
+            "ledger_index",
+            "limit",
+            "domain",
+            "api_version",
+        ]),
+        "book_changes" => Some(&["ledger_index", "api_version"]),
+        "amm_info" => Some(&[
+            "amm_account",
+            "asset",
+            "asset2",
+            "account",
+            "ledger_index",
+            "api_version",
+        ]),
+        "ripple_path_find" => Some(&[
+            "source_account",
+            "destination_account",
+            "destination_amount",
+            "send_max",
+            "source_currencies",
+            "ledger_index",
+            "domain",
+            "api_version",
+        ]),
+        "deposit_authorized" => Some(&[
+            "source_account",
+            "destination_account",
+            "credentials",
+            "ledger_index",
+            "api_version",
+        ]),
+        "nft_buy_offers" | "nft_sell_offers" => {
+            Some(&["nft_id", "ledger_index", "limit", "marker", "api_version"])
+        }
+        "nft_info" => Some(&["nft_id", "owner", "ledger_index", "api_version"]),
+        "nft_history" => Some(&[
+            "nft_id",
+            "ledger_index_min",
+            "ledger_index_max",
+            "binary",
+            "forward",
+            "limit",
+            "marker",
+            "api_version",
+        ]),
+        "oracle_get" => Some(&["account", "oracle_document_id", "ledger_index", "api_version"]),
+        "vault_info" => Some(&["vault_id", "owner", "seq", "ledger_index", "api_version"]),
+        "transaction_entry" => Some(&["tx_hash", "ledger_index", "api_version"]),
+        "channel_verify" => Some(&[
+            "channel_id",
+            "signature",
+            "public_key",
+            "amount",
+            "api_version",
+        ]),
+        "manifest" => Some(&["public_key", "api_version"]),
+        "account_objects" => Some(&[
+            "account",
+            "type",
+            "deletion_blockers_only",
+            "ledger_index",
+            "limit",
+            "marker",
+            "api_version",
+        ]),
+        "account_offers" => Some(&[
+            "account",
+            "ledger_index",
+            "limit",
+            "marker",
+            "strict",
+            "api_version",
+        ]),
+        "account_currencies" => Some(&["account", "ledger_index", "strict", "api_version"]),
+        "gateway_balances" => Some(&[
+            "account",
+            "strict",
+            "hotwallet",
+            "ledger_index",
+            "api_version",
+        ]),
+        "noripple_check" => Some(&[
+            "account",
+            "role",
+            "transactions",
+            "limit",
+            "ledger_index",
+            "api_version",
+        ]),
+        "account_channels" => Some(&[
+            "account",
+            "destination_account",
+            "ledger_index",
+            "limit",
+            "marker",
+            "api_version",
+        ]),
+        "account_nfts" => Some(&["account", "ledger_index", "limit", "marker", "api_version"]),
+        "account_tx" => Some(&[
+            "account",
+            "ledger_index_min",
+            "ledger_index_max",
+            "binary",
+            "forward",
+            "limit",
+            "marker",
+            "api_version",
+        ]),
+        "ledger" => Some(&[
+            "ledger_index",
+            "transactions",
+            "expand",
+            "owner_funds",
+            "binary",
+            "queue",
+            "type",
+            "api_version",
+        ]),
+        "ledger_data" => Some(&[
+            "ledger_index",
+            "binary",
+            "limit",
+            "marker",
+            "type",
+            "api_version",
+        ]),
+        "ledger_entry" => Some(&[
+            "index",
+            "account_root",
+            "check",
+            "deposit_preauth",
+            "did",
+            "directory",
+            "escrow",
+            "offer",
+            "payment_channel",
+            "ripple_state",
+            "ticket",
+            "nft_page",
+            "amm",
+            "bridge",
+            "xchain_owned_claim_id",
+            "xchain_owned_create_account_claim_id",
+            "oracle",
+            "credential",
+            "permissioned_domain",
+            "delegate",
+            "vault",
+            "mpt_issuance",
+            "mptoken",
+            "binary",
+            "ledger_index",
+            "api_version",
+        ]),
+        "server_definitions" => Some(&["api_version"]),
+        _ => None,
+    }
+}
+
 /// Builds a deterministic per-ledger cache key for immutable validated-tip read-only hub/lakehouse RPCs.
 fn hub_read_cache_key(
     cmd: &str,
@@ -1356,62 +1633,17 @@ fn hub_read_cache_key(
     if tip_seq == 0 {
         return None;
     }
-    if !matches!(
-        cmd,
-        "account_info"
-            | "account_lines"
-            | "book_offers"
-            | "book_changes"
-            | "amm_info"
-            | "ripple_path_find"
-            | "deposit_authorized"
-            | "nft_buy_offers"
-            | "nft_sell_offers"
-            | "nft_info"
-            | "nft_history"
-            | "oracle_get"
-            | "vault_info"
-            | "transaction_entry"
-            | "channel_verify"
-            | "manifest"
-            | "account_objects"
-            | "account_offers"
-            | "account_currencies"
-            | "gateway_balances"
-            | "noripple_check"
-            | "account_channels"
-            | "account_nfts"
-            | "account_tx"
-            | "ledger"
-            | "ledger_data"
-            | "ledger_entry"
-            | "server_definitions"
-    ) {
+    let allowed_keys = allowed_cache_param_keys(cmd)?;
+    if !param_obj
+        .keys()
+        .all(|k| allowed_keys.contains(&k.as_str()))
+    {
         return None;
     }
     if cmd == "server_definitions" {
-        // Only cache clean `server_definitions` queries (no arbitrary/junk params that could
-        // pollute the shared relay cache).
-        let only_allowed = param_obj
-            .keys()
-            .all(|k| matches!(k.as_str(), "hash" | "api_version"));
-        if !only_allowed {
-            return None;
-        }
-        return match param_obj.get("hash") {
-            None => Some("hist:server_definitions:full".to_owned()),
-            Some(v) => {
-                let h = v.as_str()?;
-                if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    Some(format!(
-                        "hist:server_definitions:{}",
-                        h.to_ascii_uppercase()
-                    ))
-                } else {
-                    None
-                }
-            }
-        };
+        // Only cache the canonical full `server_definitions` response (when `hash` is omitted)
+        // so arbitrary client-supplied 64-hex hashes cannot bust the shared relay cache.
+        return Some("hist:server_definitions:full".to_owned());
     }
     if param_obj.contains_key("ledger_hash")
         || param_obj.get("queue").and_then(|v| v.as_bool()) == Some(true)
@@ -1738,9 +1970,7 @@ fn maybe_prefetch_next_account_lines_page(
         let _prefetch_permit = permit;
         let already_cached = {
             let cache = st.hub_read_cache.read().await;
-            cache
-                .get(&next_key)
-                .is_some_and(|(s, ts, _, _)| is_hub_read_cache_fresh(&next_key, *s, *ts, tip_seq))
+            cache.get_fresh(&next_key, tip_seq).is_some()
         };
         if already_cached {
             return;
@@ -1848,6 +2078,22 @@ async fn fetch_account_lines_raw_to_cache(
     RawAccountLinesOutcome::Miss
 }
 
+fn is_explicit_validated_tip_ledger_index(
+    param_obj: &serde_json::Map<String, serde_json::Value>,
+    tip_seq: u32,
+) -> bool {
+    let Some(li) = param_obj.get("ledger_index") else {
+        return false;
+    };
+    if li.as_str() == Some("validated") {
+        return true;
+    }
+    let numeric_seq = li
+        .as_u64()
+        .or_else(|| li.as_str().and_then(|s| s.parse::<u64>().ok()));
+    numeric_seq == Some(u64::from(tip_seq))
+}
+
 pub(super) async fn try_fast_ws_rpc_cache(
     state: &Arc<AppState>,
     cmd: &str,
@@ -1881,13 +2127,7 @@ pub(super) async fn try_fast_ws_rpc_cache(
     let key = hub_read_cache_key(cmd, &param_obj, tip_seq)?;
     if let Some((backend, raw_result)) = {
         let cache = state.hub_read_cache.read().await;
-        cache.get(&key).and_then(|(cached_seq, ts, backend, raw)| {
-            if is_hub_read_cache_fresh(&key, *cached_seq, *ts, tip_seq) {
-                Some((*backend, Arc::clone(raw)))
-            } else {
-                None
-            }
-        })
+        cache.get_fresh(&key, tip_seq)
     } {
         record_hot_hub_rpc(state, cmd, &param_obj, ws_req);
         if cmd == "account_lines" && !key.starts_with("hist:") {
@@ -1904,15 +2144,7 @@ pub(super) async fn try_fast_ws_rpc_cache(
         if let Some(prev_key) = hub_read_cache_key(cmd, &param_obj, tip_seq - 1) {
             let swr_hit = {
                 let cache = state.hub_read_cache.read().await;
-                cache
-                    .get(&prev_key)
-                    .and_then(|(cached_seq, ts, backend, raw)| {
-                        if *cached_seq == tip_seq - 1 && ts.elapsed() < Duration::from_secs(6) {
-                            Some((*backend, Arc::clone(raw)))
-                        } else {
-                            None
-                        }
-                    })
+                cache.get_swr(&prev_key, tip_seq - 1)
             };
             if let Some((backend, raw_result)) = swr_hit {
                 record_hot_hub_rpc(state, cmd, &param_obj, ws_req);
@@ -1969,7 +2201,12 @@ pub(super) async fn try_fast_ws_rpc_cache(
     }
     // Zero-parse hub fast path for validated-tip `account_lines`: bypasses full DOM parse +
     // double re-serialization and immediately prefetches page N+1 if a marker is returned.
-    if cmd == "account_lines" && !key.starts_with("hist:") && !state.config.rpc_fallbacks.is_empty()
+    // Only invoke when `ledger_index` explicitly requests `"validated"` or `tip_seq` so
+    // omitted/unvalidated requests do not double-query all fallback hubs and fall through.
+    if cmd == "account_lines"
+        && !key.starts_with("hist:")
+        && is_explicit_validated_tip_ledger_index(&param_obj, tip_seq)
+        && !state.config.rpc_fallbacks.is_empty()
     {
         let id = ws_req.get("id").unwrap_or(&serde_json::Value::Null);
         match fetch_account_lines_raw_to_cache(state, &param_obj, &key, tip_seq).await {
@@ -2007,6 +2244,152 @@ pub(super) async fn try_fast_ws_rpc_cache(
     None
 }
 
+pub(crate) const HUB_READ_CACHE_MAX_ENTRIES: usize = 4096;
+pub(crate) const HUB_READ_CACHE_MAX_ENTRY_BYTES: usize = 512 * 1024;
+pub(crate) const HUB_READ_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+pub(crate) struct HubReadCache {
+    entries: HashMap<String, (u32, Instant, RpcBackend, Arc<String>, u64)>,
+    order: VecDeque<(u64, String)>,
+    next_order: u64,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl HubReadCache {
+    pub(crate) fn new() -> Self {
+        Self::with_limits(HUB_READ_CACHE_MAX_ENTRIES, HUB_READ_CACHE_MAX_BYTES)
+    }
+
+    pub(crate) fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            next_order: 1,
+            total_bytes: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    pub(crate) fn get_fresh(&self, key: &str, tip_seq: u32) -> Option<(RpcBackend, Arc<String>)> {
+        self.entries
+            .get(key)
+            .and_then(|(cached_seq, ts, backend, raw, _)| {
+                if is_hub_read_cache_fresh(key, *cached_seq, *ts, tip_seq) {
+                    Some((*backend, Arc::clone(raw)))
+                } else {
+                    None
+                }
+            })
+    }
+
+    pub(crate) fn get_swr(&self, prev_key: &str, prev_seq: u32) -> Option<(RpcBackend, Arc<String>)> {
+        self.entries
+            .get(prev_key)
+            .and_then(|(cached_seq, ts, backend, raw, _)| {
+                if *cached_seq == prev_seq && ts.elapsed() < Duration::from_secs(6) {
+                    Some((*backend, Arc::clone(raw)))
+                } else {
+                    None
+                }
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        key: &str,
+        tip_seq: u32,
+        backend: RpcBackend,
+        raw: Arc<String>,
+    ) {
+        if raw.len() > HUB_READ_CACHE_MAX_ENTRY_BYTES {
+            return;
+        }
+        let entry_bytes = key.len().saturating_add(raw.len());
+        if entry_bytes > self.max_bytes || self.max_entries == 0 {
+            return;
+        }
+        if let Some((_, _, _, old_raw, _)) = self.entries.remove(key) {
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(key.len().saturating_add(old_raw.len()));
+        }
+        if self.entries.len() >= self.max_entries
+            || self.total_bytes.saturating_add(entry_bytes) > self.max_bytes
+        {
+            // First prune expired entries so hot validated-tip entries survive.
+            let now = Instant::now();
+            let mut expired_keys = Vec::new();
+            for (k, (s, t, _, _, _)) in &self.entries {
+                let fresh = if k.starts_with("hist:") {
+                    now.duration_since(*t) < Duration::from_secs(60)
+                } else {
+                    *s >= tip_seq.saturating_sub(1)
+                        && now.duration_since(*t) < Duration::from_secs(6)
+                };
+                if !fresh {
+                    expired_keys.push(k.clone());
+                }
+            }
+            for k in expired_keys {
+                if let Some((_, _, _, old_raw, _)) = self.entries.remove(&k) {
+                    self.total_bytes = self
+                        .total_bytes
+                        .saturating_sub(k.len().saturating_add(old_raw.len()));
+                }
+            }
+            // Evict oldest entries in FIFO order until within both entry-count and byte caps.
+            while self.entries.len() >= self.max_entries
+                || self.total_bytes.saturating_add(entry_bytes) > self.max_bytes
+            {
+                let Some((order_id, old_key)) = self.order.pop_front() else {
+                    self.entries.clear();
+                    self.total_bytes = 0;
+                    break;
+                };
+                if self
+                    .entries
+                    .get(&old_key)
+                    .is_some_and(|(_, _, _, _, cur_id)| *cur_id == order_id)
+                {
+                    if let Some((_, _, _, old_raw, _)) = self.entries.remove(&old_key) {
+                        self.total_bytes = self
+                            .total_bytes
+                            .saturating_sub(old_key.len().saturating_add(old_raw.len()));
+                    }
+                }
+            }
+        }
+        let order_id = self.next_order;
+        self.next_order = self.next_order.wrapping_add(1);
+        self.entries.insert(
+            key.to_owned(),
+            (tip_seq, Instant::now(), backend, raw, order_id),
+        );
+        self.order.push_back((order_id, key.to_owned()));
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+        if self.order.len() > self.entries.len().saturating_mul(2).saturating_add(256) {
+            self.order.retain(|(oid, k)| {
+                self.entries
+                    .get(k)
+                    .is_some_and(|(_, _, _, _, cur_id)| *cur_id == *oid)
+            });
+        }
+    }
+}
+
 async fn store_hub_read_cache(
     state: &AppState,
     key: &str,
@@ -2028,28 +2411,12 @@ async fn store_hub_read_cache_raw(
     backend: RpcBackend,
     raw: Arc<String>,
 ) {
-    // Cap individual cached entries at 512 KiB so giant `ledger_data` pages cannot bloat RAM,
-    // while still waking any in-flight singleflight waiters with the serialized result.
-    if raw.len() <= 512 * 1024 {
+    // Cap individual cached entries at 512 KiB and enforce the global byte/entry budget
+    // so giant `ledger_data` pages cannot bloat RAM, while still waking any in-flight
+    // singleflight waiters with the serialized result.
+    if raw.len() <= HUB_READ_CACHE_MAX_ENTRY_BYTES {
         let mut cache = state.hub_read_cache.write().await;
-        if cache.len() >= 4096 {
-            let now = Instant::now();
-            cache.retain(|k, (s, t, _, _)| {
-                if k.starts_with("hist:") {
-                    now.duration_since(*t) < Duration::from_secs(60)
-                } else {
-                    *s >= tip_seq.saturating_sub(1)
-                        && now.duration_since(*t) < Duration::from_secs(6)
-                }
-            });
-            if cache.len() >= 4096 {
-                cache.clear();
-            }
-        }
-        cache.insert(
-            key.to_owned(),
-            (tip_seq, Instant::now(), backend, Arc::clone(&raw)),
-        );
+        cache.insert(key, tip_seq, backend, Arc::clone(&raw));
     }
     if let Some((_, waiters)) = state
         .hub_read_inflight
@@ -2160,6 +2527,20 @@ async fn proxy_rippled_rpc_inner(
             );
         }
     }
+    // Validate `tx` params before consulting cache or fanning out to Lakehouse / live Hub.
+    let parsed_tx_params = if cmd == "tx" {
+        match parse_tx_rpc_params(ws_req) {
+            Ok(p) => Some(p),
+            Err((code, msg)) => {
+                return (
+                    build_rpc_error_envelope(id, code, msg, None),
+                    RpcBackend::Relay,
+                );
+            }
+        }
+    } else {
+        None
+    };
 
     let param_obj = sanitize_forwarded_rpc_params(ws_req);
     record_hot_hub_rpc(state, cmd, &param_obj, ws_req);
@@ -2170,19 +2551,17 @@ async fn proxy_rippled_rpc_inner(
         // Fast path: per-ledger RAM cache for immutable validated-tip state reads.
         {
             let cache = state.hub_read_cache.read().await;
-            if let Some((cached_seq, ts, backend, raw)) = cache.get(key) {
-                if is_hub_read_cache_fresh(key, *cached_seq, *ts, tip_seq) {
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
-                        return (
-                            serde_json::json!({
-                                "id": id,
-                                "status": "success",
-                                "type": "response",
-                                "result": val,
-                            }),
-                            *backend,
-                        );
-                    }
+            if let Some((backend, raw)) = cache.get_fresh(key, tip_seq) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    return (
+                        serde_json::json!({
+                            "id": id,
+                            "status": "success",
+                            "type": "response",
+                            "result": val,
+                        }),
+                        backend,
+                    );
                 }
             }
         }
@@ -2241,10 +2620,15 @@ async fn proxy_rippled_rpc_inner(
                 .or_else(|| ws_req.get("tx_hash"))
                 .and_then(|v| v.as_str())
             {
-                let binary = ws_req
-                    .get("binary")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                let parsed = parsed_tx_params.as_ref();
+                let min_l = parsed.and_then(|p| p.min_ledger);
+                let max_l = parsed.and_then(|p| p.max_ledger).or_else(|| {
+                    ws_req
+                        .get("ledger_index")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|n| u32::try_from(n).ok())
+                });
+                let binary = parsed.map(|p| p.binary).unwrap_or(false);
                 let api_ver = parse_api_version(ws_req);
                 if let Some(res) = lh.get_cached_tx(txh, binary, api_ver).await {
                     return (
@@ -2257,17 +2641,16 @@ async fn proxy_rippled_rpc_inner(
                         RpcBackend::Lakehouse,
                     );
                 }
+                enum TxHubOutcome {
+                    Found(serde_json::Value),
+                    NotFound,
+                    ClientError(serde_json::Value),
+                    Saturated,
+                    UpstreamFailure,
+                    NoFallbacks,
+                }
                 // Race live hub vs sovereign Lakehouse `tx_global` in parallel so historical
                 // `tx` lookups never wait ~90ms for the hub to return `txnNotFound` first.
-                let min_l = ws_req
-                    .get("min_ledger")
-                    .and_then(|v| v.as_u64())
-                    .and_then(|n| u32::try_from(n).ok());
-                let max_l = ws_req
-                    .get("max_ledger")
-                    .or_else(|| ws_req.get("ledger_index"))
-                    .and_then(|v| v.as_u64())
-                    .and_then(|n| u32::try_from(n).ok());
                 let mut hub_saturated = false;
                 let hub_permit =
                     if already_holds_hub_permit || state.config.rpc_fallbacks.is_empty() {
@@ -2284,29 +2667,71 @@ async fn proxy_rippled_rpc_inner(
                     };
                 let hub_fut = async {
                     let _permit = hub_permit;
+                    if state.config.rpc_fallbacks.is_empty() {
+                        return TxHubOutcome::NoFallbacks;
+                    }
                     if hub_saturated {
-                        return None;
+                        return TxHubOutcome::Saturated;
                     }
+                    let mut saw_not_found = false;
+                    let mut saw_upstream_failure = false;
                     for url in &state.config.rpc_fallbacks {
-                        if let Ok(resp) = state.rpc_http.post(url).json(&http_body).send().await {
-                            if resp.status().is_success() {
-                                if let Some(v) =
-                                    read_bounded_rpc_json(resp, MAX_UPSTREAM_RPC_BODY_BYTES).await
-                                {
-                                    if let Some(result) = v.get("result") {
-                                        let status = result
-                                            .get("status")
-                                            .and_then(|s| s.as_str())
-                                            .unwrap_or("success");
-                                        if status != "error" {
-                                            return Some(result.clone());
-                                        }
-                                    }
-                                }
-                            }
+                        let Ok(resp) = state.rpc_http.post(url).json(&http_body).send().await
+                        else {
+                            saw_upstream_failure = true;
+                            continue;
+                        };
+                        if !resp.status().is_success() {
+                            saw_upstream_failure = true;
+                            continue;
                         }
+                        let Some(v) =
+                            read_bounded_rpc_json(resp, MAX_UPSTREAM_RPC_BODY_BYTES).await
+                        else {
+                            saw_upstream_failure = true;
+                            continue;
+                        };
+                        let Some(result) = v.get("result") else {
+                            saw_upstream_failure = true;
+                            continue;
+                        };
+                        let status = result
+                            .get("status")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("success");
+                        if status != "error" && result.get("error").is_none() {
+                            return TxHubOutcome::Found(result.clone());
+                        }
+                        let err_code = result
+                            .get("error")
+                            .and_then(|e| e.as_str())
+                            .unwrap_or("");
+                        if err_code == "txnNotFound" || err_code == "transactionNotFound" {
+                            saw_not_found = true;
+                            continue;
+                        }
+                        if is_client_validation_rpc_error(result) {
+                            let err_msg = result
+                                .get("error_message")
+                                .and_then(|m| m.as_str())
+                                .unwrap_or("Invalid parameters.");
+                            let err_num = result
+                                .get("error_code")
+                                .and_then(|c| c.as_i64())
+                                .and_then(|n| i32::try_from(n).ok());
+                            return TxHubOutcome::ClientError(build_rpc_error_envelope(
+                                id, err_code, err_msg, err_num,
+                            ));
+                        }
+                        saw_upstream_failure = true;
                     }
-                    None
+                    if saw_not_found {
+                        TxHubOutcome::NotFound
+                    } else if saw_upstream_failure {
+                        TxHubOutcome::UpstreamFailure
+                    } else {
+                        TxHubOutcome::NotFound
+                    }
                 };
                 let lh_fut = lh.handle_tx_rpc_fast(txh, min_l, max_l, tip_seq, binary, api_ver);
                 tokio::pin!(hub_fut);
@@ -2314,20 +2739,29 @@ async fn proxy_rippled_rpc_inner(
                 let mut hub_done = false;
                 let mut lh_done = false;
                 let mut lh_saturated = false;
+                let mut hub_outcome: Option<TxHubOutcome> = None;
                 while !hub_done || !lh_done {
                     tokio::select! {
                         h = &mut hub_fut, if !hub_done => {
                             hub_done = true;
-                            if let Some(res) = h {
-                                return (
-                                    serde_json::json!({
-                                        "id": id,
-                                        "status": "success",
-                                        "type": "response",
-                                        "result": res,
-                                    }),
-                                    RpcBackend::Hub,
-                                );
+                            match h {
+                                TxHubOutcome::Found(res) => {
+                                    return (
+                                        serde_json::json!({
+                                            "id": id,
+                                            "status": "success",
+                                            "type": "response",
+                                            "result": res,
+                                        }),
+                                        RpcBackend::Hub,
+                                    );
+                                }
+                                TxHubOutcome::ClientError(env) => {
+                                    return (env, RpcBackend::Hub);
+                                }
+                                other => {
+                                    hub_outcome = Some(other);
+                                }
                             }
                         }
                         l = &mut lh_fut, if !lh_done => {
@@ -2360,6 +2794,17 @@ async fn proxy_rippled_rpc_inner(
                             "error": "slowDown",
                             "error_message": "relay busy; try again shortly",
                         }),
+                        RpcBackend::Relay,
+                    );
+                }
+                if matches!(hub_outcome, Some(TxHubOutcome::UpstreamFailure)) {
+                    return (
+                        build_rpc_error_envelope(
+                            id,
+                            "tooBusy",
+                            "upstream hub unavailable; cannot confirm transaction absence",
+                            None,
+                        ),
                         RpcBackend::Relay,
                     );
                 }
@@ -3915,5 +4360,466 @@ mod tests {
                 "expected hist:{cmd}: key, got {key}"
             );
         }
+    }
+
+    async fn make_test_rpc_state(
+        rpc_fallbacks: Vec<String>,
+        lakehouse: Option<lakehouse::LakehouseReader>,
+        hub_cache_max_bytes: Option<usize>,
+    ) -> Arc<AppState> {
+        let mut cfg = parse_args_from(std::iter::empty::<&str>()).unwrap();
+        cfg.rpc_fallbacks = rpc_fallbacks;
+        let node_sk = NodePrivateKey::from_secret_key(SecretKey::random());
+        let node_pk = node_sk.derive_public_key(KeyType::Secp256k1).unwrap();
+        let overlay_cfg = OverlayConfig::new(node_pk, node_sk, "127.0.0.1:0".parse().unwrap());
+        let (overlay, _rx) = OverlayManager::start(overlay_cfg).await.unwrap();
+        let (broadcast_tx, _) = broadcast::channel::<BroadcastItem>(16);
+        let edge_verifier = LightVerifier::new(&cfg.publisher_key).unwrap();
+        let cache = match hub_cache_max_bytes {
+            Some(max_b) => HubReadCache::with_limits(HUB_READ_CACHE_MAX_ENTRIES, max_b),
+            None => HubReadCache::new(),
+        };
+        let state = Arc::new(AppState {
+            config: cfg.clone(),
+            overlay,
+            broadcast_tx,
+            pending_proofs: std::sync::Mutex::new(HashMap::new()),
+            cookie_to_proof: std::sync::Mutex::new(HashMap::new()),
+            peer_model: std::sync::Mutex::new(PeerDecisionModel::new()),
+            next_cookie: AtomicU64::new(1),
+            cookie_secret: 0x1234_5678,
+            proof_cache: RwLock::new(HashMap::new()),
+            proof_neg_cache: RwLock::new(HashMap::new()),
+            hot_state_keys: std::sync::Mutex::new(HashMap::new()),
+            hot_hub_rpcs: std::sync::Mutex::new(HashMap::new()),
+            recent_tx_hashes: Mutex::new(HashMap::new()),
+            banned_ips: Mutex::new(HashMap::new()),
+            proof_rr: AtomicUsize::new(0),
+            discovered_peers: Mutex::new(VecDeque::new()),
+            cached_unl: RwLock::new(None),
+            edge_verifier: RwLock::new(edge_verifier),
+            verified_fee_cache: std::sync::Mutex::new(None),
+            live_fee_cache: RwLock::new(None),
+            recent_headers: RwLock::new(VecDeque::new()),
+            recent_validations: RwLock::new(VecDeque::new()),
+            latest_ledger_seq: AtomicU64::new(95_000_000),
+            active_clients: AtomicUsize::new(0),
+            compact_clients: AtomicUsize::new(0),
+            mesh_clients: AtomicUsize::new(0),
+            rpc_stream_subscribers: AtomicUsize::new(0),
+            mesh_connections_total: AtomicU64::new(0),
+            rpc_telemetry: RpcTelemetry::new(),
+            active_per_ip: std::sync::Mutex::new(HashMap::new()),
+            validations_relayed: AtomicU64::new(0),
+            proposals_relayed: AtomicU64::new(0),
+            non_unl_filtered: AtomicU64::new(0),
+            proofs_served: AtomicU64::new(0),
+            bytes_served_total: AtomicU64::new(0),
+            bandwidth_bucket: std::sync::Mutex::new((0.0, Instant::now())),
+            proof_cache_hits: AtomicU64::new(0),
+            proof_coalesced: AtomicU64::new(0),
+            rejected_connections: AtomicU64::new(0),
+            reject_counters: RejectCounters::default(),
+            rate_limited_requests: AtomicU64::new(0),
+            rate_limits: Mutex::new(RateLimitMap::new()),
+            rpc_rate_limits: Mutex::new(RateLimitMap::new()),
+            submit_rate_limits: Mutex::new(RateLimitMap::new()),
+            connect_rate_limits: Mutex::new(RateLimitMap::new()),
+            global_proof_window: Mutex::new(VecDeque::new()),
+            inflight_upstream: Arc::new(Semaphore::new(cfg.max_inflight_proofs.max(1))),
+            hub_rpc_sem: Arc::new(Semaphore::new(16)),
+            heavy_hub_sem: Arc::new(Semaphore::new(8)),
+            hub_read_cache: RwLock::new(cache),
+            hub_read_inflight: std::sync::Mutex::new(HashMap::new()),
+            hub_inflight_gen: AtomicU64::new(1),
+            cheap_rpc_cache: std::sync::RwLock::new(None),
+            inflight_per_ip: std::sync::Mutex::new(HashMap::new()),
+            rpc_http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            lakehouse,
+            vpn_exit: vpn::VpnExitState::new(vpn::VpnExitConfig::default()),
+            started_at: Instant::now(),
+        });
+        state
+            .record_quorum_header(Hash256([0x11; 32]), 95_000_000, Arc::new(vec![0u8; 119]))
+            .await;
+        state
+    }
+
+    #[tokio::test]
+    async fn hub_read_cache_enforces_byte_budget_and_canonical_keys() {
+        let cap_bytes = 2 * 1024 * 1024; // 2 MiB test cap
+        let state = make_test_rpc_state(vec![], None, Some(cap_bytes)).await;
+        let payload = Arc::new("X".repeat(500 * 1024)); // 500 KiB each
+        for i in 0..10u32 {
+            let key = format!("hist:ledger:{i}");
+            store_hub_read_cache_raw(&state, &key, 95_000_000, RpcBackend::Hub, Arc::clone(&payload))
+                .await;
+            let cache = state.hub_read_cache.read().await;
+            assert!(
+                cache.total_bytes() <= cap_bytes,
+                "total_bytes {} exceeded cap {}",
+                cache.total_bytes(),
+                cap_bytes
+            );
+        }
+        let cache = state.hub_read_cache.read().await;
+        assert!(cache.len() <= 4);
+        assert!(
+            cache.get_fresh("hist:ledger:0", 95_000_000).is_none(),
+            "oldest entry should have been evicted"
+        );
+        assert!(
+            cache.get_fresh("hist:ledger:9", 95_000_000).is_some(),
+            "newest entry should remain cached"
+        );
+        drop(cache);
+
+        // Unknown junk keys must not produce cache keys
+        let junk_ledger = serde_json::json!({
+            "ledger_index": 90_000_000,
+            "unknown_bust_field": "abc123"
+        });
+        assert_eq!(
+            hub_read_cache_key("ledger", junk_ledger.as_object().unwrap(), 95_000_000),
+            None
+        );
+
+        // server_definitions without hash caches under single canonical key;
+        // arbitrary 64-hex hashes must not create unbounded cache keys.
+        let sd_full = serde_json::json!({});
+        assert_eq!(
+            hub_read_cache_key("server_definitions", sd_full.as_object().unwrap(), 95_000_000),
+            Some("hist:server_definitions:full".to_owned())
+        );
+        let sd_hash = serde_json::json!({ "hash": "AA".repeat(32) });
+        assert_eq!(
+            hub_read_cache_key("server_definitions", sd_hash.as_object().unwrap(), 95_000_000),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_balances_hotwallet_validation_rejects_invalid_and_deduplicates() {
+        let valid1 = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let valid2 = "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe";
+
+        // Omitted hotwallet is allowed
+        assert_eq!(
+            parse_gateway_balances_hotwallets(&serde_json::json!({ "account": valid1 })).unwrap(),
+            Vec::<String>::new()
+        );
+        // Single valid string
+        assert_eq!(
+            parse_gateway_balances_hotwallets(
+                &serde_json::json!({ "account": valid1, "hotwallet": valid2 })
+            )
+            .unwrap(),
+            vec![valid2.to_owned()]
+        );
+        // Duplicate valid addresses are deduplicated
+        assert_eq!(
+            parse_gateway_balances_hotwallets(&serde_json::json!({
+                "account": valid1,
+                "hotwallet": [valid2, valid1, valid2]
+            }))
+            .unwrap(),
+            vec![valid2.to_owned(), valid1.to_owned()]
+        );
+
+        // Invalid types, malformed addresses, and oversized arrays (>64) return invalidHotwallet
+        let bad_cases = [
+            serde_json::json!({ "hotwallet": 12345 }),
+            serde_json::json!({ "hotwallet": { "a": 1 } }),
+            serde_json::json!({ "hotwallet": null }),
+            serde_json::json!({ "hotwallet": "not-a-valid-xrpl-account" }),
+            serde_json::json!({ "hotwallet": [valid2, 999] }),
+            serde_json::json!({ "hotwallet": [valid2, "rInvalidChecksum123"] }),
+            serde_json::json!({ "hotwallet": vec![valid2; MAX_GATEWAY_HOTWALLETS + 1] }),
+        ];
+        for req in &bad_cases {
+            let err = parse_gateway_balances_hotwallets(req).unwrap_err();
+            assert_eq!(err.0, "invalidHotwallet", "failed on {req}");
+        }
+
+        // End-to-end try_lakehouse_state_rpc fails closed with invalidHotwallet
+        let lh = lakehouse::LakehouseReader::new_for_test(90_000_000);
+        let req = serde_json::json!({
+            "command": "gateway_balances",
+            "account": valid1,
+            "hotwallet": [valid2, 42],
+            "ledger_index": 90_000_000,
+        });
+        let (env, backend) = try_lakehouse_state_rpc(
+            &lh,
+            "gateway_balances",
+            &req,
+            90_000_000,
+            95_000_000,
+            &serde_json::json!(7),
+        )
+        .await
+        .expect("should return invalidHotwallet error");
+        assert_eq!(backend, RpcBackend::Relay);
+        assert_eq!(env["error"], "invalidHotwallet");
+    }
+
+    async fn spawn_mock_hub(
+        status_line: &'static str,
+        body: &'static str,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_bg.fetch_add(1, Ordering::Relaxed);
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/"), hits, handle)
+    }
+
+    #[tokio::test]
+    async fn tx_race_preserves_validation_errors_and_hub_outages() {
+        let valid_hash = "AA".repeat(32);
+
+        // (a) & (b): Malformed hash and inverted min_ledger > max_ledger fail upfront without hitting Hub
+        let (url_unused, hits_unused, h_unused) =
+            spawn_mock_hub("200 OK", r#"{"result":{"status":"error","error":"txnNotFound"}}"#)
+                .await;
+        let state_upfront = make_test_rpc_state(
+            vec![url_unused],
+            Some(lakehouse::LakehouseReader::new_for_test(90_000_000)),
+            None,
+        )
+        .await;
+        let (bad_hash_env, _) = proxy_rippled_rpc(
+            &state_upfront,
+            "tx",
+            &serde_json::json!({ "command": "tx", "transaction": "not-64-hex" }),
+            &serde_json::json!(1),
+        )
+        .await;
+        assert_eq!(bad_hash_env["error"], "invalidParams");
+
+        let (bad_range_env, _) = proxy_rippled_rpc(
+            &state_upfront,
+            "tx",
+            &serde_json::json!({
+                "command": "tx",
+                "transaction": valid_hash,
+                "min_ledger": 90_000_010,
+                "max_ledger": 90_000_000
+            }),
+            &serde_json::json!(2),
+        )
+        .await;
+        assert_eq!(bad_range_env["error"], "invalidLgrRange");
+
+        // Malformed min_ledger/max_ledger, excessive range (>1000), non-bool binary,
+        // and mutually exclusive transaction+ctid must all fail upfront before hitting Hub/Lakehouse.
+        let upfront_cases = [
+            (
+                serde_json::json!({ "command": "tx", "transaction": valid_hash, "min_ledger": "bad" }),
+                "invalidLgrRange",
+            ),
+            (
+                serde_json::json!({ "command": "tx", "transaction": valid_hash, "max_ledger": -5 }),
+                "invalidLgrRange",
+            ),
+            (
+                serde_json::json!({ "command": "tx", "transaction": valid_hash, "max_ledger": u64::from(u32::MAX) + 1 }),
+                "invalidLgrRange",
+            ),
+            (
+                serde_json::json!({ "command": "tx", "transaction": valid_hash, "min_ledger": 90_000_000, "max_ledger": 90_001_001 }),
+                "excessiveLgrRange",
+            ),
+            (
+                serde_json::json!({ "command": "tx", "transaction": valid_hash, "binary": "true" }),
+                "invalidParams",
+            ),
+            (
+                serde_json::json!({ "command": "tx", "transaction": valid_hash, "ctid": "C000000100000000" }),
+                "invalidParams",
+            ),
+        ];
+        for (req, expected_err) in &upfront_cases {
+            let (env, backend) =
+                proxy_rippled_rpc(&state_upfront, "tx", req, &serde_json::json!(20)).await;
+            assert_eq!(backend, RpcBackend::Relay, "req={req}");
+            assert_eq!(env["error"], *expected_err, "req={req}");
+        }
+        assert_eq!(hits_unused.load(Ordering::Relaxed), 0);
+        h_unused.abort();
+
+        // excessiveLgrRange (code 78) must be classified as a client validation error and preserved from Hub
+        assert_eq!(rippled_error_code("excessiveLgrRange"), Some(78));
+        assert!(is_client_validation_rpc_error(&serde_json::json!({
+            "error": "excessiveLgrRange"
+        })));
+        let (url_ex, _hits_ex, h_ex) = spawn_mock_hub(
+            "200 OK",
+            r#"{"result":{"status":"error","error":"excessiveLgrRange","error_code":78,"error_message":"Ledger range exceeds maximum."}}"#,
+        )
+        .await;
+        let state_ex = make_test_rpc_state(
+            vec![url_ex],
+            Some(lakehouse::LakehouseReader::new_for_test(90_000_000)),
+            None,
+        )
+        .await;
+        let (ex_env, ex_backend) = proxy_rippled_rpc(
+            &state_ex,
+            "tx",
+            &serde_json::json!({ "command": "tx", "transaction": valid_hash }),
+            &serde_json::json!(21),
+        )
+        .await;
+        assert_eq!(ex_backend, RpcBackend::Hub);
+        assert_eq!(ex_env["error"], "excessiveLgrRange");
+        assert_eq!(ex_env["error_code"], 78);
+        h_ex.abort();
+
+        // (c): Hub client validation error (e.g. invalidParams) is preserved, not converted to txnNotFound
+        let (url_inv, _hits_inv, h_inv) = spawn_mock_hub(
+            "200 OK",
+            r#"{"result":{"status":"error","error":"invalidParams","error_code":31,"error_message":"Invalid params."}}"#,
+        )
+        .await;
+        let state_inv = make_test_rpc_state(
+            vec![url_inv],
+            Some(lakehouse::LakehouseReader::new_for_test(90_000_000)),
+            None,
+        )
+        .await;
+        let (inv_env, inv_backend) = proxy_rippled_rpc(
+            &state_inv,
+            "tx",
+            &serde_json::json!({ "command": "tx", "transaction": valid_hash }),
+            &serde_json::json!(3),
+        )
+        .await;
+        assert_eq!(inv_backend, RpcBackend::Hub);
+        assert_eq!(inv_env["error"], "invalidParams");
+        assert_eq!(inv_env["error_code"], 31);
+        h_inv.abort();
+
+        // (d): Hub HTTP 503 outage + Lakehouse miss returns tooBusy, NOT false txnNotFound
+        let (url_503, _hits_503, h_503) =
+            spawn_mock_hub("503 Service Unavailable", r#"{"error":"overloaded"}"#).await;
+        let state_503 = make_test_rpc_state(
+            vec![url_503],
+            Some(lakehouse::LakehouseReader::new_for_test(90_000_000)),
+            None,
+        )
+        .await;
+        let (outage_env, outage_backend) = proxy_rippled_rpc(
+            &state_503,
+            "tx",
+            &serde_json::json!({ "command": "tx", "transaction": valid_hash }),
+            &serde_json::json!(4),
+        )
+        .await;
+        assert_eq!(outage_backend, RpcBackend::Relay);
+        assert_eq!(outage_env["error"], "tooBusy");
+        h_503.abort();
+
+        // (e): Hub authoritative txnNotFound + Lakehouse miss returns txnNotFound
+        let (url_tnf, _hits_tnf, h_tnf) = spawn_mock_hub(
+            "200 OK",
+            r#"{"result":{"status":"error","error":"txnNotFound","error_code":29,"error_message":"Transaction not found."}}"#,
+        )
+        .await;
+        let state_tnf = make_test_rpc_state(
+            vec![url_tnf],
+            Some(lakehouse::LakehouseReader::new_for_test(90_000_000)),
+            None,
+        )
+        .await;
+        let (tnf_env, tnf_backend) = proxy_rippled_rpc(
+            &state_tnf,
+            "tx",
+            &serde_json::json!({ "command": "tx", "transaction": valid_hash }),
+            &serde_json::json!(5),
+        )
+        .await;
+        assert_eq!(tnf_backend, RpcBackend::Lakehouse);
+        assert_eq!(tnf_env["error"], "txnNotFound");
+        h_tnf.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_account_lines_omitted_ledger_index_queries_hub_only_once() {
+        // Guard helper check
+        let tip = 95_000_000u32;
+        assert!(is_explicit_validated_tip_ledger_index(
+            serde_json::json!({"ledger_index": "validated"}).as_object().unwrap(),
+            tip
+        ));
+        assert!(is_explicit_validated_tip_ledger_index(
+            serde_json::json!({"ledger_index": tip}).as_object().unwrap(),
+            tip
+        ));
+        assert!(!is_explicit_validated_tip_ledger_index(
+            serde_json::json!({}).as_object().unwrap(),
+            tip
+        ));
+        assert!(!is_explicit_validated_tip_ledger_index(
+            serde_json::json!({"ledger_index": "closed"}).as_object().unwrap(),
+            tip
+        ));
+        assert!(!is_explicit_validated_tip_ledger_index(
+            serde_json::json!({"ledger_index": "current"}).as_object().unwrap(),
+            tip
+        ));
+
+        let (url, hits, handle) = spawn_mock_hub(
+            "200 OK",
+            r#"{"result":{"status":"success","account":"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh","lines":[],"validated":false,"ledger_current_index":95000001}}"#,
+        )
+        .await;
+        let state = make_test_rpc_state(vec![url], None, None).await;
+        let req = serde_json::json!({
+            "id": 1,
+            "command": "account_lines",
+            "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+        });
+
+        // Fast WS cache path must NOT query the Hub when ledger_index is omitted
+        let fast = try_fast_ws_rpc_cache(&state, "account_lines", &req).await;
+        assert!(fast.is_none());
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            0,
+            "try_fast_ws_rpc_cache must not query Hub when ledger_index is omitted"
+        );
+
+        // Normal proxy_rippled_rpc queries the Hub exactly once
+        let (resp, backend) =
+            proxy_rippled_rpc(&state, "account_lines", &req, &serde_json::json!(1)).await;
+        assert_eq!(backend, RpcBackend::Hub);
+        assert_eq!(resp["status"], "success");
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            1,
+            "mock Hub must be queried exactly once per client request"
+        );
+        handle.abort();
     }
 }

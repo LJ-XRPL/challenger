@@ -3589,6 +3589,11 @@ impl LakehouseReader {
         Ok(Some(resp))
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_for_test(cp_seq: u32) -> Self {
+        local_tests::make_test_reader_with_checkpoint(cp_seq)
+    }
+
     /// Serves a historical XRPL `gateway_balances` RPC request at `target_seq` from `CHALSTATE v1`.
     pub async fn handle_gateway_balances_rpc(
         &self,
@@ -3613,6 +3618,7 @@ impl LakehouseReader {
         {
             return Ok(None);
         }
+        let hotwallet_set: HashSet<&str> = hotwallets.iter().map(String::as_str).collect();
         let mut obligations: HashMap<String, f64> = HashMap::new();
         let mut balances: HashMap<String, Vec<Value>> = HashMap::new();
         let mut assets: HashMap<String, Vec<Value>> = HashMap::new();
@@ -3660,7 +3666,7 @@ impl LakehouseReader {
                     } else {
                         (flags & 0x0080_0000) != 0
                     };
-                    if hotwallets.iter().any(|h| h == peer) {
+                    if hotwallet_set.contains(peer) {
                         balances
                             .entry(peer.to_owned())
                             .or_default()
@@ -7720,7 +7726,7 @@ mod local_tests {
         assert!(err.contains("exceeds limit"), "unexpected err: {err}");
     }
 
-    fn make_test_reader_with_checkpoint(cp_seq: u32) -> LakehouseReader {
+    pub(super) fn make_test_reader_with_checkpoint(cp_seq: u32) -> LakehouseReader {
         LakehouseReader {
             http: reqwest::Client::new(),
             public_base_url: None,

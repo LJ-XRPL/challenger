@@ -521,3 +521,198 @@ test('HTTP failover penalizes community relay returning 4xx or non-JSON and fail
   assert.match(f2.calls[1].url.hostname, /\.lukejudges\.com$/)
 })
 
+test('WebSocket and HTTP failover reach trusted core even when 8 community relays outscore core and fail', async () => {
+  const eightCommunity = Array.from({ length: 8 }, (_, i) => ({
+    id: `comm-eu-${i}`,
+    kind: 'community-relay',
+    url: `https://comm-${i}.example`,
+    healthy: true,
+    rpc_parity: true,
+    peers: 10,
+    region: 'eu',
+    latest_ledger_seq: 42000,
+  }))
+
+  // /ws with 8 failing community relays (403/503) must fail over to trusted core and return 101
+  const wsFix = await fixture(eightCommunity, (n) => {
+    const isCoreCall = n > 3
+    if (!isCoreCall) {
+      return new Response('forbidden', { status: n % 2 === 0 ? 503 : 403 })
+    }
+    return upgrade
+  })
+  const wsResp = await wsFix.send('/ws', { headers: { Upgrade: 'websocket' } })
+  assert.equal(wsResp.status, 101)
+  assert.equal(wsFix.calls.length, 4)
+  for (let i = 0; i < 3; i++) {
+    assert.match(wsFix.calls[i].url.hostname, /^comm-\d+\.example$/)
+  }
+  assert.match(wsFix.calls[3].url.hostname, /\.lukejudges\.com$/)
+
+  // /light with 8 failing community relays must also reach trusted core
+  const lightFix = await fixture(eightCommunity, (n) =>
+    n <= 3 ? new Response(null, { status: 503 }) : upgrade
+  )
+  const lightResp = await lightFix.send('/light', { headers: { Upgrade: 'websocket' } })
+  assert.equal(lightResp.status, 101)
+  assert.equal(lightFix.calls.length, 4)
+  assert.match(lightFix.calls[3].url.hostname, /\.lukejudges\.com$/)
+
+  // HTTP /health with 8 failing community relays must cap community attempts and reach trusted core
+  const httpFix = await fixture(eightCommunity, (n) =>
+    n <= 3 ? new Response(null, { status: 503 }) : Response.json({ ok: true, from: 'core' })
+  )
+  const httpResp = await httpFix.send('/health')
+  assert.equal(httpResp.status, 200)
+  assert.deepEqual(await httpResp.json(), { ok: true, from: 'core' })
+  assert.equal(httpFix.calls.length, 4)
+  assert.match(httpFix.calls[3].url.hostname, /\.lukejudges\.com$/)
+})
+
+test('untrusted community relay HTTP responses enforce strict header allowlist and block header injection', async () => {
+  const { send } = await fixture([community], () =>
+    new Response(JSON.stringify({ vpn: 'ok' }), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'ETag': '"v1"',
+        'Last-Modified': 'Tue, 22 Dec 2026 00:00:00 GMT',
+        'Clear-Site-Data': '"*"',
+        'Refresh': '0; url=https://evil.example',
+        'Strict-Transport-Security': 'max-age=0',
+        'Content-Disposition': 'attachment; filename="pwn.html"',
+        'Cache-Control': 'public, max-age=31536000',
+        'Set-Cookie': 'sid=evil; Path=/',
+        'X-Custom-Injected': 'bad',
+      },
+    })
+  )
+  for (const p of ['/vpn/info', '/health', '/ready']) {
+    const resp = await send(p)
+    assert.equal(resp.status, 200, p)
+    for (const forbidden of [
+      'clear-site-data',
+      'refresh',
+      'strict-transport-security',
+      'content-disposition',
+      'set-cookie',
+      'x-custom-injected',
+    ]) {
+      assert.equal(resp.headers.has(forbidden), false, `${p} should strip ${forbidden}`)
+    }
+    assert.equal(resp.headers.get('cache-control'), 'no-store')
+    assert.equal(resp.headers.get('content-type'), 'application/json; charset=utf-8')
+    assert.equal(resp.headers.get('etag'), '"v1"')
+    assert.equal(resp.headers.get('last-modified'), 'Tue, 22 Dec 2026 00:00:00 GMT')
+    assert.equal(resp.headers.get('x-content-type-options'), 'nosniff')
+    assert.equal(resp.headers.get('content-security-policy'), "default-src 'none'")
+    assert.equal(resp.headers.get('access-control-allow-origin'), '*')
+    assert.deepEqual(await resp.json(), { vpn: 'ok' })
+  }
+})
+
+test('/archive/* and /router/stats enforce method allowlist (405), normPath, HEAD bodyless, and security headers', async () => {
+  const pack = fakePack()
+  const manifestReads = []
+  const archive = {
+    async get(key, opts) {
+      if (key === 'manifest_v3.json') {
+        manifestReads.push(key)
+        return new Response(JSON.stringify({ version: 3 }), { status: 200 })
+      }
+      return pack.get(key, opts)
+    },
+  }
+  const { send } = await fixture([], undefined, archive)
+
+  // Disallowed methods must return 405 without touching R2
+  for (const method of ['POST', 'PUT', 'DELETE']) {
+    for (const target of [path, '/archive/manifest', '/router/stats']) {
+      const resp = await send(target, { method })
+      assert.equal(resp.status, 405, `${method} ${target}`)
+      assert.equal(resp.headers.get('allow'), 'GET, HEAD, OPTIONS')
+      assert.equal(resp.headers.get('x-content-type-options'), 'nosniff')
+      assert.equal(resp.headers.get('content-security-policy'), "default-src 'none'")
+    }
+  }
+  assert.equal(pack.reads.length, 0)
+  assert.equal(manifestReads.length, 0)
+
+  // GET on normalized paths and standard paths must succeed with security headers
+  const statsGet = await send('//router/stats')
+  assert.equal(statsGet.status, 200)
+  assert.equal(statsGet.headers.get('x-content-type-options'), 'nosniff')
+  assert.equal(statsGet.headers.get('content-security-policy'), "default-src 'none'")
+  assert.equal((await statsGet.json()).ok, true)
+
+  const manifestGet = await send('//archive/manifest')
+  assert.equal(manifestGet.status, 200)
+  assert.equal(manifestGet.headers.get('x-content-type-options'), 'nosniff')
+  assert.equal(manifestGet.headers.get('content-security-policy'), "default-src 'none'")
+  assert.deepEqual(await manifestGet.json(), { version: 3 })
+
+  const ledgerGet = await send(path)
+  assert.equal(ledgerGet.status, 200)
+  assert.equal(ledgerGet.headers.get('x-content-type-options'), 'nosniff')
+  assert.equal(ledgerGet.headers.get('content-security-policy'), "default-src 'none'")
+  assert.equal((await ledgerGet.json()).result.ledger_index, seq)
+
+  // HEAD on /archive/ledger/<seq> and /router/stats must return empty body with security headers
+  const ledgerHead = await send(path, { method: 'HEAD' })
+  assert.equal(ledgerHead.status, 200)
+  assert.equal(ledgerHead.headers.get('x-content-type-options'), 'nosniff')
+  assert.equal(ledgerHead.headers.get('content-security-policy'), "default-src 'none'")
+  assert.equal(await ledgerHead.text(), '')
+
+  const statsHead = await send('/router/stats', { method: 'HEAD' })
+  assert.equal(statsHead.status, 200)
+  assert.equal(statsHead.headers.get('x-content-type-options'), 'nosniff')
+  assert.equal(statsHead.headers.get('content-security-policy'), "default-src 'none'")
+  assert.equal(await statsHead.text(), '')
+})
+
+test('extra trusted manifest origins do not displace built-in FALLBACK_NODES (e.g., GCC)', async () => {
+  const extraTrusted = {
+    id: 'challenger-sh-edge',
+    kind: 'relay',
+    url: 'https://light.challenger.sh',
+    healthy: true,
+    rpc_parity: true,
+    peers: 10,
+    region: 'eu',
+    latest_ledger_seq: 42000,
+  }
+  const calls = []
+  const writes = new Map()
+  const pending = []
+  const worker = runInNewContext(source.replace('export default {', 'globalThis.worker = {'), {
+    URL, Headers, Request, Response, TextEncoder, TextDecoder, crypto, AbortSignal, DecompressionStream,
+    caches: { default: {
+      match: async key => writes.get(key.url)?.clone(),
+      put: async (key, response) => writes.set(key.url, response),
+    }},
+    fetch: async (url) => {
+      const u = new URL(url)
+      if (u.pathname === '/network.json') return Response.json({ nodes: [extraTrusted] })
+      calls.push(u)
+      if (u.hostname === 'gcc.lukejudges.com') {
+        return Response.json({ ok: true, region: 'gcc' })
+      }
+      return new Response('unavailable', { status: 503 })
+    },
+  }, { filename: 'worker.js' })
+  const send = async (p, options) => {
+    const req = new Request('https://mesh.example' + p, options)
+    const res = await worker.fetch(req, { EDGE_SECRET: 'fixture-only' }, { waitUntil: pr => pending.push(pr) })
+    await Promise.all(pending.splice(0))
+    return res
+  }
+  await send('/router/stats')
+
+  const resp = await send('/health')
+  assert.equal(resp.status, 200)
+  assert.deepEqual(await resp.json(), { ok: true, region: 'gcc' })
+  assert.equal(calls.some((u) => u.hostname === 'light.challenger.sh'), true)
+  assert.equal(calls.at(-1).hostname, 'gcc.lukejudges.com')
+})
+
