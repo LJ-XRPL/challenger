@@ -321,6 +321,7 @@ pub(crate) enum NodeCommand {
 #[derive(Debug, Clone)]
 pub struct ValidatorHandle {
     cmd_tx: mpsc::Sender<QueuedCommand>,
+    admin_cmd_tx: mpsc::Sender<QueuedCommand>,
     shutdown_tx: watch::Sender<bool>,
     telemetry_rx: watch::Receiver<Option<Arc<CachedTelemetry>>>,
     proposed_tx_tx: tokio::sync::broadcast::Sender<Arc<String>>,
@@ -340,6 +341,7 @@ impl ValidatorHandle {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         cmd_tx: mpsc::Sender<QueuedCommand>,
+        admin_cmd_tx: mpsc::Sender<QueuedCommand>,
         shutdown_tx: watch::Sender<bool>,
         telemetry_rx: watch::Receiver<Option<Arc<CachedTelemetry>>>,
         proposed_tx_tx: tokio::sync::broadcast::Sender<Arc<String>>,
@@ -351,6 +353,7 @@ impl ValidatorHandle {
     ) -> Self {
         Self {
             cmd_tx,
+            admin_cmd_tx,
             shutdown_tx,
             telemetry_rx,
             proposed_tx_tx,
@@ -458,7 +461,7 @@ impl ValidatorHandle {
                 }
                 None
             }
-            "account_info" | "ledger_data" | "book_offers" => {
+            "account_info" => {
                 if self.cmd_tx.is_closed() {
                     return None;
                 }
@@ -472,25 +475,13 @@ impl ValidatorHandle {
                 ) else {
                     return None;
                 };
-                let res = match method {
-                    "account_info" => history_rpc::try_account_info_raw_cached(
-                        meta_json,
-                        snap,
-                        &self.account_json_cache,
-                        params,
-                        out,
-                    ),
-                    "ledger_data" => {
-                        let raw_hex = tip.header_raw_hex.as_deref()?;
-                        history_rpc::try_ledger_data_raw_cached(
-                            raw_hex, meta_json, snap, params, out,
-                        )
-                    }
-                    "book_offers" => {
-                        history_rpc::try_book_offers_raw_cached(meta_json, snap, params, out)
-                    }
-                    _ => None,
-                }?;
+                let res = history_rpc::try_account_info_raw_cached(
+                    meta_json,
+                    snap,
+                    &self.account_json_cache,
+                    params,
+                    out,
+                )?;
                 self.rpc_metrics
                     .rpc_requests_total
                     .fetch_add(1, Ordering::Relaxed);
@@ -522,7 +513,15 @@ impl ValidatorHandle {
                 "ledger_index": tip.validated_seq,
             }));
         }
-        let is_write = matches!(method, "submit" | "feature");
+        let is_write = matches!(
+            method,
+            "submit"
+                | "submit_multisigned"
+                | "feature"
+                | "consensus_info"
+                | "sign"
+                | "channel_authorize"
+        );
         let sem = if is_write {
             &self.rpc_write_sem
         } else {
@@ -947,12 +946,6 @@ impl ValidatorHandle {
                         "account_info" => {
                             history_rpc::try_account_info_cached(&header, &snap, true, &params)
                         }
-                        "ledger_data" => {
-                            history_rpc::try_ledger_data_cached(&header, &snap, true, &params)
-                        }
-                        "book_offers" => {
-                            history_rpc::try_book_offers_cached(&header, &snap, true, &params)
-                        }
                         "ledger_entry" => {
                             history_rpc::try_ledger_entry_cached(&header, &snap, true, &params)
                         }
@@ -1069,7 +1062,12 @@ impl ValidatorHandle {
                 return Err(RpcError::unknown_cmd(format!("Unknown method `{method}`.")));
             }
         };
-        match self.cmd_tx.try_send(QueuedCommand {
+        let target_tx = if is_write {
+            &self.admin_cmd_tx
+        } else {
+            &self.cmd_tx
+        };
+        match target_tx.try_send(QueuedCommand {
             enqueued_at: Instant::now(),
             cmd,
         }) {
@@ -1093,7 +1091,7 @@ impl ValidatorHandle {
     /// Fetches a comprehensive ground-level runtime telemetry snapshot.
     pub async fn telemetry(&self) -> Result<TelemetrySnapshot, RpcError> {
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
+        self.admin_cmd_tx
             .send(QueuedCommand {
                 enqueued_at: Instant::now(),
                 cmd: NodeCommand::Telemetry(tx),
@@ -1141,7 +1139,7 @@ impl ValidatorHandle {
     /// Dials an outbound peer address via the node's overlay manager.
     pub async fn connect_peer(&self, addr: SocketAddr) -> Result<PeerId, ValidatorError> {
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
+        self.admin_cmd_tx
             .send(QueuedCommand {
                 enqueued_at: Instant::now(),
                 cmd: NodeCommand::ConnectPeer { addr, reply: tx },
@@ -1155,5 +1153,144 @@ impl ValidatorHandle {
     /// Signals graceful shutdown to the validator node and RPC server.
     pub fn trigger_shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ValidatorConfig;
+    use crate::node::ValidatorNode;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_handle_dir(label: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "xrpl_handle_test_{label}_{}_{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[tokio::test]
+    async fn admin_write_rpcs_not_starved_by_public_read_saturation_and_enforce_write_cap() {
+        let dir = temp_handle_dir("admin_write_isolation");
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.rpc_addr = None;
+        cfg.peer_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.start_fresh = true;
+        let running = ValidatorNode::start(cfg).await.unwrap();
+        let handle = running.handle();
+
+        // Exhaust all 256 public read permits.
+        let _held_reads = handle
+            .rpc_read_sem
+            .acquire_many(MAX_INFLIGHT_RPC_READS as u32)
+            .await
+            .unwrap();
+
+        // Public reads must now be shed with tooBusy.
+        let read_err = handle
+            .call_rpc("server_info", json!({}))
+            .await
+            .expect_err("public read must be rejected when rpc_read_sem is exhausted");
+        assert_eq!(read_err.error, "tooBusy");
+
+        // Admin/write methods must NOT be starved by public read saturation.
+        let ci = handle.call_rpc("consensus_info", json!({})).await;
+        assert!(
+            ci.as_ref().is_ok_and(|v| v["status"] == "success"),
+            "consensus_info must succeed under public read saturation: {ci:?}"
+        );
+        for method in ["submit_multisigned", "sign", "channel_authorize"] {
+            let res = handle.call_rpc(method, json!({})).await;
+            if let Err(ref e) = res {
+                assert_ne!(
+                    e.error, "tooBusy",
+                    "{method} must not return tooBusy when only rpc_read_sem is exhausted"
+                );
+            }
+        }
+
+        // Now exhaust all 32 write/admin permits and verify every admin/write method
+        // enforces MAX_INFLIGHT_RPC_WRITES.
+        let _held_writes = handle
+            .rpc_write_sem
+            .acquire_many(MAX_INFLIGHT_RPC_WRITES as u32)
+            .await
+            .unwrap();
+        for method in [
+            "submit_multisigned",
+            "consensus_info",
+            "sign",
+            "channel_authorize",
+        ] {
+            let err = handle
+                .call_rpc(method, json!({}))
+                .await
+                .expect_err("write/admin RPC must return tooBusy when rpc_write_sem is full");
+            assert_eq!(err.error, "tooBusy", "expected tooBusy for {method}");
+        }
+
+        drop(_held_writes);
+        drop(_held_reads);
+        running.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn call_rpc_raw_delegates_ledger_data_and_book_offers_and_respects_read_sem() {
+        let dir = temp_handle_dir("raw_delegation");
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.rpc_addr = None;
+        cfg.peer_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.start_fresh = true;
+        let running = ValidatorNode::start(cfg).await.unwrap();
+        let handle = running.handle();
+
+        let ledger_data_params = json!({ "binary": true });
+        let book_offers_params = json!({
+            "taker_gets": { "currency": "XRP" },
+            "taker_pays": { "currency": "USD", "issuer": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh" }
+        });
+
+        let mut out = Vec::new();
+        assert!(
+            handle
+                .call_rpc_raw("ledger_data", &ledger_data_params, &mut out)
+                .is_none(),
+            "call_rpc_raw must delegate ledger_data to call_rpc"
+        );
+        assert!(
+            handle
+                .call_rpc_raw("book_offers", &book_offers_params, &mut out)
+                .is_none(),
+            "call_rpc_raw must delegate book_offers to call_rpc"
+        );
+
+        // Exhaust rpc_read_sem and verify both methods are shed with tooBusy.
+        let _held_reads = handle
+            .rpc_read_sem
+            .acquire_many(MAX_INFLIGHT_RPC_READS as u32)
+            .await
+            .unwrap();
+        let ld_err = handle
+            .call_rpc("ledger_data", ledger_data_params)
+            .await
+            .expect_err("ledger_data must return tooBusy when rpc_read_sem is exhausted");
+        assert_eq!(ld_err.error, "tooBusy");
+        let bo_err = handle
+            .call_rpc("book_offers", book_offers_params)
+            .await
+            .expect_err("book_offers must return tooBusy when rpc_read_sem is exhausted");
+        assert_eq!(bo_err.error, "tooBusy");
+
+        drop(_held_reads);
+        running.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

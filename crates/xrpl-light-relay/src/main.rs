@@ -5339,6 +5339,33 @@ mod tests {
         )
         .await;
         assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        // Saturating heavy_hub_sem must reject heavy HTTP RPCs immediately with 429 slowDown
+        // without blocking or depleting hub_rpc_sem, while lightweight RPCs continue succeeding.
+        let _heavy_permits = state.heavy_hub_sem.acquire_many(8).await.unwrap();
+        let heavy_resp = http_rpc_handler(
+            HeaderMap::new(),
+            ConnectInfo(addr),
+            State(Arc::clone(&state)),
+            axum::body::Bytes::from_static(br#"{"method":"ledger_data","params":[{}]}"#),
+        )
+        .await;
+        assert_eq!(heavy_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        let heavy_bytes = axum::body::to_bytes(heavy_resp.into_body(), 4096)
+            .await
+            .unwrap();
+        let heavy_json: serde_json::Value = serde_json::from_slice(&heavy_bytes).unwrap();
+        assert_eq!(heavy_json["result"]["error"], "slowDown");
+        assert_eq!(state.hub_rpc_sem.available_permits(), 1);
+
+        let light_resp = http_rpc_handler(
+            HeaderMap::new(),
+            ConnectInfo(addr),
+            State(Arc::clone(&state)),
+            axum::body::Bytes::from_static(br#"{"method":"ping"}"#),
+        )
+        .await;
+        assert_eq!(light_resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]

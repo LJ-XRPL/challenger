@@ -48,7 +48,9 @@ test('community handshake on /ws keeps the upgrade and removes credentials and r
     'CF-Connecting-IP': '192.0.2.1', Cookie: 'session=fixture',
     Authorization: 'Bearer fixture', 'X-Forwarded-For': '192.0.2.1'
   }
-  assert.equal(await send('/ws', { headers: { Upgrade: 'websocket', ...client } }), upgrade)
+  const wsResp = await send('/ws', { headers: { Upgrade: 'websocket', ...client } })
+  assert.equal(wsResp.status, 101)
+  assert.equal(wsResp.webSocket, upgrade.webSocket)
   const { url, headers, signal } = calls[0]
   assert.equal(url.href, 'https://relay.example/ws')
   assert.equal(headers.get('Upgrade'), 'websocket')
@@ -95,10 +97,10 @@ test('a stale or zero-seq community relay is skipped in favor of a current one',
   const zeroSeq = { ...community, id: 'zero', url: 'https://zero.example', latest_ledger_seq: 0 }
   const bogus = { ...community, id: 'bogus', url: 'https://bogus.example', latest_ledger_seq: 4294967295 }
   const { send, calls } = await fixture([core, stale, zeroSeq, community])
-  assert.equal(await send('/ws', { headers: { Upgrade: 'websocket' } }), upgrade)
+  assert.equal((await send('/ws', { headers: { Upgrade: 'websocket' } })).status, 101)
   assert.equal(calls[0].url.origin, community.url)
   const { send: send2, calls: calls2 } = await fixture([core, bogus, community])
-  assert.equal(await send2('/ws', { headers: { Upgrade: 'websocket' } }), upgrade)
+  assert.equal((await send2('/ws', { headers: { Upgrade: 'websocket' } })).status, 101)
   assert.ok(calls2[0].url.origin === community.url || calls2[0].url.origin === bogus.url)
 })
 
@@ -113,12 +115,14 @@ test('/ws and /light route light-proof WebSockets to non-parity community relays
   const lightOnly = { ...community, id: 'comm-sa', url: 'https://sa.example', region: 'sa-east', rpc_parity: false }
   const { send, calls } = await fixture([lightOnly])
   const wsResp = await send('/ws', { headers: { Upgrade: 'websocket', 'CF-Connecting-IP': '192.0.2.9' } })
-  assert.equal(wsResp, upgrade)
+  assert.equal(wsResp.status, 101)
+  assert.equal(wsResp.webSocket, upgrade.webSocket)
   assert.equal(calls[0].url.href, 'https://sa.example/ws')
   assert.equal(calls[0].headers.has('X-Challenger-Edge-Key'), false)
 
   const lightResp = await send('/light', { headers: { Upgrade: 'websocket', 'CF-Connecting-IP': '192.0.2.9' } })
-  assert.equal(lightResp, upgrade)
+  assert.equal(lightResp.status, 101)
+  assert.equal(lightResp.webSocket, upgrade.webSocket)
   assert.equal(calls[1].url.href, 'https://sa.example/ws')
   assert.equal(calls[1].headers.has('X-Challenger-Edge-Key'), false)
 })
@@ -312,5 +316,63 @@ test('community relay returning text/html on an allowlisted endpoint is rejected
   assert.match(resp.headers.get('Content-Type') || '', /^application\/json/)
   const body = await resp.json()
   assert.equal(body.error, 'invalid_upstream_content_type')
+})
+
+test('community relay WebSocket 101 strips Set-Cookie/Set-Cookie2 and enforces nosniff', async () => {
+  const { send } = await fixture([community], () => ({
+    status: 101,
+    webSocket: {},
+    headers: new Headers({
+      'Set-Cookie': 'sid=evil; Domain=.challenger.sh; Path=/',
+      'Set-Cookie2': 'legacy=evil',
+      'Sec-WebSocket-Protocol': 'xrpl-light-v1',
+    }),
+  }))
+  const resp = await send('/ws', { headers: { Upgrade: 'websocket' } })
+  assert.equal(resp.status, 101)
+  assert.equal(resp.headers.has('Set-Cookie'), false)
+  assert.equal(resp.headers.has('Set-Cookie2'), false)
+  assert.equal(resp.headers.get('Sec-WebSocket-Protocol'), 'xrpl-light-v1')
+  assert.equal(resp.headers.get('X-Content-Type-Options'), 'nosniff')
+})
+
+test('community relay WebSocket 403 fails over to trusted core and core 403 is sanitized', async () => {
+  const { send, calls } = await fixture([community], n => {
+    if (n === 1) {
+      return new Response('<html>evil</html>', {
+        status: 403,
+        headers: {
+          'Content-Type': 'text/html',
+          'Set-Cookie': 'sid=evil; Domain=.challenger.sh',
+          'Set-Cookie2': 'legacy=evil',
+        },
+      })
+    }
+    return upgrade
+  })
+  const resp = await send('/ws', { headers: { Upgrade: 'websocket' } })
+  assert.equal(resp.status, 101)
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].url.origin, community.url)
+  assert.match(calls[1].url.hostname, /\.lukejudges\.com$/)
+
+  const core403 = await fixture([community], () =>
+    new Response('<html>forbidden</html>', {
+      status: 403,
+      headers: {
+        'Content-Type': 'text/html',
+        'Set-Cookie': 'sid=core; Path=/',
+        'Set-Cookie2': 'legacy=core',
+      },
+    })
+  )
+  const coreResp = await core403.connect()
+  assert.equal(coreResp.status, 403)
+  assert.equal(core403.calls.length, 1)
+  assert.equal(coreResp.headers.has('Set-Cookie'), false)
+  assert.equal(coreResp.headers.has('Set-Cookie2'), false)
+  assert.match(coreResp.headers.get('Content-Type') || '', /^text\/plain/)
+  assert.equal(coreResp.headers.get('X-Content-Type-Options'), 'nosniff')
+  assert.equal(coreResp.headers.get('Content-Security-Policy'), "default-src 'none'")
 })
 

@@ -778,6 +778,15 @@ pub fn run_preflight<T: Transactor + ?Sized>(transactor: &T, ctx: &PreflightCont
         if is_ticket && ctx.tx.contains(&sf::ACCOUNT_TXN_ID) {
             return TER::TemInvalid;
         }
+        if ctx.tx.contains(&sf::PROPOSAL_ID)
+            && ctx
+                .tx
+                .get_u16(&sf::TRANSACTION_TYPE)
+                .and_then(TransactionType::from_u16)
+                != Some(TransactionType::TransactionProposalCancel)
+        {
+            return TER::TemMalformed;
+        }
         let sponsor_ter = preflight_sponsor(ctx.tx, ctx.rules);
         if !sponsor_ter.is_tes_success() {
             return sponsor_ter;
@@ -847,11 +856,16 @@ fn check_seq_proxy_with_sle(
         if !view.exists(&Keylet::ticket(&acct, ticket_seq))? {
             return Ok(TER::TefNoTicket);
         }
-        if view.rules().enabled(&feature_ids::COSIGN)
-            && !tx.contains(&sf::PROPOSAL_ID)
-            && view.exists(&Keylet::tx_proposal(&acct, ticket_seq))?
-        {
-            return Ok(TER::TerTicketReserved);
+        if view.rules().enabled(&feature_ids::COSIGN) {
+            let prop_k = Keylet::tx_proposal(&acct, ticket_seq);
+            let cancels_this_proposal = tx
+                .get_u16(&sf::TRANSACTION_TYPE)
+                .and_then(TransactionType::from_u16)
+                == Some(TransactionType::TransactionProposalCancel)
+                && tx.get_h256(&sf::PROPOSAL_ID) == Some(prop_k.key);
+            if !cancels_this_proposal && view.exists(&prop_k)? {
+                return Ok(TER::TerTicketReserved);
+            }
         }
     } else if a_seq < t_seq {
         return Ok(TER::TerPreSeq);

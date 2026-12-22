@@ -448,6 +448,7 @@ impl LedgerTrie {
         }
 
         let mut curr = &self.root;
+        let mut last_valid: Option<SpanTip> = None;
         let mut uncommitted: u32 = 0;
         let mut seq_iter = self.seq_support.iter().peekable();
 
@@ -476,7 +477,11 @@ impl LedgerTrie {
 
             if next_seq < curr.span.end() {
                 if let Some(before) = curr.span.before(next_seq) {
-                    return Some(before.tip());
+                    let tip = before.tip();
+                    if tip.seq == 0 || !tip.id.is_zero() {
+                        return Some(tip);
+                    }
+                    return last_valid;
                 }
             }
 
@@ -502,6 +507,10 @@ impl LedgerTrie {
 
             if let Some(best_child) = best {
                 if margin > uncommitted || uncommitted == 0 {
+                    let curr_tip = curr.span.tip();
+                    if curr_tip.seq > 0 && !curr_tip.id.is_zero() {
+                        last_valid = Some(curr_tip);
+                    }
                     curr = best_child;
                     continue;
                 }
@@ -509,7 +518,11 @@ impl LedgerTrie {
             break;
         }
 
-        Some(curr.span.tip())
+        let tip = curr.span.tip();
+        if tip.seq > 0 && tip.id.is_zero() {
+            return last_valid;
+        }
+        Some(tip)
     }
 }
 
@@ -597,5 +610,43 @@ mod tests {
         assert_eq!(trie.tip_support(&h301), 1);
         assert_eq!(trie.branch_support(&h300), 2);
         assert_eq!(trie.get_preferred(300).unwrap().id, h300.id);
+    }
+
+    #[test]
+    fn get_preferred_never_returns_zero_hash_on_truncated_ancestry_span() {
+        let mut trie = LedgerTrie::new();
+
+        // L_105 with truncated ancestry (min_seq = 104), support 3.
+        let mut anc_105 = BTreeMap::new();
+        anc_105.insert(104, Hash256([0xA4; 32]));
+        anc_105.insert(105, Hash256([0xA5; 32]));
+        let l_105 = LedgerHistory::with_min_seq(105, 104, Hash256([0xA5; 32]), anc_105);
+
+        // L_100 with full ancestry (min_seq = 1), support 2.
+        let mut anc_100 = BTreeMap::new();
+        for s in 1..=100u32 {
+            let mut h = [0u8; 32];
+            h[..4].copy_from_slice(&s.to_be_bytes());
+            h[31] = 0x10;
+            anc_100.insert(s, Hash256(h));
+        }
+        let l_100 = LedgerHistory::new(100, anc_100[&100], anc_100);
+
+        // L_102 with truncated ancestry (min_seq = 101), support 1.
+        let mut anc_102 = BTreeMap::new();
+        anc_102.insert(101, Hash256([0xB1; 32]));
+        anc_102.insert(102, Hash256([0xB2; 32]));
+        let l_102 = LedgerHistory::with_min_seq(102, 101, Hash256([0xB2; 32]), anc_102);
+
+        trie.insert(&l_105, 3);
+        trie.insert(&l_100, 2);
+        trie.insert(&l_102, 1);
+
+        if let Some(tip) = trie.get_preferred(0) {
+            assert!(
+                tip.seq == 0 || !tip.id.is_zero(),
+                "get_preferred must never return a non-zero seq with Hash256::ZERO: {tip:?}"
+            );
+        }
     }
 }

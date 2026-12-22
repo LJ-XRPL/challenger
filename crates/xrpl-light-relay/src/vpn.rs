@@ -850,6 +850,31 @@ impl VpnExitState {
             sess.client_wg_pubkey.clone()
         };
 
+        struct RevokeGuard<'a> {
+            store: &'a Mutex<SessionStore>,
+            session_id: String,
+            armed: bool,
+        }
+        impl Drop for RevokeGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                if let Ok(mut st) = self.store.lock() {
+                    if let Some(sess) = st.sessions.get_mut(&self.session_id) {
+                        if sess.status == SessionStatus::Revoking {
+                            sess.status = SessionStatus::RemovalFailed;
+                        }
+                    }
+                }
+            }
+        }
+        let mut revoke_guard = RevokeGuard {
+            store: &self.store,
+            session_id: session_id.to_string(),
+            armed: true,
+        };
+
         if self.config.wg_manage {
             let _permit = self
                 .wg_sem
@@ -863,6 +888,7 @@ impl VpnExitState {
                         sess.status = SessionStatus::RemovalFailed;
                     }
                 }
+                revoke_guard.armed = false;
                 return Err((
                     500,
                     "WG_REVOKE_FAILED",
@@ -884,6 +910,7 @@ impl VpnExitState {
                 }
             }
         }
+        revoke_guard.armed = false;
         Ok(true)
     }
 
@@ -1457,5 +1484,58 @@ mod tests {
             )
             .await;
         assert_eq!(res.unwrap_err().0, 503);
+    }
+
+    #[tokio::test]
+    async fn cancelled_revoke_transitions_to_removal_failed_and_reaps() {
+        let cfg = VpnExitConfig {
+            enabled: true,
+            free_preview: true,
+            wg_manage: true,
+            wg_bin: "/bin/true".to_string(),
+            endpoint: Some("vpn-ch.challenger.sh:51820".to_string()),
+            wg_pubkey: Some(random_valid_pubkey()),
+            ..VpnExitConfig::default()
+        };
+        let state = VpnExitState::new(cfg);
+        let created = state
+            .create_session(
+                "203.0.113.77".parse().unwrap(),
+                None,
+                CreateSessionRequest {
+                    client_wg_pubkey: random_valid_pubkey(),
+                    client_mlkem_ek: None,
+                    dns_adblock: true,
+                    full_tunnel_ipv6: false,
+                    pq_psk: false,
+                    split_lan: false,
+                },
+            )
+            .await
+            .expect("session created");
+        assert_eq!(state.info(1).active_sessions, 1);
+
+        // Hold all wg_sem permits so revoke_session suspends awaiting wg_sem.
+        let permits = state.wg_sem.acquire_many(4).await.expect("acquire all wg_sem permits");
+        {
+            let fut = state.revoke_session(&created.session_id, Some(&created.management_token));
+            tokio::pin!(fut);
+            let res = tokio::time::timeout(Duration::from_millis(20), &mut fut).await;
+            assert!(res.is_err(), "revoke_session should be blocked on wg_sem");
+            // Drop fut here -> RevokeGuard must transition session to RemovalFailed.
+        }
+        {
+            let st = state.store.lock().unwrap();
+            let sess = st.sessions.get(&created.session_id).expect("session still tracked");
+            assert_eq!(sess.status, SessionStatus::RemovalFailed);
+        }
+
+        // Release permits and run reaper -> session must be cleaned up.
+        drop(permits);
+        let (removed, failed) = state.reap_expired().await;
+        assert_eq!(removed, 1);
+        assert_eq!(failed, 0);
+        assert_eq!(state.info(1).active_sessions, 0);
+        assert!(state.store.lock().unwrap().sessions.is_empty());
     }
 }

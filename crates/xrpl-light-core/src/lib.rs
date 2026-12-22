@@ -1720,24 +1720,37 @@ fn evict_validations_bucket(
     keep: Option<[u8; 32]>,
     quorum_required: usize,
 ) {
+    const MAX_RETAINED_QUORUM_BUCKETS: usize = 16;
+    let max_quorum = MAX_RETAINED_QUORUM_BUCKETS.min(cap / 2);
+
     while map.len() >= cap {
         // Drop any stale keys in `order` that are no longer in `map`.
         order.retain(|k| map.contains_key(k));
 
-        // Prefer evicting the lowest-vote-count non-quorum bucket (FIFO tie-break),
-        // never evicting `keep` (`latest_quorum_hash`). Fall back to the lowest-vote-count
-        // quorum bucket (other than `keep`) only if no non-quorum bucket exists.
+        // Cap finalized quorum buckets retained in `validations_by_ledger` so accumulated
+        // finalized ledgers cannot starve active in-progress ledgers. When finalized quorum
+        // buckets exceed `max_quorum`, evict the oldest finalized quorum bucket (excluding
+        // `keep`) first; otherwise evict the lowest-vote-count non-quorum bucket (FIFO
+        // tie-break), falling back to the lowest-vote-count quorum bucket if none exist.
+        let mut quorum_buckets: usize = 0;
+        let mut oldest_quorum: Option<usize> = None;
         let mut best_non_quorum: Option<(usize, usize)> = None;
         let mut best_any: Option<(usize, usize)> = None;
         for (idx, k) in order.iter().enumerate() {
-            if keep == Some(*k) {
-                continue;
-            }
             let Some(votes) = map.get(k) else {
                 continue;
             };
             let count = votes.len();
             let is_non_quorum = quorum_required == 0 || count < quorum_required;
+            if !is_non_quorum {
+                quorum_buckets += 1;
+            }
+            if keep == Some(*k) {
+                continue;
+            }
+            if !is_non_quorum && oldest_quorum.is_none() {
+                oldest_quorum = Some(idx);
+            }
             if is_non_quorum && best_non_quorum.is_none_or(|(_, best)| count < best) {
                 best_non_quorum = Some((idx, count));
             }
@@ -1746,7 +1759,12 @@ fn evict_validations_bucket(
             }
         }
 
-        let Some((victim_idx, _)) = best_non_quorum.or(best_any) else {
+        let victim_idx = if quorum_buckets > max_quorum {
+            oldest_quorum.or_else(|| best_non_quorum.or(best_any).map(|(idx, _)| idx))
+        } else {
+            best_non_quorum.or(best_any).map(|(idx, _)| idx)
+        };
+        let Some(victim_idx) = victim_idx else {
             break;
         };
         if let Some(victim) = order.remove(victim_idx) {
@@ -3734,6 +3752,68 @@ mod tests {
             VF_FULL_VALIDATION,
             203,
         );
+        let res = verifier.verify_validation_bytes_at(&v4, 203).unwrap();
+        assert!(res.quorum_met);
+        assert_eq!(res.quorum_count, 4);
+    }
+
+    #[test]
+    fn finalized_quorum_buckets_do_not_starve_in_progress_quorum_bucket() {
+        let pub_m = make_keypair(180);
+        let pub_e = make_keypair(181);
+        // 5-validator UNL => quorum_required = 4.
+        let vals: Vec<_> = (0..5u8)
+            .map(|i| (make_keypair(190 + i * 2), make_keypair(191 + i * 2)))
+            .collect();
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+        let entries: Vec<_> = vals
+            .iter()
+            .map(|(m, e)| {
+                let man = make_manifest_bytes(&m.0, &m.1, Some((&e.0, &e.1)), 1);
+                (&m.1, Some(man))
+            })
+            .collect();
+        let unl = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            1,
+            1,
+            5000,
+            &entries,
+        );
+        verifier.ingest_unl(&unl, 200).unwrap();
+        assert_eq!(verifier.quorum_required(), 4);
+
+        // Reach quorum on 127 distinct ledgers so finalized buckets would fill 127/128 slots.
+        for seq in 1u32..=127 {
+            let mut lh = [0u8; 32];
+            lh[..4].copy_from_slice(&seq.to_be_bytes());
+            for (idx, (_, e)) in vals.iter().take(4).enumerate() {
+                let v = make_validation_bytes(&e.0, &e.1, lh, seq, VF_FULL_VALIDATION, 200);
+                let res = verifier.verify_validation_bytes_at(&v, 200).unwrap();
+                assert_eq!(res.quorum_met, idx == 3);
+            }
+        }
+
+        // Feed 3 honest validations for ledger 128.
+        let mut l128 = [0u8; 32];
+        l128[..4].copy_from_slice(&128u32.to_be_bytes());
+        for (_, e) in vals.iter().take(3) {
+            let v = make_validation_bytes(&e.0, &e.1, l128, 128, VF_FULL_VALIDATION, 201);
+            let res = verifier.verify_validation_bytes_at(&v, 201).unwrap();
+            assert!(!res.quorum_met);
+        }
+
+        // Feed 1 validation for a distinct hash (ledger 129) from validator 4.
+        let mut l129 = [0u8; 32];
+        l129[..4].copy_from_slice(&129u32.to_be_bytes());
+        let v_bogus =
+            make_validation_bytes(&vals[4].1 .0, &vals[4].1 .1, l129, 129, VF_FULL_VALIDATION, 202);
+        verifier.verify_validation_bytes_at(&v_bogus, 202).unwrap();
+
+        // Feed 4th honest validation for ledger 128; it must NOT have been evicted.
+        let v4 =
+            make_validation_bytes(&vals[3].1 .0, &vals[3].1 .1, l128, 128, VF_FULL_VALIDATION, 203);
         let res = verifier.verify_validation_bytes_at(&v4, 203).unwrap();
         assert!(res.quorum_met);
         assert_eq!(res.quorum_count, 4);

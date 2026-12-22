@@ -378,31 +378,14 @@ fn sha512_half_prefixed(prefix: &[u8; 4], body: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Verifies cryptographic `parent_hash` continuity across sequential binary ledgers
-/// using `SHA512Half("LWR\0" || header_118B)` — independent of any mirror or catalog.
+/// Verifies cryptographic `parent_hash` continuity and transaction-tree SHAMap root
+/// (`MIN\0` / `SND\0` / `TXN\0`) across sequential binary ledgers using
+/// `challenger_archive::export::verify_binary_ledger`.
 fn verify_binary_header_chain(ledgers: &[BinaryLedger]) -> Result<(), String> {
     let mut prev: Option<(u32, [u8; 32])> = None;
     for bl in ledgers {
-        if bl.header.len() != 118 {
-            return Err(format!(
-                "ledger {} header len {} != 118",
-                bl.seq,
-                bl.header.len()
-            ));
-        }
-        if let Some((pseq, phash)) = prev {
-            if bl.seq == pseq + 1 {
-                // Canonical 118-byte XRPL header: seq(4) + coins(8) + parent_hash(32) at [12..44]
-                if &bl.header[12..44] != phash.as_slice() {
-                    return Err(format!(
-                        "header parent_hash chain broken at ledger {}",
-                        bl.seq
-                    ));
-                }
-            }
-        }
-        let lhash = sha512_half_prefixed(b"LWR\0", &bl.header);
-        prev = Some((bl.seq, lhash));
+        let hdr = challenger_archive::export::verify_binary_ledger(bl, bl.seq, prev)?;
+        prev = Some((hdr.seq, hdr.ledger_hash));
     }
     Ok(())
 }
@@ -486,28 +469,15 @@ fn ledger_json_to_binary(
     seq: u32,
     roar_idx: &mut BTreeMap<[u8; 20], RoaringBitmap>,
 ) -> Result<Vec<u8>, String> {
-    let header_hex = val
-        .get("ledger_data")
-        .and_then(|s| s.as_str())
-        .unwrap_or("");
-    let header =
-        hex::decode(header_hex).map_err(|e| format!("bad ledger_data hex at {seq}: {e}"))?;
-    let mut txs = Vec::new();
+    let bl = ledger_json_to_struct(val, seq)?;
     let mut seen: BTreeSet<[u8; 20]> = BTreeSet::new();
-    if let Some(arr) = val.get("transactions").and_then(|t| t.as_array()) {
-        for tx in arr {
-            let tx_hex = tx.get("tx_blob").and_then(|s| s.as_str()).unwrap_or("");
-            let meta_hex = tx.get("meta").and_then(|s| s.as_str()).unwrap_or("");
-            let tx_bytes = hex::decode(tx_hex).unwrap_or_default();
-            let meta_bytes = hex::decode(meta_hex).unwrap_or_default();
-            collect_tx_affected_accounts(&tx_bytes, &meta_bytes, &mut seen);
-            txs.push((tx_bytes, meta_bytes));
-        }
+    for (tx_bytes, meta_bytes) in &bl.txs {
+        collect_tx_affected_accounts(tx_bytes, meta_bytes, &mut seen);
     }
     for acct in seen {
         roar_idx.entry(acct).or_default().insert(seq);
     }
-    Ok(encode_binary_ledger(&BinaryLedger { seq, header, txs }))
+    Ok(encode_binary_ledger(&bl))
 }
 
 fn parse_mpt_issuer_b58(hex_id: &str) -> Option<String> {
@@ -934,6 +904,7 @@ async fn main() -> Result<(), String> {
         let mut acct_idx: BTreeMap<String, Vec<u32>> = BTreeMap::new();
         let mut roar_idx: BTreeMap<[u8; 20], RoaringBitmap> = BTreeMap::new();
         let mut raw_sum: u64 = 0;
+        let mut prev_verified: Option<(u32, [u8; 32])> = None;
 
         for (seq, val) in &ledgers {
             let lhash = val
@@ -955,7 +926,21 @@ async fn main() -> Result<(), String> {
             prev_hash = Some(lhash);
 
             let blob = if cfg.binary_mode {
-                ledger_json_to_binary(val, *seq, &mut roar_idx)?
+                let bl = ledger_json_to_struct(val, *seq)?;
+                let hdr = challenger_archive::export::verify_binary_ledger(
+                    &bl,
+                    *seq,
+                    prev_verified,
+                )?;
+                prev_verified = Some((hdr.seq, hdr.ledger_hash));
+                let mut seen: BTreeSet<[u8; 20]> = BTreeSet::new();
+                for (tx_bytes, meta_bytes) in &bl.txs {
+                    collect_tx_affected_accounts(tx_bytes, meta_bytes, &mut seen);
+                }
+                for acct in seen {
+                    roar_idx.entry(acct).or_default().insert(*seq);
+                }
+                encode_binary_ledger(&bl)
             } else {
                 extract_accounts_from_ledger(val, *seq, &mut acct_idx);
                 serde_json::to_vec(val).map_err(|e| e.to_string())?
@@ -1369,6 +1354,16 @@ async fn fetch_ledger_closed_seq(http: &reqwest::Client, rpcs: &[String]) -> Opt
 }
 
 fn ledger_json_to_struct(val: &Value, seq: u32) -> Result<BinaryLedger, String> {
+    let parse_h32 = |k: &str| -> Result<[u8; 32], String> {
+        let s = val
+            .get(k)
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("ledger {seq} missing {k}"))?;
+        let b = hex::decode(s).map_err(|e| format!("ledger {seq} bad {k}: {e}"))?;
+        b.try_into()
+            .map_err(|_| format!("ledger {seq} {k} len != 32"))
+    };
+
     let header_hex = val
         .get("ledger_data")
         .and_then(|s| s.as_str())
@@ -1378,6 +1373,17 @@ fn ledger_json_to_struct(val: &Value, seq: u32) -> Result<BinaryLedger, String> 
             hex::decode(header_hex).map_err(|e| format!("bad ledger_data hex at {seq}: {e}"))?;
         if h.len() != 118 {
             return Err(format!("ledger {seq} header len {} != 118", h.len()));
+        }
+        if val.get("ledger_hash").is_some() {
+            let expected = parse_h32("ledger_hash")?;
+            let got = sha512_half_prefixed(b"LWR\0", &h);
+            if got != expected {
+                return Err(format!(
+                    "ledger {seq} ledger_data hash mismatch: got {} expected {}",
+                    hex::encode_upper(got),
+                    hex::encode_upper(expected)
+                ));
+            }
         }
         h
     } else {
@@ -1391,23 +1397,18 @@ fn ledger_json_to_struct(val: &Value, seq: u32) -> Result<BinaryLedger, String> 
                 })
                 .ok_or_else(|| format!("ledger {seq} missing {k}"))
         };
-        let parse_h32 = |k: &str| -> Result<[u8; 32], String> {
-            let s = val
-                .get(k)
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| format!("ledger {seq} missing {k}"))?;
-            let b = hex::decode(s).map_err(|e| format!("ledger {seq} bad {k}: {e}"))?;
-            b.try_into()
-                .map_err(|_| format!("ledger {seq} {k} len != 32"))
-        };
         let coins = parse_u64("total_coins")?;
         let parent_hash = parse_h32("parent_hash")?;
         let tx_hash = parse_h32("transaction_hash")?;
         let account_hash = parse_h32("account_hash")?;
-        let parent_close_time = parse_u64("parent_close_time")? as u32;
-        let close_time = parse_u64("close_time")? as u32;
-        let close_time_res = parse_u64("close_time_resolution")? as u8;
-        let close_flags = parse_u64("close_flags")? as u8;
+        let parent_close_time = u32::try_from(parse_u64("parent_close_time")?)
+            .map_err(|_| format!("ledger {seq} parent_close_time overflow"))?;
+        let close_time = u32::try_from(parse_u64("close_time")?)
+            .map_err(|_| format!("ledger {seq} close_time overflow"))?;
+        let close_time_res = u8::try_from(parse_u64("close_time_resolution")?)
+            .map_err(|_| format!("ledger {seq} close_time_resolution overflow"))?;
+        let close_flags = u8::try_from(parse_u64("close_flags")?)
+            .map_err(|_| format!("ledger {seq} close_flags overflow"))?;
 
         let mut h = Vec::with_capacity(118);
         h.extend_from_slice(&seq.to_be_bytes());
@@ -1420,7 +1421,8 @@ fn ledger_json_to_struct(val: &Value, seq: u32) -> Result<BinaryLedger, String> 
         h.push(close_time_res);
         h.push(close_flags);
 
-        if let Ok(expected) = parse_h32("ledger_hash") {
+        if val.get("ledger_hash").is_some() {
+            let expected = parse_h32("ledger_hash")?;
             let got = sha512_half_prefixed(b"LWR\0", &h);
             if got != expected {
                 return Err(format!(
@@ -1434,15 +1436,28 @@ fn ledger_json_to_struct(val: &Value, seq: u32) -> Result<BinaryLedger, String> 
     };
     let mut txs = Vec::new();
     if let Some(arr) = val.get("transactions").and_then(|t| t.as_array()) {
-        for tx in arr {
-            let tx_hex = tx.get("tx_blob").and_then(|s| s.as_str()).unwrap_or("");
-            let meta_hex = tx.get("meta").and_then(|s| s.as_str()).unwrap_or("");
-            let tx_bytes = hex::decode(tx_hex).unwrap_or_default();
-            let meta_bytes = hex::decode(meta_hex).unwrap_or_default();
+        for (idx, tx) in arr.iter().enumerate() {
+            let tx_hex = tx
+                .get("tx_blob")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("ledger {seq} tx[{idx}] missing or empty tx_blob"))?;
+            let meta_hex = tx
+                .get("meta")
+                .or_else(|| tx.get("metaData"))
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("ledger {seq} tx[{idx}] missing or empty meta/metaData"))?;
+            let tx_bytes = hex::decode(tx_hex)
+                .map_err(|e| format!("ledger {seq} tx[{idx}] invalid tx_blob hex: {e}"))?;
+            let meta_bytes = hex::decode(meta_hex)
+                .map_err(|e| format!("ledger {seq} tx[{idx}] invalid meta hex: {e}"))?;
             txs.push((tx_bytes, meta_bytes));
         }
     }
-    Ok(BinaryLedger { seq, header, txs })
+    let bl = BinaryLedger { seq, header, txs };
+    challenger_archive::export::verify_binary_ledger(&bl, seq, None)?;
+    Ok(bl)
 }
 
 /// Continuous live tip tailer: polls `--rpc` for newly closed ledgers, stages each
@@ -1987,5 +2002,106 @@ mod tests {
         assert!(seen.contains(taker_pays_issuer.as_bytes()));
         assert!(seen.contains(taker_gets_mpt_issuer.as_bytes()));
         assert!(seen.contains(mpt_issuance_issuer.as_bytes()));
+    }
+
+    fn build_valid_header_bytes(seq: u32, parent_hash: [u8; 32], tx_root: [u8; 32]) -> Vec<u8> {
+        let mut h = Vec::with_capacity(118);
+        h.extend_from_slice(&seq.to_be_bytes());
+        h.extend_from_slice(&100_000_000_000_000_000u64.to_be_bytes());
+        h.extend_from_slice(&parent_hash);
+        h.extend_from_slice(&tx_root);
+        h.extend_from_slice(&[0xAB; 32]); // account_hash
+        h.extend_from_slice(&700_000_000u32.to_be_bytes());
+        h.extend_from_slice(&700_000_004u32.to_be_bytes());
+        h.push(10);
+        h.push(0);
+        assert_eq!(h.len(), 118);
+        h
+    }
+
+    #[test]
+    fn ledger_json_rejects_missing_header_malformed_hex_and_tampered_tx_root() {
+        let mut roar_idx = BTreeMap::new();
+
+        // 1. Missing ledger_data and missing canonical header fields must return Err.
+        let missing_hdr = json!({ "transactions": [] });
+        assert!(ledger_json_to_struct(&missing_hdr, 100).is_err());
+        assert!(ledger_json_to_binary(&missing_hdr, 100, &mut roar_idx).is_err());
+
+        // Build a valid tx + meta pair and matching 118-byte header.
+        let mut tx = STObject::new();
+        tx.insert(sf::TRANSACTION_TYPE, STValue::UInt16(0)).unwrap();
+        tx.insert(sf::ACCOUNT, STValue::Account(Some(acct(0x11))))
+            .unwrap();
+        let tx_bytes = serialize(&tx).unwrap();
+        let mut meta = STObject::new();
+        meta.insert(sf::TRANSACTION_RESULT, STValue::UInt8(0))
+            .unwrap();
+        let meta_bytes = serialize(&meta).unwrap();
+        let tx_root =
+            challenger_archive::export::compute_tx_tree_root(&[(tx_bytes.clone(), meta_bytes.clone())])
+                .unwrap();
+        let header = build_valid_header_bytes(100, [0x01; 32], tx_root);
+        let ledger_hash = sha512_half_prefixed(b"LWR\0", &header);
+
+        // 2. Valid ledger_data + tx_blob + metaData succeeds.
+        let valid_val = json!({
+            "ledger_data": hex::encode_upper(&header),
+            "ledger_hash": hex::encode_upper(ledger_hash),
+            "transactions": [{
+                "tx_blob": hex::encode_upper(&tx_bytes),
+                "metaData": hex::encode_upper(&meta_bytes),
+            }]
+        });
+        let bl = ledger_json_to_struct(&valid_val, 100).unwrap();
+        assert_eq!(bl.txs.len(), 1);
+        assert!(ledger_json_to_binary(&valid_val, 100, &mut roar_idx).is_ok());
+        assert!(verify_binary_header_chain(&[bl.clone()]).is_ok());
+
+        // 3. Malformed tx_blob or meta hex must return Err (no unwrap_or_default).
+        let bad_tx_hex = json!({
+            "ledger_data": hex::encode_upper(&header),
+            "transactions": [{
+                "tx_blob": "ZZZZ_NOT_HEX",
+                "meta": hex::encode_upper(&meta_bytes),
+            }]
+        });
+        assert!(ledger_json_to_struct(&bad_tx_hex, 100).is_err());
+        assert!(ledger_json_to_binary(&bad_tx_hex, 100, &mut roar_idx).is_err());
+
+        let missing_meta = json!({
+            "ledger_data": hex::encode_upper(&header),
+            "transactions": [{
+                "tx_blob": hex::encode_upper(&tx_bytes),
+            }]
+        });
+        assert!(ledger_json_to_struct(&missing_meta, 100).is_err());
+        assert!(ledger_json_to_binary(&missing_meta, 100, &mut roar_idx).is_err());
+
+        // 4. Valid 118-byte header paired with tampered tx_blob must fail tx_root verification.
+        let mut tampered_tx = tx_bytes.clone();
+        *tampered_tx.last_mut().unwrap() ^= 0xFF;
+        let tampered_val = json!({
+            "ledger_data": hex::encode_upper(&header),
+            "transactions": [{
+                "tx_blob": hex::encode_upper(&tampered_tx),
+                "meta": hex::encode_upper(&meta_bytes),
+            }]
+        });
+        let err = ledger_json_to_struct(&tampered_val, 100).unwrap_err();
+        assert!(
+            err.contains("tx-tree root mismatch"),
+            "expected tx-tree root mismatch, got: {err}"
+        );
+        assert!(ledger_json_to_binary(&tampered_val, 100, &mut roar_idx).is_err());
+
+        // 5. verify_binary_header_chain also rejects tampered tx_blob before sealing packs.
+        let mut tampered_bl = bl;
+        *tampered_bl.txs[0].0.last_mut().unwrap() ^= 0x01;
+        let chain_err = verify_binary_header_chain(&[tampered_bl]).unwrap_err();
+        assert!(
+            chain_err.contains("tx-tree root mismatch"),
+            "expected tx-tree root mismatch in chain verify, got: {chain_err}"
+        );
     }
 }

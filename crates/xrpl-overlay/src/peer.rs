@@ -18,8 +18,8 @@ use crate::error::OverlayError;
 use crate::framing::try_decode_frame;
 use crate::handshake::{derive_txrr2_key, short_tx_id, PeerHandshakeInfo, ProtocolVersion};
 use crate::messages::{
-    NodeStatus, PeerMessage, PingType, TMGetShortTxs, TMHaveShortTxs, TMPing, TMTransaction,
-    TMTransactions, TransactionStatus, MAX_GET_SHORT_TXS,
+    NodeStatus, PeerMessage, PingType, TMGetShortTxs, TMHaveShortTxs, TMLedgerInfoType, TMPing,
+    TMTransaction, TMTransactions, TransactionStatus, MAX_GET_SHORT_TXS,
 };
 
 /// Unique identifier assigned to a connected peer within an [`crate::OverlayManager`].
@@ -171,10 +171,14 @@ impl OverlayEvent {
 const PRIORITY_BURST_LIMIT: u8 = 8;
 /// Maximum consecutive data-lane events drained before yielding a turn to `bulk_rx`.
 const DATA_BURST_LIMIT: u8 = 4;
-/// Default total queued payload budget across all overlay event lanes (64 MiB in KiB permits).
-const DEFAULT_MAX_QUEUED_EVENT_KB: usize = 64 * 1024;
+/// Default priority-lane queued payload budget (8 MiB in KiB permits).
+const DEFAULT_PRIORITY_MAX_QUEUED_KB: usize = 8 * 1024;
+/// Default data-lane queued payload budget (28 MiB in KiB permits).
+const DEFAULT_DATA_MAX_QUEUED_KB: usize = 28 * 1024;
+/// Default bulk-lane queued payload budget (28 MiB in KiB permits).
+const DEFAULT_BULK_MAX_QUEUED_KB: usize = 28 * 1024;
 /// Maximum single-event permit charge (16 MiB in KiB) so a single max-size frame
-/// can never exceed the shared semaphore capacity.
+/// can never exceed its lane semaphore capacity.
 const MAX_SINGLE_EVENT_KB: u32 = 16 * 1024;
 
 #[derive(Debug)]
@@ -251,16 +255,21 @@ fn estimate_event_bytes(event: &OverlayEvent) -> usize {
 
 /// Internal four-lane sender splitting peer-connect lifecycle events (strictly ordered
 /// ahead of all peer messages), priority consensus/control events, ledger-data replies,
-/// and low-priority bulk traffic (`Transaction`, `GetLedger`, etc.), guarded by a shared
-/// queued-byte budget semaphore to prevent OOM under bulk-lane starvation.
+/// and low-priority bulk traffic (`Transaction`, `GetLedger`, etc.), guarded by independent
+/// per-lane queued-byte budget semaphores so bulk/data pressure can never FIFO-block
+/// priority consensus events.
 #[derive(Debug, Clone)]
 pub(crate) struct OverlayEventSender {
     lifecycle_tx: mpsc::Sender<QueuedEvent>,
     priority_tx: mpsc::Sender<QueuedEvent>,
     data_tx: mpsc::Sender<QueuedEvent>,
     bulk_tx: mpsc::Sender<QueuedEvent>,
-    byte_budget: Arc<Semaphore>,
-    max_queued_kb: u32,
+    priority_byte_budget: Arc<Semaphore>,
+    priority_max_queued_kb: u32,
+    data_byte_budget: Arc<Semaphore>,
+    data_max_queued_kb: u32,
+    bulk_byte_budget: Arc<Semaphore>,
+    bulk_max_queued_kb: u32,
 }
 
 impl OverlayEventSender {
@@ -268,19 +277,40 @@ impl OverlayEventSender {
         priority_capacity: usize,
         bulk_capacity: usize,
     ) -> (Self, OverlayEventReceiver) {
-        Self::channel_with_byte_budget(
+        Self::channel_with_lane_byte_budgets(
             priority_capacity,
             bulk_capacity,
-            DEFAULT_MAX_QUEUED_EVENT_KB,
+            DEFAULT_PRIORITY_MAX_QUEUED_KB,
+            DEFAULT_DATA_MAX_QUEUED_KB,
+            DEFAULT_BULK_MAX_QUEUED_KB,
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn channel_with_byte_budget(
         priority_capacity: usize,
         bulk_capacity: usize,
-        max_queued_kb: usize,
+        per_lane_max_queued_kb: usize,
     ) -> (Self, OverlayEventReceiver) {
-        let max_queued_kb = max_queued_kb.max(1);
+        Self::channel_with_lane_byte_budgets(
+            priority_capacity,
+            bulk_capacity,
+            per_lane_max_queued_kb,
+            per_lane_max_queued_kb,
+            per_lane_max_queued_kb,
+        )
+    }
+
+    pub(crate) fn channel_with_lane_byte_budgets(
+        priority_capacity: usize,
+        bulk_capacity: usize,
+        priority_max_queued_kb: usize,
+        data_max_queued_kb: usize,
+        bulk_max_queued_kb: usize,
+    ) -> (Self, OverlayEventReceiver) {
+        let priority_max_queued_kb = priority_max_queued_kb.max(1);
+        let data_max_queued_kb = data_max_queued_kb.max(1);
+        let bulk_max_queued_kb = bulk_max_queued_kb.max(1);
         let (lifecycle_tx, lifecycle_rx) = mpsc::channel(priority_capacity.max(64));
         let (priority_tx, priority_rx) = mpsc::channel(priority_capacity);
         let (data_tx, data_rx) = mpsc::channel(priority_capacity);
@@ -291,8 +321,12 @@ impl OverlayEventSender {
                 priority_tx,
                 data_tx,
                 bulk_tx,
-                byte_budget: Arc::new(Semaphore::new(max_queued_kb)),
-                max_queued_kb: u32::try_from(max_queued_kb).unwrap_or(u32::MAX),
+                priority_byte_budget: Arc::new(Semaphore::new(priority_max_queued_kb)),
+                priority_max_queued_kb: u32::try_from(priority_max_queued_kb).unwrap_or(u32::MAX),
+                data_byte_budget: Arc::new(Semaphore::new(data_max_queued_kb)),
+                data_max_queued_kb: u32::try_from(data_max_queued_kb).unwrap_or(u32::MAX),
+                bulk_byte_budget: Arc::new(Semaphore::new(bulk_max_queued_kb)),
+                bulk_max_queued_kb: u32::try_from(bulk_max_queued_kb).unwrap_or(u32::MAX),
             },
             OverlayEventReceiver {
                 lifecycle_rx,
@@ -329,7 +363,22 @@ impl OverlayEventSender {
         }
     }
 
-    fn permit_cost_kb(&self, event: &OverlayEvent, wire_bytes: usize) -> u32 {
+    fn budget_for(&self, event: &OverlayEvent) -> Option<(&Arc<Semaphore>, u32)> {
+        if matches!(
+            event,
+            OverlayEvent::PeerConnected(_) | OverlayEvent::PeerDisconnected { .. }
+        ) {
+            None
+        } else if event.is_priority() {
+            Some((&self.priority_byte_budget, self.priority_max_queued_kb))
+        } else if event.is_data_lane() {
+            Some((&self.data_byte_budget, self.data_max_queued_kb))
+        } else {
+            Some((&self.bulk_byte_budget, self.bulk_max_queued_kb))
+        }
+    }
+
+    fn permit_cost_kb(&self, event: &OverlayEvent, wire_bytes: usize, lane_max_kb: u32) -> u32 {
         match event {
             OverlayEvent::PeerConnected(_) | OverlayEvent::PeerDisconnected { .. } => 0,
             OverlayEvent::Message { .. } => {
@@ -339,7 +388,7 @@ impl OverlayEventSender {
                 let bytes = estimate_event_bytes(event).max(wire_bytes);
                 let kb = bytes.div_ceil(1024).max(1);
                 let kb_u32 = u32::try_from(kb).unwrap_or(MAX_SINGLE_EVENT_KB);
-                kb_u32.min(MAX_SINGLE_EVENT_KB).min(self.max_queued_kb)
+                kb_u32.min(MAX_SINGLE_EVENT_KB).min(lane_max_kb)
             }
         }
     }
@@ -590,6 +639,7 @@ struct PeerControlLimiter {
     propose_window: Option<(Instant, u32)>,
     validation_window: Option<(Instant, u32)>,
     have_tx_set_window: Option<(Instant, u32)>,
+    have_short_txs_window: Option<(Instant, u32)>,
 }
 
 impl PeerControlLimiter {
@@ -637,6 +687,10 @@ impl PeerControlLimiter {
     fn allow_have_tx_set(&mut self) -> bool {
         Self::check(&mut self.have_tx_set_window, 256, Duration::from_secs(1))
     }
+
+    fn allow_have_short_txs(&mut self) -> bool {
+        Self::check(&mut self.have_short_txs_window, 64, Duration::from_secs(1))
+    }
 }
 
 /// Maximum transactions coalesced into a single outbound `TMTransactions` wire frame.
@@ -648,6 +702,10 @@ pub const DEFAULT_TX_BATCH_LINGER: Duration = Duration::from_millis(5);
 
 /// Maximum recent transactions retained in the shared `txrr2=1` pull-serving cache.
 pub(crate) const TXRR2_RECENT_TX_CACHE_CAP: usize = 4_096;
+/// Maximum total raw transaction bytes retained in [`RecentTxCache`] (`16 MiB`).
+pub(crate) const TXRR2_RECENT_TX_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum single transaction size accepted into [`RecentTxCache`] (`1 MiB`).
+pub(crate) const TXRR2_RECENT_TX_MAX_ENTRY_BYTES: usize = 1024 * 1024;
 /// Maximum announced `(short_id -> tx_hash)` entries tracked per `txrr2=1` peer.
 const TXRR2_ANNOUNCED_CAP: usize = 2_048;
 /// Maximum known short IDs retained per `txrr2=1` peer for O(1) duplicate suppression.
@@ -660,6 +718,10 @@ const TXRR2_SHORT_ID_LINGER: Duration = Duration::from_millis(20);
 const TXRR2_PULL_BUCKET_BURST_BYTES: f64 = (256 * 1024) as f64;
 /// Per-peer `TMGetShortTxs` -> `TMTransactions` pull response sustained rate (`1 MiB/s`).
 const TXRR2_PULL_BUCKET_RATE_BYTES_PER_SEC: f64 = (1024 * 1024) as f64;
+/// Per-peer inbound `TMHaveShortTxs` short-ID pull burst cap (`1024` IDs = at most 4 pull frames).
+const TXRR2_HAVE_SHORT_IDS_BURST: f64 = 1_024.0;
+/// Per-peer inbound `TMHaveShortTxs` short-ID pull sustained rate (`1024` IDs/sec).
+const TXRR2_HAVE_SHORT_IDS_RATE_PER_SEC: f64 = 1_024.0;
 /// Maximum in-flight pull short IDs tracked per peer to dedup concurrent announcements.
 const TXRR2_INFLIGHT_PULL_CAP: usize = 1_024;
 /// Expiration window for in-flight pull short IDs.
@@ -672,6 +734,9 @@ struct RecentTxCacheInner {
     order: VecDeque<Hash256>,
     by_hash: HashMap<Hash256, Bytes>,
     cap: usize,
+    total_bytes: usize,
+    max_bytes: usize,
+    max_entry_bytes: usize,
 }
 
 /// Shared bounded FIFO cache of recent raw `TMTransaction` blobs (`Hash256 -> Bytes`)
@@ -683,28 +748,52 @@ pub(crate) struct RecentTxCache {
 
 impl RecentTxCache {
     pub(crate) fn new(cap: usize) -> Self {
+        Self::with_limits(
+            cap,
+            TXRR2_RECENT_TX_CACHE_MAX_BYTES,
+            TXRR2_RECENT_TX_MAX_ENTRY_BYTES,
+        )
+    }
+
+    pub(crate) fn with_limits(cap: usize, max_bytes: usize, max_entry_bytes: usize) -> Self {
         let cap = cap.max(1);
+        let max_bytes = max_bytes.max(1);
+        let max_entry_bytes = max_entry_bytes.max(1).min(max_bytes);
         Self {
             inner: StdMutex::new(RecentTxCacheInner {
                 order: VecDeque::with_capacity(cap.min(4096)),
                 by_hash: HashMap::with_capacity(cap.min(4096)),
                 cap,
+                total_bytes: 0,
+                max_bytes,
+                max_entry_bytes,
             }),
         }
     }
 
-    pub(crate) fn insert(&self, hash: Hash256, raw_tx: Bytes) {
+    pub(crate) fn insert(&self, hash: Hash256, raw_tx: Bytes) -> bool {
+        let len = raw_tx.len();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.by_hash.contains_key(&hash) {
-            return;
+        if len > guard.max_entry_bytes || len > guard.max_bytes {
+            return false;
         }
-        while guard.order.len() >= guard.cap {
-            if let Some(evicted) = guard.order.pop_front() {
-                guard.by_hash.remove(&evicted);
+        if guard.by_hash.contains_key(&hash) {
+            return false;
+        }
+        while guard.order.len() >= guard.cap
+            || guard.total_bytes.saturating_add(len) > guard.max_bytes
+        {
+            let Some(evicted) = guard.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = guard.by_hash.remove(&evicted) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(removed.len());
             }
         }
+        guard.total_bytes = guard.total_bytes.saturating_add(len);
         guard.order.push_back(hash);
         guard.by_hash.insert(hash, raw_tx);
+        true
     }
 
     pub(crate) fn get(&self, hash: &Hash256) -> Option<Bytes> {
@@ -715,6 +804,23 @@ impl RecentTxCache {
     pub(crate) fn recent_hashes(&self) -> Vec<Hash256> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.order.iter().copied().collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .total_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .by_hash
+            .len()
     }
 }
 
@@ -835,12 +941,14 @@ impl Txrr2PeerState {
             .take(short_id)
     }
 
-    pub(crate) fn mark_known_tx_hash(&self, tx_hash: &Hash256) {
-        let sid = short_tx_id(&self.key, tx_hash);
-        self.known_short_ids
+    pub(crate) fn mark_known_tx_hashes(&self, tx_hashes: &[Hash256]) {
+        let mut known = self
+            .known_short_ids
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(sid);
+            .unwrap_or_else(|e| e.into_inner());
+        for tx_hash in tx_hashes {
+            known.insert(short_tx_id(&self.key, tx_hash));
+        }
     }
 
     pub(crate) fn is_known_short_id(&self, short_id: u64) -> bool {
@@ -915,14 +1023,17 @@ impl Txrr2InflightPulls {
         }
     }
 
+    fn contains(&self, short_id: u64) -> bool {
+        self.set.contains(&short_id)
+    }
+
+    fn remaining_capacity(&self) -> usize {
+        self.cap.saturating_sub(self.order.len())
+    }
+
     fn insert(&mut self, short_id: u64, now: Instant) -> bool {
-        if self.set.contains(&short_id) {
+        if self.set.contains(&short_id) || self.order.len() >= self.cap {
             return false;
-        }
-        while self.order.len() >= self.cap {
-            if let Some((old, _)) = self.order.pop_front() {
-                self.set.remove(&old);
-            }
         }
         self.order.push_back((short_id, now));
         self.set.insert(short_id);
@@ -935,6 +1046,7 @@ impl Txrr2InflightPulls {
 struct Txrr2ReaderState {
     shared: Arc<Txrr2PeerState>,
     pull_bucket: Txrr2PullBucket,
+    have_short_ids_bucket: Txrr2PullBucket,
     inflight_pulls: Txrr2InflightPulls,
 }
 
@@ -945,6 +1057,10 @@ impl Txrr2ReaderState {
             pull_bucket: Txrr2PullBucket::new(
                 TXRR2_PULL_BUCKET_BURST_BYTES,
                 TXRR2_PULL_BUCKET_RATE_BYTES_PER_SEC,
+            ),
+            have_short_ids_bucket: Txrr2PullBucket::new(
+                TXRR2_HAVE_SHORT_IDS_BURST,
+                TXRR2_HAVE_SHORT_IDS_RATE_PER_SEC,
             ),
             inflight_pulls: Txrr2InflightPulls::new(
                 TXRR2_INFLIGHT_PULL_CAP,
@@ -970,7 +1086,7 @@ impl Drop for Txrr2PeerCounterGuard {
     }
 }
 
-/// Inserts a newly seen transaction into the shared `RecentTxCache` and records its
+/// Inserts a validated/relayed transaction into the shared `RecentTxCache` and records its
 /// per-link salted short ID in every active `txrr2=1` peer's known-short-ID set.
 pub(crate) fn record_tx_for_txrr2(
     recent_tx_cache: &RecentTxCache,
@@ -978,10 +1094,26 @@ pub(crate) fn record_tx_for_txrr2(
     tx_hash: Hash256,
     raw_tx: &[u8],
 ) {
-    recent_tx_cache.insert(tx_hash, Bytes::copy_from_slice(raw_tx));
+    record_txs_for_txrr2(recent_tx_cache, table, &[(tx_hash, raw_tx)]);
+}
+
+/// Batches multiple validated/relayed transaction inserts into `RecentTxCache` and updates
+/// every active `txrr2=1` peer's known-short-ID set under a single peer-table read lock.
+pub(crate) fn record_txs_for_txrr2(
+    recent_tx_cache: &RecentTxCache,
+    table: &RwLock<PeerTable>,
+    txs: &[(Hash256, &[u8])],
+) {
+    if txs.is_empty() {
+        return;
+    }
+    for &(tx_hash, raw_tx) in txs {
+        recent_tx_cache.insert(tx_hash, Bytes::copy_from_slice(raw_tx));
+    }
     if let Ok(tbl) = table.read() {
+        let hashes: Vec<Hash256> = txs.iter().map(|&(h, _)| h).collect();
         for handle in tbl.by_id.values() {
-            handle.mark_known_tx_hash(&tx_hash);
+            handle.mark_known_tx_hashes(&hashes);
         }
     }
 }
@@ -1003,6 +1135,13 @@ pub(crate) fn is_priority_outbound(msg: &PeerMessage) -> bool {
             | PeerMessage::ValidatorListCollection(_)
             | PeerMessage::HaveTransactions(_)
             | PeerMessage::Cluster(_)
+    ) || matches!(
+        msg,
+        PeerMessage::GetLedger(req)
+            if matches!(
+                req.itype,
+                TMLedgerInfoType::LiTsCandidate | TMLedgerInfoType::LiBase
+            )
     )
 }
 
@@ -1036,9 +1175,9 @@ impl PeerHandle {
             .is_some_and(|state| state.enqueue_announcement(tx_hash))
     }
 
-    pub(crate) fn mark_known_tx_hash(&self, tx_hash: &Hash256) {
+    pub(crate) fn mark_known_tx_hashes(&self, tx_hashes: &[Hash256]) {
         if let Some(state) = &self.txrr2 {
-            state.mark_known_tx_hash(tx_hash);
+            state.mark_known_tx_hashes(tx_hashes);
         }
     }
 
@@ -1575,6 +1714,69 @@ async fn run_peer_session<S>(
         let mut tx_linger_deadline: Option<tokio::time::Instant> = None;
         let mut pending_short_ids: Vec<u64> = Vec::new();
         let mut short_id_linger_deadline: Option<tokio::time::Instant> = None;
+        let mut prefer_bulk_next = false;
+
+        async fn write_priority_coalesced<W: AsyncWrite + Unpin>(
+            writer: &mut W,
+            first_frame: Bytes,
+            priority_write_rx: &mut mpsc::Receiver<Bytes>,
+            timeout: Duration,
+        ) -> Result<(), &'static str> {
+            let write_res = tokio::time::timeout(timeout, async {
+                writer.write_all(&first_frame).await?;
+                let mut frames = 1usize;
+                let mut bytes = first_frame.len();
+                while frames < MAX_COALESCED_FRAMES && bytes < MAX_COALESCED_BYTES {
+                    let Ok(next) = priority_write_rx.try_recv() else {
+                        break;
+                    };
+                    bytes = bytes.saturating_add(next.len());
+                    frames += 1;
+                    writer.write_all(&next).await?;
+                }
+                writer.flush().await
+            })
+            .await;
+            match write_res {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(_)) => Err("write error"),
+                Err(_) => Err("write timeout"),
+            }
+        }
+
+        async fn write_bulk_coalesced<W: AsyncWrite + Unpin>(
+            writer: &mut W,
+            first_frame: Bytes,
+            priority_write_rx: &mut mpsc::Receiver<Bytes>,
+            bulk_write_rx: &mut mpsc::Receiver<Bytes>,
+            timeout: Duration,
+        ) -> Result<(), &'static str> {
+            let write_res = tokio::time::timeout(timeout, async {
+                writer.write_all(&first_frame).await?;
+                let mut frames = 1usize;
+                let mut bytes = first_frame.len();
+                // Always drain any newly-arrived priority frames ahead of additional bulk frames.
+                while frames < MAX_COALESCED_FRAMES && bytes < MAX_COALESCED_BYTES {
+                    let next = match priority_write_rx.try_recv() {
+                        Ok(f) => f,
+                        Err(_) => match bulk_write_rx.try_recv() {
+                            Ok(f) => f,
+                            Err(_) => break,
+                        },
+                    };
+                    bytes = bytes.saturating_add(next.len());
+                    frames += 1;
+                    writer.write_all(&next).await?;
+                }
+                writer.flush().await
+            })
+            .await;
+            match write_res {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(_)) => Err("write error"),
+                Err(_) => Err("write timeout"),
+            }
+        }
 
         async fn flush_short_id_batch<W: AsyncWrite + Unpin>(
             peer_id: PeerId,
@@ -1699,6 +1901,49 @@ async fn run_peer_session<S>(
             if *writer_shutdown_rx.borrow() || *writer_mgr_shutdown_rx.borrow() {
                 break;
             }
+            // Enforce round-robin fairness between `tx_batch_rx` and `bulk_write_rx`
+            // after each transaction batch flush while keeping `priority_write_rx`
+            // strictly highest priority.
+            if prefer_bulk_next {
+                match priority_write_rx.try_recv() {
+                    Ok(frame) => {
+                        if let Err(reason) = write_priority_coalesced(
+                            &mut writer,
+                            frame,
+                            &mut priority_write_rx,
+                            WRITE_TIMEOUT,
+                        )
+                        .await
+                        {
+                            exit_reason = Some(reason);
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => break,
+                    Err(mpsc::error::TryRecvError::Empty) => {}
+                }
+                prefer_bulk_next = false;
+                match bulk_write_rx.try_recv() {
+                    Ok(frame) => {
+                        if let Err(reason) = write_bulk_coalesced(
+                            &mut writer,
+                            frame,
+                            &mut priority_write_rx,
+                            &mut bulk_write_rx,
+                            WRITE_TIMEOUT,
+                        )
+                        .await
+                        {
+                            exit_reason = Some(reason);
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => break,
+                    Err(mpsc::error::TryRecvError::Empty) => {}
+                }
+            }
             tokio::select! {
                 biased;
                 _ = writer_shutdown_rx.changed() => {
@@ -1715,31 +1960,16 @@ async fn run_peer_session<S>(
                     let Some(frame) = maybe_prio else {
                         break;
                     };
-                    let write_res = tokio::time::timeout(WRITE_TIMEOUT, async {
-                        writer.write_all(&frame).await?;
-                        let mut frames = 1usize;
-                        let mut bytes = frame.len();
-                        while frames < MAX_COALESCED_FRAMES && bytes < MAX_COALESCED_BYTES {
-                            let Ok(next) = priority_write_rx.try_recv() else {
-                                break;
-                            };
-                            bytes = bytes.saturating_add(next.len());
-                            frames += 1;
-                            writer.write_all(&next).await?;
-                        }
-                        writer.flush().await
-                    })
-                    .await;
-                    match write_res {
-                        Ok(Ok(())) => {}
-                        Ok(Err(_)) => {
-                            exit_reason = Some("write error");
-                            break;
-                        }
-                        Err(_) => {
-                            exit_reason = Some("write timeout");
-                            break;
-                        }
+                    if let Err(reason) = write_priority_coalesced(
+                        &mut writer,
+                        frame,
+                        &mut priority_write_rx,
+                        WRITE_TIMEOUT,
+                    )
+                    .await
+                    {
+                        exit_reason = Some(reason);
+                        break;
                     }
                 }
                 maybe_tx = tx_batch_rx.recv(), if pending_txs.len() < MAX_OUTBOUND_TX_BATCH_COUNT && pending_tx_bytes < MAX_OUTBOUND_TX_BATCH_BYTES => {
@@ -1793,6 +2023,7 @@ async fn run_peer_session<S>(
                             exit_reason = Some(reason);
                             break;
                         }
+                        prefer_bulk_next = true;
                     } else if tx_linger_deadline.is_none() {
                         tx_linger_deadline = Some(tokio::time::Instant::now() + tx_batch_linger);
                     }
@@ -1827,41 +2058,23 @@ async fn run_peer_session<S>(
                         exit_reason = Some(reason);
                         break;
                     }
+                    prefer_bulk_next = true;
                 }
                 maybe_bulk = bulk_write_rx.recv() => {
                     let Some(frame) = maybe_bulk else {
                         break;
                     };
-                    let write_res = tokio::time::timeout(WRITE_TIMEOUT, async {
-                        writer.write_all(&frame).await?;
-                        let mut frames = 1usize;
-                        let mut bytes = frame.len();
-                        // Always drain any newly-arrived priority frames ahead of additional bulk frames.
-                        while frames < MAX_COALESCED_FRAMES && bytes < MAX_COALESCED_BYTES {
-                            let next = match priority_write_rx.try_recv() {
-                                Ok(f) => f,
-                                Err(_) => match bulk_write_rx.try_recv() {
-                                    Ok(f) => f,
-                                    Err(_) => break,
-                                },
-                            };
-                            bytes = bytes.saturating_add(next.len());
-                            frames += 1;
-                            writer.write_all(&next).await?;
-                        }
-                        writer.flush().await
-                    })
-                    .await;
-                    match write_res {
-                        Ok(Ok(())) => {}
-                        Ok(Err(_)) => {
-                            exit_reason = Some("write error");
-                            break;
-                        }
-                        Err(_) => {
-                            exit_reason = Some("write timeout");
-                            break;
-                        }
+                    if let Err(reason) = write_bulk_coalesced(
+                        &mut writer,
+                        frame,
+                        &mut priority_write_rx,
+                        &mut bulk_write_rx,
+                        WRITE_TIMEOUT,
+                    )
+                    .await
+                    {
+                        exit_reason = Some(reason);
+                        break;
                     }
                 }
                 maybe_sid = async {
@@ -2193,47 +2406,49 @@ async fn send_event_with_wire_len_or_shutdown(
     try_on_shutdown: bool,
 ) -> bool {
     let lane_tx = event_tx.sender_for(&event);
-    let cost_kb = event_tx.permit_cost_kb(&event, wire_bytes);
     let mut byte_permits: Option<OwnedSemaphorePermit> = None;
 
-    // Acquire shared queued-byte budget for message payloads (lifecycle control events
-    // have cost_kb == 0 and never block on bulk-lane byte pressure).
-    if cost_kb > 0 {
-        let peer_down = peer_shutdown_rx.as_deref().is_some_and(|rx| *rx.borrow());
-        if peer_down || *manager_shutdown_rx.borrow() {
-            return false;
-        }
-        let permit_res = tokio::select! {
-            biased;
-            _ = lane_tx.closed() => return false,
-            changed = async {
-                match peer_shutdown_rx.as_deref_mut() {
-                    Some(rx) => rx.changed().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                if changed.is_err() || peer_shutdown_rx.as_deref().is_some_and(|rx| *rx.borrow()) {
-                    return false;
-                }
-                None
+    // Acquire independent per-lane queued-byte budget for message payloads (lifecycle
+    // control events return None from budget_for and never block on byte pressure).
+    if let Some((lane_budget, lane_max_kb)) = event_tx.budget_for(&event) {
+        let cost_kb = event_tx.permit_cost_kb(&event, wire_bytes, lane_max_kb);
+        if cost_kb > 0 {
+            let peer_down = peer_shutdown_rx.as_deref().is_some_and(|rx| *rx.borrow());
+            if peer_down || *manager_shutdown_rx.borrow() {
+                return false;
             }
-            changed = manager_shutdown_rx.changed() => {
-                if changed.is_err() || *manager_shutdown_rx.borrow() {
-                    return false;
+            let permit_res = tokio::select! {
+                biased;
+                _ = lane_tx.closed() => return false,
+                changed = async {
+                    match peer_shutdown_rx.as_deref_mut() {
+                        Some(rx) => rx.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if changed.is_err() || peer_shutdown_rx.as_deref().is_some_and(|rx| *rx.borrow()) {
+                        return false;
+                    }
+                    None
                 }
-                None
-            }
-            p = Arc::clone(&event_tx.byte_budget).acquire_many_owned(cost_kb) => {
-                match p {
-                    Ok(permit) => Some(permit),
-                    Err(_) => return false,
+                changed = manager_shutdown_rx.changed() => {
+                    if changed.is_err() || *manager_shutdown_rx.borrow() {
+                        return false;
+                    }
+                    None
                 }
+                p = Arc::clone(lane_budget).acquire_many_owned(cost_kb) => {
+                    match p {
+                        Ok(permit) => Some(permit),
+                        Err(_) => return false,
+                    }
+                }
+            };
+            if let Some(permit) = permit_res {
+                byte_permits = Some(permit);
+            } else {
+                return false;
             }
-        };
-        if let Some(permit) = permit_res {
-            byte_permits = Some(permit);
-        } else {
-            return false;
         }
     }
 
@@ -2438,9 +2653,6 @@ async fn process_buffered_frames(
                     }
                 }
                 gossip_stats.record_rx_unique(raw_bytes);
-                if let Some(cache) = recent_tx_cache {
-                    record_tx_for_txrr2(cache, table, tx_id, &tx.raw_transaction);
-                }
             }
             PeerMessage::Transactions(batch) => {
                 if let Some(dedup) = tx_dedup {
@@ -2450,9 +2662,6 @@ async fn process_buffered_frames(
                         let tx_id = tx.transaction_id();
                         if dedup.check_and_insert_from(tx_id.0, peer_id) {
                             gossip_stats.record_rx_unique(raw_bytes);
-                            if let Some(cache) = recent_tx_cache {
-                                record_tx_for_txrr2(cache, table, tx_id, &tx.raw_transaction);
-                            }
                             true
                         } else {
                             gossip_stats.record_rx_duplicate(raw_bytes);
@@ -2474,27 +2683,31 @@ async fn process_buffered_frames(
                 } else {
                     for tx in &batch.transactions {
                         gossip_stats.record_rx_unique(tx.raw_transaction.len() as u64);
-                        if let Some(cache) = recent_tx_cache {
-                            record_tx_for_txrr2(
-                                cache,
-                                table,
-                                tx.transaction_id(),
-                                &tx.raw_transaction,
-                            );
-                        }
                     }
                 }
             }
             PeerMessage::HaveShortTxs(have) => {
+                if !control_limiter.allow_have_short_txs() {
+                    tracing::trace!(%peer_id, "rate-limiting excess TMHaveShortTxs at peer edge");
+                    continue;
+                }
                 if let Some(reader) = txrr2_reader.as_deref_mut() {
                     let now = Instant::now();
                     reader.inflight_pulls.prune(now);
                     let mut suppressed = 0u64;
                     let mut to_pull = Vec::new();
+                    let mut seen_in_frame = HashSet::with_capacity(have.short_ids.len());
+                    let available_inflight = reader.inflight_pulls.remaining_capacity();
                     for &sid in &have.short_ids {
+                        if !seen_in_frame.insert(sid) {
+                            continue;
+                        }
                         if reader.shared.is_known_short_id(sid) {
                             suppressed += 1;
-                        } else if reader.inflight_pulls.insert(sid, now) {
+                        } else if !reader.inflight_pulls.contains(sid)
+                            && to_pull.len() < available_inflight
+                            && reader.have_short_ids_bucket.try_consume(1)
+                        {
                             to_pull.push(sid);
                         }
                     }
@@ -2502,7 +2715,15 @@ async fn process_buffered_frames(
                         gossip_stats.record_txrr2_suppressed(suppressed);
                     }
                     if !to_pull.is_empty() {
+                        let min_headroom = (bulk_write_tx.max_capacity() / 4).max(1);
                         for chunk in to_pull.chunks(MAX_GET_SHORT_TXS) {
+                            if bulk_write_tx.capacity() <= min_headroom {
+                                tracing::trace!(
+                                    %peer_id,
+                                    "deferring TMGetShortTxs pull to preserve bulk_write_tx headroom"
+                                );
+                                break;
+                            }
                             let req = PeerMessage::GetShortTxs(TMGetShortTxs {
                                 short_ids: chunk.to_vec(),
                             });
@@ -2510,7 +2731,12 @@ async fn process_buffered_frames(
                             if req.encode_frame(&mut frame).is_ok()
                                 && bulk_write_tx.try_send(frame.freeze()).is_ok()
                             {
+                                for &sid in chunk {
+                                    let _ = reader.inflight_pulls.insert(sid, now);
+                                }
                                 gossip_stats.record_txrr2_pulled(chunk.len() as u64);
+                            } else {
+                                break;
                             }
                         }
                     }
@@ -3579,5 +3805,370 @@ mod tests {
             assert!(lim.allow_validation());
         }
         assert!(!lim.allow_validation());
+        for _ in 0..64 {
+            assert!(lim.allow_have_short_txs());
+        }
+        assert!(!lim.allow_have_short_txs());
+    }
+
+    #[tokio::test]
+    async fn bulk_byte_budget_exhaustion_does_not_block_priority_or_data_events() {
+        let pk = test_pubkey();
+        let (tx, mut rx) = OverlayEventSender::channel_with_lane_byte_budgets(8, 8, 8, 8, 16);
+        let (_shutdown_tx, mut mgr_shutdown_rx) = watch::channel(false);
+
+        let big_bulk = move |tag: u8| OverlayEvent::Message {
+            peer_id: PeerId(1),
+            public_key: pk,
+            message: PeerMessage::Transaction(TMTransaction {
+                raw_transaction: vec![tag; 8 * 1024],
+                status: TransactionStatus::TsNew,
+                receive_timestamp: None,
+                deferred: None,
+            }),
+        };
+
+        // Exhaust the 16 KiB bulk byte budget.
+        assert!(send_event_or_shutdown(&tx, big_bulk(1), None, &mut mgr_shutdown_rx, false).await);
+        assert!(send_event_or_shutdown(&tx, big_bulk(2), None, &mut mgr_shutdown_rx, false).await);
+
+        // Queue a pending FIFO waiter on the bulk byte budget.
+        let tx_waiter = tx.clone();
+        let mut mgr_rx_waiter = mgr_shutdown_rx.clone();
+        let bulk_waiter = tokio::spawn(async move {
+            send_event_or_shutdown(&tx_waiter, big_bulk(3), None, &mut mgr_rx_waiter, false).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Priority consensus and data-lane events must NOT be blocked by the exhausted
+        // bulk budget or its pending FIFO waiter.
+        let propose_ev = OverlayEvent::Message {
+            peer_id: PeerId(2),
+            public_key: pk,
+            message: PeerMessage::ProposeSet(crate::messages::TMProposeSet {
+                propose_seq: 1,
+                current_tx_hash: Hash256([0x11; 32]),
+                node_pub_key: vec![0x02; 33],
+                close_time: 100,
+                signature: vec![0x30; 64],
+                previous_ledger: Hash256([0x22; 32]),
+                added_transactions: Vec::new(),
+                removed_transactions: Vec::new(),
+                hops: None,
+                checked_signature: None,
+                sig_preverified: false,
+            }),
+        };
+        let data_ev = OverlayEvent::Message {
+            peer_id: PeerId(2),
+            public_key: pk,
+            message: PeerMessage::LedgerData(crate::messages::TMLedgerData {
+                ledger_hash: Hash256([0x33; 32]),
+                ledger_seq: 10,
+                info_type: TMLedgerInfoType::LiBase,
+                nodes: Vec::new(),
+                request_cookie: None,
+                error: None,
+            }),
+        };
+
+        let prio_res = tokio::time::timeout(
+            Duration::from_millis(100),
+            send_event_or_shutdown(&tx, propose_ev, None, &mut mgr_shutdown_rx, false),
+        )
+        .await
+        .expect("priority event must not block on bulk byte budget");
+        assert!(prio_res);
+
+        let data_res = tokio::time::timeout(
+            Duration::from_millis(100),
+            send_event_or_shutdown(&tx, data_ev, None, &mut mgr_shutdown_rx, false),
+        )
+        .await
+        .expect("data event must not block on bulk byte budget");
+        assert!(data_res);
+
+        // Priority event is delivered first.
+        assert!(rx.recv().await.unwrap().is_priority());
+        rx.close();
+        let _ = bulk_waiter.await;
+    }
+
+    #[tokio::test]
+    async fn recent_tx_cache_enforces_byte_budget_and_ignores_unvalidated_peer_edge_txs() {
+        // 1. RecentTxCache enforces both per-entry and total byte caps via FIFO eviction.
+        let cache = RecentTxCache::with_limits(4_096, 64 * 1024, 16 * 1024);
+        assert!(!cache.insert(Hash256([0xFF; 32]), Bytes::from(vec![0xAA; 16 * 1024 + 1])));
+        assert_eq!(cache.total_bytes(), 0);
+        assert_eq!(cache.len(), 0);
+
+        for i in 0u32..64 {
+            let mut h = [0u8; 32];
+            h[..4].copy_from_slice(&i.to_le_bytes());
+            assert!(cache.insert(Hash256(h), Bytes::from(vec![0xBB; 8 * 1024])));
+            assert!(cache.total_bytes() <= 64 * 1024);
+        }
+        assert_eq!(cache.total_bytes(), 64 * 1024);
+        assert_eq!(cache.len(), 8);
+
+        // 2. Unvalidated inbound TMTransactions (4096 junk entries) and 1 MiB TMTransaction
+        //    must NOT populate RecentTxCache or evict previously relayed valid transactions.
+        let valid_hash = Hash256([0x77; 32]);
+        let valid_bytes = Bytes::from_static(b"validated-relayed-tx");
+        let shared_cache = RecentTxCache::new(TXRR2_RECENT_TX_CACHE_CAP);
+        assert!(shared_cache.insert(valid_hash, valid_bytes.clone()));
+        let bytes_before = shared_cache.total_bytes();
+
+        let pk = test_pubkey();
+        let mut read_buf = BytesMut::new();
+        let junk_batch = TMTransactions {
+            transactions: (0u32..4_096)
+                .map(|i| TMTransaction {
+                    raw_transaction: i.to_le_bytes().to_vec(),
+                    status: TransactionStatus::TsNew,
+                    receive_timestamp: None,
+                    deferred: None,
+                })
+                .collect(),
+        };
+        PeerMessage::Transactions(junk_batch)
+            .encode_frame(&mut read_buf)
+            .unwrap();
+        let big_unvalidated = TMTransaction {
+            raw_transaction: vec![0xCC; 512 * 1024],
+            status: TransactionStatus::TsNew,
+            receive_timestamp: None,
+            deferred: None,
+        };
+        PeerMessage::Transaction(big_unvalidated)
+            .encode_frame(&mut read_buf)
+            .unwrap();
+
+        let (event_tx, _event_rx) = OverlayEventSender::channel(64, 64);
+        let (write_tx, _write_rx) = mpsc::channel(16);
+        let (bulk_write_tx, _bulk_write_rx) = mpsc::channel(16);
+        let (_s_tx, mut shutdown_rx) = watch::channel(false);
+        let (_m_tx, mut mgr_shutdown_rx) = watch::channel(false);
+        let info = Arc::new(RwLock::new(PeerInfo {
+            id: PeerId(1),
+            addr: "127.0.0.1:51235".parse().unwrap(),
+            direction: PeerDirection::Inbound,
+            tls: false,
+            tls_version: None,
+            user_agent: None,
+            state: PeerState::Active,
+            protocol_version: ProtocolVersion { major: 2, minor: 1 },
+            public_key: pk,
+            closed_ledger: None,
+            previous_ledger: None,
+            ledger_seq: None,
+            node_status: None,
+            tracking: TrackingState::Unknown,
+            latency: None,
+        }));
+        let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
+        let pings_sent = AtomicU64::new(0);
+        let gossip_stats = GossipStats::default();
+        let dedup = TxDedupFilter::new(65_536);
+        let trusted = RwLock::new(None);
+        let mut pending_ping = None;
+        let mut control_limiter = PeerControlLimiter::default();
+        let mut read_buf_oversized = false;
+
+        process_buffered_frames(
+            PeerId(1),
+            pk,
+            &mut read_buf,
+            &mut read_buf_oversized,
+            &mut pending_ping,
+            &mut control_limiter,
+            &info,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut shutdown_rx,
+            &mut mgr_shutdown_rx,
+            false,
+            Some(&dedup),
+            Some(&shared_cache),
+            None,
+            &trusted,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(shared_cache.get(&valid_hash), Some(valid_bytes));
+        assert_eq!(shared_cache.total_bytes(), bytes_before);
+        assert_eq!(shared_cache.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn have_short_txs_flood_is_rate_limited_preserves_headroom_and_fails_closed() {
+        let pk = test_pubkey();
+        let key = [0x5Au8; 16];
+        let known_hash = Hash256([0x11; 32]);
+        let known_sid = short_tx_id(&key, &known_hash);
+        let (sid_tx, _sid_rx) = mpsc::channel(64);
+        let shared = Arc::new(Txrr2PeerState::new(key, sid_tx, &[known_hash]));
+        let mut txrr2_reader = Txrr2ReaderState::new(shared);
+
+        let (event_tx, _event_rx) = OverlayEventSender::channel(64, 64);
+        let (write_tx, _write_rx) = mpsc::channel(16);
+        let (bulk_write_tx, mut bulk_write_rx) = mpsc::channel(32);
+        let (_s_tx, mut shutdown_rx) = watch::channel(false);
+        let (_m_tx, mut mgr_shutdown_rx) = watch::channel(false);
+        let info = Arc::new(RwLock::new(PeerInfo {
+            id: PeerId(1),
+            addr: "127.0.0.1:51235".parse().unwrap(),
+            direction: PeerDirection::Inbound,
+            tls: false,
+            tls_version: None,
+            user_agent: None,
+            state: PeerState::Active,
+            protocol_version: ProtocolVersion { major: 2, minor: 1 },
+            public_key: pk,
+            closed_ledger: None,
+            previous_ledger: None,
+            ledger_seq: None,
+            node_status: None,
+            tracking: TrackingState::Unknown,
+            latency: None,
+        }));
+        let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
+        let pings_sent = AtomicU64::new(0);
+        let gossip_stats = GossipStats::default();
+        let trusted = RwLock::new(None);
+        let mut pending_ping = None;
+        let mut control_limiter = PeerControlLimiter::default();
+        let mut read_buf_oversized = false;
+
+        // 1. Intra-frame duplicate known short IDs only count once in suppression stats.
+        let mut read_buf = BytesMut::new();
+        PeerMessage::HaveShortTxs(TMHaveShortTxs {
+            short_ids: vec![known_sid; 512],
+        })
+        .encode_frame(&mut read_buf)
+        .unwrap();
+        process_buffered_frames(
+            PeerId(1),
+            pk,
+            &mut read_buf,
+            &mut read_buf_oversized,
+            &mut pending_ping,
+            &mut control_limiter,
+            &info,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut shutdown_rx,
+            &mut mgr_shutdown_rx,
+            false,
+            None,
+            None,
+            Some(&mut txrr2_reader),
+            &trusted,
+        )
+        .await
+        .unwrap();
+        assert_eq!(gossip_stats.snapshot().txrr2_short_ids_suppressed_total, 1);
+
+        // 2. Flood 200 frames x 512 unique random short IDs.
+        let mut next_id = 1_000_000u64;
+        for _ in 0..200 {
+            let short_ids: Vec<u64> = (0..512)
+                .map(|_| {
+                    next_id += 1;
+                    if next_id == known_sid {
+                        next_id += 1;
+                    }
+                    next_id
+                })
+                .collect();
+            PeerMessage::HaveShortTxs(TMHaveShortTxs { short_ids })
+                .encode_frame(&mut read_buf)
+                .unwrap();
+        }
+        process_buffered_frames(
+            PeerId(1),
+            pk,
+            &mut read_buf,
+            &mut read_buf_oversized,
+            &mut pending_ping,
+            &mut control_limiter,
+            &info,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut shutdown_rx,
+            &mut mgr_shutdown_rx,
+            false,
+            None,
+            None,
+            Some(&mut txrr2_reader),
+            &trusted,
+        )
+        .await
+        .unwrap();
+
+        // Headroom must remain in bulk_write_tx for OverlayHandle::send_to.
+        assert!(
+            bulk_write_tx.capacity() > 0,
+            "bulk_write_tx must retain headroom under TMHaveShortTxs flood"
+        );
+        assert!(bulk_write_tx.try_send(Bytes::from_static(b"ledger")).is_ok());
+
+        // Count queued TMGetShortTxs frames (must be bounded by the 1024-ID burst = <= 4 frames).
+        let mut queued_get_frames = 0usize;
+        let mut pulled_ids = Vec::new();
+        while let Ok(frame) = bulk_write_rx.try_recv() {
+            if frame.as_ref() == b"ledger" {
+                continue;
+            }
+            let mut bm = BytesMut::from(frame.as_ref());
+            let (mt, payload) = try_decode_frame(&mut bm).unwrap().unwrap();
+            if let PeerMessage::GetShortTxs(req) = PeerMessage::decode(mt, &payload).unwrap() {
+                queued_get_frames += 1;
+                pulled_ids.extend(req.short_ids);
+            }
+        }
+        assert!(
+            queued_get_frames <= 4 && queued_get_frames >= 1,
+            "expected 1..=4 rate-limited TMGetShortTxs frames, got {queued_get_frames}"
+        );
+        assert_eq!(pulled_ids.len(), txrr2_reader.inflight_pulls.set.len());
+        // Active entries in inflight_pulls must not be evicted when full (fail-closed).
+        assert!(txrr2_reader.inflight_pulls.contains(pulled_ids[0]));
+        assert!(!txrr2_reader.inflight_pulls.contains(next_id));
+    }
+
+    #[test]
+    fn is_priority_outbound_promotes_li_ts_candidate_and_li_base_get_ledger() {
+        let make_req = |itype| {
+            PeerMessage::GetLedger(crate::messages::TMGetLedger {
+                itype,
+                ltype: None,
+                ledger_hash: Some(Hash256([0x44; 32])),
+                ledger_seq: None,
+                node_ids: Vec::new(),
+                request_cookie: None,
+                query_type: None,
+                query_depth: None,
+            })
+        };
+        assert!(is_priority_outbound(&make_req(
+            TMLedgerInfoType::LiTsCandidate
+        )));
+        assert!(is_priority_outbound(&make_req(TMLedgerInfoType::LiBase)));
+        assert!(!is_priority_outbound(&make_req(TMLedgerInfoType::LiTxNode)));
+        assert!(!is_priority_outbound(&make_req(TMLedgerInfoType::LiAsNode)));
     }
 }

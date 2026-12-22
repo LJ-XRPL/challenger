@@ -519,7 +519,9 @@ impl FlatState {
         // see the relocated leaf locations and never emit undo pointers into `sources`.
         let source_set: HashSet<u32> = output.source_ids.iter().copied().collect();
         let oldest = self.versions.front().map(|v| v.seq).unwrap_or(0);
-        let wanted_undo = collect_wanted_undo(&self.journal.read_all()?, oldest, &source_set);
+        let journal_entries = self.journal.read_all()?;
+        let checkpoint_journal_len = journal_entries.len();
+        let wanted_undo = collect_wanted_undo(&journal_entries, oldest, &source_set);
         let mut undo_remap: HashMap<Loc, Loc> = HashMap::with_capacity(wanted_undo.len());
         if !wanted_undo.is_empty() {
             for &(_, old_loc, new_loc, _) in &output.leaf_relocations {
@@ -550,6 +552,7 @@ impl FlatState {
             durable,
             checkpoint_seq,
             checkpoint_root,
+            checkpoint_journal_len,
             checkpoint_bytes,
             meta,
             arena,
@@ -594,6 +597,7 @@ impl FlatState {
             true,
             pending.checkpoint_seq,
             pending.checkpoint_root,
+            Some(pending.checkpoint_journal_len),
         )?;
 
         self.compaction_gen = self.compaction_gen.wrapping_add(1);
@@ -647,6 +651,7 @@ pub struct PendingCompactionCommit {
     durable: bool,
     checkpoint_seq: u32,
     checkpoint_root: crate::Hash,
+    checkpoint_journal_len: usize,
     checkpoint_bytes: u64,
     meta: Vec<u8>,
     arena: ArenaSnapshot,

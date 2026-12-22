@@ -210,9 +210,30 @@ impl FlatState {
         }
 
         let ckpt_root = self.root_hash();
+        let ckpt_header = self
+            .latest()
+            .expect("checkpoint holds a version")
+            .header
+            .clone();
         let ckpt_idx = entries
             .iter()
-            .position(|e| e.kind != KIND_BULK_START && e.seq == ckpt_seq && e.root == ckpt_root);
+            .rposition(|e| {
+                e.kind != KIND_BULK_START
+                    && e.seq == ckpt_seq
+                    && e.root == ckpt_root
+                    && e.header == ckpt_header
+                    && (e.flags & FLAG_RANGE_DROPPED != 0
+                        || (e.start == (0, 0) && e.end == (0, 0))
+                        || self.log.seg(e.start.0).is_some_and(|s| e.end.1 <= s.len))
+            })
+            .or_else(|| {
+                entries.iter().rposition(|e| {
+                    e.kind != KIND_BULK_START
+                        && e.seq == ckpt_seq
+                        && e.root == ckpt_root
+                        && e.header == ckpt_header
+                })
+            });
         let mut kept: Vec<Entry> = Vec::new();
         let mut later: Vec<Entry> = Vec::new();
         for (idx, e) in entries.into_iter().enumerate() {
@@ -235,7 +256,11 @@ impl FlatState {
         // If the journal lost the checkpoint's own ledger (it was cut short), the
         // checkpoint still holds that ledger in full: restart the journal from it.
         let mut rewrite = false;
-        if kept.last().map(|e| e.seq) != Some(ckpt_seq) {
+        if kept
+            .last()
+            .map(|e| (e.seq, e.root, e.header.as_slice()))
+            != Some((ckpt_seq, ckpt_root, ckpt_header.as_slice()))
+        {
             let n = self.versions.len();
             let (prev_seq, prev_root) = if n >= 2 {
                 (self.versions[n - 2].seq, self.versions[n - 2].root_hash)
@@ -896,17 +921,17 @@ impl FlatState {
     /// reconstructed root against the journal. Stops quietly at the first entry
     /// that cannot be used.
     fn restore_history(&mut self, entries: &[Entry]) -> Result<(), FlatStateError> {
-        for e in entries.iter().rev() {
+        for (idx, e) in entries.iter().enumerate().rev() {
             if self.versions.len() >= self.cfg.retention as usize
                 || e.kind != KIND_LEDGER
                 // Sequence 0 is the empty store before the first ledger, not a ledger.
                 || e.prev_seq == 0
                 || e.flags & FLAG_UNDO_DROPPED != 0
-                || self.versions.front().map(|v| v.seq) != Some(e.seq)
+                || self.versions.front().map(|v| (v.seq, v.root_hash)) != Some((e.seq, e.root))
             {
                 break;
             }
-            if !self.restore_previous(e, entries)? {
+            if !self.restore_previous(e, &entries[..idx])? {
                 break;
             }
             self.recovery.restored_ledgers += 1;
@@ -969,7 +994,8 @@ impl FlatState {
         newer.garbage_leaf = out.created_leaf.clone();
         let header = entries
             .iter()
-            .find(|p| p.seq == e.prev_seq)
+            .rev()
+            .find(|p| p.kind != KIND_BULK_START && p.seq == e.prev_seq && p.root == e.prev_root)
             .map(|p| p.header.clone())
             .unwrap_or_default();
         let (prev_objects, prev_inner) = out.counts(objects, inner_nodes);

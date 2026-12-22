@@ -4,6 +4,7 @@
 //! `MPTokenAuthorize.cpp`, and `MPTokenHelpers.cpp`.
 
 use xrpl_codec::{sf, LedgerEntryType, STObject, K_MAX_MP_TOKEN_AMOUNT};
+use xrpl_crypto::elgamal::is_valid_compressed_point;
 
 use crate::amendments::feature_ids;
 use crate::directory::{owner_dir_add, owner_dir_remove};
@@ -430,6 +431,22 @@ impl Transactor for MPTokenIssuanceSet {
         if has_holder && (has_issuer_key || has_auditor_key) {
             return TER::TemMalformed;
         }
+        if has_issuer_key
+            && !ctx
+                .tx
+                .get_vl(&sf::ISSUER_ENCRYPTION_KEY)
+                .is_some_and(is_valid_compressed_point)
+        {
+            return TER::TemMalformed;
+        }
+        if has_auditor_key
+            && !ctx
+                .tx
+                .get_vl(&sf::AUDITOR_ENCRYPTION_KEY)
+                .is_some_and(is_valid_compressed_point)
+        {
+            return TER::TemMalformed;
+        }
 
         TER::TesSuccess
     }
@@ -664,19 +681,44 @@ impl Transactor for MPTokenIssuanceSet {
             }
         }
 
+        let can_rotate_key = ctx
+            .view
+            .rules()
+            .enabled(&feature_ids::CONFIDENTIAL_MPT_KEY_ROTATION);
+
         if let Some(issuer_key) = ctx.tx.get_vl(&sf::ISSUER_ENCRYPTION_KEY) {
             if issuer_key.is_empty() {
-                sle.remove(&sf::ISSUER_ENCRYPTION_KEY);
-            } else {
-                sle.set_vl(sf::ISSUER_ENCRYPTION_KEY, issuer_key.to_vec())?;
+                return Ok(TER::TecInternal);
+            }
+            let rotating = sle.contains(&sf::ISSUER_ENCRYPTION_KEY);
+            sle.set_vl(sf::ISSUER_ENCRYPTION_KEY, issuer_key.to_vec())?;
+            if can_rotate_key && rotating {
+                let Some(next_epoch) = sle
+                    .get_u32(&sf::ISSUER_KEY_EPOCH)
+                    .unwrap_or(0)
+                    .checked_add(1)
+                else {
+                    return Ok(TER::TecInternal);
+                };
+                sle.set_u32(sf::ISSUER_KEY_EPOCH, next_epoch)?;
             }
         }
 
         if let Some(auditor_key) = ctx.tx.get_vl(&sf::AUDITOR_ENCRYPTION_KEY) {
             if auditor_key.is_empty() {
-                sle.remove(&sf::AUDITOR_ENCRYPTION_KEY);
-            } else {
-                sle.set_vl(sf::AUDITOR_ENCRYPTION_KEY, auditor_key.to_vec())?;
+                return Ok(TER::TecInternal);
+            }
+            let rotating = sle.contains(&sf::AUDITOR_ENCRYPTION_KEY);
+            sle.set_vl(sf::AUDITOR_ENCRYPTION_KEY, auditor_key.to_vec())?;
+            if can_rotate_key && rotating {
+                let Some(next_epoch) = sle
+                    .get_u32(&sf::AUDITOR_KEY_EPOCH)
+                    .unwrap_or(0)
+                    .checked_add(1)
+                else {
+                    return Ok(TER::TecInternal);
+                };
+                sle.set_u32(sf::AUDITOR_KEY_EPOCH, next_epoch)?;
             }
         }
 
@@ -883,5 +925,242 @@ impl Transactor for MPTokenAuthorize {
         }
         ctx.view.update(tok_k.key, sle_mpt)?;
         Ok(TER::TesSuccess)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::amendments::Rules;
+    use crate::fees::FeeSettings;
+    use crate::flags::{ApplyFlags, TF_FULLY_CANONICAL_SIG};
+    use crate::helpers::create_account_root;
+    use crate::tx::{preflight_tx, TransactionEngine};
+    use crate::view::OpenView;
+    use xrpl_codec::{sign_transaction, Hash192, STAmount, TransactionType};
+    use xrpl_crypto::elgamal::encrypt_canonical_zero;
+    use xrpl_crypto::{KeyType, Seed};
+
+    const KEY_1: &str = "0279BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798";
+    const KEY_2: &str = "02C6047F9441ED7D6D3045406E95C07CD85C778E4B8CEF3CA7ABAC09B95C709EE5";
+    const KEY_3: &str = "034F355BDCB7CC0AF728EF3CCEB9615D90684BB5B2CA5F859AB0F0B704075871AA";
+
+    fn unhex(s: &str) -> Vec<u8> {
+        hex::decode(s).unwrap()
+    }
+
+    #[test]
+    fn mptoken_issuance_set_validates_encryption_keys_and_increments_epochs() {
+        let (issuer_pk, issuer_sk) = Seed::from_bytes([21u8; 16])
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (holder_pk, holder_sk) = Seed::from_bytes([22u8; 16])
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (dest_pk, _) = Seed::from_bytes([23u8; 16])
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let issuer = issuer_pk.account_id();
+        let holder = holder_pk.account_id();
+        let dest = dest_pk.account_id();
+        let mpt_id = Keylet::make_mpt_id(1, &issuer);
+        let iss_k = Keylet::mptoken_issuance(&mpt_id);
+
+        let rules = Rules::from_ids([
+            feature_ids::ENFORCE_INVARIANTS,
+            feature_ids::MP_TOKENS_V1,
+            feature_ids::DYNAMIC_MPT,
+            feature_ids::CONFIDENTIAL_TRANSFER,
+            feature_ids::CONFIDENTIAL_MPT_KEY_ROTATION,
+        ]);
+        let mut view = OpenView::genesis(rules.clone(), FeeSettings::default(), true);
+        for acct in [issuer, holder, dest] {
+            let sle = create_account_root(acct, 100_000_000, 1).unwrap();
+            view.raw_insert(Keylet::account(&acct).key, &sle).unwrap();
+        }
+        view.header_mut().drops = 300_000_000;
+        view.header_mut().ledger_seq = 2;
+
+        let mut iss = STObject::new();
+        iss.set_u16(
+            sf::LEDGER_ENTRY_TYPE,
+            LedgerEntryType::MPTokenIssuance.as_u16(),
+        )
+        .unwrap();
+        iss.set_u32(
+            sf::FLAGS,
+            LSF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE | LSF_MPT_CAN_TRANSFER,
+        )
+        .unwrap();
+        iss.set_account(sf::ISSUER, issuer).unwrap();
+        iss.set_u32(sf::SEQUENCE, 1).unwrap();
+        iss.set_u64(sf::OUTSTANDING_AMOUNT, 100).unwrap();
+        iss.set_u64(sf::CONFIDENTIAL_OUTSTANDING_AMOUNT, 100)
+            .unwrap();
+        iss.set_u64(sf::OWNER_NODE, 0).unwrap();
+        view.raw_insert(iss_k.key, &iss).unwrap();
+
+        let make_set = |seq: u32, extra: &dyn Fn(&mut STObject)| {
+            let mut tx = STObject::new();
+            tx.set_u16(
+                sf::TRANSACTION_TYPE,
+                TransactionType::MPTokenIssuanceSet.as_u16(),
+            )
+            .unwrap();
+            tx.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG).unwrap();
+            tx.set_account(sf::ACCOUNT, issuer).unwrap();
+            tx.set_u32(sf::SEQUENCE, seq).unwrap();
+            tx.set_amount(sf::FEE, STAmount::xrp(1_000).unwrap())
+                .unwrap();
+            tx.set_h192(sf::MPTOKEN_ISSUANCE_ID, Hash192(mpt_id))
+                .unwrap();
+            extra(&mut tx);
+            sign_transaction(&mut tx, &issuer_pk.0, issuer_sk.as_secret_key()).unwrap();
+            tx
+        };
+
+        // 1. Empty and malformed encryption keys must be rejected in preflight.
+        for bad_key in [vec![], vec![0x02; 32], vec![0x04; 33], vec![0x02; 34]] {
+            let bad_issuer = make_set(1, &|tx| {
+                tx.set_vl(sf::ISSUER_ENCRYPTION_KEY, bad_key.clone())
+                    .unwrap();
+            });
+            assert_eq!(
+                preflight_tx(&rules, &bad_issuer, ApplyFlags::NONE, None, None),
+                TER::TemMalformed
+            );
+            let bad_auditor = make_set(1, &|tx| {
+                tx.set_vl(sf::AUDITOR_ENCRYPTION_KEY, bad_key.clone())
+                    .unwrap();
+            });
+            assert_eq!(
+                preflight_tx(&rules, &bad_auditor, ApplyFlags::NONE, None, None),
+                TER::TemMalformed
+            );
+        }
+
+        let engine = TransactionEngine::new();
+
+        // 2. Register initial IssuerEncryptionKey and AuditorEncryptionKey (epochs stay absent/0).
+        let reg_tx = make_set(1, &|tx| {
+            tx.set_vl(sf::ISSUER_ENCRYPTION_KEY, unhex(KEY_1)).unwrap();
+            tx.set_vl(sf::AUDITOR_ENCRYPTION_KEY, unhex(KEY_2)).unwrap();
+        });
+        assert_eq!(
+            engine
+                .apply(&mut view, &reg_tx, ApplyFlags::NONE)
+                .unwrap()
+                .ter,
+            TER::TesSuccess
+        );
+        let iss_sle = view.read(&iss_k).unwrap().unwrap();
+        assert_eq!(
+            iss_sle.get_vl(&sf::ISSUER_ENCRYPTION_KEY),
+            Some(unhex(KEY_1).as_slice())
+        );
+        assert_eq!(iss_sle.get_u32(&sf::ISSUER_KEY_EPOCH), None);
+        assert_eq!(iss_sle.get_u32(&sf::AUDITOR_KEY_EPOCH), None);
+
+        // Insert a holder MPToken whose mirrors are at epoch 0 (current before rotation).
+        let zero_holder = encrypt_canonical_zero(&unhex(KEY_3), &holder.0, &mpt_id).unwrap();
+        let zero_issuer = encrypt_canonical_zero(&unhex(KEY_1), &holder.0, &mpt_id).unwrap();
+        let zero_auditor = encrypt_canonical_zero(&unhex(KEY_2), &holder.0, &mpt_id).unwrap();
+        let tok_k = Keylet::mptoken(&iss_k.key, &holder);
+        let mut tok = STObject::new();
+        tok.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::MPToken.as_u16())
+            .unwrap();
+        tok.set_u32(sf::FLAGS, 0).unwrap();
+        tok.set_account(sf::ACCOUNT, holder).unwrap();
+        tok.set_h192(sf::MPTOKEN_ISSUANCE_ID, Hash192(mpt_id))
+            .unwrap();
+        tok.set_u64(sf::OWNER_NODE, 0).unwrap();
+        tok.set_vl(sf::HOLDER_ENCRYPTION_KEY, unhex(KEY_3)).unwrap();
+        tok.set_vl(sf::CONFIDENTIAL_BALANCE_SPENDING, zero_holder.to_vec())
+            .unwrap();
+        tok.set_vl(sf::CONFIDENTIAL_BALANCE_INBOX, zero_holder.to_vec())
+            .unwrap();
+        tok.set_vl(sf::ISSUER_ENCRYPTED_BALANCE, zero_issuer.to_vec())
+            .unwrap();
+        tok.set_vl(sf::AUDITOR_ENCRYPTED_BALANCE, zero_auditor.to_vec())
+            .unwrap();
+        view.raw_insert(tok_k.key, &tok).unwrap();
+
+        let dst_k = Keylet::mptoken(&iss_k.key, &dest);
+        let mut dst_tok = tok.clone();
+        dst_tok.set_account(sf::ACCOUNT, dest).unwrap();
+        view.raw_insert(dst_k.key, &dst_tok).unwrap();
+
+        // 3. Rotate IssuerEncryptionKey and AuditorEncryptionKey; both epochs must increment to 1.
+        let rot_tx = make_set(2, &|tx| {
+            tx.set_vl(sf::ISSUER_ENCRYPTION_KEY, unhex(KEY_2)).unwrap();
+            tx.set_vl(sf::AUDITOR_ENCRYPTION_KEY, unhex(KEY_3)).unwrap();
+        });
+        assert_eq!(
+            engine
+                .apply(&mut view, &rot_tx, ApplyFlags::NONE)
+                .unwrap()
+                .ter,
+            TER::TesSuccess
+        );
+        let iss_sle = view.read(&iss_k).unwrap().unwrap();
+        assert_eq!(
+            iss_sle.get_vl(&sf::ISSUER_ENCRYPTION_KEY),
+            Some(unhex(KEY_2).as_slice())
+        );
+        assert_eq!(
+            iss_sle.get_vl(&sf::AUDITOR_ENCRYPTION_KEY),
+            Some(unhex(KEY_3).as_slice())
+        );
+        assert_eq!(iss_sle.get_u32(&sf::ISSUER_KEY_EPOCH), Some(1));
+        assert_eq!(iss_sle.get_u32(&sf::AUDITOR_KEY_EPOCH), Some(1));
+
+        // 4. Holder's mirror is now stale (epoch 0 != 1), so ConfidentialMPTSend must return TecNoPermission.
+        let mut send_tx = STObject::new();
+        send_tx
+            .set_u16(
+                sf::TRANSACTION_TYPE,
+                TransactionType::ConfidentialMPTSend.as_u16(),
+            )
+            .unwrap();
+        send_tx.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG).unwrap();
+        send_tx.set_account(sf::ACCOUNT, holder).unwrap();
+        send_tx.set_account(sf::DESTINATION, dest).unwrap();
+        send_tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        send_tx
+            .set_amount(sf::FEE, STAmount::xrp(1_000).unwrap())
+            .unwrap();
+        send_tx
+            .set_h192(sf::MPTOKEN_ISSUANCE_ID, Hash192(mpt_id))
+            .unwrap();
+        send_tx
+            .set_vl(sf::SENDER_ENCRYPTED_AMOUNT, zero_holder.to_vec())
+            .unwrap();
+        send_tx
+            .set_vl(sf::DESTINATION_ENCRYPTED_AMOUNT, zero_holder.to_vec())
+            .unwrap();
+        send_tx
+            .set_vl(sf::ISSUER_ENCRYPTED_AMOUNT, zero_issuer.to_vec())
+            .unwrap();
+        send_tx
+            .set_vl(sf::AUDITOR_ENCRYPTED_AMOUNT, zero_auditor.to_vec())
+            .unwrap();
+        send_tx.set_vl(sf::AMOUNT_COMMITMENT, unhex(KEY_1)).unwrap();
+        send_tx
+            .set_vl(sf::BALANCE_COMMITMENT, unhex(KEY_1))
+            .unwrap();
+        send_tx.set_vl(sf::ZK_PROOF, vec![0u8; 946]).unwrap();
+        sign_transaction(&mut send_tx, &holder_pk.0, holder_sk.as_secret_key()).unwrap();
+
+        let send_ctx = PreclaimContext {
+            view: &view,
+            tx: &send_tx,
+            tx_id: xrpl_crypto::Hash256::ZERO,
+            flags: ApplyFlags::NONE,
+            parent_batch_id: None,
+        };
+        assert_eq!(
+            crate::tx::ConfidentialMPTSend.preclaim(&send_ctx),
+            TER::TecNoPermission
+        );
     }
 }

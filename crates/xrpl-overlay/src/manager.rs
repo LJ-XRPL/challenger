@@ -25,7 +25,8 @@ use crate::messages::{
     TMValidation,
 };
 use crate::peer::{
-    create_and_spawn_peer, is_priority_outbound, record_tx_for_txrr2, GossipStats,
+    create_and_spawn_peer, is_priority_outbound, record_tx_for_txrr2, record_txs_for_txrr2,
+    GossipStats,
     GossipStatsSnapshot, OverlayEventReceiver, OverlayEventSender, PeerDirection, PeerHandle,
     PeerId, PeerInfo, PeerSessionArgs, PeerTable, RecentTxCache, SeenPeers, TxDedupFilter,
     DEFAULT_TX_BATCH_LINGER, DEFAULT_TX_DEDUP_CAPACITY, TXRR2_RECENT_TX_CACHE_CAP,
@@ -479,16 +480,13 @@ impl OverlayHandle {
                     );
                 }
                 PeerMessage::Transactions(batch) => {
+                    let mut cached = Vec::with_capacity(batch.transactions.len());
                     for tx in &batch.transactions {
                         let tx_hash = tx.transaction_id();
                         dedup.mark_seen(tx_hash.0);
-                        record_tx_for_txrr2(
-                            &self.inner.recent_tx_cache,
-                            &self.inner.table,
-                            tx_hash,
-                            &tx.raw_transaction,
-                        );
+                        cached.push((tx_hash, tx.raw_transaction.as_slice()));
                     }
+                    record_txs_for_txrr2(&self.inner.recent_tx_cache, &self.inner.table, &cached);
                 }
                 _ => {}
             }
@@ -2455,5 +2453,109 @@ mod tests {
 
         hub.shutdown().await;
         legacy.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn writer_task_does_not_starve_bulk_get_ledger_under_continuous_tx_traffic() {
+        let (pk_a, sk_a) = Seed::from_passphrase("writer-fairness-a")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (pk_b, sk_b) = Seed::from_passphrase("writer-fairness-b")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+
+        let mut cfg_a = OverlayConfig::new(pk_a, sk_a, "127.0.0.1:0".parse().unwrap());
+        cfg_a.tx_batch_linger = Duration::ZERO;
+        cfg_a.write_queue_capacity = 64;
+        let (node_a, mut rx_a) = OverlayManager::start(cfg_a).await.unwrap();
+        let (node_b, mut rx_b) = OverlayManager::start(OverlayConfig::new(
+            pk_b,
+            sk_b,
+            "127.0.0.1:0".parse().unwrap(),
+        ))
+        .await
+        .unwrap();
+
+        let a_to_b = node_a.connect(node_b.local_addr()).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx_a.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx_b.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Continuously keep tx_batch_rx populated while requesting both a bulk LiTxNode
+        // TMGetLedger and a priority LiTsCandidate TMGetLedger.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_tx = Arc::clone(&stop);
+        let node_a_tx = node_a.clone();
+        let tx_flood = tokio::spawn(async move {
+            let mut seq = 0u64;
+            while !stop_tx.load(Ordering::Relaxed) {
+                seq += 1;
+                let mut raw = vec![0xAB; 128];
+                raw[..8].copy_from_slice(&seq.to_le_bytes());
+                let tx = TMTransaction {
+                    raw_transaction: raw,
+                    status: crate::messages::TransactionStatus::TsNew,
+                    receive_timestamp: None,
+                    deferred: None,
+                };
+                let _ = node_a_tx.broadcast(&PeerMessage::Transaction(tx)).await;
+                tokio::task::yield_now().await;
+            }
+        });
+
+        // Let tx traffic saturate tx_batch_rx first.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let bulk_req = TMGetLedger {
+            itype: crate::messages::TMLedgerInfoType::LiTxNode,
+            ltype: None,
+            ledger_hash: Some(Hash256([0x11; 32])),
+            ledger_seq: Some(42),
+            node_ids: vec![[0u8; 33]],
+            request_cookie: Some(101),
+            query_type: None,
+            query_depth: None,
+        };
+        let prio_req = TMGetLedger {
+            itype: crate::messages::TMLedgerInfoType::LiTsCandidate,
+            ltype: None,
+            ledger_hash: Some(Hash256([0x22; 32])),
+            ledger_seq: None,
+            node_ids: vec![[0u8; 33]],
+            request_cookie: Some(202),
+            query_type: None,
+            query_depth: None,
+        };
+        node_a.request_ledger(a_to_b, bulk_req).await.unwrap();
+        node_a.request_ledger(a_to_b, prio_req).await.unwrap();
+
+        let (mut got_bulk, mut got_prio) = (false, false);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !(got_bulk && got_prio) {
+                if let Some(OverlayEvent::Message {
+                    message: PeerMessage::GetLedger(req),
+                    ..
+                }) = rx_b.recv().await
+                {
+                    if req.request_cookie == Some(101) {
+                        got_bulk = true;
+                    } else if req.request_cookie == Some(202) {
+                        got_prio = true;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("both bulk and priority TMGetLedger must be delivered before tx traffic ceases");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = tx_flood.await;
+        node_a.shutdown().await;
+        node_b.shutdown().await;
     }
 }

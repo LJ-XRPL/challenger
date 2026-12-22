@@ -822,6 +822,33 @@ fn is_cacheable_hub_result(cmd: &str, result: &serde_json::Value) -> bool {
         && (is_validated || non_ledger_cmd)
 }
 
+fn is_heavy_hub_rpc(cmd: &str, ws_req: &serde_json::Value) -> bool {
+    cmd == "ledger_data"
+        || cmd == "ripple_path_find"
+        || (cmd == "ledger"
+            && (ws_req.get("transactions").and_then(|v| v.as_bool()) == Some(true)
+                || ws_req.get("expand").and_then(|v| v.as_bool()) == Some(true)))
+}
+
+fn is_history_availability_rpc_error(err_resp: &serde_json::Value) -> bool {
+    let code = err_resp
+        .get("error")
+        .or_else(|| err_resp.get("result").and_then(|r| r.get("error")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    matches!(
+        code,
+        "lgrNotFound"
+            | "txnNotFound"
+            | "noCurrent"
+            | "noNetwork"
+            | "slowDown"
+            | "tooBusy"
+            | "internal"
+            | "rpcNOT_READY"
+    )
+}
+
 fn is_client_validation_rpc_error(err_resp: &serde_json::Value) -> bool {
     let Some(code) = err_resp.get("error").and_then(|v| v.as_str()) else {
         return false;
@@ -2426,13 +2453,6 @@ async fn proxy_rippled_rpc_inner(
                     }
                 }
             }
-        } else if let Some(seq) = parse_numeric_ledger_index(ws_req) {
-            if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
-                if let Some(resp) = try_lakehouse_state_rpc(lh, cmd, ws_req, seq, tip_seq, id).await
-                {
-                    return resp;
-                }
-            }
         }
     }
 
@@ -2647,6 +2667,20 @@ async fn proxy_rippled_rpc_inner(
             {
                 if tip_seq > 2000 && seq < tip_seq - 2000 {
                     if let Ok(Some(res)) = lh.handle_ledger_rpc(seq, ws_req).await {
+                        if is_singleflight_leader {
+                            if let Some(ref key) = hub_cache_key {
+                                if is_cacheable_hub_result(cmd, &res) {
+                                    store_hub_read_cache(
+                                        state,
+                                        key,
+                                        tip_seq,
+                                        RpcBackend::Lakehouse,
+                                        &res,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
                         return (
                             serde_json::json!({
                                 "id": id,
@@ -2659,20 +2693,53 @@ async fn proxy_rippled_rpc_inner(
                     }
                 }
             }
+        } else if let Some(seq) = parse_numeric_ledger_index(ws_req) {
+            if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
+                if let Some((resp_env, backend)) =
+                    try_lakehouse_state_rpc(lh, cmd, ws_req, seq, tip_seq, id).await
+                {
+                    if is_singleflight_leader
+                        && resp_env.get("status").and_then(|s| s.as_str()) == Some("success")
+                    {
+                        if let (Some(ref key), Some(result)) =
+                            (&hub_cache_key, resp_env.get("result"))
+                        {
+                            if is_cacheable_hub_result(cmd, result) {
+                                store_hub_read_cache(state, key, tip_seq, backend, result).await;
+                            }
+                        }
+                    }
+                    return (resp_env, backend);
+                }
+            }
         }
     }
 
-    let is_heavy_state_dump = cmd == "ledger_data"
-        || cmd == "ripple_path_find"
-        || (cmd == "ledger"
-            && (ws_req.get("transactions").and_then(|v| v.as_bool()) == Some(true)
-                || ws_req.get("expand").and_then(|v| v.as_bool()) == Some(true)));
+    let is_heavy_state_dump = is_heavy_hub_rpc(cmd, ws_req);
     let mut last_err = "all upstream RPC fallbacks failed".to_owned();
     let mut saw_503 = false;
     let mut hub_error_resp: Option<serde_json::Value> = None;
     for url in &state.config.rpc_fallbacks {
-        let _heavy_permit = if is_heavy_state_dump {
-            state.heavy_hub_sem.acquire().await.ok()
+        // Acquire heavy_hub_sem with non-blocking try_acquire BEFORE hub_rpc_sem so heavy
+        // RPC bursts fail fast with slowDown instead of parking while holding hub_rpc_sem.
+        // When `already_holds_hub_permit` is true (HTTP RPC), http_rpc_handler already acquired
+        // both heavy_hub_sem (if heavy) and hub_rpc_sem in the same non-blocking order.
+        let _heavy_permit = if is_heavy_state_dump && !already_holds_hub_permit {
+            match state.heavy_hub_sem.try_acquire() {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
+                    return (
+                        serde_json::json!({
+                            "id": id,
+                            "status": "error",
+                            "error": "slowDown",
+                            "error_message": "heavy RPC concurrency limit reached; try again shortly",
+                        }),
+                        RpcBackend::Relay,
+                    );
+                }
+            }
         } else {
             None
         };
@@ -2710,8 +2777,6 @@ async fn proxy_rippled_rpc_inner(
             }
             attempt
         };
-        drop(_hub_permit);
-        drop(_heavy_permit);
         if let Ok(ref resp) = send_res {
             if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
                 saw_503 = true;
@@ -2719,7 +2784,12 @@ async fn proxy_rippled_rpc_inner(
         }
         match send_res {
             Ok(resp) if resp.status().is_success() => {
-                if let Some(v) = read_bounded_rpc_json(resp, MAX_UPSTREAM_RPC_BODY_BYTES).await {
+                // Keep _hub_permit and _heavy_permit alive while reading and DOM-parsing
+                // the up-to-8 MiB upstream response body.
+                let parsed_body = read_bounded_rpc_json(resp, MAX_UPSTREAM_RPC_BODY_BYTES).await;
+                drop(_hub_permit);
+                drop(_heavy_permit);
+                if let Some(v) = parsed_body {
                     if let Some(result) = v.get("result") {
                         let status = result
                             .get("status")
@@ -2975,12 +3045,15 @@ async fn proxy_rippled_rpc_inner(
         }
     }
 
-    let hub_client_validation_error = hub_error_resp
-        .as_ref()
-        .is_some_and(is_client_validation_rpc_error);
-
-    // 2) R2 Lakehouse fallback when live Bonneville hub doesn't hold an older ledger/tx/account_tx.
-    if !hub_client_validation_error {
+    // 2) R2 Lakehouse fallback ONLY on upstream transport/503 failure, empty hub account_tx,
+    // or explicit ledger/history availability errors (never on authoritative actNotFound/entryNotFound).
+    let allow_lakehouse_fallback = match hub_error_resp.as_ref() {
+        None => true,
+        Some(err_env) => {
+            !is_client_validation_rpc_error(err_env) && is_history_availability_rpc_error(err_env)
+        }
+    };
+    if allow_lakehouse_fallback {
         if let Some(lh) = &state.lakehouse {
             match cmd {
                 "ledger" => {
@@ -3123,10 +3196,23 @@ async fn proxy_rippled_rpc_inner(
                 }
                 _ => {
                     if let Some(seq) = parse_numeric_ledger_index(ws_req) {
-                        if let Some(resp) =
+                        if let Some((resp_env, backend)) =
                             try_lakehouse_state_rpc(lh, cmd, ws_req, seq, tip_seq, id).await
                         {
-                            return resp;
+                            if is_singleflight_leader
+                                && resp_env.get("status").and_then(|s| s.as_str())
+                                    == Some("success")
+                            {
+                                if let (Some(ref key), Some(result)) =
+                                    (&hub_cache_key, resp_env.get("result"))
+                                {
+                                    if is_cacheable_hub_result(cmd, result) {
+                                        store_hub_read_cache(state, key, tip_seq, backend, result)
+                                            .await;
+                                    }
+                                }
+                            }
+                            return (resp_env, backend);
                         }
                     }
                 }
@@ -3231,6 +3317,27 @@ pub(super) async fn http_rpc_handler(
     );
     ws_obj.insert("command".to_owned(), serde_json::json!(method));
 
+    let ws_req = serde_json::Value::Object(ws_obj);
+    // Acquire heavy_hub_sem BEFORE hub_rpc_sem (both non-blocking try_acquire) so heavy RPC
+    // bursts fail fast with 429 slowDown without ever consuming or blocking hub_rpc_sem.
+    // Both permits stay alive until handle_rippled_rpc_inner (including body reads) completes.
+    let _heavy_permit = if is_heavy_hub_rpc(method, &ws_req) {
+        match state.heavy_hub_sem.try_acquire() {
+            Ok(p) => Some(p),
+            Err(_) => {
+                state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    resp_headers,
+                    r#"{"result":{"status":"error","error":"slowDown","error_message":"heavy RPC concurrency limit reached; try again shortly"}}"#
+                        .to_owned(),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
     let Ok(_hub_permit) = state.hub_rpc_sem.try_acquire() else {
         state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
         return (
@@ -3242,7 +3349,6 @@ pub(super) async fn http_rpc_handler(
             .into_response();
     };
 
-    let ws_req = serde_json::Value::Object(ws_obj);
     let param_keys = extract_param_keys(&ws_req);
     let t0 = Instant::now();
     let (res, backend) = handle_rippled_rpc_inner(&state, client_ip, ws_req, true).await;
@@ -3288,7 +3394,12 @@ pub(super) async fn http_rpc_handler(
     };
     let payload = out.to_string();
     state.consume_bandwidth(payload.len()).await;
-    (StatusCode::OK, resp_headers, payload).into_response()
+    let status = if err_code == Some("slowDown") {
+        StatusCode::TOO_MANY_REQUESTS
+    } else {
+        StatusCode::OK
+    };
+    (status, resp_headers, payload).into_response()
 }
 
 #[cfg(test)]
@@ -3711,5 +3822,37 @@ mod tests {
         ))
         .unwrap();
         assert!(spliced_tnf.get("error_code").is_none());
+    }
+
+    #[test]
+    fn post_hub_lakehouse_fallback_excludes_authoritative_not_found_errors() {
+        for authoritative in [
+            "actNotFound",
+            "entryNotFound",
+            "objectNotFound",
+            "srcActNotFound",
+            "dstActNotFound",
+            "invalidParams",
+            "actMalformed",
+        ] {
+            let env = serde_json::json!({
+                "status": "error",
+                "error": authoritative,
+            });
+            assert!(
+                !is_history_availability_rpc_error(&env),
+                "{authoritative} must NOT trigger post-hub Lakehouse fallback"
+            );
+        }
+        for avail in ["lgrNotFound", "txnNotFound", "slowDown", "tooBusy", "noCurrent"] {
+            let env = serde_json::json!({
+                "status": "error",
+                "error": avail,
+            });
+            assert!(
+                is_history_availability_rpc_error(&env),
+                "{avail} should allow post-hub Lakehouse fallback"
+            );
+        }
     }
 }

@@ -26,7 +26,8 @@ use crate::telemetry::render_prometheus_metrics;
 
 const MAX_RPC_HEADER_BYTES: usize = 64 * 1024;
 const MAX_RPC_BODY_BYTES: usize = 8 * 1024 * 1024;
-const MAX_RPC_CONNECTIONS: usize = 512;
+const MAX_RPC_PUBLIC_CONNECTIONS: usize = 448;
+const MAX_RPC_ADMIN_CONNECTIONS: usize = 64;
 const MAX_RPC_CONNECTIONS_PER_IP: usize = 32;
 const MAX_STREAM_CONNECTIONS: usize = 32;
 const RPC_KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -69,6 +70,17 @@ struct IpConnectionPermit {
     ip: IpAddr,
 }
 
+fn normalize_tracker_ip(ip: IpAddr) -> IpAddr {
+    let canonical = ip.to_canonical();
+    match canonical {
+        IpAddr::V6(v6) if !v6.is_loopback() => {
+            let masked = u128::from(v6) & !((1u128 << 64) - 1);
+            IpAddr::V6(std::net::Ipv6Addr::from(masked))
+        }
+        other => other,
+    }
+}
+
 impl IpConnectionTracker {
     fn new(max_per_ip: usize) -> Self {
         Self {
@@ -83,24 +95,24 @@ impl IpConnectionTracker {
         is_admin: bool,
         global_cap: usize,
     ) -> Option<IpConnectionPermit> {
-        let canonical = ip.to_canonical();
+        let key = normalize_tracker_ip(ip);
         // Loopback and configured RPC admin peers (e.g. Docker bridge or local proxy)
-        // share one source IP; enforce the global cap on them while strictly capping
-        // each public remote IP.
-        let limit = if canonical.is_loopback() || is_admin {
+        // share one source IP; enforce the pool cap on them while strictly capping
+        // each public remote IP (or IPv6 /64 prefix).
+        let limit = if key.is_loopback() || is_admin {
             global_cap
         } else {
             self.max_per_ip
         };
         let mut guard = self.counts.lock().ok()?;
-        let entry = guard.entry(canonical).or_insert(0);
+        let entry = guard.entry(key).or_insert(0);
         if *entry >= limit {
             return None;
         }
         *entry += 1;
         Some(IpConnectionPermit {
             tracker: Arc::clone(self),
-            ip: canonical,
+            ip: key,
         })
     }
 }
@@ -301,7 +313,8 @@ pub async fn spawn_rpc_server(
         .collect::<Result<Vec<_>, _>>()?;
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
-    let connections = Arc::new(Semaphore::new(MAX_RPC_CONNECTIONS));
+    let public_connections = Arc::new(Semaphore::new(MAX_RPC_PUBLIC_CONNECTIONS));
+    let admin_connections = Arc::new(Semaphore::new(MAX_RPC_ADMIN_CONNECTIONS));
     let streams = Arc::new(Semaphore::new(MAX_STREAM_CONNECTIONS));
     let per_ip = Arc::new(IpConnectionTracker::new(MAX_RPC_CONNECTIONS_PER_IP));
 
@@ -321,14 +334,19 @@ pub async fn spawn_rpc_server(
                     match accepted {
                         Ok((stream, peer)) => {
                             let metrics = handle.rpc_metrics();
-                            let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
+                            let is_admin = is_rpc_admin(peer.ip(), &admin);
+                            let (conn_sem, pool_cap) = if is_admin {
+                                (&admin_connections, MAX_RPC_ADMIN_CONNECTIONS)
+                            } else {
+                                (&public_connections, MAX_RPC_PUBLIC_CONNECTIONS)
+                            };
+                            let Ok(permit) = Arc::clone(conn_sem).try_acquire_owned() else {
                                 metrics
                                     .http_connections_rejected_total
                                     .fetch_add(1, Ordering::Relaxed);
                                 continue;
                             };
-                            let is_admin = is_rpc_admin(peer.ip(), &admin);
-                            let Some(ip_permit) = per_ip.try_acquire(peer.ip(), is_admin, MAX_RPC_CONNECTIONS) else {
+                            let Some(ip_permit) = per_ip.try_acquire(peer.ip(), is_admin, pool_cap) else {
                                 metrics
                                     .http_connections_rejected_total
                                     .fetch_add(1, Ordering::Relaxed);
@@ -2151,7 +2169,7 @@ mod tests {
         let running = ValidatorNode::start(cfg).await.unwrap();
         let addr = running.handle().rpc_addr().unwrap();
         let mut held = Vec::new();
-        for _ in 0..MAX_RPC_CONNECTIONS {
+        for _ in 0..MAX_RPC_ADMIN_CONNECTIONS {
             held.push(TcpStream::connect(addr).await.unwrap());
         }
         let mut excess = TcpStream::connect(addr).await.unwrap();
@@ -2242,6 +2260,99 @@ mod tests {
         drop(p2);
         drop(p3);
         assert!(tracker.counts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ipv6_connection_tracker_groups_by_slash64_prefix_and_exempts_loopback() {
+        let tracker = Arc::new(IpConnectionTracker::new(2));
+        let v6_a: IpAddr = "2001:db8:abcd:1::1".parse().unwrap();
+        let v6_b: IpAddr = "2001:db8:abcd:1::2".parse().unwrap();
+        let v6_c: IpAddr = "2001:db8:abcd:1::ffff".parse().unwrap();
+        let v6_other_prefix: IpAddr = "2001:db8:abcd:2::1".parse().unwrap();
+        let v6_loopback: IpAddr = "::1".parse().unwrap();
+
+        let p1 = tracker.try_acquire(v6_a, false, 128).expect("first in /64");
+        let p2 = tracker
+            .try_acquire(v6_b, false, 128)
+            .expect("second in /64");
+        assert!(
+            tracker.try_acquire(v6_c, false, 128).is_none(),
+            "third distinct IPv6 address in the same /64 must be rejected"
+        );
+        let p_other = tracker
+            .try_acquire(v6_other_prefix, false, 128)
+            .expect("different /64 should have its own quota");
+        let lb1 = tracker.try_acquire(v6_loopback, false, 128).expect("lb1");
+        let lb2 = tracker.try_acquire(v6_loopback, false, 128).expect("lb2");
+        let lb3 = tracker
+            .try_acquire(v6_loopback, false, 128)
+            .expect("loopback ::1 should use global cap");
+        drop((p1, p2, p_other, lb1, lb2, lb3));
+        assert!(tracker.counts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn public_connection_exhaustion_does_not_lock_out_admin() {
+        let dir = temp_dir("rpc_admin_pool_isolation");
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.rpc_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg.rpc_admin = vec!["127.0.0.1".to_owned()];
+        cfg.peer_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.start_fresh = true;
+        let running = ValidatorNode::start(cfg).await.unwrap();
+        let addr = running.handle().rpc_addr().unwrap();
+
+        // Exhaust all MAX_RPC_PUBLIC_CONNECTIONS from non-admin 127.0.0.2.
+        let mut held_public = Vec::with_capacity(MAX_RPC_PUBLIC_CONNECTIONS);
+        for _ in 0..MAX_RPC_PUBLIC_CONNECTIONS {
+            let sock = tokio::net::TcpSocket::new_v4().unwrap();
+            sock.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+            held_public.push(sock.connect(addr).await.unwrap());
+        }
+
+        // One more non-admin connection must be rejected immediately.
+        let excess_sock = tokio::net::TcpSocket::new_v4().unwrap();
+        excess_sock.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+        let mut excess_public = excess_sock.connect(addr).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), excess_public.read(&mut [0]))
+                .await
+                .expect("excess public connection must be closed immediately")
+                .unwrap(),
+            0
+        );
+
+        // Admin 127.0.0.1 must still succeed for GET /metrics and POST consensus_info.
+        let mut admin_metrics = TcpStream::connect(addr).await.unwrap();
+        admin_metrics
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let (metrics_head, _) = read_one_http_response(&mut admin_metrics).await;
+        assert!(
+            metrics_head.starts_with("HTTP/1.1 200 OK"),
+            "admin /metrics must remain reachable: {metrics_head}"
+        );
+
+        let body = r#"{"method":"consensus_info","params":[{}]}"#;
+        let req = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut admin_rpc = TcpStream::connect(addr).await.unwrap();
+        admin_rpc.write_all(req.as_bytes()).await.unwrap();
+        let (rpc_head, rpc_body) = read_one_http_response(&mut admin_rpc).await;
+        assert!(
+            rpc_head.starts_with("HTTP/1.1 200 OK"),
+            "admin consensus_info must remain reachable: {rpc_head}"
+        );
+        let parsed: Value = serde_json::from_str(&rpc_body).unwrap();
+        assert_eq!(parsed["result"]["status"], "success");
+
+        drop(held_public);
+        running.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

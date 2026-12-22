@@ -2630,19 +2630,6 @@ pub(crate) fn try_account_info_cached(
     ))
 }
 
-/// Pure-RAM cache-only `ledger_data`. Returns `None` on a cold-disk cache miss.
-pub(crate) fn try_ledger_data_cached(
-    header: &LedgerHeader,
-    snap: &StateSnapshot,
-    validated: bool,
-    params: &Value,
-) -> Option<Result<Value, RpcError>> {
-    into_cached(ledger_data_read(
-        &CachedSnapshotView(header, snap, validated),
-        params,
-    ))
-}
-
 /// Pure-RAM cache-only `ledger_entry`. Returns `None` on a cold-disk cache miss.
 pub(crate) fn try_ledger_entry_cached(
     header: &LedgerHeader,
@@ -2651,19 +2638,6 @@ pub(crate) fn try_ledger_entry_cached(
     params: &Value,
 ) -> Option<Result<Value, RpcError>> {
     into_cached(ledger_entry_read(
-        &CachedSnapshotView(header, snap, validated),
-        params,
-    ))
-}
-
-/// Pure-RAM cache-only `book_offers`. Returns `None` on a cold-disk cache miss.
-pub(crate) fn try_book_offers_cached(
-    header: &LedgerHeader,
-    snap: &StateSnapshot,
-    validated: bool,
-    params: &Value,
-) -> Option<Result<Value, RpcError>> {
-    into_cached(book_offers_read(
         &CachedSnapshotView(header, snap, validated),
         params,
     ))
@@ -2751,15 +2725,6 @@ impl AccountJsonCache {
     }
 }
 
-fn push_hex_upper(out: &mut Vec<u8>, bytes: &[u8]) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    out.reserve(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize]);
-        out.push(HEX[(b & 0x0F) as usize]);
-    }
-}
-
 /// Zero-DOM `account_info` writing the full `{"result":{...}}` JSON envelope directly into `out`.
 /// Returns `None` on a Bonneville `RecordCache` miss so the caller falls back to `spawn_blocking`.
 pub(crate) fn try_account_info_raw_cached(
@@ -2817,89 +2782,6 @@ pub(crate) fn try_account_info_raw_cached(
     out.clear();
     out.extend_from_slice(b"{\"result\":{");
     out.extend_from_slice(fragment.as_bytes());
-    out.extend_from_slice(header_meta_json.as_bytes());
-    out.extend_from_slice(b"}}");
-    Some(Ok(()))
-}
-
-/// Zero-DOM `ledger_data` (`binary: true`) writing directly into `out`.
-pub(crate) fn try_ledger_data_raw_cached(
-    header_raw_hex: &str,
-    header_meta_json: &str,
-    snap: &StateSnapshot,
-    params: &Value,
-    out: &mut Vec<u8>,
-) -> Option<Result<(), RpcError>> {
-    let (binary, lim, marker, type_filter) = match parse_ledger_data_params(params) {
-        Ok(v) => v,
-        Err(e) => return Some(Err(e)),
-    };
-    if !binary || type_filter.is_some() {
-        return None;
-    }
-    let (items, has_more) =
-        match snap.iter_leaves_after_cached(marker.as_ref().map(|m| &m.0), lim)? {
-            Ok(res) => res,
-            Err(e) => return Some(Err(syntax(e))),
-        };
-
-    out.clear();
-    out.extend_from_slice(b"{\"result\":{\"state\":[");
-    let mut last_key: Option<[u8; 32]> = None;
-    for (i, (key, raw)) in items.iter().enumerate() {
-        if i > 0 {
-            out.push(b',');
-        }
-        out.extend_from_slice(b"{\"data\":\"");
-        push_hex_upper(out, raw);
-        out.extend_from_slice(b"\",\"index\":\"");
-        push_hex_upper(out, key);
-        out.extend_from_slice(b"\"}");
-        last_key = Some(*key);
-    }
-    out.push(b']');
-    if marker.is_none() {
-        out.extend_from_slice(b",\"ledger\":{\"closed\":true,\"ledger_data\":\"");
-        out.extend_from_slice(header_raw_hex.as_bytes());
-        out.extend_from_slice(b"\"}");
-    }
-    if has_more {
-        if let Some(k) = last_key {
-            out.extend_from_slice(b",\"marker\":\"");
-            push_hex_upper(out, &k);
-            out.push(b'"');
-        }
-    }
-    out.extend_from_slice(header_meta_json.as_bytes());
-    out.extend_from_slice(b"}}");
-    Some(Ok(()))
-}
-
-/// Zero-DOM `book_offers` fast path for empty books (verified purely in RAM).
-pub(crate) fn try_book_offers_raw_cached(
-    header_meta_json: &str,
-    snap: &StateSnapshot,
-    params: &Value,
-    out: &mut Vec<u8>,
-) -> Option<Result<(), RpcError>> {
-    let (book_base, book_end, _, _, _, _lim) = match parse_book_offers_params(params) {
-        Ok(v) => v,
-        Err(e) => return Some(Err(e)),
-    };
-    let has_entry = match snap.get_cached(&book_base.key.0)? {
-        Ok(Some(_)) => true,
-        Ok(None) => match snap.succ_cached(&book_base.key.0, Some(&book_end.key.0))? {
-            Ok(Some(k)) => k < book_end.key.0,
-            Ok(None) => false,
-            Err(e) => return Some(Err(syntax(e))),
-        },
-        Err(e) => return Some(Err(syntax(e))),
-    };
-    if has_entry {
-        return None;
-    }
-    out.clear();
-    out.extend_from_slice(b"{\"result\":{\"offers\":[]");
     out.extend_from_slice(header_meta_json.as_bytes());
     out.extend_from_slice(b"}}");
     Some(Ok(()))

@@ -1469,10 +1469,9 @@ impl ConsensusEngine {
     fn phase_open(&mut self, now_s: u32, now_mono_ms: u64, actions: &mut Vec<ConsensusAction>) {
         let any_txs = !self.open_txs.is_empty();
         let proposers_closed = self.curr_peer_positions.len();
-        let self_id = self.canonical_self_key().map(|pk| pk.node_id());
         let proposers_validated = self
             .validation_tracker
-            .trusted_peer_full_count(&self.prev_ledger_id, self_id.as_ref());
+            .get_nodes_after(&self.prev_ledger, &self.prev_ledger_id);
 
         let open_time_ms = {
             let PhaseState::Open { open_time } = &mut self.phase_state else {
@@ -3467,5 +3466,106 @@ mod tests {
         assert_eq!(tracker.by_ledger_len(), 0);
         assert_eq!(tracker.by_seq_len(), 0);
         assert_eq!(tracker.seq_enforcers_len(), 0);
+    }
+
+    #[test]
+    fn phase_open_does_not_close_early_from_prior_ledger_validations() {
+        let keys: Vec<(NodePublicKey, NodePrivateKey)> =
+            (0..5).map(|i| make_key(&format!("open-pace-{i}"))).collect();
+        let unl: Vec<NodePublicKey> = keys.iter().map(|(pk, _)| *pk).collect();
+
+        let genesis = make_genesis();
+        let mut l2 = make_genesis();
+        l2.ledger_seq = 2;
+        l2.parent_hash = genesis.hash;
+        l2.close_time = 100;
+        l2.parent_close_time = 90;
+        l2.close_time_resolution = 10;
+        l2.close_flags = 0; // close_agree = true
+        l2.hash = [0x22; 32];
+        let l2_hash = l2.hash256();
+
+        let mut cfg = ConsensusConfig {
+            validator_keys: Some((keys[0].0, keys[0].1.clone())),
+            trusted_unl: unl,
+            ..ConsensusConfig::default()
+        };
+        cfg.parms.enforce_resolution_idle_floor = false;
+
+        let mut engine = ConsensusEngine::new(cfg, l2.clone(), 100, 0);
+        engine.register_ledger_header(genesis);
+        engine.register_ledger_header(l2.clone());
+        engine.prev_proposers = 4;
+
+        // 4 peer full validations on the already-closed prior ledger L2.
+        for (idx, (pk, sk)) in keys.iter().skip(1).enumerate() {
+            let val = SignedValidation::build_and_sign(
+                &ValidationPayload {
+                    ledger_seq: 2,
+                    ledger_hash: l2_hash,
+                    signing_time: 100,
+                    is_full: true,
+                    consensus_hash: None,
+                    close_time: Some(100),
+                    cookie: Some(idx as u64 + 1),
+                    validated_hash: None,
+                    load_fee: None,
+                    server_version: None,
+                    base_fee_drops: None,
+                    reserve_base_drops: None,
+                    reserve_increment_drops: None,
+                    amendments: None,
+                },
+                pk,
+                sk,
+            )
+            .unwrap();
+            let _ = engine.peer_validation(100, val).unwrap();
+        }
+
+        // At +1s with empty open_txs and zero peer proposals for L3, must stay Open.
+        let _ = engine.timer_entry(101, 1_000);
+        assert_eq!(engine.phase(), ConsensusPhase::Open);
+
+        // Even with a pending tx, at +1.5s (< ledger_min_close_ms = 2s), must still stay Open.
+        let _ = engine.open_txs.insert_raw(vec![0xAB; 32]);
+        let _ = engine.timer_entry(101, 1_500);
+        assert_eq!(engine.phase(), ConsensusPhase::Open);
+
+        // Once > prev_proposers / 2 (3) peers validate a descendant L3 of L2, close triggers early.
+        let mut l3 = l2.clone();
+        l3.ledger_seq = 3;
+        l3.parent_hash = l2.hash;
+        l3.close_time = 102;
+        l3.parent_close_time = l2.close_time;
+        l3.hash = [0x33; 32];
+        engine.register_ledger_header(l3.clone());
+        for (idx, (pk, sk)) in keys.iter().skip(1).take(3).enumerate() {
+            let val = SignedValidation::build_and_sign(
+                &ValidationPayload {
+                    ledger_seq: 3,
+                    ledger_hash: l3.hash256(),
+                    signing_time: 101,
+                    is_full: true,
+                    consensus_hash: None,
+                    close_time: Some(102),
+                    cookie: Some(idx as u64 + 10),
+                    validated_hash: None,
+                    load_fee: None,
+                    server_version: None,
+                    base_fee_drops: None,
+                    reserve_base_drops: None,
+                    reserve_increment_drops: None,
+                    amendments: None,
+                },
+                pk,
+                sk,
+            )
+            .unwrap();
+            let _ = engine.peer_validation(101, val).unwrap();
+        }
+
+        let _ = engine.timer_entry(101, 1_600);
+        assert_eq!(engine.phase(), ConsensusPhase::Establish);
     }
 }

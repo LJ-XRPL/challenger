@@ -812,6 +812,82 @@ export default {
         ? "/ws"
         : normPath;
 
+function sanitizeWsUpgradeResponse(resp) {
+  const safeHeaders = new Headers();
+  if (resp.headers) {
+    const allowlist = [
+      "sec-websocket-protocol",
+      "sec-websocket-extensions",
+      "sec-websocket-accept",
+      "upgrade",
+      "connection",
+    ];
+    for (const name of allowlist) {
+      const val = resp.headers.get(name);
+      if (val !== null) safeHeaders.set(name, val);
+    }
+  }
+  safeHeaders.delete("Set-Cookie");
+  safeHeaders.delete("Set-Cookie2");
+  safeHeaders.set("X-Content-Type-Options", "nosniff");
+
+  if (
+    typeof WebSocketPair !== "undefined" &&
+    resp.webSocket &&
+    typeof resp.webSocket.accept === "function"
+  ) {
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    const upstreamWs = resp.webSocket;
+    upstreamWs.accept();
+    server.accept();
+    upstreamWs.addEventListener("message", (ev) => {
+      try { server.send(ev.data); } catch {}
+    });
+    server.addEventListener("message", (ev) => {
+      try { upstreamWs.send(ev.data); } catch {}
+    });
+    upstreamWs.addEventListener("close", (ev) => {
+      try { server.close(ev.code || 1000, ev.reason || ""); } catch {}
+    });
+    server.addEventListener("close", (ev) => {
+      try { upstreamWs.close(ev.code || 1000, ev.reason || ""); } catch {}
+    });
+    upstreamWs.addEventListener("error", () => {
+      try { server.close(1011, "upstream error"); } catch {}
+    });
+    server.addEventListener("error", () => {
+      try { upstreamWs.close(1011, "client error"); } catch {}
+    });
+    return new Response(null, {
+      status: 101,
+      webSocket: client,
+      headers: safeHeaders,
+    });
+  }
+
+  return {
+    status: 101,
+    webSocket: resp.webSocket,
+    headers: safeHeaders,
+  };
+}
+
+function sanitizeWsErrorResponse(resp) {
+  const outHeaders = new Headers(resp.headers);
+  outHeaders.delete("Set-Cookie");
+  outHeaders.delete("Set-Cookie2");
+  outHeaders.set("Content-Type", "text/plain; charset=utf-8");
+  outHeaders.set("Cache-Control", "no-store");
+  outHeaders.set("X-Content-Type-Options", "nosniff");
+  outHeaders.set("Content-Security-Policy", "default-src 'none'");
+  return new Response(resp.body, {
+    status: resp.status,
+    statusText: resp.statusText,
+    headers: outHeaders,
+  });
+}
+
     if (isWs) {
       if (targetPath !== "/rpc" && targetPath !== "/ws") {
         return new Response("Not Found", { status: 404 });
@@ -823,6 +899,7 @@ export default {
         : ranked;
       for (const cand of wsCandidates.slice(0, 8)) {
         const base = cand.node.url.replace(/\/$/, "");
+        const trustedCore = isTrustedCoreOrigin(base);
         const t0 = Date.now();
         try {
           const resp = await fetch(`${base}${targetPath}${url.search}`, {
@@ -835,16 +912,24 @@ export default {
           if (resp.status === 101 || resp.webSocket) {
             const reward = clamp(1.0 - rtt / 1000, 0.05, 1.0);
             updateBandit(cand.node.id, cand.x, reward, rtt, true);
-            return resp;
+            return trustedCore ? resp : sanitizeWsUpgradeResponse(resp);
           }
           if (resp.status >= 300 && resp.status < 400) {
             try { await resp.body?.cancel(); } catch {}
             updateBandit(cand.node.id, cand.x, -1.0, rtt, false);
             continue;
           }
-          // Never penalize the bandit or fail over on client-induced 4xx (prevents WS 4xx toxicity DoS).
           if (resp.status >= 400 && resp.status < 500) {
-            return resp;
+            // Untrusted community relays returning 4xx must not blackhole /ws or inject headers/HTML;
+            // penalize the bandit and fail over to the next candidate (ultimately trusted core).
+            if (!trustedCore) {
+              try { await resp.body?.cancel(); } catch {}
+              updateBandit(cand.node.id, cand.x, -1.0, rtt, false);
+              continue;
+            }
+            // Never penalize the bandit or fail over on trusted-core client-induced 4xx,
+            // but still sanitize response headers.
+            return sanitizeWsErrorResponse(resp);
           }
           try { await resp.body?.cancel(); } catch {}
           updateBandit(cand.node.id, cand.x, -1.0, rtt, false);

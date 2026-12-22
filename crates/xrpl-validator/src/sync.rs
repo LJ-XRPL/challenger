@@ -383,7 +383,6 @@ struct TxSetInFlight {
     peer: PeerId,
     sent_ms: u64,
     frontier_gen: u64,
-    hedged: bool,
 }
 
 #[derive(Debug)]
@@ -1994,7 +1993,8 @@ impl SyncEngine {
             self.send_tx_set_requests(hash, now_ms, overlay).await;
             return Ok(None);
         }
-        let applied = ldata.apply_to_shamap(&mut entry.map).unwrap_or(0);
+        let applied_res = ldata.apply_to_shamap(&mut entry.map);
+        let applied = applied_res.as_ref().copied().unwrap_or(0);
         let grafted = if !entry.map.is_complete() {
             ledger_mgr.graft_tx_set(&mut entry.map)
         } else {
@@ -2016,11 +2016,12 @@ impl SyncEngine {
                 entry.hint_peers.insert(0, peer_id);
             }
             (entry.map.is_complete(), rtt_sample, false)
-        } else if is_stale_frontier || (req.hedged && !ldata.nodes.is_empty()) {
+        } else if is_stale_frontier {
             // Late duplicate hedged reply for nodes already applied by a faster peer:
-            // record RTT if the peer returned nodes, but do not penalize the peer,
-            // inflate `nodes_unused_total`, burn `attempts`, or trigger a spurious retry.
-            let rtt_sample = (!ldata.nodes.is_empty()).then_some(rtt_ms);
+            // record RTT only if the reply parsed cleanly and returned nodes, without
+            // penalizing the peer, inflating `nodes_unused_total`, burning `attempts`,
+            // or triggering a spurious retry.
+            let rtt_sample = (applied_res.is_ok() && !ldata.nodes.is_empty()).then_some(rtt_ms);
             (entry.map.is_complete(), rtt_sample, true)
         } else {
             entry.failed_peers.insert(peer_id);
@@ -2271,7 +2272,7 @@ impl SyncEngine {
                 (p.id, (stalled, unknown_seq, self.effective_peer_rtt_ms(p)))
             })
             .collect();
-        let (frontier_gen, replicate_small, dispatches) = {
+        let (frontier_gen, _replicate_small, dispatches) = {
             let Some(entry) = self.pending_tx_sets.get_mut(&hash) else {
                 return;
             };
@@ -2404,7 +2405,6 @@ impl SyncEngine {
                             peer: target_peer,
                             sent_ms: now_ms,
                             frontier_gen,
-                            hedged: replicate_small,
                         },
                     );
                 }
@@ -5242,6 +5242,151 @@ mod tests {
             .unwrap();
         assert!(late_after_complete.is_none());
         assert_eq!(sync.nodes_unused_total, 0);
+
+        for p_ov in peer_overlays {
+            p_ov.shutdown().await;
+        }
+        overlay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn hedged_tx_set_invalid_non_empty_reply_on_current_frontier_marks_peer_failed_and_fails_over(
+    ) {
+        use xrpl_overlay::messages::PeerMessage;
+        use xrpl_overlay::OverlayEvent;
+
+        let (local_pk, local_sk) = Seed::from_passphrase("hedged-bad-reply-local")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (overlay, mut local_rx) = OverlayManager::start(OverlayConfig::new(
+            local_pk,
+            local_sk,
+            "127.0.0.1:0".parse().unwrap(),
+        ))
+        .await
+        .unwrap();
+        let local_addr = overlay.local_addr();
+
+        let mut peer_overlays = Vec::new();
+        let mut peer_rxs = Vec::new();
+        let mut peer_ids = Vec::new();
+        for i in 0..3u8 {
+            let (pk, sk) = Seed::from_passphrase(&format!("hedged-bad-reply-peer-{i}"))
+                .derive_node_keypair(KeyType::Secp256k1)
+                .unwrap();
+            let (p_ov, p_rx) = OverlayManager::start(OverlayConfig::new(
+                pk,
+                sk,
+                "127.0.0.1:0".parse().unwrap(),
+            ))
+            .await
+            .unwrap();
+            p_ov.connect(local_addr).await.unwrap();
+            let pid = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while let Some(ev) = local_rx.recv().await {
+                    if let OverlayEvent::PeerConnected(info) = ev {
+                        return info.id;
+                    }
+                }
+                panic!("local_rx closed");
+            })
+            .await
+            .expect("peer connect timeout");
+            peer_overlays.push(p_ov);
+            peer_rxs.push(p_rx);
+            peer_ids.push(pid);
+        }
+
+        let [peer_bad, peer_good, peer_standby] = [peer_ids[0], peer_ids[1], peer_ids[2]];
+        let mut sync = SyncEngine::new();
+        for (pid, rtt) in [(peer_bad, 100u64), (peer_good, 200u64), (peer_standby, 300u64)] {
+            sync.on_peer_connected(pid, ProtocolVersion::V2_3, Some(100));
+            sync.peer_rtt_ms.insert(pid, rtt);
+        }
+
+        let mut src_map = SHAMap::new(SHAMapKind::TransactionNoMeta);
+        for i in 0..24u8 {
+            src_map.insert_tx(vec![0xB0 + i; 32]).unwrap();
+        }
+        src_map.set_immutable();
+        let tx_set_hash = src_map.root_hash256();
+
+        sync.record_have_tx_set(tx_set_hash, peer_bad);
+        sync.start_acquire_tx_set(tx_set_hash, 1_000, &overlay)
+            .await;
+
+        async fn next_tx_set_req(
+            rx: &mut xrpl_overlay::OverlayEventReceiver,
+        ) -> Option<TMGetLedger> {
+            tokio::time::timeout(std::time::Duration::from_millis(400), async {
+                while let Some(ev) = rx.recv().await {
+                    if let OverlayEvent::Message {
+                        message: PeerMessage::GetLedger(req),
+                        ..
+                    } = ev
+                    {
+                        if req.itype == TMLedgerInfoType::LiTsCandidate {
+                            return Some(req);
+                        }
+                    }
+                }
+                None
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+
+        let req_bad = next_tx_set_req(&mut peer_rxs[0])
+            .await
+            .expect("peer_bad should receive initial hedged request");
+        let _req_good = next_tx_set_req(&mut peer_rxs[1])
+            .await
+            .expect("peer_good should receive initial hedged request");
+        assert!(
+            next_tx_set_req(&mut peer_rxs[2]).await.is_none(),
+            "peer_standby must not receive initial hedged request"
+        );
+
+        let mut dst = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+            .expect("dst genesis");
+
+        // peer_bad replies immediately on frontier_gen 0 with a non-empty malformed node
+        // before peer_good responds.
+        let bad_reply = TMLedgerData {
+            ledger_hash: tx_set_hash,
+            ledger_seq: 0,
+            info_type: TMLedgerInfoType::LiTsCandidate,
+            nodes: vec![xrpl_overlay::TMLedgerNode {
+                nodedata: vec![0xDE, 0xAD, 0xBE, 0xEF],
+                nodeid: Some(vec![0u8; 33]),
+                id: None,
+                depth: None,
+            }],
+            request_cookie: req_bad.request_cookie.and_then(|c| u32::try_from(c).ok()),
+            error: None,
+        };
+        let rtt_before = sync.peer_rtt_ms.get(&peer_bad).copied();
+        let res = sync
+            .handle_ledger_data(peer_bad, bad_reply, 1_005, &mut dst, &overlay)
+            .await
+            .unwrap();
+        assert!(res.is_none());
+
+        let entry = sync.pending_tx_sets.get(&tx_set_hash).unwrap();
+        assert!(
+            entry.failed_peers.contains(&peer_bad),
+            "malformed non-empty reply on current frontier must mark peer_bad as failed"
+        );
+        assert_eq!(
+            sync.peer_rtt_ms.get(&peer_bad).copied(),
+            rtt_before,
+            "malformed reply must not update peer_bad RTT"
+        );
+        assert!(
+            next_tx_set_req(&mut peer_rxs[2]).await.is_some(),
+            "immediate failover must dispatch TxSet request to standby peer"
+        );
 
         for p_ov in peer_overlays {
             p_ov.shutdown().await;

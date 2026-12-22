@@ -18,7 +18,7 @@ use xrpl_crypto::{
 use xrpl_shamap::{DecodedNode, LedgerHeader, SHAMap, SHAMapNodeID};
 
 use crate::error::OverlayError;
-use crate::framing::{encode_frame, MessageType};
+use crate::framing::{encode_frame, max_payload_len, MessageType};
 use crate::wire::{ProtoReader, ProtoWriter};
 
 /// Soft cap on `TMLedgerData` reply nodes (`kSoftMaxReplyNodes` in `rippled`).
@@ -717,7 +717,17 @@ impl ProtoMessage for TMTransaction {
 
         while let Some((field, wt)) = reader.read_tag()? {
             match field {
-                1 => raw_transaction = Some(reader.read_bytes(wt)?.to_vec()),
+                1 => {
+                    let raw = reader.read_bytes(wt)?;
+                    let max = max_payload_len(MessageType::MtTransaction);
+                    if raw.len() > max {
+                        return Err(OverlayError::PayloadTooLarge {
+                            size: raw.len(),
+                            max,
+                        });
+                    }
+                    raw_transaction = Some(raw.to_vec());
+                }
                 2 => status = Some(TransactionStatus::try_from(reader.read_varint_u32(wt)?)?),
                 3 => receive_timestamp = Some(reader.read_varint_u64(wt)?),
                 4 => deferred = Some(reader.read_bool(wt)?),
@@ -2832,5 +2842,42 @@ mod repeated_cap_tests {
             TMGetShortTxs::decode_proto(&max_get.to_proto_bytes()).unwrap(),
             max_get
         );
+    }
+
+    #[test]
+    fn tm_transaction_rejects_raw_transaction_exceeding_1mib() {
+        let max = max_payload_len(MessageType::MtTransaction);
+        let exact_tx = TMTransaction {
+            raw_transaction: vec![0x42; max],
+            status: TransactionStatus::TsNew,
+            receive_timestamp: None,
+            deferred: None,
+        };
+        assert_eq!(
+            TMTransaction::decode_proto(&exact_tx.to_proto_bytes())
+                .unwrap()
+                .raw_transaction
+                .len(),
+            max
+        );
+
+        let oversized_tx = TMTransaction {
+            raw_transaction: vec![0x42; max + 1],
+            status: TransactionStatus::TsNew,
+            receive_timestamp: None,
+            deferred: None,
+        };
+        assert!(matches!(
+            TMTransaction::decode_proto(&oversized_tx.to_proto_bytes()),
+            Err(OverlayError::PayloadTooLarge { size, max: m }) if size == max + 1 && m == max
+        ));
+
+        let batch = TMTransactions {
+            transactions: vec![oversized_tx],
+        };
+        assert!(matches!(
+            TMTransactions::decode_proto(&batch.to_proto_bytes()),
+            Err(OverlayError::PayloadTooLarge { size, max: m }) if size == max + 1 && m == max
+        ));
     }
 }

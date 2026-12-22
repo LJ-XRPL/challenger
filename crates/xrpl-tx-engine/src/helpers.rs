@@ -1799,22 +1799,11 @@ pub fn ticket_delete(
         if let Some(t_seq) = sle_ticket.get_u32(&sf::TICKET_SEQUENCE) {
             let prop_k = Keylet::tx_proposal(account, t_seq);
             if let Some(sle_prop) = view.peek(&prop_k)? {
-                let prop_owner = sle_prop.get_account(&sf::OWNER).unwrap_or(*account);
-                let prop_page = sle_prop.get_u64(&sf::OWNER_NODE).unwrap_or(0);
-                let _ = dir_remove(
-                    view,
-                    &Keylet::owner_dir(&prop_owner),
-                    prop_page,
-                    &prop_k.key,
-                    true,
-                )?;
-                crate::tx::sponsor::decrease_owner_count_for_object(
-                    view,
-                    &prop_owner,
-                    &sle_prop,
-                    1,
-                )?;
-                view.erase(prop_k.key, sle_prop)?;
+                let prop_ter =
+                    crate::tx::transaction_proposal::delete_proposal(view, prop_k.key, sle_prop)?;
+                if !prop_ter.is_tes_success() {
+                    return Ok(prop_ter);
+                }
             }
         }
     }

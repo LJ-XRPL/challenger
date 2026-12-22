@@ -125,16 +125,19 @@ fn compute_shamap_subtree(items: &[([u8; 32], [u8; 32])], depth: u8) -> Result<[
     if depth >= SHAMAP_MAX_DEPTH {
         return Err("duplicate transaction hash in ledger SHAMap".into());
     }
-    let mut buckets: [Vec<([u8; 32], [u8; 32])>; SHAMAP_BRANCH_FACTOR] =
-        std::array::from_fn(|_| Vec::new());
-    for &(key, leaf_hash) in items {
-        buckets[select_branch(depth, &key)].push((key, leaf_hash));
-    }
+    // `items` is pre-sorted ascending by 32-byte key in `compute_tx_tree_root`, so
+    // entries sharing each nibble branch at `depth` form contiguous sub-slices.
+    // Recursing over borrowed sub-slices avoids allocating 16 Vecs per recursion level.
     let mut child_hashes = [[0u8; 32]; SHAMAP_BRANCH_FACTOR];
-    for (branch, bucket) in buckets.iter().enumerate() {
-        if !bucket.is_empty() {
-            child_hashes[branch] = compute_shamap_subtree(bucket, depth + 1)?;
+    let mut start = 0usize;
+    while start < items.len() {
+        let branch = select_branch(depth, &items[start].0);
+        let mut end = start + 1;
+        while end < items.len() && select_branch(depth, &items[end].0) == branch {
+            end += 1;
         }
+        child_hashes[branch] = compute_shamap_subtree(&items[start..end], depth + 1)?;
+        start = end;
     }
     Ok(compute_shamap_inner_hash(&child_hashes))
 }
@@ -846,5 +849,35 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_tx_hashes_rejected_without_recursion_amplification() {
+        // 10,000 duplicate empty (tx, meta) pairs must be rejected immediately in O(N log N)
+        // with zero per-level bucket allocations.
+        let dup_txs = vec![(Vec::new(), Vec::new()); 10_000];
+        let err = compute_tx_tree_root(&dup_txs).unwrap_err();
+        assert!(
+            err.contains("duplicate transaction hash"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn shamap_subtree_borrowed_slices_handles_deep_shared_prefix() {
+        // Two distinct keys sharing the first 31 bytes (62 nibbles) force recursion to depth 62.
+        let mut k1 = [0xAA; 32];
+        let mut k2 = [0xAA; 32];
+        k1[31] = 0x10;
+        k2[31] = 0x1F;
+        let h1 = [0x11; 32];
+        let h2 = [0x22; 32];
+
+        let root_a = compute_shamap_subtree(&[(k1, h1), (k2, h2)], 0).unwrap();
+        assert_ne!(root_a, [0u8; 32]);
+
+        // Duplicate key at depth 64 still errors cleanly if called directly.
+        let err = compute_shamap_subtree(&[(k1, h1), (k1, h2)], 0).unwrap_err();
+        assert!(err.contains("duplicate transaction hash"));
     }
 }

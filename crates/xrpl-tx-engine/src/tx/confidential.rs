@@ -51,14 +51,11 @@ fn confidential_transfer_enabled(ctx: &PreflightContext<'_>) -> TER {
     }
 }
 
-fn key_rotation_enabled(ctx: &PreflightContext<'_>) -> TER {
-    if !ctx
-        .rules
-        .enabled(&feature_ids::CONFIDENTIAL_MPT_KEY_ROTATION)
-    {
-        return TER::TemDisabled;
-    }
-    confidential_transfer_enabled(ctx)
+fn key_rotation_enabled(_ctx: &PreflightContext<'_>) -> TER {
+    // Fail closed until cryptographic `sfZKProof` plaintext-equality / re-encryption proof
+    // verification is implemented for `ConfidentialMPTHolderKeyUpdate` and
+    // `ConfidentialMPTMirrorUpdate`.
+    TER::TemDisabled
 }
 
 fn read_entry_or(view: &dyn ReadView, k: &Keylet, missing: TER) -> Result<STObject, TER> {
@@ -726,8 +723,8 @@ impl Transactor for ConfidentialMPTMirrorUpdate {
             }
         }
 
-        // rippled 3.x: `TODO: Verify sfZKProof` — no proof check is performed here.
-        TER::TesSuccess
+        // Defense-in-depth: never accept unverified mirror re-encryption proofs.
+        TER::TecBadProof
     }
 
     fn do_apply(&self, ctx: &mut ApplyContext<'_, '_>) -> Result<TER, TxEngineError> {
@@ -881,8 +878,8 @@ impl Transactor for ConfidentialMPTHolderKeyUpdate {
         if ctx.tx.is_flag(TF_HOLDER_KEY_RECOVERY) && recovery_pending {
             return TER::TecNoPermission;
         }
-        // rippled 3.x: `TODO: Verify sfZKProof` — no proof check is performed here.
-        TER::TesSuccess
+        // Defense-in-depth: never accept unverified holder key rotation / recovery proofs.
+        TER::TecBadProof
     }
 
     fn do_apply(&self, ctx: &mut ApplyContext<'_, '_>) -> Result<TER, TxEngineError> {
@@ -1615,111 +1612,73 @@ mod tests {
     }
 
     #[test]
-    fn holder_key_update_is_tem_disabled_when_amendment_off() {
-        // ConfidentialTransfer off (checkExtraFeatures), key rotation on.
-        let (_, _, tx) = rotate_tx(&[KR]);
-        assert_eq!(preflight(&tx, &[KR]), TER::TemDisabled);
-        // Tx-level amendment ConfidentialMPTKeyRotation off.
-        let (_, _, tx) = rotate_tx(&[CT]);
-        assert_eq!(preflight(&tx, &[CT]), TER::TemDisabled);
+    fn holder_key_update_fails_closed_until_zk_proof_verification_implemented() {
+        // Fails closed with TemDisabled whether amendments are off or on.
+        for ids in [&[KR][..], &[CT][..], &[CT, KR][..]] {
+            let (mut view, tok_k, tx) = rotate_tx(ids);
+            assert_eq!(preflight(&tx, ids), TER::TemDisabled);
+            let res = TransactionEngine::new()
+                .apply(&mut view, &tx, ApplyFlags::NONE)
+                .unwrap();
+            assert_eq!(res.ter, TER::TemDisabled);
+            assert!(!res.applied);
+            let tok = view.read(&tok_k).unwrap().unwrap();
+            assert_eq!(
+                tok.get_vl(&sf::HOLDER_ENCRYPTION_KEY),
+                Some(unhex(PK).as_slice())
+            );
+            assert_eq!(
+                tok.get_vl(&sf::CONFIDENTIAL_BALANCE_SPENDING),
+                Some(unhex(SPENDING).as_slice())
+            );
+        }
+
+        // Defense-in-depth: direct preclaim rejects unverified / dummy proof with TecBadProof.
+        let (view, _, tx) = rotate_tx(&[CT, KR]);
+        let preclaim_ctx = PreclaimContext {
+            view: &view,
+            tx: &tx,
+            tx_id: Hash256::ZERO,
+            flags: ApplyFlags::NONE,
+            parent_batch_id: None,
+        };
+        assert_eq!(
+            ConfidentialMPTHolderKeyUpdate.preclaim(&preclaim_ctx),
+            TER::TecBadProof
+        );
     }
 
     #[test]
-    fn holder_key_update_is_not_tem_disabled_when_amendment_on() {
-        let (_, _, tx) = rotate_tx(&[CT, KR]);
-        let ter = preflight(&tx, &[CT, KR]);
-        assert_ne!(ter, TER::TemDisabled);
-        assert_eq!(ter, TER::TesSuccess);
-    }
+    fn mirror_update_fails_closed_until_zk_proof_verification_implemented() {
+        // Fails closed with TemDisabled whether amendments are off or on.
+        for ids in [&[KR][..], &[CT][..], &[CT, KR][..]] {
+            let (mut view, tok_k, tx) = mirror_tx(ids);
+            assert_eq!(preflight(&tx, ids), TER::TemDisabled);
+            let res = TransactionEngine::new()
+                .apply(&mut view, &tx, ApplyFlags::NONE)
+                .unwrap();
+            assert_eq!(res.ter, TER::TemDisabled);
+            assert!(!res.applied);
+            let tok = view.read(&tok_k).unwrap().unwrap();
+            assert_eq!(
+                tok.get_vl(&sf::ISSUER_ENCRYPTED_BALANCE),
+                Some(unhex(SPENDING).as_slice())
+            );
+            assert_eq!(tok.get_u32(&sf::ISSUER_KEY_MIRROR_EPOCH), None);
+        }
 
-    /// Fails if the `ConfidentialTransfer` gate is removed: with only key rotation enabled the
-    /// same ledger and tx would rotate the key instead of being rejected.
-    #[test]
-    fn holder_key_update_gate_blocks_apply_and_enabled_apply_rotates() {
-        let (mut off, tok_k, tx) = rotate_tx(&[KR]);
-        let res = TransactionEngine::new()
-            .apply(&mut off, &tx, ApplyFlags::NONE)
-            .unwrap();
-        assert_eq!(res.ter, TER::TemDisabled);
-        assert!(!res.applied);
-        let tok = off.read(&tok_k).unwrap().unwrap();
+        // Defense-in-depth: direct preclaim rejects unverified / dummy proof with TecBadProof.
+        let (view, _, tx) = mirror_tx(&[CT, KR]);
+        let preclaim_ctx = PreclaimContext {
+            view: &view,
+            tx: &tx,
+            tx_id: Hash256::ZERO,
+            flags: ApplyFlags::NONE,
+            parent_batch_id: None,
+        };
         assert_eq!(
-            tok.get_vl(&sf::HOLDER_ENCRYPTION_KEY),
-            Some(unhex(PK).as_slice())
-        );
-
-        let (mut on, tok_k, tx) = rotate_tx(&[CT, KR]);
-        let res = TransactionEngine::new()
-            .apply(&mut on, &tx, ApplyFlags::NONE)
-            .unwrap();
-        assert_eq!(res.ter, TER::TesSuccess);
-        assert!(res.applied);
-        let tok = on.read(&tok_k).unwrap().unwrap();
-        assert_eq!(
-            tok.get_vl(&sf::HOLDER_ENCRYPTION_KEY),
-            Some(unhex(NEW_PK).as_slice())
-        );
-        assert_eq!(
-            tok.get_vl(&sf::CONFIDENTIAL_BALANCE_SPENDING),
-            Some(unhex(MERGED).as_slice())
-        );
-        assert_eq!(
-            tok.get_vl(&sf::CONFIDENTIAL_BALANCE_INBOX),
-            Some(unhex(ZERO).as_slice())
-        );
-        assert_eq!(tok.get_u32(&sf::CONFIDENTIAL_BALANCE_VERSION), Some(1));
-    }
-
-    #[test]
-    fn mirror_update_is_tem_disabled_when_amendment_off() {
-        // ConfidentialTransfer off (checkExtraFeatures), key rotation on.
-        let (_, _, tx) = mirror_tx(&[KR]);
-        assert_eq!(preflight(&tx, &[KR]), TER::TemDisabled);
-        // Tx-level amendment ConfidentialMPTKeyRotation off.
-        let (_, _, tx) = mirror_tx(&[CT]);
-        assert_eq!(preflight(&tx, &[CT]), TER::TemDisabled);
-    }
-
-    #[test]
-    fn mirror_update_is_not_tem_disabled_when_amendment_on() {
-        let (_, _, tx) = mirror_tx(&[CT, KR]);
-        let ter = preflight(&tx, &[CT, KR]);
-        assert_ne!(ter, TER::TemDisabled);
-        assert_eq!(ter, TER::TesSuccess);
-    }
-
-    /// Fails if the `ConfidentialTransfer` gate is removed: with only key rotation enabled the
-    /// same ledger and tx would re-encrypt the mirror instead of being rejected.
-    #[test]
-    fn mirror_update_gate_blocks_apply_and_enabled_apply_stamps_epoch() {
-        let (mut off, tok_k, tx) = mirror_tx(&[KR]);
-        let res = TransactionEngine::new()
-            .apply(&mut off, &tx, ApplyFlags::NONE)
-            .unwrap();
-        assert_eq!(res.ter, TER::TemDisabled);
-        assert!(!res.applied);
-        let tok = off.read(&tok_k).unwrap().unwrap();
-        assert_eq!(
-            tok.get_vl(&sf::ISSUER_ENCRYPTED_BALANCE),
-            Some(unhex(SPENDING).as_slice())
-        );
-        assert_eq!(tok.get_u32(&sf::ISSUER_KEY_MIRROR_EPOCH), None);
-
-        let (mut on, tok_k, tx) = mirror_tx(&[CT, KR]);
-        let res = TransactionEngine::new()
-            .apply(&mut on, &tx, ApplyFlags::NONE)
-            .unwrap();
-        assert_eq!(res.ter, TER::TesSuccess);
-        assert!(res.applied);
-        let tok = on.read(&tok_k).unwrap().unwrap();
-        assert_eq!(
-            tok.get_vl(&sf::ISSUER_ENCRYPTED_BALANCE),
-            Some(unhex(MERGED).as_slice())
-        );
-        assert_eq!(tok.get_u32(&sf::ISSUER_KEY_MIRROR_EPOCH), Some(1));
-        assert_eq!(
-            tok.get_vl(&sf::ISSUER_MIRROR_ENCRYPTION_KEY),
-            Some(unhex(NEW_PK).as_slice())
+            ConfidentialMPTMirrorUpdate.preclaim(&preclaim_ctx),
+            TER::TecBadProof
         );
     }
 }

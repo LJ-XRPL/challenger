@@ -176,6 +176,16 @@ impl Transactor for TransactionProposalCancel {
             other => other?,
         };
         let Some(sle) = peeked else {
+            // If this cancel consumed the ticket reserved by this exact proposal,
+            // `ticket_delete` in `consume_seq_proxy_and_pay_fee` already deleted it.
+            let self_ticket_cancelled = ctx
+                .tx
+                .get_account(&sf::ACCOUNT)
+                .zip(ctx.tx.get_u32(&sf::TICKET_SEQUENCE))
+                .is_some_and(|(acct, t_seq)| Keylet::tx_proposal(&acct, t_seq).key == id);
+            if self_ticket_cancelled {
+                return Ok(TER::TesSuccess);
+            }
             return Ok(TER::TefInternal);
         };
 
@@ -425,5 +435,342 @@ impl Transactor for TransactionProposalCreate {
         adjust_owner_count_sponsored(ctx.view, &owner, sponsor.as_ref(), owner_delta)?;
         ctx.view.insert(key, sle)?;
         Ok(TER::TesSuccess)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::amendments::Rules;
+    use crate::fees::FeeSettings;
+    use crate::flags::{TF_ALL_OR_NOTHING, TF_FULLY_CANONICAL_SIG};
+    use crate::helpers::create_account_root;
+    use crate::transactor::check_seq_proxy;
+    use crate::tx::TransactionEngine;
+    use crate::view::OpenView;
+    use xrpl_codec::{sign_transaction, STAmount, STArray};
+    use xrpl_crypto::{AccountId, KeyType, PublicKey, SecretKey, Seed};
+
+    fn cosign_view() -> (
+        OpenView,
+        (AccountId, PublicKey, SecretKey),
+        (AccountId, PublicKey, SecretKey),
+        AccountId,
+    ) {
+        let (target_pk, target_sk) = Seed::from_bytes([10u8; 16])
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (cosigner_pk, cosigner_sk) = Seed::from_bytes([11u8; 16])
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (dest_pk, _) = Seed::from_bytes([12u8; 16])
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let target = target_pk.account_id();
+        let cosigner = cosigner_pk.account_id();
+        let dest = dest_pk.account_id();
+
+        let rules = Rules::from_ids([
+            feature_ids::ENFORCE_INVARIANTS,
+            feature_ids::DELETABLE_ACCOUNTS,
+            feature_ids::TICKET_BATCH,
+            feature_ids::BATCH_V1_1,
+            feature_ids::COSIGN,
+        ]);
+        let mut view = OpenView::genesis(rules, FeeSettings::default(), true);
+        for acct in [target, cosigner, dest] {
+            let sle = create_account_root(acct, 500_000_000, 1).unwrap();
+            view.raw_insert(Keylet::account(&acct).key, &sle).unwrap();
+        }
+        view.header_mut().drops = 1_500_000_000;
+        view.header_mut().ledger_seq = 500;
+        view.header_mut().parent_close_time = 1_000;
+
+        let engine = TransactionEngine::new();
+        // Add cosigner to target's SignerList so cosigner is authorized to propose for target.
+        let mut signer_entry = STObject::new();
+        signer_entry.set_account(sf::ACCOUNT, cosigner).unwrap();
+        signer_entry.set_u16(sf::SIGNER_WEIGHT, 1).unwrap();
+        let mut entries = STArray::new();
+        entries.push(sf::SIGNER_ENTRY, signer_entry).unwrap();
+
+        let mut sl_tx = STObject::new();
+        sl_tx
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::SignerListSet.as_u16())
+            .unwrap();
+        sl_tx.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG).unwrap();
+        sl_tx.set_account(sf::ACCOUNT, target).unwrap();
+        sl_tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        sl_tx.set_u32(sf::SIGNER_QUORUM, 1).unwrap();
+        sl_tx.set_array(sf::SIGNER_ENTRIES, entries).unwrap();
+        sl_tx
+            .set_amount(sf::FEE, STAmount::xrp(1_000).unwrap())
+            .unwrap();
+        sign_transaction(&mut sl_tx, &target_pk.0, target_sk.as_secret_key()).unwrap();
+        assert_eq!(
+            engine
+                .apply(&mut view, &sl_tx, ApplyFlags::NONE)
+                .unwrap()
+                .ter,
+            TER::TesSuccess
+        );
+
+        // Target creates 1 ticket (TicketSequence = 2).
+        let mut tc_tx = STObject::new();
+        tc_tx
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::TicketCreate.as_u16())
+            .unwrap();
+        tc_tx.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG).unwrap();
+        tc_tx.set_account(sf::ACCOUNT, target).unwrap();
+        tc_tx.set_u32(sf::SEQUENCE, 2).unwrap();
+        tc_tx.set_u32(sf::TICKET_COUNT, 1).unwrap();
+        tc_tx
+            .set_amount(sf::FEE, STAmount::xrp(1_000).unwrap())
+            .unwrap();
+        sign_transaction(&mut tc_tx, &target_pk.0, target_sk.as_secret_key()).unwrap();
+        assert_eq!(
+            engine
+                .apply(&mut view, &tc_tx, ApplyFlags::NONE)
+                .unwrap()
+                .ter,
+            TER::TesSuccess
+        );
+
+        (
+            view,
+            (target, target_pk.0, target_sk.as_secret_key().clone()),
+            (cosigner, cosigner_pk.0, cosigner_sk.as_secret_key().clone()),
+            dest,
+        )
+    }
+
+    fn make_proposed_account_set(target: AccountId, ticket_seq: u32) -> STObject {
+        let mut proposed = STObject::new();
+        proposed
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet.as_u16())
+            .unwrap();
+        proposed.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG).unwrap();
+        proposed.set_account(sf::ACCOUNT, target).unwrap();
+        proposed.set_u32(sf::SEQUENCE, 0).unwrap();
+        proposed.set_u32(sf::TICKET_SEQUENCE, ticket_seq).unwrap();
+        proposed.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+        proposed
+            .set_amount(sf::FEE, STAmount::xrp(1_000).unwrap())
+            .unwrap();
+        proposed
+    }
+
+    fn make_proposed_batch(target: AccountId, ticket_seq: u32) -> STObject {
+        let mut inner1 = STObject::new();
+        inner1
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet.as_u16())
+            .unwrap();
+        inner1
+            .set_u32(sf::FLAGS, TF_INNER_BATCH_TXN)
+            .unwrap();
+        inner1.set_account(sf::ACCOUNT, target).unwrap();
+        inner1.set_u32(sf::SEQUENCE, 10).unwrap();
+        inner1.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+        inner1
+            .set_amount(sf::FEE, STAmount::xrp(0).unwrap())
+            .unwrap();
+
+        let mut inner2 = inner1.clone();
+        inner2.set_u32(sf::SEQUENCE, 11).unwrap();
+
+        let mut raw = STArray::new();
+        raw.push(sf::RAW_TRANSACTION, inner1).unwrap();
+        raw.push(sf::RAW_TRANSACTION, inner2).unwrap();
+
+        let mut proposed = STObject::new();
+        proposed
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Batch.as_u16())
+            .unwrap();
+        proposed
+            .set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_ALL_OR_NOTHING)
+            .unwrap();
+        proposed.set_account(sf::ACCOUNT, target).unwrap();
+        proposed.set_u32(sf::SEQUENCE, 0).unwrap();
+        proposed.set_u32(sf::TICKET_SEQUENCE, ticket_seq).unwrap();
+        proposed.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+        proposed
+            .set_amount(sf::FEE, STAmount::xrp(10_000).unwrap())
+            .unwrap();
+        proposed.set_array(sf::RAW_TRANSACTIONS, raw).unwrap();
+        proposed
+    }
+
+    fn create_proposal(
+        view: &mut OpenView,
+        cosigner: &(AccountId, PublicKey, SecretKey),
+        seq: u32,
+        proposed: STObject,
+    ) {
+        let mut tx = STObject::new();
+        tx.set_u16(
+            sf::TRANSACTION_TYPE,
+            TransactionType::TransactionProposalCreate.as_u16(),
+        )
+        .unwrap();
+        tx.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG).unwrap();
+        tx.set_account(sf::ACCOUNT, cosigner.0).unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx.set_u32(sf::EXPIRATION, 2_000).unwrap();
+        tx.set_object(sf::PROPOSED_TRANSACTION, proposed).unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(1_000).unwrap())
+            .unwrap();
+        sign_transaction(&mut tx, &cosigner.1, &cosigner.2).unwrap();
+        let res = TransactionEngine::new()
+            .apply(view, &tx, ApplyFlags::NONE)
+            .unwrap();
+        assert_eq!(res.ter, TER::TesSuccess);
+    }
+
+    #[test]
+    fn account_delete_releases_full_proposal_owner_count_normal_and_batch() {
+        for (is_batch, expected_owner_count) in [
+            (false, K_PROPOSAL_OWNER_COUNT),
+            (true, K_BATCH_PROPOSAL_OWNER_COUNT),
+        ] {
+            let (mut view, target, cosigner, dest) = cosign_view();
+            let proposed = if is_batch {
+                make_proposed_batch(target.0, 3)
+            } else {
+                make_proposed_account_set(target.0, 3)
+            };
+            create_proposal(&mut view, &cosigner, 1, proposed);
+
+            let cosigner_sle = view.read(&Keylet::account(&cosigner.0)).unwrap().unwrap();
+            assert_eq!(
+                cosigner_sle.get_u32(&sf::OWNER_COUNT),
+                Some(expected_owner_count)
+            );
+            assert!(view.exists(&Keylet::tx_proposal(&target.0, 3)).unwrap());
+
+            // AccountDelete on target removes target's ticket and its associated proposal,
+            // releasing the full proposal reserve (5 or 10) back to cosigner.
+            let mut del_tx = STObject::new();
+            del_tx
+                .set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountDelete.as_u16())
+                .unwrap();
+            del_tx.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG).unwrap();
+            del_tx.set_account(sf::ACCOUNT, target.0).unwrap();
+            del_tx.set_account(sf::DESTINATION, dest).unwrap();
+            del_tx.set_u32(sf::SEQUENCE, 4).unwrap();
+            del_tx
+                .set_amount(sf::FEE, STAmount::xrp(2_000_000).unwrap())
+                .unwrap();
+            sign_transaction(&mut del_tx, &target.1, &target.2).unwrap();
+
+            let res = TransactionEngine::new()
+                .apply(&mut view, &del_tx, ApplyFlags::NONE)
+                .unwrap();
+            assert_eq!(res.ter, TER::TesSuccess, "is_batch={is_batch}");
+            assert!(!view.exists(&Keylet::tx_proposal(&target.0, 3)).unwrap());
+
+            let cosigner_sle = view.read(&Keylet::account(&cosigner.0)).unwrap().unwrap();
+            assert_eq!(
+                cosigner_sle.get_u32(&sf::OWNER_COUNT).unwrap_or(0),
+                0,
+                "is_batch={is_batch}"
+            );
+        }
+    }
+
+    #[test]
+    fn arbitrary_proposal_id_cannot_bypass_ticket_reserved() {
+        let (mut view, target, cosigner, _) = cosign_view();
+        create_proposal(&mut view, &cosigner, 1, make_proposed_account_set(target.0, 3));
+        let prop_k = Keylet::tx_proposal(&target.0, 3);
+        assert!(view.exists(&prop_k).unwrap());
+
+        // AccountSet attaching an arbitrary ProposalID must be rejected in preflight
+        // AND rejected by check_seq_proxy, leaving the proposal intact.
+        let mut spoof_tx = STObject::new();
+        spoof_tx
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet.as_u16())
+            .unwrap();
+        spoof_tx.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG).unwrap();
+        spoof_tx.set_account(sf::ACCOUNT, target.0).unwrap();
+        spoof_tx.set_u32(sf::SEQUENCE, 0).unwrap();
+        spoof_tx.set_u32(sf::TICKET_SEQUENCE, 3).unwrap();
+        spoof_tx.set_h256(sf::PROPOSAL_ID, Hash256::ZERO).unwrap();
+        spoof_tx
+            .set_amount(sf::FEE, STAmount::xrp(1_000).unwrap())
+            .unwrap();
+        sign_transaction(&mut spoof_tx, &target.1, &target.2).unwrap();
+
+        assert_eq!(
+            check_seq_proxy(&view, &spoof_tx).unwrap(),
+            TER::TerTicketReserved
+        );
+        let res = TransactionEngine::new()
+            .apply(&mut view, &spoof_tx, ApplyFlags::NONE)
+            .unwrap();
+        assert_eq!(res.ter, TER::TemMalformed);
+        assert!(view.exists(&prop_k).unwrap());
+
+        // Even a TransactionProposalCancel with a mismatched ProposalID must hit TerTicketReserved.
+        let mut wrong_cancel = STObject::new();
+        wrong_cancel
+            .set_u16(
+                sf::TRANSACTION_TYPE,
+                TransactionType::TransactionProposalCancel.as_u16(),
+            )
+            .unwrap();
+        wrong_cancel
+            .set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG)
+            .unwrap();
+        wrong_cancel.set_account(sf::ACCOUNT, target.0).unwrap();
+        wrong_cancel.set_u32(sf::SEQUENCE, 0).unwrap();
+        wrong_cancel.set_u32(sf::TICKET_SEQUENCE, 3).unwrap();
+        wrong_cancel
+            .set_h256(sf::PROPOSAL_ID, Hash256([0xAA; 32]))
+            .unwrap();
+        wrong_cancel
+            .set_amount(sf::FEE, STAmount::xrp(1_000).unwrap())
+            .unwrap();
+        sign_transaction(&mut wrong_cancel, &target.1, &target.2).unwrap();
+
+        let res = TransactionEngine::new()
+            .apply(&mut view, &wrong_cancel, ApplyFlags::NONE)
+            .unwrap();
+        assert_eq!(res.ter, TER::TerTicketReserved);
+        assert!(view.exists(&prop_k).unwrap());
+    }
+
+    #[test]
+    fn self_cancelling_proposal_using_reserved_ticket_succeeds() {
+        let (mut view, target, cosigner, _) = cosign_view();
+        create_proposal(&mut view, &cosigner, 1, make_proposed_account_set(target.0, 3));
+        let prop_k = Keylet::tx_proposal(&target.0, 3);
+
+        let mut cancel_tx = STObject::new();
+        cancel_tx
+            .set_u16(
+                sf::TRANSACTION_TYPE,
+                TransactionType::TransactionProposalCancel.as_u16(),
+            )
+            .unwrap();
+        cancel_tx
+            .set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG)
+            .unwrap();
+        cancel_tx.set_account(sf::ACCOUNT, target.0).unwrap();
+        cancel_tx.set_u32(sf::SEQUENCE, 0).unwrap();
+        cancel_tx.set_u32(sf::TICKET_SEQUENCE, 3).unwrap();
+        cancel_tx.set_h256(sf::PROPOSAL_ID, prop_k.key).unwrap();
+        cancel_tx
+            .set_amount(sf::FEE, STAmount::xrp(1_000).unwrap())
+            .unwrap();
+        sign_transaction(&mut cancel_tx, &target.1, &target.2).unwrap();
+
+        let res = TransactionEngine::new()
+            .apply(&mut view, &cancel_tx, ApplyFlags::NONE)
+            .unwrap();
+        assert_eq!(res.ter, TER::TesSuccess);
+        assert!(!view.exists(&prop_k).unwrap());
+        assert!(!view.exists(&Keylet::ticket(&target.0, 3)).unwrap());
+        let cosigner_sle = view.read(&Keylet::account(&cosigner.0)).unwrap().unwrap();
+        assert_eq!(cosigner_sle.get_u32(&sf::OWNER_COUNT).unwrap_or(0), 0);
     }
 }

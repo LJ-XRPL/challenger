@@ -75,6 +75,11 @@ jobs:
             export "CC_${TARGET_UNDER}=${{ matrix.linker }}"
             export "AR_${TARGET_UNDER}=${{ matrix.ar }}"
           fi
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
+            # Compile jemalloc with 64 KiB page support so the arm64 binary runs on 4K/16K/64K Linux kernels.
+            export JEMALLOC_SYS_WITH_LG_PAGE=16
+            export AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE=16
+          fi
           cargo build --release --locked -p xrpl-validator --target ${{ matrix.target }}
 
       - name: Package (Unix)

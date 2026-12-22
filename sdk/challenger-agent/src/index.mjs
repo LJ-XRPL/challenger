@@ -14,8 +14,20 @@ const DROPS_RE = /^\d+$/;
 const TF_PARTIAL_PAYMENT = 0x00020000;
 const DROPS_PER_XRP = 1_000_000n;
 
+export const DEFAULT_ALLOWED_TX_TYPES = Object.freeze([
+  "Payment",
+  "PaymentChannelCreate",
+  "PaymentChannelFund",
+  "PaymentChannelClaim",
+  "EscrowCreate",
+  "EscrowFinish",
+  "OfferCreate",
+  "OfferCancel",
+]);
+
 export const DEFAULT_POLICY = Object.freeze({
   maxFeeDrops: 1_000_000n, // 1 XRP safety ceiling (matches challenger-mcp MAX_SAFE_FEE_DROPS)
+  allowedTxTypes: DEFAULT_ALLOWED_TX_TYPES,
   denyPartialPayment: true,
   requireLastLedgerSequence: false,
 });
@@ -212,11 +224,51 @@ export function verifyShamapProofStructure(result, opts = {}) {
   };
 }
 
-function normalizeSet(input) {
+const INVALID_POLICY_SET = Symbol("INVALID_POLICY_SET");
+
+function parsePolicySet(input, fieldName, reasons) {
   if (input === undefined || input === null) return null;
-  if (input instanceof Set) return new Set(input);
-  if (Array.isArray(input)) return new Set(input);
-  return null;
+  if (!Array.isArray(input) && !(input instanceof Set)) {
+    reasons.push(
+      `Invalid ${fieldName}: must be an Array or Set of non-empty strings (single-use iterators/generators are not allowed)`
+    );
+    return INVALID_POLICY_SET;
+  }
+  const out = new Set();
+  for (const item of input) {
+    if (typeof item !== "string" || item.length === 0) {
+      reasons.push(`Invalid ${fieldName}: all entries must be non-empty strings`);
+      return INVALID_POLICY_SET;
+    }
+    out.add(item);
+  }
+  return out;
+}
+
+function deepEqualBigIntSafe(a, b) {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEqualBigIntSafe(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+    if (!deepEqualBigIntSafe(a[k], b[k])) return false;
+  }
+  return true;
+}
+
+function isXrpDropScalar(val) {
+  return typeof val === "string" || typeof val === "number" || typeof val === "bigint";
 }
 
 /**
@@ -246,8 +298,10 @@ export function evaluateTxPolicy(txJson, policy = {}) {
   }
 
   // 1. Transaction type allowlist
-  const allowedTxTypes = normalizeSet(effective.allowedTxTypes);
-  if (allowedTxTypes !== null) {
+  const allowedTxTypes = parsePolicySet(effective.allowedTxTypes, "policy.allowedTxTypes", reasons);
+  if (allowedTxTypes === INVALID_POLICY_SET) {
+    checks.allowedTxType = false;
+  } else if (allowedTxTypes !== null) {
     const ok = typeof txType === "string" && allowedTxTypes.has(txType);
     checks.allowedTxType = ok;
     if (!ok) {
@@ -291,23 +345,49 @@ export function evaluateTxPolicy(txJson, policy = {}) {
 
   // 4. Destination allowlist / blocklist
   const destination = typeof txJson.Destination === "string" ? txJson.Destination : undefined;
-  const blockedDestinations = normalizeSet(effective.blockedDestinations);
-  if (destination && blockedDestinations && blockedDestinations.has(destination)) {
+  const blockedDestinations = parsePolicySet(
+    effective.blockedDestinations,
+    "policy.blockedDestinations",
+    reasons
+  );
+  if (blockedDestinations === INVALID_POLICY_SET) {
+    checks.destinationAllowed = false;
+  } else if (destination && blockedDestinations && blockedDestinations.has(destination)) {
     checks.destinationAllowed = false;
     reasons.push(`Destination ${destination} is in policy.blockedDestinations`);
   }
 
-  const allowedDestinations = normalizeSet(effective.allowedDestinations);
-  if (allowedDestinations !== null) {
+  const allowedDestinations = parsePolicySet(
+    effective.allowedDestinations,
+    "policy.allowedDestinations",
+    reasons
+  );
+  if (allowedDestinations === INVALID_POLICY_SET) {
+    checks.destinationAllowed = false;
+  } else if (allowedDestinations !== null) {
     if (!destination) {
-      if (txType === "Payment") {
+      if (
+        txType === "Payment" ||
+        txType === "EscrowCreate" ||
+        txType === "PaymentChannelCreate" ||
+        txType === "CheckCreate" ||
+        txType === "AccountDelete"
+      ) {
         checks.destinationAllowed = false;
-        reasons.push("Payment missing Destination while policy.allowedDestinations is enforced");
+        reasons.push(`${txType} missing Destination while policy.allowedDestinations is enforced`);
+      } else if (
+        txType === "PaymentChannelFund" &&
+        effective.allowChannelFundWithoutDestination !== true
+      ) {
+        checks.destinationAllowed = false;
+        reasons.push(
+          "PaymentChannelFund denied while policy.allowedDestinations is enforced unless allowChannelFundWithoutDestination is true"
+        );
       }
     } else if (!allowedDestinations.has(destination)) {
       checks.destinationAllowed = false;
       reasons.push(`Destination ${destination} is not in policy.allowedDestinations`);
-    } else {
+    } else if (checks.destinationAllowed !== false) {
       checks.destinationAllowed = true;
     }
   }
@@ -325,7 +405,13 @@ export function evaluateTxPolicy(txJson, policy = {}) {
     }
   }
 
-  // 6. Spend ceiling check (fail-closed for XRP Payments & spend-bearing txs unless allowUnlimitedSpend is explicitly true)
+  // 6. Spend ceiling & currency check (fail-closed for XRP & IOU/MPT across value-transferring txs)
+  const allowedCurrencies = parsePolicySet(
+    effective.allowedCurrencies,
+    "policy.allowedCurrencies",
+    reasons
+  );
+
   const checkXrpSpend = (rawVal, fieldName) => {
     try {
       const spendDrops = parseDrops(rawVal, fieldName);
@@ -350,44 +436,126 @@ export function evaluateTxPolicy(txJson, policy = {}) {
     }
   };
 
-  if (txType === "Payment") {
-    if (txJson.Amount !== undefined && txJson.DeliverMax !== undefined && JSON.stringify(txJson.Amount) !== JSON.stringify(txJson.DeliverMax)) {
-      checks.spendWithinLimit = false;
-      reasons.push("Payment specifies conflicting Amount and DeliverMax");
+  const checkIssuedOrMptAmount = (obj, fieldName) => {
+    if (allowedCurrencies === INVALID_POLICY_SET) {
+      checks.currencyAllowed = false;
+      return;
     }
-    const amountField = txJson.Amount !== undefined ? txJson.Amount : txJson.DeliverMax;
-    const sendMaxField = txJson.SendMax;
-
-    if (typeof amountField === "string") {
-      checkXrpSpend(amountField, "txJson.Amount");
-    } else if (amountField && typeof amountField === "object") {
-      const allowedCurrencies = normalizeSet(effective.allowedCurrencies);
-      const currency = amountField.currency;
+    if (typeof obj.currency === "string" && obj.currency.trim().length > 0) {
+      if (obj.currency.trim().toUpperCase() === "XRP") {
+        checks.currencyAllowed = false;
+        reasons.push(`${fieldName} IOU object cannot use currency "XRP"; use drops instead`);
+        return;
+      }
       if (allowedCurrencies !== null) {
-        if (!allowedCurrencies.has(currency)) {
+        if (!allowedCurrencies.has(obj.currency)) {
           checks.currencyAllowed = false;
-          reasons.push(`Issued currency "${String(currency)}" is not in policy.allowedCurrencies`);
-        } else {
+          reasons.push(`Issued currency "${obj.currency}" in ${fieldName} is not in policy.allowedCurrencies`);
+        } else if (checks.currencyAllowed !== false) {
           checks.currencyAllowed = true;
         }
       } else if (effective.allowIouPayments !== true) {
         checks.currencyAllowed = false;
-        reasons.push("Issued currency Payment denied by policy unless allowIouPayments or allowedCurrencies is set");
+        reasons.push(
+          `Issued currency in ${fieldName} denied by policy unless allowIouPayments or allowedCurrencies is set`
+        );
+      } else if (checks.currencyAllowed !== false) {
+        checks.currencyAllowed = true;
+      }
+    } else if (typeof obj.mpt_issuance_id === "string" && obj.mpt_issuance_id.trim().length > 0) {
+      if (allowedCurrencies !== null) {
+        if (!allowedCurrencies.has(obj.mpt_issuance_id)) {
+          checks.currencyAllowed = false;
+          reasons.push(`MPT "${obj.mpt_issuance_id}" in ${fieldName} is not in policy.allowedCurrencies`);
+        } else if (checks.currencyAllowed !== false) {
+          checks.currencyAllowed = true;
+        }
+      } else if (effective.allowMptPayments !== true && effective.allowIouPayments !== true) {
+        checks.currencyAllowed = false;
+        reasons.push(
+          `MPT amount in ${fieldName} denied by policy unless allowMptPayments, allowIouPayments, or allowedCurrencies is set`
+        );
+      } else if (checks.currencyAllowed !== false) {
+        checks.currencyAllowed = true;
       }
     } else {
-      checks.spendWithinLimit = false;
-      reasons.push("Payment missing valid Amount");
+      checks.currencyAllowed = false;
+      reasons.push(`Invalid non-XRP amount object in ${fieldName}`);
     }
+  };
 
-    // Always enforce SendMax spend cap if SendMax is XRP drops (even when Amount is also set)
-    if (typeof sendMaxField === "string") {
-      checkXrpSpend(sendMaxField, "txJson.SendMax");
+  const checkSpendAmount = (val, fieldName) => {
+    if (isXrpDropScalar(val)) {
+      checkXrpSpend(val, fieldName);
+    } else if (val && typeof val === "object" && !Array.isArray(val)) {
+      checkIssuedOrMptAmount(val, fieldName);
+    } else {
+      checks.spendWithinLimit = false;
+      reasons.push(`Missing or invalid ${fieldName}`);
+    }
+  };
+
+  if (txType === "Payment") {
+    if (
+      txJson.Amount !== undefined &&
+      txJson.DeliverMax !== undefined &&
+      !deepEqualBigIntSafe(txJson.Amount, txJson.DeliverMax)
+    ) {
+      checks.spendWithinLimit = false;
+      reasons.push("Payment specifies conflicting Amount and DeliverMax");
+    }
+    const amountField = txJson.Amount !== undefined ? txJson.Amount : txJson.DeliverMax;
+    checkSpendAmount(amountField, "txJson.Amount");
+
+    // Independently enforce SendMax (both XRP drops and IOU/MPT objects)
+    if (txJson.SendMax !== undefined) {
+      checkSpendAmount(txJson.SendMax, "txJson.SendMax");
     }
   } else if (
-    (txType === "EscrowCreate" || txType === "PaymentChannelCreate" || txType === "PaymentChannelFund") &&
-    txJson.Amount !== undefined
+    txType === "EscrowCreate" ||
+    txType === "PaymentChannelCreate" ||
+    txType === "PaymentChannelFund"
   ) {
-    checkXrpSpend(txJson.Amount, `txJson.Amount (${txType})`);
+    if (txJson.Amount === undefined) {
+      checks.spendWithinLimit = false;
+      reasons.push(`${txType} missing required Amount`);
+    } else {
+      checkXrpSpend(txJson.Amount, `txJson.Amount (${txType})`);
+    }
+  } else if (txType === "PaymentChannelClaim") {
+    if (txJson.Amount !== undefined) {
+      checkXrpSpend(txJson.Amount, "txJson.Amount (PaymentChannelClaim)");
+    }
+    if (txJson.Balance !== undefined) {
+      checkXrpSpend(txJson.Balance, "txJson.Balance (PaymentChannelClaim)");
+    }
+  } else if (txType === "CheckCreate") {
+    checkSpendAmount(txJson.SendMax, "txJson.SendMax (CheckCreate)");
+  } else if (txType === "OfferCreate") {
+    checkSpendAmount(txJson.TakerGets, "txJson.TakerGets (OfferCreate)");
+    if (txJson.TakerPays !== undefined && isXrpDropScalar(txJson.TakerPays)) {
+      checkXrpSpend(txJson.TakerPays, "txJson.TakerPays (OfferCreate)");
+    }
+  } else if (txType === "NFTokenCreateOffer") {
+    checkSpendAmount(txJson.Amount, "txJson.Amount (NFTokenCreateOffer)");
+  } else if (txType === "AMMDeposit") {
+    if (txJson.Amount === undefined && txJson.Amount2 === undefined) {
+      checks.spendWithinLimit = false;
+      reasons.push("AMMDeposit missing Amount and Amount2");
+    }
+    if (txJson.Amount !== undefined) {
+      checkSpendAmount(txJson.Amount, "txJson.Amount (AMMDeposit)");
+    }
+    if (txJson.Amount2 !== undefined) {
+      checkSpendAmount(txJson.Amount2, "txJson.Amount2 (AMMDeposit)");
+    }
+  } else {
+    if (txJson.Amount !== undefined) {
+      checkSpendAmount(txJson.Amount, `txJson.Amount (${String(txType)})`);
+    }
+    if (txJson.SendMax !== undefined) {
+      checkSpendAmount(txJson.SendMax, `txJson.SendMax (${String(txType)})`);
+    }
   }
 
   return {
@@ -795,11 +963,14 @@ export function createAgentClient(options = {}) {
     const meta = result.meta && typeof result.meta === "object" ? result.meta : null;
 
     const returnedHash = result.hash ?? txObj.hash;
-    if (typeof returnedHash === "string" && returnedHash.toUpperCase() !== txHash.toUpperCase()) {
+    if (typeof returnedHash !== "string" || returnedHash.toUpperCase() !== txHash.toUpperCase()) {
       throw new AgentVerificationError(
         "TX_HASH_MISMATCH",
-        `Returned transaction hash ${returnedHash} does not match requested ${txHash}`,
-        { expected: txHash.toUpperCase(), actual: returnedHash.toUpperCase() }
+        `Returned transaction hash ${String(returnedHash)} does not match requested ${txHash}`,
+        {
+          expected: txHash.toUpperCase(),
+          actual: typeof returnedHash === "string" ? returnedHash.toUpperCase() : returnedHash,
+        }
       );
     }
 
@@ -966,7 +1137,11 @@ export function createAgentClient(options = {}) {
     }
 
     // Re-check simulated fee if the simulator autofilled or adjusted Fee
-    const simFee = simulation?.tx_json?.Fee ?? simulation?.fee_drops;
+    const simFee =
+      simulation?.tx_json?.Fee ??
+      simulation?.result?.tx_json?.Fee ??
+      simulation?.normalized_tx?.Fee ??
+      simulation?.fee_drops;
     if (simFee !== undefined) {
       try {
         const feeDrops = parseDrops(simFee, "simulated Fee");

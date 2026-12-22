@@ -395,6 +395,55 @@ describe("@challenger-xrpl/agent", () => {
         (err) => err instanceof AgentVerificationError && err.code === "MISSING_PROOF"
       );
     });
+
+    it("rejects finalized payment when returned tx hash is omitted", async () => {
+      rpcBehavior = () => ({
+        result: {
+          status: "success",
+          validated: true,
+          ledger_index: 95_000_205,
+          TransactionType: "Payment",
+          Account: ALICE,
+          Destination: BOB,
+          Amount: "5000000",
+          meta: { TransactionResult: "tesSUCCESS", delivered_amount: "5000000" },
+          challenger_proof: { verified_locally: true, quorum_validated: true, root_hash: ROOT_HASH },
+        },
+      });
+
+      const agent = createAgentClient({ meshUrl: mockRpc.url });
+      await assert.rejects(
+        () => agent.verifyPaymentFinality(HASH_A, { expectedDestination: BOB, minDrops: 1_000_000n }),
+        (err) => err instanceof AgentVerificationError && err.code === "TX_HASH_MISMATCH"
+      );
+    });
+
+    it("rejects raw shamap_proof omitting quorum_validated when requireQuorum is true", async () => {
+      rpcBehavior = () => ({
+        result: {
+          status: "success",
+          validated: true,
+          hash: HASH_A,
+          ledger_index: 95_000_206,
+          TransactionType: "Payment",
+          Account: ALICE,
+          Destination: BOB,
+          Amount: "5000000",
+          meta: { TransactionResult: "tesSUCCESS", delivered_amount: "5000000" },
+          shamap_proof: {
+            root_hash: ROOT_HASH,
+            key: KEY_HASH,
+            nodes: ["aa11bb22"],
+          },
+        },
+      });
+
+      const agent = createAgentClient({ meshUrl: mockRpc.url });
+      await assert.rejects(
+        () => agent.verifyPaymentFinality(HASH_A, { expectedDestination: BOB, minDrops: 1_000_000n }),
+        (err) => err instanceof AgentVerificationError && err.code === "UNVALIDATED_QUORUM"
+      );
+    });
   });
 
   describe("simulateAndCheckPolicy", () => {
@@ -577,6 +626,155 @@ describe("@challenger-xrpl/agent", () => {
       });
       assert.equal(errOut.safeToSign, false);
       assert.equal(errOut.verdict, "DENY");
+    });
+
+    it("enforces fee limit on simulation.result.tx_json.Fee and simulation.normalized_tx.Fee", async () => {
+      const agent = createAgentClient({
+        meshUrl: mockRpc.url,
+        policy: { maxSpendDrops: 5_000_000n, maxFeeDrops: 100n },
+      });
+
+      rpcBehavior = () => ({
+        result: {
+          status: "success",
+          engine_result: "tesSUCCESS",
+          result: { tx_json: { Fee: "500" } },
+        },
+      });
+      const res1 = await agent.simulateAndCheckPolicy({
+        TransactionType: "Payment",
+        Account: ALICE,
+        Destination: BOB,
+        Amount: "1000",
+      });
+      assert.equal(res1.safeToSign, false);
+      assert.equal(res1.verdict, "DENY");
+
+      rpcBehavior = () => ({
+        result: {
+          status: "success",
+          engine_result: "tesSUCCESS",
+          normalized_tx: { Fee: "500" },
+        },
+      });
+      const res2 = await agent.simulateAndCheckPolicy({
+        TransactionType: "Payment",
+        Account: ALICE,
+        Destination: BOB,
+        Amount: "1000",
+      });
+      assert.equal(res2.safeToSign, false);
+      assert.equal(res2.verdict, "DENY");
+    });
+
+    it("enforces strict default allowedTxTypes, IOU/MPT SendMax, spend across tx types, PaymentChannelFund destination, Iterable sets, and BigInt amounts", () => {
+      // Default allowedTxTypes denies dangerous account takeover tx types
+      const takeover = evaluateTxPolicy({
+        TransactionType: "SetRegularKey",
+        Account: ALICE,
+        RegularKey: CAROL,
+        Fee: "12",
+      });
+      assert.equal(takeover.allowed, false);
+
+      // Cross-currency Payment with XRP string Amount and IOU object SendMax denied when allowIouPayments is unset
+      const crossCcy = evaluateTxPolicy(
+        {
+          TransactionType: "Payment",
+          Account: ALICE,
+          Destination: BOB,
+          Amount: "1",
+          SendMax: { currency: "USD", issuer: CAROL, value: "1000" },
+          Fee: "12",
+        },
+        { maxSpendDrops: 1_000_000n }
+      );
+      assert.equal(crossCcy.allowed, false);
+
+      // CheckCreate, OfferCreate, NFTokenCreateOffer, AMMDeposit exceeding maxSpendDrops are denied
+      const overCheck = evaluateTxPolicy(
+        { TransactionType: "CheckCreate", Account: ALICE, Destination: BOB, SendMax: "2000000", Fee: "12" },
+        { allowedTxTypes: ["CheckCreate"], maxSpendDrops: 1_000_000n }
+      );
+      assert.equal(overCheck.allowed, false);
+
+      const overOffer = evaluateTxPolicy(
+        {
+          TransactionType: "OfferCreate",
+          Account: ALICE,
+          TakerGets: "2000000",
+          TakerPays: { currency: "USD", issuer: CAROL, value: "1" },
+          Fee: "12",
+        },
+        { maxSpendDrops: 1_000_000n }
+      );
+      assert.equal(overOffer.allowed, false);
+
+      const overNft = evaluateTxPolicy(
+        { TransactionType: "NFTokenCreateOffer", Account: ALICE, Amount: "2000000", Fee: "12" },
+        { allowedTxTypes: ["NFTokenCreateOffer"], maxSpendDrops: 1_000_000n }
+      );
+      assert.equal(overNft.allowed, false);
+
+      const overAmm = evaluateTxPolicy(
+        { TransactionType: "AMMDeposit", Account: ALICE, Amount: "2000000", Fee: "12" },
+        { allowedTxTypes: ["AMMDeposit"], maxSpendDrops: 1_000_000n }
+      );
+      assert.equal(overAmm.allowed, false);
+
+      // PaymentChannelFund denied when allowedDestinations is set
+      const chFund = evaluateTxPolicy(
+        { TransactionType: "PaymentChannelFund", Account: ALICE, Channel: HASH_A, Amount: "1000", Fee: "12" },
+        { maxSpendDrops: 1_000_000n, allowedDestinations: [BOB] }
+      );
+      assert.equal(chFund.allowed, false);
+
+      // Payment with bigint Amount and DeliverMax evaluates cleanly without throwing TypeError
+      const bigintMatch = evaluateTxPolicy(
+        {
+          TransactionType: "Payment",
+          Account: ALICE,
+          Destination: BOB,
+          Amount: 500n,
+          DeliverMax: 500n,
+          Fee: 12n,
+        },
+        { maxSpendDrops: 1_000_000n }
+      );
+      assert.equal(bigintMatch.allowed, true);
+
+      const bigintMismatch = evaluateTxPolicy(
+        {
+          TransactionType: "Payment",
+          Account: ALICE,
+          Destination: BOB,
+          Amount: 500n,
+          DeliverMax: 600n,
+          Fee: 12n,
+        },
+        { maxSpendDrops: 1_000_000n }
+      );
+      assert.equal(bigintMismatch.allowed, false);
+
+      // Single-use generator/iterator must fail closed on BOTH first and second calls (no exhaustion bypass)
+      function* blockedGen() {
+        yield CAROL;
+      }
+      const genPolicy = { maxSpendDrops: 1_000_000n, blockedDestinations: blockedGen() };
+      const txToCarol = { TransactionType: "Payment", Account: ALICE, Destination: CAROL, Amount: "1000", Fee: "12" };
+      assert.equal(evaluateTxPolicy(txToCarol, genPolicy).allowed, false);
+      assert.equal(evaluateTxPolicy(txToCarol, genPolicy).allowed, false);
+
+      // Reusable Set / Array policy sets consistently DENY across repeated calls
+      const setPolicy = { maxSpendDrops: 1_000_000n, blockedDestinations: new Set([CAROL]) };
+      assert.equal(evaluateTxPolicy(txToCarol, setPolicy).allowed, false);
+      assert.equal(evaluateTxPolicy(txToCarol, setPolicy).allowed, false);
+
+      const bareStrDenied = evaluateTxPolicy(
+        { TransactionType: "Payment", Account: ALICE, Destination: BOB, Amount: "1000", Fee: "12" },
+        { maxSpendDrops: 1_000_000n, allowedDestinations: BOB }
+      );
+      assert.equal(bareStrDenied.allowed, false);
     });
   });
 

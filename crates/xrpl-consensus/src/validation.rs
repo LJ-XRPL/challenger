@@ -692,6 +692,16 @@ impl ValidationTracker {
         let seq = val.ledger_seq;
         let ledger_hash = val.ledger_hash;
 
+        // Reject validations whose sequence disagrees with the cryptographically
+        // committed sequence of a known ledger before mutating any tracker state.
+        if self
+            .known_ledgers
+            .get(&ledger_hash)
+            .is_some_and(|h| h.ledger_seq != seq)
+        {
+            return ValStatus::BadSeq;
+        }
+
         // Check `by_seq` conflicts before mutating `seq_map`, `seq_enforcers`, or `by_ledger`.
         let can_advance = self.seq_enforcers.get(&node_id).map_or(seq > 0, |e| {
             e.can_advance(now_s, seq, self.parms.validation_set_expires_s)
@@ -766,8 +776,10 @@ impl ValidationTracker {
         }
 
         if let Some(history) = self.build_history(&new_hash) {
-            self.trie.insert(&history, 1);
-            self.last_ledger.insert(node_id, history);
+            if history.seq == new_seq {
+                self.trie.insert(&history, 1);
+                self.last_ledger.insert(node_id, history);
+            }
         } else {
             self.acquiring
                 .entry((new_seq, new_hash))
@@ -1018,6 +1030,9 @@ impl ValidationTracker {
         }
 
         let preferred = self.trie.get_preferred(self.local_seq_enforcer.largest())?;
+        if preferred.id.is_zero() {
+            return Some((curr_lcl.ledger_seq, curr_hash));
+        }
 
         // Stick with curr if we are the immediate parent of the preferred ledger
         if preferred.seq == curr_lcl.ledger_seq.saturating_add(1)
@@ -1864,7 +1879,8 @@ mod tests {
         tracker.register_ledger_header(l2.clone());
 
         let now = 500u32;
-        // 3 trusted validators send mismatched ledger_seq = 999 for known ledger l2 (seq = 2).
+        // 3 trusted validators send mismatched ledger_seq = 999 for known ledger l2 (seq = 2):
+        // must be rejected as BadSeq before mutating tracker state.
         for (idx, (pk, sk)) in trusted_keys.iter().enumerate() {
             let v = SignedValidation::build_and_sign(
                 &make_payload(999, l2.hash256(), now, true, idx as u64),
@@ -1872,10 +1888,21 @@ mod tests {
                 sk,
             )
             .unwrap();
-            assert_eq!(tracker.add(now, v), ValStatus::Current);
+            assert_eq!(tracker.add(now, v), ValStatus::BadSeq);
         }
         assert_eq!(tracker.trusted_full_count(&l2.hash256()), 0);
         assert!(!tracker.is_quorum_met(&l2.hash256()));
+
+        // Valid seq-2 validations from the 3 trusted validators populate their seq_enforcers.
+        for (idx, (pk, sk)) in trusted_keys.iter().enumerate() {
+            let v = SignedValidation::build_and_sign(
+                &make_payload(2, l2.hash256(), now, true, 50 + idx as u64),
+                pk,
+                sk,
+            )
+            .unwrap();
+            assert_eq!(tracker.add(now, v), ValStatus::Current);
+        }
 
         // Untrusted validations added directly to tracker must have their seq_enforcers pruned on expire.
         for i in 0..10 {
@@ -1933,5 +1960,107 @@ mod tests {
             err_big.to_string().contains("validation too large"),
             "unexpected error: {err_big}"
         );
+    }
+
+    #[test]
+    fn mismatched_seq_for_known_ledger_rejected_and_does_not_move_trie_support() {
+        let (pk, sk) = make_key("byz-seq-mismatch", KeyType::Ed25519);
+        let mut tracker = ValidationTracker::new(vec![pk], ConsensusParms::default());
+
+        let parent = make_header(99, [0u8; 32], 100);
+        let l100_a = make_header(100, parent.hash, 110);
+        let l100_b = make_header(100, parent.hash, 120);
+        assert_ne!(l100_a.hash, l100_b.hash);
+        tracker.register_ledger_header(parent);
+        tracker.register_ledger_header(l100_a.clone());
+        tracker.register_ledger_header(l100_b.clone());
+
+        let now = 500u32;
+        let v_a = SignedValidation::build_and_sign(
+            &make_payload(100, l100_a.hash256(), now, true, 1),
+            &pk,
+            &sk,
+        )
+        .unwrap();
+        assert_eq!(tracker.add(now, v_a), ValStatus::Current);
+
+        let hist_a = tracker.build_history(&l100_a.hash256()).unwrap();
+        let hist_b = tracker.build_history(&l100_b.hash256()).unwrap();
+        assert_eq!(tracker.trie.branch_support(&hist_a), 1);
+        assert_eq!(tracker.trie.branch_support(&hist_b), 0);
+
+        // Byzantine validator signs seq=101 for known seq-100 fork l100_b.
+        let v_forged = SignedValidation::build_and_sign(
+            &make_payload(101, l100_b.hash256(), now + 1, true, 2),
+            &pk,
+            &sk,
+        )
+        .unwrap();
+        assert_eq!(tracker.add(now + 1, v_forged), ValStatus::BadSeq);
+        assert_eq!(tracker.trie.branch_support(&hist_a), 1);
+        assert_eq!(tracker.trie.branch_support(&hist_b), 0);
+    }
+
+    #[test]
+    fn validation_tracker_get_preferred_never_returns_zero_hash_on_truncated_spans() {
+        let keys: Vec<(NodePublicKey, NodePrivateKey)> = (0..6)
+            .map(|i| make_key(&format!("trunc-pref-{i}"), KeyType::Ed25519))
+            .collect();
+        let unl: Vec<NodePublicKey> = keys.iter().map(|(pk, _)| *pk).collect();
+        let mut tracker = ValidationTracker::new(unl, ConsensusParms::default());
+
+        // Chain 1..=100 for L_100
+        let mut prev = [0u8; 32];
+        let mut l100 = make_header(1, prev, 10);
+        for s in 1..=100u32 {
+            let h = make_header(s, prev, 10 + s);
+            prev = h.hash;
+            tracker.register_ledger_header(h.clone());
+            l100 = h;
+        }
+        // Truncated L_102 (only 101..=102 known) and L_105 (only 104..=105 known)
+        let l101 = make_header(101, [0xC0; 32], 201);
+        let l102 = make_header(102, l101.hash, 202);
+        let l104 = make_header(104, [0xD0; 32], 204);
+        let l105 = make_header(105, l104.hash, 205);
+        tracker.register_ledger_header(l101);
+        tracker.register_ledger_header(l102.clone());
+        tracker.register_ledger_header(l104);
+        tracker.register_ledger_header(l105.clone());
+
+        let now = 500u32;
+        // 3 validators on L_105, 2 on L_100, 1 on L_102
+        for i in 0..3 {
+            let v = SignedValidation::build_and_sign(
+                &make_payload(105, l105.hash256(), now, true, i as u64),
+                &keys[i].0,
+                &keys[i].1,
+            )
+            .unwrap();
+            assert_eq!(tracker.add(now, v), ValStatus::Current);
+        }
+        for i in 3..5 {
+            let v = SignedValidation::build_and_sign(
+                &make_payload(100, l100.hash256(), now, true, i as u64),
+                &keys[i].0,
+                &keys[i].1,
+            )
+            .unwrap();
+            assert_eq!(tracker.add(now, v), ValStatus::Current);
+        }
+        let v5 = SignedValidation::build_and_sign(
+            &make_payload(102, l102.hash256(), now, true, 5),
+            &keys[5].0,
+            &keys[5].1,
+        )
+        .unwrap();
+        assert_eq!(tracker.add(now, v5), ValStatus::Current);
+
+        if let Some((_, pref_hash)) = tracker.get_preferred(&l100) {
+            assert!(
+                !pref_hash.is_zero(),
+                "ValidationTracker::get_preferred must never return Hash256::ZERO"
+            );
+        }
     }
 }

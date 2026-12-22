@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -32,8 +32,13 @@ const MAX_REGISTERED_NODES: usize = 256;
 const REGISTER_BODY_CAP_BYTES: usize = 8 * 1024;
 const MAX_TIMESTAMP_SKEW_SECS: u64 = 300;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 const PROBE_MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_PROBES: usize = 16;
+const MAX_CONCURRENT_SEED_PROBES: usize = 8;
+const MAX_NODES_PER_OPERATOR_KEY: usize = 8;
+const MAX_NODES_PER_APEX_DOMAIN: usize = 8;
+const EVICT_NEVER_HEALTHY_AFTER_SECS: u64 = 5 * 60;
 const EVICT_UNHEALTHY_AFTER_SECS: u64 = 30 * 60;
 const EVICT_STALE_SEEN_SECS: u64 = 60 * 60;
 const REGISTER_RATE_LIMIT_WINDOW_SECS: u64 = 60;
@@ -187,6 +192,8 @@ struct MeshNode {
     last_healthy_at: u64,
     #[serde(skip)]
     unhealthy_since: Option<u64>,
+    #[serde(skip)]
+    last_signed_timestamp: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -273,6 +280,7 @@ impl MeshNode {
             registered_at: now_unix_secs(),
             last_healthy_at: 0,
             unhealthy_since: Some(now_unix_secs()),
+            last_signed_timestamp: 0,
         }
     }
 
@@ -509,11 +517,34 @@ fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
         .into_response()
 }
 
+#[derive(Serialize)]
+struct CanonicalRegistrationPayload<'a> {
+    v: &'static str,
+    id: &'a str,
+    url: &'a str,
+    region: &'a str,
+    kind: &'a str,
+    tier: &'a str,
+    capabilities: Vec<&'a str>,
+    x402: Option<&'a X402Pricing>,
+    timestamp: u64,
+}
+
 fn canonical_registration_message(req: &RegisterRequest) -> String {
-    format!(
-        "challenger-mesh-v1|{}|{}|{}|{}|{}",
-        req.id, req.url, req.region, req.tier, req.timestamp
-    )
+    let mut capabilities: Vec<&str> = req.capabilities.iter().map(String::as_str).collect();
+    capabilities.sort_unstable();
+    let payload = CanonicalRegistrationPayload {
+        v: "challenger-mesh-v2",
+        id: &req.id,
+        url: &req.url,
+        region: &req.region,
+        kind: &req.kind,
+        tier: &req.tier,
+        capabilities,
+        x402: req.x402.as_ref(),
+        timestamp: req.timestamp,
+    };
+    serde_json::to_string(&payload).expect("canonical registration payload serialization")
 }
 
 fn verify_ed25519_signature(
@@ -661,6 +692,12 @@ fn parse_and_validate_https_url_inner(
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("url must not contain whitespace or control characters".to_string());
     }
+    if url.contains('|') {
+        return Err("url must not contain '|'".to_string());
+    }
+    if url.contains('?') || url.contains('#') {
+        return Err("url must not contain query or fragment components".to_string());
+    }
     let rest = url
         .strip_prefix("https://")
         .ok_or_else(|| "url must use https:// scheme".to_string())?;
@@ -784,6 +821,37 @@ fn validate_https_seed_url(url: &str) -> Result<(), String> {
     parse_and_validate_https_url_inner(url, true).map(|_| ())
 }
 
+fn normalize_rate_limit_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                IpAddr::V4(mapped)
+            } else {
+                let seg = v6.segments();
+                IpAddr::V6(Ipv6Addr::new(seg[0], seg[1], seg[2], 0, 0, 0, 0, 0))
+            }
+        }
+    }
+}
+
+fn extract_apex_domain(url: &str) -> Option<String> {
+    let parsed = parse_and_validate_https_url_inner(url, true).ok()?;
+    if parsed.host.parse::<IpAddr>().is_ok() {
+        return Some(parsed.host);
+    }
+    let labels: Vec<&str> = parsed.host.split('.').collect();
+    if labels.len() >= 2 {
+        Some(format!(
+            "{}.{}",
+            labels[labels.len() - 2],
+            labels[labels.len() - 1]
+        ))
+    } else {
+        Some(parsed.host)
+    }
+}
+
 fn extract_register_client_ip(
     conn_info: Option<&ConnectInfo<SocketAddr>>,
     headers: &HeaderMap,
@@ -800,7 +868,7 @@ fn extract_register_client_ip(
                     .ok()
                     .and_then(|s| s.trim().parse::<IpAddr>().ok())
                 {
-                    return ip;
+                    return normalize_rate_limit_ip(ip);
                 }
             }
         }
@@ -813,13 +881,13 @@ fn extract_register_client_ip(
             for part in hdr.rsplit(',').map(str::trim) {
                 if let Ok(ip) = part.parse::<IpAddr>() {
                     if !is_private_or_loopback_ip(ip) {
-                        return ip;
+                        return normalize_rate_limit_ip(ip);
                     }
                 }
             }
         }
     }
-    peer_ip
+    normalize_rate_limit_ip(peer_ip)
 }
 
 async fn register_handler(
@@ -935,6 +1003,12 @@ async fn register_handler(
     if let Some(existing) = nodes.get_mut(&req.id) {
         match existing.pub_key_hex.as_deref() {
             Some(existing_pk) if existing_pk.eq_ignore_ascii_case(&normalized_pk) => {
+                if req.timestamp <= existing.last_signed_timestamp {
+                    return json_error(
+                        StatusCode::CONFLICT,
+                        "registration timestamp must be strictly monotonic",
+                    );
+                }
                 let url_changed = req.url.trim_end_matches('/') != existing.url;
                 let mut updated_node = MeshNode::from_parts(
                     req.id.clone(),
@@ -948,6 +1022,7 @@ async fn register_handler(
                 );
                 updated_node.is_seed = existing.is_seed;
                 updated_node.registered_at = now;
+                updated_node.last_signed_timestamp = req.timestamp;
                 if url_changed {
                     // MESH-CRIT-02: Always reset health telemetry when URL changes to
                     // prevent health-preservation URL swaps before probing the new target.
@@ -990,19 +1065,45 @@ async fn register_handler(
         }
     }
 
-    if nodes.len() >= MAX_REGISTERED_NODES {
-        // Evict stale or persistently unhealthy community nodes before rejecting.
-        nodes.retain(|_, n| {
-            if n.is_seed {
-                return true;
-            }
-            let unhealthy_too_long = !n.healthy
-                && now.saturating_sub(n.unhealthy_since.unwrap_or(n.registered_at))
-                    > EVICT_UNHEALTHY_AFTER_SECS;
-            let stale_unseen =
-                now.saturating_sub(n.registered_at.max(n.last_healthy_at)) > EVICT_STALE_SEEN_SECS;
-            !unhealthy_too_long && !stale_unseen
-        });
+    // Evict stale, never-healthy, or persistently unhealthy community nodes before checking caps.
+    nodes.retain(|_, n| {
+        if n.is_seed {
+            return true;
+        }
+        let never_healthy_too_long = !n.healthy
+            && n.last_healthy_at == 0
+            && now.saturating_sub(n.registered_at) > EVICT_NEVER_HEALTHY_AFTER_SECS;
+        let unhealthy_too_long = !n.healthy
+            && now.saturating_sub(n.unhealthy_since.unwrap_or(n.registered_at))
+                > EVICT_UNHEALTHY_AFTER_SECS;
+        let stale_unseen =
+            now.saturating_sub(n.registered_at.max(n.last_healthy_at)) > EVICT_STALE_SEEN_SECS;
+        !never_healthy_too_long && !unhealthy_too_long && !stale_unseen
+    });
+
+    // Enforce per-operator-key and per-apex-domain caps to prevent slot exhaustion.
+    let per_key_count = nodes
+        .values()
+        .filter(|n| !n.is_seed && n.pub_key_hex.as_deref() == Some(normalized_pk.as_str()))
+        .count();
+    if per_key_count >= MAX_NODES_PER_OPERATOR_KEY {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("operator key reached maximum node limit ({MAX_NODES_PER_OPERATOR_KEY})"),
+        );
+    }
+
+    if let Some(new_apex) = extract_apex_domain(&req.url) {
+        let per_apex_count = nodes
+            .values()
+            .filter(|n| !n.is_seed && extract_apex_domain(&n.url).as_deref() == Some(new_apex.as_str()))
+            .count();
+        if per_apex_count >= MAX_NODES_PER_APEX_DOMAIN {
+            return json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("domain '{new_apex}' reached maximum node limit ({MAX_NODES_PER_APEX_DOMAIN})"),
+            );
+        }
     }
 
     if nodes.len() >= MAX_REGISTERED_NODES {
@@ -1024,6 +1125,7 @@ async fn register_handler(
     );
     new_node.registered_at = now;
     new_node.unhealthy_since = Some(now);
+    new_node.last_signed_timestamp = req.timestamp;
     nodes.insert(req.id.clone(), new_node);
     info!(id = %req.id, total = nodes.len(), "registered new mesh node");
 
@@ -1158,22 +1260,30 @@ fn parse_health_probe_body(body: &str) -> Result<ProbeOutcome, String> {
     })
 }
 
-fn probe_https_health_blocking(
+async fn resolve_probe_target(
     health_url: &str,
     allow_core_domains: bool,
-) -> Result<ProbeOutcome, String> {
+) -> Result<(ParsedHttpsUrl, SocketAddr), String> {
     let parsed = parse_and_validate_https_url_inner(health_url, allow_core_domains)?;
+    let addrs = tokio::time::timeout(
+        DNS_LOOKUP_TIMEOUT,
+        tokio::net::lookup_host((parsed.host.as_str(), parsed.port)),
+    )
+    .await
+    .map_err(|_| "dns resolution timed out".to_string())?
+    .map_err(|e| format!("dns resolution failed: {e}"))?;
 
-    // Resolve DNS and enforce SSRF check on every resolved IP before connecting.
-    let addrs: Vec<SocketAddr> = (parsed.host.as_str(), parsed.port)
-        .to_socket_addrs()
-        .map_err(|e| format!("dns resolution failed: {e}"))?
-        .filter(|sa| !is_disallowed_ssrf_ip(sa.ip()))
-        .collect();
-    let target_addr = *addrs
-        .first()
+    let target_addr = addrs
+        .into_iter()
+        .find(|sa| !is_disallowed_ssrf_ip(sa.ip()))
         .ok_or_else(|| "no permitted public IP addresses resolved".to_string())?;
+    Ok((parsed, target_addr))
+}
 
+fn probe_https_health_resolved_blocking(
+    parsed: &ParsedHttpsUrl,
+    target_addr: SocketAddr,
+) -> Result<ProbeOutcome, String> {
     let tcp = TcpStream::connect_timeout(&target_addr, PROBE_TIMEOUT)
         .map_err(|e| format!("tcp connect failed: {e}"))?;
     tcp.set_read_timeout(Some(PROBE_TIMEOUT))
@@ -1286,21 +1396,31 @@ async fn run_probe_cycle(state: &Arc<AppState>) {
             .collect()
     };
 
-    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES));
+    let seed_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SEED_PROBES));
+    let community_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES));
     let mut handles = Vec::with_capacity(targets.len());
     for (id, health_url, is_seed) in targets {
-        let sem = Arc::clone(&sem);
+        let sem = if is_seed {
+            Arc::clone(&seed_sem)
+        } else {
+            Arc::clone(&community_sem)
+        };
         handles.push(tokio::spawn(async move {
+            // Resolve DNS asynchronously with a bounded timeout BEFORE acquiring any
+            // blocking probe slot so blackholed community domains cannot stall the prober.
+            let (parsed, target_addr) = match resolve_probe_target(&health_url, is_seed).await {
+                Ok(v) => v,
+                Err(e) => return (id, Err(e)),
+            };
             let permit = match sem.acquire_owned().await {
                 Ok(p) => p,
                 Err(e) => return (id, Err(format!("probe semaphore closed: {e}"))),
             };
-            let url_for_task = health_url.clone();
             let res = tokio::time::timeout(
                 PROBE_TIMEOUT + Duration::from_secs(2),
                 tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    probe_https_health_blocking(&url_for_task, is_seed)
+                    probe_https_health_resolved_blocking(&parsed, target_addr)
                 }),
             )
             .await;
@@ -1503,6 +1623,38 @@ mod tests {
         (key, hex::encode(raw_pub))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn sign_registration_full(
+        key: &PKey<Private>,
+        id: &str,
+        url: &str,
+        region: &str,
+        kind: &str,
+        tier: &str,
+        capabilities: &[&str],
+        x402: Option<&X402Pricing>,
+        timestamp: u64,
+    ) -> String {
+        let req = RegisterRequest {
+            id: id.to_string(),
+            url: url.to_string(),
+            region: region.to_string(),
+            kind: kind.to_string(),
+            tier: tier.to_string(),
+            x402: x402.cloned(),
+            capabilities: capabilities.iter().map(|s| (*s).to_string()).collect(),
+            pub_key_hex: String::new(),
+            timestamp,
+            sig_hex: String::new(),
+        };
+        let canonical = canonical_registration_message(&req);
+        let mut signer = Signer::new_without_digest(key).expect("ed25519 signer");
+        let sig = signer
+            .sign_oneshot_to_vec(canonical.as_bytes())
+            .expect("sign");
+        hex::encode(sig)
+    }
+
     fn sign_registration(
         key: &PKey<Private>,
         id: &str,
@@ -1511,12 +1663,7 @@ mod tests {
         tier: &str,
         timestamp: u64,
     ) -> String {
-        let canonical = format!("challenger-mesh-v1|{id}|{url}|{region}|{tier}|{timestamp}");
-        let mut signer = Signer::new_without_digest(key).expect("ed25519 signer");
-        let sig = signer
-            .sign_oneshot_to_vec(canonical.as_bytes())
-            .expect("sign");
-        hex::encode(sig)
+        sign_registration_full(key, id, url, region, "relay", tier, &[], None, timestamp)
     }
 
     fn test_state() -> Arc<AppState> {
@@ -1547,7 +1694,17 @@ mod tests {
         let url = "https://relay-us.example.com";
         let region = "us-east";
         let tier = "free";
-        let sig_hex = sign_registration(&key, id, url, region, tier, ts);
+        let sig_hex = sign_registration_full(
+            &key,
+            id,
+            url,
+            region,
+            "relay",
+            tier,
+            &["validations", "proofs"],
+            None,
+            ts,
+        );
 
         let payload = json!({
             "id": id,
@@ -1636,8 +1793,16 @@ mod tests {
         assert_eq!(status2, StatusCode::FORBIDDEN, "body: {body2}");
         assert_eq!(body2["ok"], false);
 
-        // Original operator CAN update in-place with the matching key.
-        let sig1_update = sign_registration(&key1, id, "https://pinned-v2.example.com", "eu-west", "free", ts);
+        // Original operator CAN update in-place with the matching key and strictly greater timestamp.
+        let ts_update = ts + 1;
+        let sig1_update = sign_registration(
+            &key1,
+            id,
+            "https://pinned-v2.example.com",
+            "eu-west",
+            "free",
+            ts_update,
+        );
         let payload1_update = json!({
             "id": id,
             "url": "https://pinned-v2.example.com",
@@ -1645,7 +1810,7 @@ mod tests {
             "kind": "relay",
             "tier": "free",
             "pub_key_hex": pk1,
-            "timestamp": ts,
+            "timestamp": ts_update,
             "sig_hex": sig1_update
         });
         let (status3, body3) = send_register(&app, &payload1_update).await;
@@ -1934,7 +2099,8 @@ mod tests {
         }
 
         // Same-URL metadata update preserves health telemetry.
-        let sig_same = sign_registration(&key, id, url1, "eu-west", "free", ts);
+        let ts_same = ts + 1;
+        let sig_same = sign_registration(&key, id, url1, "eu-west", "free", ts_same);
         let payload_same = json!({
             "id": id,
             "url": url1,
@@ -1942,7 +2108,7 @@ mod tests {
             "kind": "relay",
             "tier": "free",
             "pub_key_hex": pk_hex,
-            "timestamp": ts,
+            "timestamp": ts_same,
             "sig_hex": sig_same
         });
         let (s_same, _) = send_register(&app, &payload_same).await;
@@ -1956,8 +2122,9 @@ mod tests {
         }
 
         // Changing URL MUST reset healthy, peers, and latest_ledger_seq.
+        let ts2 = ts + 2;
         let url2 = "https://swapped.example.com";
-        let sig2 = sign_registration(&key, id, url2, "eu-west", "free", ts);
+        let sig2 = sign_registration(&key, id, url2, "eu-west", "free", ts2);
         let payload2 = json!({
             "id": id,
             "url": url2,
@@ -1965,7 +2132,7 @@ mod tests {
             "kind": "relay",
             "tier": "free",
             "pub_key_hex": pk_hex,
-            "timestamp": ts,
+            "timestamp": ts2,
             "sig_hex": sig2
         });
         let (s2, _) = send_register(&app, &payload2).await;
@@ -2081,11 +2248,190 @@ mod tests {
             "sig_hex": sig
         });
 
-        for _ in 0..REGISTER_RATE_LIMIT_MAX_REQS {
-            let (status, _) = send_register(&app, &payload).await;
+        for i in 0..REGISTER_RATE_LIMIT_MAX_REQS {
+            let cur_ts = ts + u64::from(i);
+            let cur_sig = sign_registration(&key, id, url, "eu-central", "free", cur_ts);
+            let cur_payload = json!({
+                "id": id,
+                "url": url,
+                "region": "eu-central",
+                "kind": "relay",
+                "tier": "free",
+                "pub_key_hex": pk_hex,
+                "timestamp": cur_ts,
+                "sig_hex": cur_sig
+            });
+            let (status, _) = send_register(&app, &cur_payload).await;
             assert_eq!(status, StatusCode::OK);
         }
         let (status, _) = send_register(&app, &payload).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn signature_binds_x402_kind_capabilities_and_rejects_replay() {
+        let state = test_state();
+        let app = build_router(state);
+        let (key, pk_hex) = generate_ed25519_keypair();
+        let ts = now_unix_secs();
+        let id = "x402-signed-node";
+        let url = "https://x402-node.example.com";
+        let x402 = X402Pricing {
+            pay_to: "rLegitPayTo1111111111111111111111".to_string(),
+            price_drops: 1000,
+            asset: "XRP".to_string(),
+            facilitator_url: "https://fac.example.com".to_string(),
+        };
+        let sig = sign_registration_full(
+            &key,
+            id,
+            url,
+            "eu-central",
+            "relay",
+            "x402",
+            &["proofs", "validations"],
+            Some(&x402),
+            ts,
+        );
+
+        let valid_payload = json!({
+            "id": id,
+            "url": url,
+            "region": "eu-central",
+            "kind": "relay",
+            "tier": "x402",
+            "x402": x402,
+            "capabilities": ["validations", "proofs"],
+            "pub_key_hex": pk_hex,
+            "timestamp": ts,
+            "sig_hex": sig
+        });
+        let (status, body) = send_register(&app, &valid_payload).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+
+        // Replay of exact same timestamp must be rejected (409).
+        let (replay_status, _) = send_register(&app, &valid_payload).await;
+        assert_eq!(replay_status, StatusCode::CONFLICT);
+
+        // Mutating x402.pay_to with same signature must fail 401.
+        let mut mutated_x402 = valid_payload.clone();
+        mutated_x402["x402"]["pay_to"] = json!("rAttackerPayTo99999999999999999");
+        let (s_x402, _) = send_register(&app, &mutated_x402).await;
+        assert_eq!(s_x402, StatusCode::UNAUTHORIZED);
+
+        // Mutating kind with same signature must fail 401.
+        let mut mutated_kind = valid_payload.clone();
+        mutated_kind["kind"] = json!("wallet-ws");
+        let (s_kind, _) = send_register(&app, &mutated_kind).await;
+        assert_eq!(s_kind, StatusCode::UNAUTHORIZED);
+
+        // Mutating capabilities with same signature must fail 401.
+        let mut mutated_caps = valid_payload.clone();
+        mutated_caps["capabilities"] = json!(["proofs", "submit"]);
+        let (s_caps, _) = send_register(&app, &mutated_caps).await;
+        assert_eq!(s_caps, StatusCode::UNAUTHORIZED);
+
+        // URL with '|' or query/fragment must be rejected 400.
+        assert!(parse_and_validate_https_url("https://relay.example.com/a|b").is_err());
+        assert!(parse_and_validate_https_url("https://relay.example.com?foo=bar").is_err());
+        assert!(parse_and_validate_https_url("https://relay.example.com#frag").is_err());
+    }
+
+    #[tokio::test]
+    async fn ipv6_slash_48_shares_rate_limit_and_per_operator_cap_enforced() {
+        let state = test_state();
+        let ip1: IpAddr = "2001:db8:abcd:0001::1".parse().unwrap();
+        let ip2: IpAddr = "2001:db8:abcd:ffff::99".parse().unwrap();
+        let ip_other: IpAddr = "2001:db8:abce:0001::1".parse().unwrap();
+
+        let h = HeaderMap::new();
+        let norm1 = extract_register_client_ip(
+            Some(&ConnectInfo(SocketAddr::new(ip1, 12345))),
+            &h,
+        );
+        let norm2 = extract_register_client_ip(
+            Some(&ConnectInfo(SocketAddr::new(ip2, 54321))),
+            &h,
+        );
+        let norm_other = extract_register_client_ip(
+            Some(&ConnectInfo(SocketAddr::new(ip_other, 12345))),
+            &h,
+        );
+        assert_eq!(norm1, norm2, "same /48 must share rate limit bucket");
+        assert_ne!(norm1, norm_other, "different /48 must have distinct buckets");
+
+        let now = now_unix_secs();
+        for _ in 0..REGISTER_RATE_LIMIT_MAX_REQS {
+            assert!(state.check_register_rate_limit(norm1, now).await);
+        }
+        assert!(!state.check_register_rate_limit(norm2, now).await);
+
+        // Per-operator-key cap enforcement.
+        let app = build_router(test_state());
+        let (key, pk_hex) = generate_ed25519_keypair();
+        for i in 0..MAX_NODES_PER_OPERATOR_KEY {
+            let id = format!("op-node-{i}");
+            let url = format!("https://node-{i}.op{i}.example.com");
+            let sig = sign_registration(&key, &id, &url, "eu-central", "free", now);
+            let payload = json!({
+                "id": id,
+                "url": url,
+                "region": "eu-central",
+                "kind": "relay",
+                "tier": "free",
+                "pub_key_hex": pk_hex,
+                "timestamp": now,
+                "sig_hex": sig
+            });
+            let (status, body) = send_register(&app, &payload).await;
+            assert_eq!(status, StatusCode::OK, "i={i} body={body}");
+        }
+        let extra_id = "op-node-overflow";
+        let extra_url = "https://overflow.extra.example.com";
+        let extra_sig = sign_registration(&key, extra_id, extra_url, "eu-central", "free", now);
+        let extra_payload = json!({
+            "id": extra_id,
+            "url": extra_url,
+            "region": "eu-central",
+            "kind": "relay",
+            "tier": "free",
+            "pub_key_hex": pk_hex,
+            "timestamp": now,
+            "sig_hex": extra_sig
+        });
+        let (overflow_status, _) = send_register(&app, &extra_payload).await;
+        assert_eq!(overflow_status, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn probe_cycle_completes_promptly_when_community_dns_fails() {
+        let mut seed = MeshNode::from_parts(
+            "seed-test".to_string(),
+            "https://127.0.0.1".to_string(),
+            "relay".to_string(),
+            "eu-central".to_string(),
+            "free".to_string(),
+            None,
+            vec![],
+            None,
+        );
+        seed.is_seed = true;
+        let mut nodes = vec![seed];
+        for i in 0..20 {
+            nodes.push(MeshNode::from_parts(
+                format!("bad-dns-{i}"),
+                format!("https://nonexistent-{i}.invalid"),
+                "relay".to_string(),
+                "eu-central".to_string(),
+                "free".to_string(),
+                None,
+                vec![],
+                Some("11".repeat(32)),
+            ));
+        }
+        let state = Arc::new(AppState::new(Network::Mainnet, nodes));
+        let res = tokio::time::timeout(Duration::from_secs(5), run_probe_cycle(&state)).await;
+        assert!(res.is_ok(), "probe cycle must complete within bounded timeout");
+        assert_eq!(state.probe_cycles_total.load(Ordering::Relaxed), 1);
     }
 }

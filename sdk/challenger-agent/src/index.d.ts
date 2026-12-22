@@ -1,5 +1,8 @@
+export declare const DEFAULT_ALLOWED_TX_TYPES: readonly string[];
+
 export declare const DEFAULT_POLICY: Readonly<{
   maxFeeDrops: bigint;
+  allowedTxTypes: readonly string[];
   denyPartialPayment: boolean;
   requireLastLedgerSequence: boolean;
 }>;
@@ -16,13 +19,19 @@ export interface AgentPolicy {
   /** Maximum transaction fee in drops (default: `1_000_000n` = 1 XRP). */
   maxFeeDrops?: bigint | number | string;
   /** Explicit allowlist of permitted destination XRPL classic addresses. */
-  allowedDestinations?: Iterable<string>;
+  allowedDestinations?: readonly string[] | ReadonlySet<string>;
   /** Explicit blocklist of forbidden destination XRPL classic addresses. */
-  blockedDestinations?: Iterable<string>;
-  /** Optional allowlist of permitted `TransactionType` values (e.g. `["Payment"]`). */
-  allowedTxTypes?: Iterable<string>;
-  /** Optional allowlist of permitted issued currency codes. */
-  allowedCurrencies?: Iterable<string>;
+  blockedDestinations?: readonly string[] | ReadonlySet<string>;
+  /** Optional allowlist of permitted `TransactionType` values (default: `DEFAULT_ALLOWED_TX_TYPES`). */
+  allowedTxTypes?: readonly string[] | ReadonlySet<string>;
+  /** Optional allowlist of permitted issued currency codes or MPT issuance IDs. */
+  allowedCurrencies?: readonly string[] | ReadonlySet<string>;
+  /** Permit IOU amounts when `allowedCurrencies` is not set (default: `false`). */
+  allowIouPayments?: boolean;
+  /** Permit MPT amounts when `allowedCurrencies` is not set (default: `false`). */
+  allowMptPayments?: boolean;
+  /** Permit `PaymentChannelFund` when `allowedDestinations` is enforced (default: `false`). */
+  allowChannelFundWithoutDestination?: boolean;
   /** Deny `tfPartialPayment` (`0x00020000`) on outgoing payments (default: `true`). */
   denyPartialPayment?: boolean;
   /** Require a positive integer `LastLedgerSequence` on all transactions (default: `false`). */

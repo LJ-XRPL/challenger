@@ -2944,4 +2944,156 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn replace_latest_ledger_log_rebuild_restores_matching_canonical_header() {
+        let dir = std::env::temp_dir().join(format!(
+            "bonneville-replace-header-rebuild-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = FlatStateConfig::new(&dir);
+        cfg.sync = SyncMode::PerLedger;
+        cfg.retention = 4;
+        cfg.checkpoint_every = 0;
+
+        let make_header = |seq: u32, account_hash: Hash| -> Vec<u8> {
+            let mut h = vec![0u8; 118];
+            h[0..4].copy_from_slice(&seq.to_be_bytes());
+            h[76..108].copy_from_slice(&account_hash);
+            h
+        };
+
+        let k1 = [0x01u8; 32];
+        let k2 = [0x02u8; 32];
+        let mut st = FlatState::create(cfg.clone()).unwrap();
+
+        let c1a = [(k1, Some(vec![0x10; 64])), (k2, Some(vec![0x20; 64]))];
+        let r1a = st
+            .apply_ledger_with_header(1, &c1a, |root| make_header(1, root))
+            .unwrap();
+
+        let c1b = [(k1, Some(vec![0x11; 64]))];
+        let r1b = st.preview_root_at(1, &c1b).unwrap().unwrap();
+        assert_ne!(r1a, r1b);
+        let hdr_1b = make_header(1, r1b);
+        assert_eq!(st.replace_latest_ledger(1, &hdr_1b, &c1b).unwrap(), r1b);
+
+        let c2 = [(k2, Some(vec![0x22; 64]))];
+        let r2 = st
+            .apply_ledger_with_header(2, &c2, |root| make_header(2, root))
+            .unwrap();
+        let hdr_2 = make_header(2, r2);
+        drop(st);
+
+        // Delete checkpoint.bin to force log rebuild + history restoration + auto-checkpoint.
+        remove_if_exists(&dir.join(CHECKPOINT_FILE)).unwrap();
+        let reopened1 = FlatState::open(cfg.clone()).unwrap();
+        assert_eq!(reopened1.header_at(1), Some(hdr_1b.as_slice()));
+        assert_eq!(reopened1.header_at(2), Some(hdr_2.as_slice()));
+        reopened1.verify_all().unwrap();
+        drop(reopened1);
+
+        // Reopen a second time from the auto-written checkpoint: must not fail with RootMismatch.
+        let reopened2 = FlatState::open(cfg).unwrap();
+        assert_eq!(reopened2.header_at(1), Some(hdr_1b.as_slice()));
+        assert_eq!(reopened2.header_at(2), Some(hdr_2.as_slice()));
+        reopened2.verify_all().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_latest_ledger_revisit_seq_root_checkpoint_and_compact_open() {
+        for run_compact in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "bonneville-revisit-seq-root-{}-{}",
+                run_compact,
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut cfg = FlatStateConfig::new(&dir);
+            cfg.sync = SyncMode::PerLedger;
+            cfg.retention = 8;
+            cfg.checkpoint_every = 0;
+
+            let k1 = [0x05u8; 32];
+            let mut st = FlatState::create(cfg.clone()).unwrap();
+
+            let r5a = st.apply_ledger(5, &[], &[(k1, Some(vec![0x51; 64]))]).unwrap();
+            let r5b = st
+                .replace_latest_ledger(5, &[], &[(k1, Some(vec![0x52; 64]))])
+                .unwrap();
+            assert_ne!(r5a, r5b);
+            let r5a_again = st
+                .replace_latest_ledger(5, &[], &[(k1, Some(vec![0x51; 64]))])
+                .unwrap();
+            assert_eq!(r5a_again, r5a);
+
+            if run_compact {
+                st.compact_with(crate::CompactOptions {
+                    force_all: true,
+                    ..crate::CompactOptions::default()
+                })
+                .unwrap();
+            }
+            st.close().unwrap();
+
+            let reopened = FlatState::open(cfg).unwrap();
+            assert_eq!(reopened.latest_seq(), 5);
+            assert_eq!(reopened.root_hash(), r5a);
+            assert_eq!(reopened.recovery_report().replayed_ledgers, 0);
+            reopened.verify_all().unwrap();
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn post_checkpoint_empty_change_same_seq_replacement_preserves_new_header() {
+        let dir = std::env::temp_dir().join(format!(
+            "bonneville-empty-replace-header-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = FlatStateConfig::new(&dir);
+        cfg.sync = SyncMode::PerLedger;
+        cfg.retention = 4;
+        cfg.checkpoint_every = 0;
+
+        let make_header = |seq: u32, account_hash: Hash, close_time: u32| -> Vec<u8> {
+            let mut h = vec![0u8; 118];
+            h[0..4].copy_from_slice(&seq.to_be_bytes());
+            h[76..108].copy_from_slice(&account_hash);
+            h[112..116].copy_from_slice(&close_time.to_be_bytes());
+            h
+        };
+
+        let k1 = [0x09u8; 32];
+        let mut st = FlatState::create(cfg.clone()).unwrap();
+        let r5 = st
+            .apply_ledger_with_header(5, &[(k1, Some(vec![0x91; 64]))], |root| {
+                make_header(5, root, 1_000)
+            })
+            .unwrap();
+        let hdr_a = make_header(5, r5, 1_000);
+        assert_eq!(st.header_at(5), Some(hdr_a.as_slice()));
+
+        // Checkpoint with hdr_a, then replace seq 5 with identical state (empty changes)
+        // and a distinct canonical header hdr_b, and drop without writing a new checkpoint.
+        st.checkpoint().unwrap();
+        let hdr_b = make_header(5, r5, 2_000);
+        assert_ne!(hdr_a, hdr_b);
+        assert_eq!(st.replace_latest_ledger(5, &hdr_b, &[]).unwrap(), r5);
+        drop(st);
+
+        let reopened = FlatState::open(cfg).unwrap();
+        assert_eq!(reopened.latest_seq(), 5);
+        assert_eq!(reopened.root_hash(), r5);
+        assert_eq!(reopened.header_at(5), Some(hdr_b.as_slice()));
+        assert_eq!(reopened.recovery_report().replayed_ledgers, 1);
+        reopened.verify_all().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

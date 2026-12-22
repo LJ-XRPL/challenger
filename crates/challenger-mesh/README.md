@@ -52,14 +52,14 @@ Returns nodes sorted healthy-first (then highest `latest_ledger_seq`, then `id`)
 ### `POST /register`
 
 - Requires `Content-Type: application/json`, body capped at **8 KiB**.
-- Directory capacity capped at **256** nodes.
-- Re-registering an existing `id` with the **same** `pub_key_hex` updates metadata in-place (preserving health telemetry). Attempting to register an existing `id` with a **different** `pub_key_hex` returns `403 Forbidden`.
+- Directory capacity capped at **256** nodes (with per-operator-key and per-apex-domain caps of **8** nodes, faster eviction of never-healthy nodes, and IPv6 `/48` rate-limit normalization).
+- Re-registering an existing `id` with the **same** `pub_key_hex` updates metadata in-place (preserving health telemetry when `url` is unchanged, resetting telemetry when `url` changes) and requires a strictly monotonic `timestamp` (`409 Conflict` on replay). Attempting to register an existing `id` with a **different** `pub_key_hex` returns `403 Forbidden`.
 - `timestamp` must be within `±300s` of server wall-clock time (`400 Bad Request` otherwise).
-- Strict SSRF guard: `url` (and `x402.facilitator_url` when present) must be `https://` with a public host; `localhost`, `*.local`, `*.internal`, loopback, private, link-local, and CGNAT IP ranges are rejected (`400 Bad Request`).
-- `sig_hex` must be a valid 64-byte Ed25519 signature by `pub_key_hex` (32-byte raw Ed25519 public key) over the canonical string:
+- Strict SSRF guard: `url` (and `x402.facilitator_url` when present) must be `https://` on port 443 with a public host and no `|`, `?`, or `#`; `localhost`, `*.local`, `*.internal`, reserved core domains, loopback, private, link-local, NAT64, and CGNAT IP ranges are rejected (`400 Bad Request`).
+- `sig_hex` must be a valid 64-byte Ed25519 signature by `pub_key_hex` (32-byte raw Ed25519 public key) over the compact canonical `challenger-mesh-v2` JSON string (with `capabilities` sorted lexicographically and `x402` serialized with `null` when absent):
 
-```text
-challenger-mesh-v1|{id}|{url}|{region}|{tier}|{timestamp}
+```json
+{"v":"challenger-mesh-v2","id":"<id>","url":"<url>","region":"<region>","kind":"<kind>","tier":"<tier>","capabilities":["..."],"x402":null,"timestamp":1764920000}
 ```
 
 Example payload:

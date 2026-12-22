@@ -16,6 +16,7 @@ use tracing::{info, warn};
 
 pub const BLOOM_BYTES: usize = 2 * 1024 * 1024; // 16,777,216 bits (2^24)
 pub const BLOOM_MASK: u32 = (BLOOM_BYTES as u32 * 8) - 1;
+pub const BLOOM_WINDOW_LEDGERS: u32 = 1_000_000;
 
 #[inline]
 pub fn bloom_hashes_bytes(key: &[u8]) -> [u32; 5] {
@@ -54,6 +55,16 @@ pub fn bloom_insert_32(bits: &mut [u8], nft_id: &[u8; 32]) {
 }
 
 #[inline]
+pub fn bloom_contains(bits: &[u8], acct_bytes: &[u8; 20]) -> bool {
+    if bits.len() != BLOOM_BYTES {
+        return false;
+    }
+    bloom_hashes(acct_bytes)
+        .into_iter()
+        .all(|h| (bits[(h >> 3) as usize] & (1u8 << (h & 7))) != 0)
+}
+
+#[inline]
 pub fn bloom_contains_32(bits: &[u8], nft_id: &[u8; 32]) -> bool {
     if bits.len() != BLOOM_BYTES {
         return false;
@@ -71,8 +82,10 @@ pub async fn run_build_blooms(
     zstd_level: i32,
     overwrite: bool,
 ) -> Result<(), String> {
-    if window == 0 {
-        return Err("bloom window must be non-zero".into());
+    if window != BLOOM_WINDOW_LEDGERS {
+        return Err(format!(
+            "bloom window must be exactly {BLOOM_WINDOW_LEDGERS} ledgers (got {window})"
+        ));
     }
     let start_win = (from_seq / window) * window;
     let end_win = (to_seq / window) * window;
@@ -94,6 +107,7 @@ pub async fn run_build_blooms(
         let mut bits = vec![0u8; BLOOM_BYTES];
         let mut unique_insertions: u64 = 0;
         let mut shards_found: u32 = 0;
+        let mut expected_shards: u32 = 0;
 
         // 1,000 shards per 1M-ledger window (each shard covers 1,000 ledgers)
         let shard_count = window / 1000;
@@ -110,6 +124,7 @@ pub async fn run_build_blooms(
                 if base < 32_000 {
                     continue;
                 }
+                expected_shards += 1;
                 let st = Arc::clone(&store);
                 handles.push(tokio::spawn(async move {
                     let key = format!("acct_idx_v3/{base:09}.roar.zst");
@@ -152,7 +167,7 @@ pub async fn run_build_blooms(
             s_idx = end_i;
         }
 
-        if shards_found > 0 {
+        if expected_shards > 0 && shards_found == expected_shards {
             let comp = tokio::task::spawn_blocking(move || zstd::bulk::compress(&bits, zstd_level))
                 .await
                 .map_err(|e| e.to_string())?
@@ -165,10 +180,19 @@ pub async fn run_build_blooms(
             info!(
                 window = win,
                 shards = shards_found,
+                expected_shards,
                 acct_hits = unique_insertions,
                 comp_kb = kb,
                 ms = t_win.elapsed().as_millis() as u64,
                 "uploaded CHALBLOOM v1 window to R2"
+            );
+        } else if expected_shards > 0 {
+            warn!(
+                window = win,
+                shards_found,
+                expected_shards,
+                missing = expected_shards - shards_found,
+                "skipping state_v3 bloom upload: incomplete shard coverage"
             );
         }
         let Some(next) = win.checked_add(window) else {
@@ -229,8 +253,10 @@ pub async fn run_build_nft_blooms(
     zstd_level: i32,
     overwrite: bool,
 ) -> Result<(), String> {
-    if window == 0 {
-        return Err("bloom window must be non-zero".into());
+    if window != BLOOM_WINDOW_LEDGERS {
+        return Err(format!(
+            "bloom window must be exactly {BLOOM_WINDOW_LEDGERS} ledgers (got {window})"
+        ));
     }
     let eff_from = from_seq.max((XLS20_ACTIVATION_LEDGER / window) * window);
     let start_win = (eff_from / window) * window;
@@ -380,28 +406,58 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = Arc::new(ObjectStore::Local(dir.clone()));
 
-        // Use a 2,000-ledger window [76_000_000 .. 76_002_000) => 2 expected shards.
-        let win = 76_000_000u32;
-        let window = 2_000u32;
+        // Non-1M window must fail closed.
+        let err = run_build_nft_blooms(Arc::clone(&store), 75_000_000, 75_000_000, 2_000, 1, true)
+            .await
+            .unwrap_err();
+        assert!(err.contains("1000000"), "unexpected error: {err}");
+
+        // Fixed 1,000,000-ledger window [75_000_000 .. 76_000_000); shards start at 75_443_000.
+        let win = 75_000_000u32;
+        let window = BLOOM_WINDOW_LEDGERS;
         let present = [0x42; 32];
         let absent = [0x99; 32];
 
+        let first_base = (XLS20_ACTIVATION_LEDGER / 1000) * 1000;
+        let last_base = win + window - 1000;
+
         let mut map = BTreeMap::new();
         let mut bm = RoaringBitmap::new();
-        bm.insert(76_000_123);
+        bm.insert(XLS20_ACTIVATION_LEDGER + 123);
         map.insert(present, bm);
-        let shard0_zst =
+        let first_shard_zst =
             zstd::encode_all(encode_roaring_nft_index(&map).unwrap().as_slice(), 1).unwrap();
+        let empty_zst = zstd::encode_all(
+            encode_roaring_nft_index(&BTreeMap::new())
+                .unwrap()
+                .as_slice(),
+            1,
+        )
+        .unwrap();
+
+        // Populate all shards except the final shard `last_base`.
         store
             .put(
-                "nft_idx_v1/076000000.roar.zst",
-                shard0_zst,
+                &format!("nft_idx_v1/{first_base:09}.roar.zst"),
+                first_shard_zst,
                 "application/zstd",
             )
             .await
             .unwrap();
+        let mut b = first_base + 1000;
+        while b < last_base {
+            store
+                .put(
+                    &format!("nft_idx_v1/{b:09}.roar.zst"),
+                    empty_zst.clone(),
+                    "application/zstd",
+                )
+                .await
+                .unwrap();
+            b += 1000;
+        }
 
-        // Missing shard 76_001_000 => incomplete coverage => bloom MUST NOT be published.
+        // Missing final shard => incomplete coverage => bloom MUST NOT be published.
         run_build_nft_blooms(Arc::clone(&store), win, win, window, 1, true)
             .await
             .unwrap();
@@ -411,17 +467,10 @@ mod tests {
             "incomplete nft_bloom_v1 window must NOT be published"
         );
 
-        // Add empty (count=0) shard 76_001_000 => 100% coverage => bloom MUST be published.
-        let empty_zst = zstd::encode_all(
-            encode_roaring_nft_index(&BTreeMap::new())
-                .unwrap()
-                .as_slice(),
-            1,
-        )
-        .unwrap();
+        // Add final shard => 100% coverage => bloom MUST be published.
         store
             .put(
-                "nft_idx_v1/076001000.roar.zst",
+                &format!("nft_idx_v1/{last_base:09}.roar.zst"),
                 empty_zst,
                 "application/zstd",
             )
@@ -440,6 +489,104 @@ mod tests {
         assert_eq!(bits.len(), BLOOM_BYTES);
         assert!(bloom_contains_32(&bits, &present));
         assert!(!bloom_contains_32(&bits, &absent));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn state_bloom_requires_complete_shard_coverage_and_valid_window() {
+        use crate::binary::encode_roaring_account_index;
+
+        let dir = std::env::temp_dir().join(format!(
+            "challenger-state-bloom-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(ObjectStore::Local(dir.clone()));
+
+        // Any window != 1,000,000 must fail closed.
+        for bad_window in [0u32, 1_500, 2_000, 500_000] {
+            let err = run_build_blooms(Arc::clone(&store), 0, 0, bad_window, 1, true)
+                .await
+                .unwrap_err();
+            assert!(err.contains("1000000"), "unexpected error: {err}");
+        }
+
+        // Fixed 1,000,000-ledger window [0 .. 1_000_000); shards start at 32_000.
+        let win = 0u32;
+        let window = BLOOM_WINDOW_LEDGERS;
+        let present = [0x33; 20];
+        let absent = [0x77; 20];
+
+        let mut map = BTreeMap::new();
+        let mut bm = RoaringBitmap::new();
+        bm.insert(32_570);
+        map.insert(present, bm);
+        let first_shard_zst =
+            zstd::encode_all(encode_roaring_account_index(&map).unwrap().as_slice(), 1).unwrap();
+        let empty_zst = zstd::encode_all(
+            encode_roaring_account_index(&BTreeMap::new())
+                .unwrap()
+                .as_slice(),
+            1,
+        )
+        .unwrap();
+
+        let last_base = window - 1000;
+        store
+            .put(
+                "acct_idx_v3/000032000.roar.zst",
+                first_shard_zst,
+                "application/zstd",
+            )
+            .await
+            .unwrap();
+        let mut b = 33_000u32;
+        while b < last_base {
+            store
+                .put(
+                    &format!("acct_idx_v3/{b:09}.roar.zst"),
+                    empty_zst.clone(),
+                    "application/zstd",
+                )
+                .await
+                .unwrap();
+            b += 1000;
+        }
+
+        // Missing final shard 999_000 => incomplete coverage => bloom MUST NOT be published.
+        run_build_blooms(Arc::clone(&store), win, win, window, 1, true)
+            .await
+            .unwrap();
+        let bloom_key = format!("state_v3/{win:09}.bloom.zst");
+        assert!(
+            !store.exists(&bloom_key).await.unwrap(),
+            "incomplete state_v3 bloom window must NOT be published"
+        );
+
+        // Add final shard 999_000 => 100% coverage => bloom MUST be published.
+        store
+            .put(
+                &format!("acct_idx_v3/{last_base:09}.roar.zst"),
+                empty_zst,
+                "application/zstd",
+            )
+            .await
+            .unwrap();
+
+        run_build_blooms(Arc::clone(&store), win, win, window, 1, true)
+            .await
+            .unwrap();
+        let comp = store
+            .get(&bloom_key)
+            .await
+            .unwrap()
+            .expect("complete state_v3 bloom window must be published");
+        let bits = zstd::decode_all(Cursor::new(comp)).unwrap();
+        assert_eq!(bits.len(), BLOOM_BYTES);
+        assert!(bloom_contains(&bits, &present));
+        assert!(!bloom_contains(&bits, &absent));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

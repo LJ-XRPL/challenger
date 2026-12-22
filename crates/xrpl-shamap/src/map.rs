@@ -271,6 +271,15 @@ impl SHAMap {
     /// is immutable/syncing or encounters an unloaded subtree.
     pub fn try_delete(&mut self, key: &[u8; 32]) -> Result<bool, SHAMapError> {
         self.ensure_mutable()?;
+        if self.root.has_unloaded {
+            let mut root = Arc::clone(&self.root);
+            let outcome = delete_from_inner(&mut root, 0, key)?;
+            if !matches!(outcome, DeleteOutcome::NotFound) {
+                self.root = root;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
         let outcome = delete_from_inner(&mut self.root, 0, key)?;
         Ok(!matches!(outcome, DeleteOutcome::NotFound))
     }
@@ -673,22 +682,26 @@ enum DeleteOutcome {
     Keep,
 }
 
-fn only_below_slot(slot: &BranchSlot) -> Option<Arc<LeafNode>> {
+fn only_below_slot(slot: &BranchSlot) -> Result<Option<Arc<LeafNode>>, SHAMapError> {
     match slot {
-        BranchSlot::Leaf(leaf) => Some(Arc::clone(leaf)),
+        BranchSlot::Leaf(leaf) => Ok(Some(Arc::clone(leaf))),
         BranchSlot::Inner(inner) => {
             let mut sole_branch: Option<&BranchSlot> = None;
             for child in &inner.branches {
                 if !child.is_empty() {
                     if sole_branch.is_some() {
-                        return None;
+                        return Ok(None);
                     }
                     sole_branch = Some(child);
                 }
             }
-            sole_branch.and_then(only_below_slot)
+            match sole_branch {
+                Some(child) => only_below_slot(child),
+                None => Ok(None),
+            }
         }
-        BranchSlot::Empty | BranchSlot::Unloaded(_) => None,
+        BranchSlot::Empty => Ok(None),
+        BranchSlot::Unloaded(hash) => Err(SHAMapError::MissingNode { hash: **hash }),
     }
 }
 
@@ -749,7 +762,7 @@ fn delete_from_inner(
     match non_empty_idx {
         None => Ok(DeleteOutcome::Empty),
         Some(idx) => {
-            if let Some(leaf) = only_below_slot(&inner.branches[idx]) {
+            if let Some(leaf) = only_below_slot(&inner.branches[idx])? {
                 Ok(DeleteOutcome::SingleLeaf(leaf))
             } else {
                 Ok(DeleteOutcome::Keep)
@@ -1001,5 +1014,43 @@ mod tests {
         ));
         assert_eq!(parallel.root_hash(), before_hash);
         assert_eq!(parallel.len(), before_len);
+    }
+
+    #[test]
+    fn try_delete_with_unloaded_sole_sibling_returns_missing_node_atomically() {
+        let mut k1 = [0u8; 32];
+        k1[0] = 0x10;
+        let mut k2 = [0u8; 32];
+        k2[0] = 0x11;
+
+        let leaf1 = Arc::new(LeafNode::new(SHAMapKind::State, k1, vec![0xAA; 16]));
+        let leaf2 = Arc::new(LeafNode::new(SHAMapKind::State, k2, vec![0xBB; 16]));
+        let leaf2_hash = leaf2.hash;
+
+        // Build a pruned Immutable map where depth-1 branch 0 is Leaf(k1) and branch 1 is Unloaded(leaf2).
+        let mut child = InnerNode::new();
+        child.branches[0] = BranchSlot::Leaf(leaf1);
+        child.branches[1] = BranchSlot::Unloaded(Box::new(leaf2_hash));
+        child.refresh_has_unloaded();
+        assert!(child.has_unloaded);
+
+        let mut root = InnerNode::new();
+        root.branches[1] = BranchSlot::Inner(Arc::new(child));
+        root.refresh_has_unloaded();
+        assert!(root.has_unloaded);
+
+        let pruned = SHAMap {
+            kind: SHAMapKind::State,
+            state: SHAMapState::Immutable,
+            root: Arc::new(root),
+            expected_root_hash: None,
+        };
+        let mut fork = pruned.snapshot();
+        let before_hash = fork.root_hash();
+
+        let err = fork.try_delete(&k1).unwrap_err();
+        assert!(matches!(err, SHAMapError::MissingNode { hash } if hash == leaf2_hash));
+        assert_eq!(fork.root_hash(), before_hash);
+        assert!(fork.contains_key(&k1));
     }
 }

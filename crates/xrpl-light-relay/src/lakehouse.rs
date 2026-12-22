@@ -164,11 +164,16 @@ pub struct LakehouseReader {
     state_manifest_cache: RwLock<Option<(Instant, Vec<u32>)>>,
     state_index_cache: RwLock<HashMap<u32, Vec<([u8; 32], u64, u32)>>>,
     state_block_cache: RwLock<BoundedLru<(u32, u64), Arc<Vec<u8>>>>,
+    state_block_inflight: std::sync::Mutex<
+        HashMap<(u32, u64), Vec<oneshot::Sender<Result<Option<Arc<Vec<u8>>>, String>>>>,
+    >,
     state_entry_cache: RwLock<BoundedLru<(u32, [u8; 32]), Option<Vec<u8>>>>,
     bloom_cache: RwLock<BoundedLru<u32, Arc<Vec<u8>>>>,
     acct_idx_cache: RwLock<BoundedLru<u32, Arc<Vec<u8>>>>,
     acct_idx_neg_cache: RwLock<HashMap<u32, Instant>>,
-    acct_idx_inflight: std::sync::Mutex<HashMap<u32, Vec<oneshot::Sender<Option<Arc<Vec<u8>>>>>>>,
+    acct_idx_inflight: std::sync::Mutex<
+        HashMap<u32, Vec<oneshot::Sender<Result<Option<Arc<Vec<u8>>>, String>>>>,
+    >,
     nft_bloom_cache: RwLock<BoundedLru<u32, Arc<Vec<u8>>>>,
     nft_idx_cache: RwLock<BoundedLru<u32, Arc<Vec<u8>>>>,
     nft_idx_neg_cache: RwLock<HashMap<u32, Instant>>,
@@ -273,6 +278,7 @@ impl LakehouseReader {
             state_manifest_cache: RwLock::new(None),
             state_index_cache: RwLock::new(HashMap::new()),
             state_block_cache: RwLock::new(BoundedLru::new(256)),
+            state_block_inflight: std::sync::Mutex::new(HashMap::new()),
             state_entry_cache: RwLock::new(BoundedLru::new(4096)),
             bloom_cache: RwLock::new(BoundedLru::new(256)),
             acct_idx_cache: RwLock::new(BoundedLru::new(acct_idx_cap)),
@@ -646,6 +652,10 @@ impl LakehouseReader {
 
     /// Serves a historical XRPL `ledger` RPC request from R2 Lakehouse (API v1 and v2).
     pub async fn handle_ledger_rpc(&self, seq: u32, req: &Value) -> Result<Option<Value>, String> {
+        let _permit = self
+            .op_sem
+            .try_acquire()
+            .map_err(|_| "lakehouse concurrency limit".to_owned())?;
         let Some(bl) = self.get_ledger(seq).await? else {
             return Ok(None);
         };
@@ -1073,19 +1083,21 @@ impl LakehouseReader {
     /// Supports standard XRPL `{ "ledger": u32, "seq": u32 }` pagination markers, both descending
     /// (`forward = false`) and ascending (`forward = true`) traversal, and API v1 / v2 formatting.
     /// Fetches, decompresses, and caches an immutable `acct_idx_v3/{base:09}.roar.zst` shard
-    /// with singleflight coalescing so concurrent `account_tx` scans never duplicate R2 GETs.
-    async fn get_acct_idx_shard(&self, base: u32) -> Option<Arc<Vec<u8>>> {
+    /// with singleflight coalescing so concurrent scans never duplicate R2 GETs.
+    /// Returns `Ok(Some(raw))` on hit, `Ok(None)` on clean 404/NotFound, and `Err(_)` on
+    /// transport or decompression errors so callers can fail closed.
+    async fn get_acct_idx_shard(&self, base: u32) -> Result<Option<Arc<Vec<u8>>>, String> {
         {
             let mut cache = self.acct_idx_cache.write().await;
             if let Some(hit) = cache.get(&base) {
-                return Some(hit);
+                return Ok(Some(hit));
             }
         }
         {
             let neg = self.acct_idx_neg_cache.read().await;
             if let Some(ts) = neg.get(&base) {
                 if ts.elapsed().as_secs() < ACCT_IDX_NEG_CACHE_TTL_SECS {
-                    return None;
+                    return Ok(None);
                 }
             }
         }
@@ -1104,53 +1116,67 @@ impl LakehouseReader {
             }
         };
         if let Some(rx) = waiter_rx {
-            return rx.await.ok().flatten();
+            return rx
+                .await
+                .map_err(|_| "acct_idx singleflight cancelled".to_owned())?;
         }
-        struct ShardGuard<'a>(
-            &'a std::sync::Mutex<HashMap<u32, Vec<oneshot::Sender<Option<Arc<Vec<u8>>>>>>>,
-            u32,
-        );
+        struct ShardGuard<'a> {
+            inflight: &'a std::sync::Mutex<
+                HashMap<u32, Vec<oneshot::Sender<Result<Option<Arc<Vec<u8>>>, String>>>>,
+            >,
+            base: u32,
+            armed: bool,
+        }
         impl Drop for ShardGuard<'_> {
             fn drop(&mut self) {
-                if let Ok(mut m) = self.0.lock() {
-                    m.remove(&self.1);
+                if !self.armed {
+                    return;
+                }
+                if let Ok(mut m) = self.inflight.lock() {
+                    m.remove(&self.base);
                 }
             }
         }
-        let _guard = ShardGuard(&self.acct_idx_inflight, base);
+        let mut guard = ShardGuard {
+            inflight: &self.acct_idx_inflight,
+            base,
+            armed: true,
+        };
 
         let key = format!("acct_idx_v3/{base:09}.roar.zst");
-        let mut is_not_found = false;
-        let decoded = match self.r2_get(&key, None).await {
-            Ok(Some(comp)) => tokio::task::spawn_blocking(move || {
-                zstd_decode_bounded(&comp, MAX_LAKEHOUSE_DECOMPRESSED_BYTES)
-                    .ok()
-                    .map(Arc::new)
+        let result: Result<Option<Arc<Vec<u8>>>, String> = match self.r2_get(&key, None).await {
+            Ok(Some(comp)) => match tokio::task::spawn_blocking(move || {
+                zstd_decode_bounded(&comp, MAX_LAKEHOUSE_DECOMPRESSED_BYTES).map(Arc::new)
             })
             .await
-            .ok()
-            .flatten(),
-            Ok(None) => {
-                is_not_found = true;
-                None
-            }
-            Err(_) => None,
+            {
+                Ok(Ok(raw)) => Ok(Some(raw)),
+                Ok(Err(e)) => Err(format!("corrupt acct_idx_v3 shard {base}: {e}")),
+                Err(e) => Err(format!("acct_idx_v3 decode task error: {e}")),
+            },
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
         };
-        if let Some(ref raw) = decoded {
-            self.acct_idx_cache
-                .write()
-                .await
-                .insert(base, Arc::clone(raw));
-        } else if is_not_found {
-            let mut neg = self.acct_idx_neg_cache.write().await;
-            if neg.len() >= MAX_CACHED_ACCT_IDX_NEG {
-                neg.retain(|_, ts| ts.elapsed().as_secs() < ACCT_IDX_NEG_CACHE_TTL_SECS);
-                if neg.len() >= MAX_CACHED_ACCT_IDX_NEG {
-                    neg.clear();
-                }
+        match &result {
+            Ok(Some(raw)) => {
+                self.acct_idx_cache
+                    .write()
+                    .await
+                    .insert(base, Arc::clone(raw));
             }
-            neg.insert(base, Instant::now());
+            Ok(None) => {
+                let mut neg = self.acct_idx_neg_cache.write().await;
+                if neg.len() >= MAX_CACHED_ACCT_IDX_NEG {
+                    neg.retain(|_, ts| ts.elapsed().as_secs() < ACCT_IDX_NEG_CACHE_TTL_SECS);
+                    if neg.len() >= MAX_CACHED_ACCT_IDX_NEG {
+                        neg.clear();
+                    }
+                }
+                neg.insert(base, Instant::now());
+            }
+            Err(_) => {}
         }
+        guard.armed = false;
         if let Some(waiters) = self
             .acct_idx_inflight
             .lock()
@@ -1158,10 +1184,10 @@ impl LakehouseReader {
             .and_then(|mut m| m.remove(&base))
         {
             for tx in waiters {
-                let _ = tx.send(decoded.clone());
+                let _ = tx.send(result.clone());
             }
         }
-        decoded
+        result
     }
 
     pub async fn handle_account_tx_rpc(
@@ -1170,9 +1196,8 @@ impl LakehouseReader {
     ) -> Result<Option<Value>, String> {
         let _op_permit = self
             .op_sem
-            .acquire()
-            .await
-            .map_err(|_| "lakehouse closed".to_owned())?;
+            .try_acquire()
+            .map_err(|_| "lakehouse concurrency limit".to_owned())?;
         self.stats
             .account_tx_lookups
             .fetch_add(1, Ordering::Relaxed);
@@ -1329,57 +1354,70 @@ impl LakehouseReader {
                 break;
             }
 
-            // Fetch 8 acct_idx_v3 shards in parallel (RAM-cached + singleflight coalesced)
+            // Fetch 8 acct_idx_v3 shards in parallel (RAM-cached + singleflight coalesced).
+            // Fail closed to Ok(None) if any shard is missing, errored, or corrupt so we never
+            // serve or cache an incomplete validated:true transaction history.
             let forward = q.forward;
             let shard_futs = batch_bases.iter().map(|&b| async move {
-                let raw = self.get_acct_idx_shard(b).await?;
-                let bm = find_account_bitmap_in_raw(&raw, acct_bytes)
-                    .ok()
-                    .flatten()?;
+                let raw = match self.get_acct_idx_shard(b).await {
+                    Ok(Some(raw)) => raw,
+                    Ok(None) => return Err(format!("missing acct_idx_v3 shard {b}")),
+                    Err(e) => return Err(e),
+                };
+                let bm = match find_account_bitmap_in_raw(&raw, acct_bytes) {
+                    Ok(Some(bm)) => bm,
+                    Ok(None) => return Ok(Vec::new()),
+                    Err(e) => return Err(format!("corrupt acct_idx_v3 shard {b}: {e}")),
+                };
                 let mut seqs: Vec<u32> = bm.iter().filter(|&s| s >= lo && s <= hi).collect();
                 if forward {
                     seqs.sort_unstable();
                 } else {
                     seqs.sort_unstable_by(|a, b| b.cmp(a));
                 }
-                Some(seqs)
+                Ok(seqs)
             });
             let shard_results = futures_util::future::join_all(shard_futs).await;
 
             // Collect candidate ledger seqs in requested order & fetch ledgers in parallel batches
             let mut cand_seqs: Vec<u32> = Vec::new();
-            for seqs in shard_results.into_iter().flatten() {
-                cand_seqs.extend(seqs);
+            for res in shard_results {
+                match res {
+                    Ok(seqs) => cand_seqs.extend(seqs),
+                    Err(_) => return Ok(None),
+                }
             }
             for seq_chunk in cand_seqs.chunks(8) {
                 let l_futs = seq_chunk.iter().map(|&s| self.get_ledger(s));
                 let ledgers = futures_util::future::join_all(l_futs).await;
                 for l_res in ledgers {
-                    if let Ok(Some(bl)) = l_res {
-                        let mut matched = extract_account_txs_from_ledger(
-                            &bl,
-                            acct_bytes,
-                            q.binary,
-                            q.forward,
-                            q.api_version,
-                        )?;
-                        for (tx_seq, item) in matched.drain(..) {
-                            if let Some((m_ledger, m_seq)) = q.marker {
-                                if bl.seq == m_ledger {
-                                    if q.forward && tx_seq < m_seq {
-                                        continue;
-                                    }
-                                    if !q.forward && tx_seq > m_seq {
-                                        continue;
-                                    }
+                    let bl = match l_res {
+                        Ok(Some(bl)) => bl,
+                        Ok(None) | Err(_) => return Ok(None),
+                    };
+                    let mut matched = extract_account_txs_from_ledger(
+                        &bl,
+                        acct_bytes,
+                        q.binary,
+                        q.forward,
+                        q.api_version,
+                    )?;
+                    for (tx_seq, item) in matched.drain(..) {
+                        if let Some((m_ledger, m_seq)) = q.marker {
+                            if bl.seq == m_ledger {
+                                if q.forward && tx_seq < m_seq {
+                                    continue;
+                                }
+                                if !q.forward && tx_seq > m_seq {
+                                    continue;
                                 }
                             }
-                            if txs_out.len() < cap {
-                                txs_out.push(item);
-                            } else {
-                                next_marker = Some((bl.seq, tx_seq));
-                                break 'outer;
-                            }
+                        }
+                        if txs_out.len() < cap {
+                            txs_out.push(item);
+                        } else {
+                            next_marker = Some((bl.seq, tx_seq));
+                            break 'outer;
                         }
                     }
                 }
@@ -1647,6 +1685,133 @@ impl LakehouseReader {
     /// Random-access lookup of a single 32-byte keylet from a `CHALSTATE v1` checkpoint in R2
     /// (with bounded in-RAM entry LRU + 256-block compressed LRU + optional NVMe disk cache +
     /// self-healing index refresh if a `.cstate` object is replaced in R2).
+    /// Fetches a compressed `CHALSTATE v1` block with RAM cache, optional disk cache,
+    /// and singleflight coalescing so concurrent checkpoint lookups never duplicate R2 GETs.
+    async fn fetch_state_block(
+        &self,
+        cp_seq: u32,
+        off: u64,
+        len: u32,
+        disk_path: Option<&std::path::Path>,
+    ) -> Result<Option<Arc<Vec<u8>>>, String> {
+        if let Some(hit) = self.state_block_cache.write().await.get(&(cp_seq, off)) {
+            return Ok(Some(hit));
+        }
+        let waiter_rx = {
+            let mut inflight = self
+                .state_block_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(waiters) = inflight.get_mut(&(cp_seq, off)) {
+                let (tx, rx) = oneshot::channel();
+                waiters.push(tx);
+                Some(rx)
+            } else {
+                inflight.insert((cp_seq, off), Vec::new());
+                None
+            }
+        };
+        if let Some(rx) = waiter_rx {
+            return rx
+                .await
+                .map_err(|_| "state block singleflight cancelled".to_owned())?;
+        }
+        struct BlockGuard<'a> {
+            inflight: &'a std::sync::Mutex<
+                HashMap<(u32, u64), Vec<oneshot::Sender<Result<Option<Arc<Vec<u8>>>, String>>>>,
+            >,
+            key: (u32, u64),
+            armed: bool,
+        }
+        impl Drop for BlockGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                if let Ok(mut m) = self.inflight.lock() {
+                    m.remove(&self.key);
+                }
+            }
+        }
+        let mut guard = BlockGuard {
+            inflight: &self.state_block_inflight,
+            key: (cp_seq, off),
+            armed: true,
+        };
+
+        let end = off
+            .checked_add(u64::from(len))
+            .and_then(|v| v.checked_sub(1))
+            .ok_or_else(|| "byte range overflow".to_owned())?;
+
+        let from_disk = if let Some(p) = disk_path {
+            tokio::fs::read(p).await.ok()
+        } else {
+            None
+        };
+        let result: Result<Option<Arc<Vec<u8>>>, String> = if let Some(b) = from_disk {
+            Ok(Some(Arc::new(b)))
+        } else {
+            let key = format!("state_v3/{cp_seq:09}.cstate");
+            let range = format!("bytes={off}-{end}");
+            match self.r2_get(&key, Some(&range)).await {
+                Ok(Some(b)) => {
+                    if let Some(p) = disk_path {
+                        if let Some(parent) = p.parent() {
+                            let _ = tokio::fs::create_dir_all(parent).await;
+                        }
+                        let _ = tokio::fs::write(p, &b).await;
+                    }
+                    Ok(Some(Arc::new(b)))
+                }
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            }
+        };
+        if let Ok(Some(ref arc_b)) = result {
+            self.state_block_cache
+                .write()
+                .await
+                .insert((cp_seq, off), Arc::clone(arc_b));
+        }
+        guard.armed = false;
+        if let Some(waiters) = self
+            .state_block_inflight
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(&(cp_seq, off)))
+        {
+            for tx in waiters {
+                let _ = tx.send(result.clone());
+            }
+        }
+        result
+    }
+
+    /// Confirms that `AccountRoot` exists in `cp_seq` and returns its `OwnerCount`.
+    /// Returns `Ok(None)` when the account does not exist in `cp_seq`, and `Err(_)` on
+    /// storage/decode errors so callers never fabricate empty `validated: true` responses.
+    async fn confirm_account_root_in_checkpoint(
+        &self,
+        cp_seq: u32,
+        acct_bytes: [u8; 20],
+    ) -> Result<Option<u64>, String> {
+        let mut buf = [0u8; 22];
+        buf[0] = 0x00;
+        buf[1] = b'a';
+        buf[2..22].copy_from_slice(&acct_bytes);
+        let h = Sha512::digest(buf);
+        let mut acct_root_keylet = [0u8; 32];
+        acct_root_keylet.copy_from_slice(&h[..32]);
+
+        let Some(raw) = self.get_checkpoint_entry(cp_seq, acct_root_keylet).await? else {
+            return Ok(None);
+        };
+        let sle = decode_stobject(&raw).map_err(|e| format!("corrupt AccountRoot: {e}"))?;
+        let owner_count = u64::from(sle.get_u32(&xrpl_codec::sf::OWNER_COUNT).unwrap_or(0));
+        Ok(Some(owner_count))
+    }
+
     pub async fn get_checkpoint_entry(
         &self,
         cp_seq: u32,
@@ -1674,53 +1839,22 @@ impl LakehouseReader {
             if len == 0 {
                 return Ok(None);
             }
-            let end = off
-                .checked_add(u64::from(len))
-                .and_then(|v| v.checked_sub(1))
-                .ok_or_else(|| "byte range overflow".to_owned())?;
             let disk_path = self
                 .disk_cache_dir
                 .as_ref()
                 .map(|d| d.join(format!("s_{cp_seq:09}_{off}.zst")));
-            let cached_block = self.state_block_cache.write().await.get(&(cp_seq, off));
-            let comp: Arc<Vec<u8>> = if let Some(hit) = cached_block {
-                hit
-            } else {
-                let from_disk = if let Some(ref p) = disk_path {
-                    tokio::fs::read(p).await.ok()
-                } else {
-                    None
-                };
-                let bytes = if let Some(b) = from_disk {
-                    b
-                } else {
-                    let key = format!("state_v3/{cp_seq:09}.cstate");
-                    let range = format!("bytes={off}-{end}");
-                    match self.r2_get(&key, Some(&range)).await {
-                        Ok(Some(b)) => {
-                            if let Some(ref p) = disk_path {
-                                if let Some(parent) = p.parent() {
-                                    let _ = tokio::fs::create_dir_all(parent).await;
-                                }
-                                let _ = tokio::fs::write(p, &b).await;
-                            }
-                            b
-                        }
-                        Ok(None) => return Ok(None),
-                        Err(_e) if attempt == 0 => {
-                            self.state_index_cache.write().await.remove(&cp_seq);
-                            *self.state_block_cache.write().await = BoundedLru::new(256);
-                            continue;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                };
-                let arc_b = Arc::new(bytes);
-                self.state_block_cache
-                    .write()
-                    .await
-                    .insert((cp_seq, off), Arc::clone(&arc_b));
-                arc_b
+            let comp: Arc<Vec<u8>> = match self
+                .fetch_state_block(cp_seq, off, len, disk_path.as_deref())
+                .await
+            {
+                Ok(Some(b)) => b,
+                Ok(None) => return Ok(None),
+                Err(_e) if attempt == 0 => {
+                    self.state_index_cache.write().await.remove(&cp_seq);
+                    *self.state_block_cache.write().await = BoundedLru::new(256);
+                    continue;
+                }
+                Err(e) => return Err(e),
             };
             let dec_res =
                 tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, String> {
@@ -1802,26 +1936,11 @@ impl LakehouseReader {
                 blk_i += 1;
                 continue;
             }
-            let end = off
-                .checked_add(u64::from(len))
-                .and_then(|v| v.checked_sub(1))
-                .ok_or_else(|| "byte range overflow".to_owned())?;
             scanned_blocks += 1;
-            let cached_block = self.state_block_cache.write().await.get(&(cp_seq, off));
-            let comp: Arc<Vec<u8>> = if let Some(hit) = cached_block {
-                hit
-            } else {
-                let key = format!("state_v3/{cp_seq:09}.cstate");
-                let range = format!("bytes={off}-{end}");
-                let Some(b) = self.r2_get(&key, Some(&range)).await? else {
-                    break;
-                };
-                let arc_b = Arc::new(b);
-                self.state_block_cache
-                    .write()
-                    .await
-                    .insert((cp_seq, off), Arc::clone(&arc_b));
-                arc_b
+            let Some(comp) = self.fetch_state_block(cp_seq, off, len, None).await? else {
+                return Err(format!(
+                    "missing state block at offset {off} in checkpoint {cp_seq}"
+                ));
             };
             let need = max_entries.saturating_sub(out.len());
             let (mut batch, reached_end_of_range, marker) = tokio::task::spawn_blocking(
@@ -1870,6 +1989,13 @@ impl LakehouseReader {
                 break;
             }
         }
+        if next_marker.is_none()
+            && scanned_blocks >= MAX_BLOCKS_SCAN
+            && blk_i < idx.len()
+            && idx[blk_i].0 <= hi_key
+        {
+            next_marker = Some(idx[blk_i].0);
+        }
         Ok((out, next_marker))
     }
 
@@ -1899,6 +2025,10 @@ impl LakehouseReader {
         tip_seq: u32,
         binary: bool,
     ) -> Result<Option<Value>, String> {
+        let _permit = self
+            .op_sem
+            .try_acquire()
+            .map_err(|_| "lakehouse concurrency limit".to_owned())?;
         let kb = hex::decode(index_hex.trim()).map_err(|_| "malformedRequest".to_owned())?;
         let keylet: [u8; 32] = kb.try_into().map_err(|_| "malformedRequest".to_owned())?;
         let hi = target_seq.min(tip_seq);
@@ -1955,6 +2085,10 @@ impl LakehouseReader {
         target_seq: u32,
         tip_seq: u32,
     ) -> Result<Option<Value>, String> {
+        let _permit = self
+            .op_sem
+            .try_acquire()
+            .map_err(|_| "lakehouse concurrency limit".to_owned())?;
         self.stats
             .account_tx_lookups
             .fetch_add(1, Ordering::Relaxed);
@@ -2045,24 +2179,33 @@ impl LakehouseReader {
             let futs: Vec<_> = batch_bases
                 .iter()
                 .map(|&b| async move {
-                    let key = format!("acct_idx_v3/{b:09}.roar.zst");
-                    let comp = self.r2_get(&key, None).await.ok().flatten()?;
-                    let bm = find_account_bitmap_in_shard(&comp, acct_bytes)
-                        .ok()
-                        .flatten()?;
+                    let raw = match self.get_acct_idx_shard(b).await {
+                        Ok(Some(r)) => r,
+                        Ok(None) => return Err(format!("missing acct_idx_v3 shard {b}")),
+                        Err(e) => return Err(e),
+                    };
+                    let bm = match find_account_bitmap_in_raw(&raw, acct_bytes) {
+                        Ok(Some(bm)) => bm,
+                        Ok(None) => return Ok(Vec::new()),
+                        Err(e) => return Err(format!("corrupt acct_idx_v3 shard {b}: {e}")),
+                    };
                     let mut seqs: Vec<u32> =
                         bm.iter().filter(|&s| s >= lo_bound && s <= hi).collect();
                     seqs.sort_unstable_by(|a, b| b.cmp(a));
-                    Some(seqs)
+                    Ok(seqs)
                 })
                 .collect();
             let results = futures_util::future::join_all(futs).await;
 
-            for seqs_opt in results {
-                let Some(seqs) = seqs_opt else { continue };
+            for res in results {
+                let seqs = match res {
+                    Ok(s) => s,
+                    Err(_) => return Ok(None),
+                };
                 for seq in seqs {
-                    let Ok(Some(bl)) = self.get_ledger(seq).await else {
-                        continue;
+                    let bl = match self.get_ledger(seq).await {
+                        Ok(Some(bl)) => bl,
+                        Ok(None) | Err(_) => return Ok(None),
                     };
                     match extract_account_root_from_ledger(&bl, account_str) {
                         AccountRootHit::Found(mut acct_data) => {
@@ -2282,13 +2425,24 @@ impl LakehouseReader {
     }
 
     /// Walks an account's XRPL `OwnerDirectory` pages inside a `CHALSTATE v1` checkpoint
+    /// Walks an account's complete XRPL `OwnerDirectory` inside a `CHALSTATE v1` checkpoint
     /// and fetches up to `max_objects` owned SLEs in parallel (all LRU-cached).
+    /// Returns `Ok(None)` if `AccountRoot` is absent in `cp_seq` or if the directory exceeds
+    /// `MAX_DIR_PAGES` / `max_objects` (fail-closed rather than silently truncating), and
+    /// `Err(_)` on any storage, missing-SLE, or decode error.
     async fn fetch_owner_directory_objects(
         &self,
         cp_seq: u32,
         acct_bytes: [u8; 20],
         max_objects: usize,
-    ) -> Vec<(String, Value)> {
+    ) -> Result<Option<Vec<(String, Value)>>, String> {
+        let Some(owner_count) = self
+            .confirm_account_root_in_checkpoint(cp_seq, acct_bytes)
+            .await?
+        else {
+            return Ok(None);
+        };
+
         let root_keylet = {
             let mut buf = [0u8; 22];
             buf[0] = 0x00;
@@ -2304,11 +2458,12 @@ impl LakehouseReader {
         let mut page_num: u64 = 0;
         let mut reverse_walk = false;
         let mut visited_pages: HashSet<u64> = HashSet::new();
+        let mut completed = false;
         const MAX_DIR_PAGES: usize = 256;
 
         for step in 0..MAX_DIR_PAGES {
             if !visited_pages.insert(page_num) {
-                break;
+                return Err("cycle detected in owner directory".to_owned());
             }
             let dir_keylet = if page_num == 0 {
                 root_keylet
@@ -2325,33 +2480,38 @@ impl LakehouseReader {
                 k
             };
 
-            let Ok(Some(dir_bytes)) = self.get_checkpoint_entry(cp_seq, dir_keylet).await else {
-                break;
+            let dir_bytes = match self.get_checkpoint_entry(cp_seq, dir_keylet).await? {
+                Some(b) => b,
+                None if step == 0 && owner_count == 0 => {
+                    completed = true;
+                    break;
+                }
+                None => {
+                    return Err(format!(
+                        "missing owner directory page {page_num} in checkpoint {cp_seq}"
+                    ));
+                }
             };
-            let Ok(dir_obj) = decode_stobject(&dir_bytes) else {
-                break;
-            };
-            let Ok(dir_json) = stobject_to_json(&dir_obj) else {
-                break;
-            };
+            let dir_obj = decode_stobject(&dir_bytes)
+                .map_err(|e| format!("corrupt owner directory page {page_num}: {e}"))?;
+            let dir_json = stobject_to_json(&dir_obj)
+                .map_err(|e| format!("serialize owner directory page {page_num}: {e}"))?;
 
             let before_len = item_keylets.len();
             if let Some(arr) = dir_json.get("Indexes").and_then(|v| v.as_array()) {
                 for idx_val in arr {
                     if item_keylets.len() >= max_objects {
-                        break;
+                        return Ok(None);
                     }
-                    if let Some(hex_s) = idx_val.as_str() {
-                        if let Ok(b) = hex::decode(hex_s) {
-                            if let Ok(k32) = <[u8; 32]>::try_from(b.as_slice()) {
-                                item_keylets.push(k32);
-                            }
-                        }
-                    }
+                    let hex_s = idx_val
+                        .as_str()
+                        .ok_or_else(|| "corrupt owner directory index entry".to_owned())?;
+                    let b = hex::decode(hex_s)
+                        .map_err(|_| "corrupt owner directory index hex".to_owned())?;
+                    let k32 = <[u8; 32]>::try_from(b.as_slice())
+                        .map_err(|_| "corrupt owner directory index length".to_owned())?;
+                    item_keylets.push(k32);
                 }
-            }
-            if item_keylets.len() >= max_objects {
-                break;
             }
             let parse_page = |field: &str| -> u64 {
                 dir_json
@@ -2377,14 +2537,21 @@ impl LakehouseReader {
             } else {
                 parse_page("IndexNext")
             };
-            if next_page == 0 || next_page == page_num {
+            if next_page == 0 {
+                completed = true;
                 break;
+            }
+            if next_page == page_num {
+                return Err("self-loop in owner directory".to_owned());
             }
             page_num = next_page;
         }
 
+        if !completed {
+            return Ok(None);
+        }
         if item_keylets.is_empty() {
-            return Vec::new();
+            return Ok(Some(Vec::new()));
         }
 
         // Fetch owned SLEs in parallel (batches of 32 to avoid saturating R2 sockets)
@@ -2393,25 +2560,31 @@ impl LakehouseReader {
             let futs: Vec<_> = chunk
                 .iter()
                 .map(|&k| async move {
-                    let bytes = self.get_checkpoint_entry(cp_seq, k).await.ok().flatten()?;
-                    let obj = decode_stobject(&bytes).ok()?;
-                    let mut j = stobject_to_json(&obj).ok()?;
+                    let bytes = self
+                        .get_checkpoint_entry(cp_seq, k)
+                        .await?
+                        .ok_or_else(|| {
+                            format!(
+                                "missing owned SLE {} in checkpoint {cp_seq}",
+                                hex::encode_upper(k)
+                            )
+                        })?;
+                    let obj = decode_stobject(&bytes)
+                        .map_err(|e| format!("corrupt owned SLE: {e}"))?;
+                    let mut j = stobject_to_json(&obj)
+                        .map_err(|e| format!("serialize owned SLE: {e}"))?;
                     let hex_k = hex::encode_upper(k);
                     if let Some(m) = j.as_object_mut() {
                         m.insert("index".to_owned(), json!(hex_k));
                     }
-                    Some((hex_k, j))
+                    Ok::<(String, Value), String>((hex_k, j))
                 })
                 .collect();
-            for item in futures_util::future::join_all(futs)
-                .await
-                .into_iter()
-                .flatten()
-            {
-                out.push(item);
+            for res in futures_util::future::join_all(futs).await {
+                out.push(res?);
             }
         }
-        out
+        Ok(Some(out))
     }
 
     /// Walks an account's XRPL `OwnerDirectory` pages inside a `CHALSTATE v1` checkpoint
@@ -2422,6 +2595,7 @@ impl LakehouseReader {
         &self,
         cp_seq: u32,
         acct_bytes: [u8; 20],
+        owner_count: u64,
         limit: usize,
         start_marker: Option<([u8; 32], u64)>,
         mut predicate: F,
@@ -2449,7 +2623,7 @@ impl LakehouseReader {
 
         for step in 0..MAX_DIR_PAGES {
             if !visited_pages.insert(page_num) {
-                break;
+                return Err("cycle detected in owner directory".to_owned());
             }
             let dir_keylet = if page_num == 0 {
                 root_keylet
@@ -2471,7 +2645,12 @@ impl LakehouseReader {
                     if step == 0 && start_marker.is_some() {
                         return Err("invalidParams".to_owned());
                     }
-                    break;
+                    if step == 0 && owner_count == 0 {
+                        break;
+                    }
+                    return Err(format!(
+                        "missing owner directory page {page_num} in checkpoint {cp_seq}"
+                    ));
                 }
                 Err(e) => {
                     return Err(format!("lakehouse directory read failed: {e}"));
@@ -2485,15 +2664,19 @@ impl LakehouseReader {
             };
 
             let mut page_keylets: Vec<[u8; 32]> = Vec::new();
-            if let Some(arr) = dir_json.get("Indexes").and_then(|v| v.as_array()) {
+            if let Some(indexes_val) = dir_json.get("Indexes") {
+                let arr = indexes_val
+                    .as_array()
+                    .ok_or_else(|| "corrupt owner directory Indexes field".to_owned())?;
                 for idx_val in arr {
-                    if let Some(hex_s) = idx_val.as_str() {
-                        if let Ok(b) = hex::decode(hex_s) {
-                            if let Ok(k32) = <[u8; 32]>::try_from(b.as_slice()) {
-                                page_keylets.push(k32);
-                            }
-                        }
-                    }
+                    let hex_s = idx_val
+                        .as_str()
+                        .ok_or_else(|| "corrupt owner directory index entry".to_owned())?;
+                    let b = hex::decode(hex_s)
+                        .map_err(|_| "corrupt owner directory index hex".to_owned())?;
+                    let k32 = <[u8; 32]>::try_from(b.as_slice())
+                        .map_err(|_| "corrupt owner directory index length".to_owned())?;
+                    page_keylets.push(k32);
                 }
             }
             if let Some(start_k) = pending_start_key.take() {
@@ -2520,21 +2703,28 @@ impl LakehouseReader {
                 let futs: Vec<_> = chunk
                     .iter()
                     .map(|&k| async move {
-                        let bytes = self.get_checkpoint_entry(cp_seq, k).await.ok().flatten()?;
-                        let obj = decode_stobject(&bytes).ok()?;
-                        let mut j = stobject_to_json(&obj).ok()?;
+                        let bytes = self
+                            .get_checkpoint_entry(cp_seq, k)
+                            .await?
+                            .ok_or_else(|| {
+                                format!(
+                                    "missing owned SLE {} in checkpoint {cp_seq}",
+                                    hex::encode_upper(k)
+                                )
+                            })?;
+                        let obj = decode_stobject(&bytes)
+                            .map_err(|e| format!("corrupt owned SLE: {e}"))?;
+                        let mut j = stobject_to_json(&obj)
+                            .map_err(|e| format!("serialize owned SLE: {e}"))?;
                         let hex_k = hex::encode_upper(k);
                         if let Some(m) = j.as_object_mut() {
                             m.insert("index".to_owned(), json!(hex_k));
                         }
-                        Some((hex_k, j))
+                        Ok::<(String, Value), String>((hex_k, j))
                     })
                     .collect();
-                for item in futures_util::future::join_all(futs)
-                    .await
-                    .into_iter()
-                    .flatten()
-                {
+                for res in futures_util::future::join_all(futs).await {
+                    let item = res?;
                     if predicate(&item.1) {
                         if matched.len() < limit {
                             matched.push(item);
@@ -2556,8 +2746,11 @@ impl LakehouseReader {
                     0
                 }
             };
-            if next_page == 0 || next_page == page_num || visited_pages.contains(&next_page) {
+            if next_page == 0 {
                 break;
+            }
+            if next_page == page_num || visited_pages.contains(&next_page) {
+                return Err("cycle detected in owner directory".to_owned());
             }
             if step + 1 == MAX_DIR_PAGES {
                 more_page = Some(next_page);
@@ -2610,10 +2803,22 @@ impl LakehouseReader {
         {
             return Ok(None);
         }
+        let Some(owner_count) = self
+            .confirm_account_root_in_checkpoint(cp_seq, *acct.as_bytes())
+            .await?
+        else {
+            return Ok(None);
+        };
         let cap = limit.clamp(1, 400);
         let filter_lower = type_filter.map(|s| s.to_ascii_lowercase());
         let (raw_objs, next_marker) = self
-            .fetch_owner_directory_page_filtered(cp_seq, *acct.as_bytes(), cap, start_marker, |v| {
+            .fetch_owner_directory_page_filtered(
+                cp_seq,
+                *acct.as_bytes(),
+                owner_count,
+                cap,
+                start_marker,
+                |v| {
                 let Some(ref flt) = filter_lower else {
                     return true;
                 };
@@ -2668,6 +2873,10 @@ impl LakehouseReader {
         tip_seq: u32,
     ) -> Result<Option<Value>, String> {
         let start_marker = parse_owner_dir_marker(marker)?;
+        let _permit = self
+            .op_sem
+            .try_acquire()
+            .map_err(|_| "lakehouse concurrency limit".to_owned())?;
         self.stats
             .account_tx_lookups
             .fetch_add(1, Ordering::Relaxed);
@@ -2683,11 +2892,22 @@ impl LakehouseReader {
         {
             return Ok(None);
         }
+        let Some(owner_count) = self
+            .confirm_account_root_in_checkpoint(cp_seq, *acct.as_bytes())
+            .await?
+        else {
+            return Ok(None);
+        };
         let cap = limit.clamp(1, 400);
         let (raw_objs, next_marker) = self
-            .fetch_owner_directory_page_filtered(cp_seq, *acct.as_bytes(), cap, start_marker, |v| {
-                v.get("LedgerEntryType").and_then(|x| x.as_str()) == Some("Offer")
-            })
+            .fetch_owner_directory_page_filtered(
+                cp_seq,
+                *acct.as_bytes(),
+                owner_count,
+                cap,
+                start_marker,
+                |v| v.get("LedgerEntryType").and_then(|x| x.as_str()) == Some("Offer"),
+            )
             .await?;
 
         let offers: Vec<Value> = raw_objs
@@ -2831,6 +3051,10 @@ impl LakehouseReader {
         target_seq: u32,
         tip_seq: u32,
     ) -> Result<Option<Value>, String> {
+        let _permit = self
+            .op_sem
+            .try_acquire()
+            .map_err(|_| "lakehouse concurrency limit".to_owned())?;
         let Some(a1) = encode_amm_issue_40b(asset1) else {
             return Ok(None);
         };
@@ -3010,6 +3234,10 @@ impl LakehouseReader {
         limit: usize,
         tip_seq: u32,
     ) -> Result<Option<Value>, String> {
+        let _permit = self
+            .op_sem
+            .try_acquire()
+            .map_err(|_| "lakehouse concurrency limit".to_owned())?;
         let acct = AccountId::from_base58(account_str).map_err(|_| "actMalformed".to_owned())?;
         let hi = target_seq.min(tip_seq);
         let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
@@ -3023,9 +3251,12 @@ impl LakehouseReader {
             return Ok(None);
         }
         let cap = limit.clamp(1, 400);
-        let all = self
+        let Some(all) = self
             .fetch_owner_directory_objects(cp_seq, *acct.as_bytes(), cap * 2)
-            .await;
+            .await?
+        else {
+            return Ok(None);
+        };
         let mut channels = Vec::new();
         for (idx_hex, obj) in all {
             if obj.get("LedgerEntryType").and_then(|v| v.as_str()) != Some("PayChannel") {
@@ -3042,6 +3273,10 @@ impl LakehouseReader {
                 if dst != df {
                     continue;
                 }
+            }
+            if channels.len() >= cap {
+                // Fail closed rather than silently truncating without a pagination marker.
+                return Ok(None);
             }
             let mut ch = serde_json::Map::new();
             ch.insert("channel_id".to_owned(), json!(idx_hex));
@@ -3088,9 +3323,6 @@ impl LakehouseReader {
                 ch.insert("destination_tag".to_owned(), dt.clone());
             }
             channels.push(Value::Object(ch));
-            if channels.len() >= cap {
-                break;
-            }
         }
         let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
         let mut resp = json!({
@@ -3113,6 +3345,10 @@ impl LakehouseReader {
         target_seq: u32,
         tip_seq: u32,
     ) -> Result<Option<Value>, String> {
+        let _permit = self
+            .op_sem
+            .try_acquire()
+            .map_err(|_| "lakehouse concurrency limit".to_owned())?;
         let acct = AccountId::from_base58(account_str).map_err(|_| "actMalformed".to_owned())?;
         let hi = target_seq.min(tip_seq);
         let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
@@ -3211,6 +3447,10 @@ impl LakehouseReader {
         limit: usize,
         tip_seq: u32,
     ) -> Result<Option<Value>, String> {
+        let _permit = self
+            .op_sem
+            .try_acquire()
+            .map_err(|_| "lakehouse concurrency limit".to_owned())?;
         let acct = AccountId::from_base58(account_str).map_err(|_| "actMalformed".to_owned())?;
         let hi = target_seq.min(tip_seq);
         let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
@@ -3223,17 +3463,27 @@ impl LakehouseReader {
         {
             return Ok(None);
         }
+        if self
+            .confirm_account_root_in_checkpoint(cp_seq, *acct.as_bytes())
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
         let cap = limit.clamp(1, 400);
         let mut lo_k = [0u8; 32];
         lo_k[..20].copy_from_slice(acct.as_bytes());
         let mut hi_k = [0xFFu8; 32];
         hi_k[..20].copy_from_slice(acct.as_bytes());
-        let (pages, _) = self.scan_checkpoint_range(cp_seq, lo_k, hi_k, 16).await?;
+        let (pages, next_page_marker) = self.scan_checkpoint_range(cp_seq, lo_k, hi_k, 16).await?;
+        if next_page_marker.is_some() {
+            // Fail closed when the account has >16 NFTokenPages or exceeded block scan limit.
+            return Ok(None);
+        }
         let mut nfts = Vec::new();
         for (_k, raw) in pages {
-            let Ok(obj) = decode_stobject(&raw) else {
-                continue;
-            };
+            let obj = decode_stobject(&raw)
+                .map_err(|e| format!("corrupt NFTokenPage in lakehouse: {e}"))?;
             if obj.get_u16(&xrpl_codec::sf::LEDGER_ENTRY_TYPE)
                 != Some(xrpl_codec::LedgerEntryType::NFTokenPage as u16)
             {
@@ -3242,6 +3492,10 @@ impl LakehouseReader {
             if let Some(arr) = obj.get_array(&xrpl_codec::sf::NFTOKENS) {
                 for (_f, tok) in arr.iter() {
                     if let Some(id) = tok.get_h256(&xrpl_codec::sf::NFTOKEN_ID) {
+                        if nfts.len() >= cap {
+                            // Fail closed rather than silently truncating without a marker.
+                            return Ok(None);
+                        }
                         let b = id.as_bytes();
                         let flags = u16::from_be_bytes([b[0], b[1]]);
                         let transfer_fee = u16::from_be_bytes([b[2], b[3]]);
@@ -3263,14 +3517,8 @@ impl LakehouseReader {
                             entry.insert("URI".to_owned(), Value::String(hex::encode_upper(uri)));
                         }
                         nfts.push(Value::Object(entry));
-                        if nfts.len() >= cap {
-                            break;
-                        }
                     }
                 }
-            }
-            if nfts.len() >= cap {
-                break;
             }
         }
         let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
@@ -3455,47 +3703,58 @@ impl LakehouseReader {
             return Ok(None);
         }
         let cap = limit.clamp(1, 200);
-        let (dir_pages, _) = self.scan_checkpoint_range(cp_seq, lo_k, hi_k, 16).await?;
+        let (dir_pages, next_dir_marker) =
+            self.scan_checkpoint_range(cp_seq, lo_k, hi_k, 16).await?;
         let mut offer_keys: Vec<[u8; 32]> = Vec::new();
         for (_k, raw) in dir_pages {
-            let Ok(obj) = decode_stobject(&raw) else {
-                continue;
-            };
-            let Ok(j) = stobject_to_json(&obj) else {
-                continue;
-            };
+            let obj = decode_stobject(&raw)
+                .map_err(|e| format!("corrupt BookDirectory in lakehouse: {e}"))?;
+            let j = stobject_to_json(&obj)
+                .map_err(|e| format!("serialize BookDirectory in lakehouse: {e}"))?;
             if let Some(arr) = j.get("Indexes").and_then(|v| v.as_array()) {
                 for iv in arr {
                     if offer_keys.len() >= cap {
                         break;
                     }
-                    if let Some(hs) = iv.as_str() {
-                        if let Ok(b) = hex::decode(hs) {
-                            if let Ok(k32) = <[u8; 32]>::try_from(b.as_slice()) {
-                                offer_keys.push(k32);
-                            }
-                        }
-                    }
+                    let hs = iv
+                        .as_str()
+                        .ok_or_else(|| "corrupt BookDirectory index entry".to_owned())?;
+                    let b = hex::decode(hs)
+                        .map_err(|_| "corrupt BookDirectory index hex".to_owned())?;
+                    let k32 = <[u8; 32]>::try_from(b.as_slice())
+                        .map_err(|_| "corrupt BookDirectory index length".to_owned())?;
+                    offer_keys.push(k32);
                 }
             }
             if offer_keys.len() >= cap {
                 break;
             }
         }
+        if next_dir_marker.is_some() && offer_keys.len() < cap {
+            // Fail closed when BookDirectory scan hit its page/block cap before filling `cap`.
+            return Ok(None);
+        }
         let futs = offer_keys.iter().map(|&k| async move {
-            let raw = self.get_checkpoint_entry(cp_seq, k).await.ok().flatten()?;
-            let obj = decode_stobject(&raw).ok()?;
-            let mut j = stobject_to_json(&obj).ok()?;
+            let raw = self
+                .get_checkpoint_entry(cp_seq, k)
+                .await?
+                .ok_or_else(|| {
+                    format!(
+                        "missing Offer SLE {} in checkpoint {cp_seq}",
+                        hex::encode_upper(k)
+                    )
+                })?;
+            let obj = decode_stobject(&raw).map_err(|e| format!("corrupt Offer SLE: {e}"))?;
+            let mut j = stobject_to_json(&obj).map_err(|e| format!("serialize Offer SLE: {e}"))?;
             if let Some(m) = j.as_object_mut() {
                 m.insert("index".to_owned(), json!(hex::encode_upper(k)));
             }
-            Some(j)
+            Ok::<Value, String>(j)
         });
-        let offers: Vec<Value> = futures_util::future::join_all(futs)
-            .await
-            .into_iter()
-            .flatten()
-            .collect();
+        let mut offers: Vec<Value> = Vec::with_capacity(offer_keys.len());
+        for res in futures_util::future::join_all(futs).await {
+            offers.push(res?);
+        }
         let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
         let mut resp = json!({
             "status": "success",
@@ -3534,32 +3793,33 @@ impl LakehouseReader {
         let acct_bytes = *acct.as_bytes();
         let hi = target_seq.min(tip_seq);
         let cap = limit.clamp(1, 400);
-        let cp_seq = self.get_nearest_checkpoint(hi).await;
+        let Some(cp) = self.get_nearest_checkpoint(hi).await else {
+            return Ok(None);
+        };
+        let Some(owner_count) = self
+            .confirm_account_root_in_checkpoint(cp, acct_bytes)
+            .await?
+        else {
+            return Ok(None);
+        };
 
         // First-seen (newest <= hi) wins per (currency, peer_account). None = DeletedNode.
         let mut lines_map: HashMap<(String, String), Option<Value>> = HashMap::new();
 
-        // 1) If between checkpoints, apply recent (cp_seq, hi] delta from acct_idx_v3 (bounded)
+        // 1) If between checkpoints, apply recent (cp, hi] delta from acct_idx_v3 (bounded)
         let mut scanned_ledgers = 0usize;
-        if cp_seq != Some(hi) {
+        if cp != hi {
             let hi_base = (hi / PACK_SIZE) * PACK_SIZE;
-            let lo_bound = cp_seq.map(|c| c + 1).unwrap_or(32_570);
+            let lo_bound = cp + 1;
             let lo_base = (lo_bound / PACK_SIZE) * PACK_SIZE;
-            let skip_delta_scan = cp_seq.is_some()
-                && !self
-                    .bloom_might_contain_range(lo_bound, hi, &acct_bytes)
-                    .await;
+            let skip_delta_scan = !self
+                .bloom_might_contain_range(lo_bound, hi, &acct_bytes)
+                .await;
             let mut base = hi_base;
             let mut scanned_shards = 0usize;
             let mut lowest_scanned_base: Option<u32> = None;
             let mut hit_ledger_cap = false;
-            let max_shards = if skip_delta_scan {
-                0
-            } else if cp_seq.is_some() {
-                64
-            } else {
-                48
-            };
+            let max_shards = if skip_delta_scan { 0 } else { 64 };
             const MAX_LINES_LEDGERS: usize = 32;
             const BATCH: usize = 8;
 
@@ -3588,28 +3848,37 @@ impl LakehouseReader {
                 let futs: Vec<_> = batch_bases
                     .iter()
                     .map(|&b| async move {
-                        let key = format!("acct_idx_v3/{b:09}.roar.zst");
-                        let comp = self.r2_get(&key, None).await.ok().flatten()?;
-                        let bm = find_account_bitmap_in_shard(&comp, acct_bytes)
-                            .ok()
-                            .flatten()?;
+                        let raw = match self.get_acct_idx_shard(b).await {
+                            Ok(Some(r)) => r,
+                            Ok(None) => return Err(format!("missing acct_idx_v3 shard {b}")),
+                            Err(e) => return Err(e),
+                        };
+                        let bm = match find_account_bitmap_in_raw(&raw, acct_bytes) {
+                            Ok(Some(bm)) => bm,
+                            Ok(None) => return Ok(Vec::new()),
+                            Err(e) => return Err(format!("corrupt acct_idx_v3 shard {b}: {e}")),
+                        };
                         let mut seqs: Vec<u32> =
                             bm.iter().filter(|&s| s >= lo_bound && s <= hi).collect();
                         seqs.sort_unstable_by(|a, b| b.cmp(a));
-                        Some(seqs)
+                        Ok(seqs)
                     })
                     .collect();
                 let results = futures_util::future::join_all(futs).await;
 
-                for seqs_opt in results {
-                    let Some(seqs) = seqs_opt else { continue };
+                for res in results {
+                    let seqs = match res {
+                        Ok(s) => s,
+                        Err(_) => return Ok(None),
+                    };
                     for seq in seqs {
                         if scanned_ledgers >= MAX_LINES_LEDGERS {
                             hit_ledger_cap = true;
                             break;
                         }
-                        let Ok(Some(bl)) = self.get_ledger(seq).await else {
-                            continue;
+                        let bl = match self.get_ledger(seq).await {
+                            Ok(Some(bl)) => bl,
+                            Ok(None) | Err(_) => return Ok(None),
                         };
                         scanned_ledgers += 1;
                         collect_ripple_states_from_ledger(&bl, account_str, &mut lines_map);
@@ -3624,8 +3893,8 @@ impl LakehouseReader {
             }
 
             // Fail closed if the delta scan hit max_shards or MAX_LINES_LEDGERS before reaching
-            // cp_seq, leaving an un-scanned gap where Bloom cannot rule out activity.
-            if cp_seq.is_some() && !skip_delta_scan {
+            // cp, leaving an un-scanned gap where Bloom cannot rule out activity.
+            if !skip_delta_scan {
                 let unscanned_gap = hit_ledger_cap
                     || match lowest_scanned_base {
                         Some(lsb) if lsb > lo_base => {
@@ -3647,7 +3916,7 @@ impl LakehouseReader {
 
         // 2) Merge complete baseline from CHALSTATE v1 OwnerDirectory with resumable pagination,
         //    plus deterministic pagination over any trustlines newly created in `(cp, hi]`.
-        let (lines, next_marker) = if let Some(cp) = cp_seq {
+        let (lines, next_marker) = {
             // Collect newly-created delta lines (absent from checkpoint `cp`) in deterministic order.
             let mut extra_lines: Vec<((String, String), Value)> = Vec::new();
             for ((cur_str, peer_str), val_opt) in &lines_map {
@@ -3669,11 +3938,7 @@ impl LakehouseReader {
                     k_in[42..62].copy_from_slice(cur.as_bytes());
                     let mut rs_keylet = [0u8; 32];
                     rs_keylet.copy_from_slice(&Sha512::digest(k_in)[..32]);
-                    self.get_checkpoint_entry(cp, rs_keylet)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some()
+                    self.get_checkpoint_entry(cp, rs_keylet).await?.is_some()
                 } else {
                     false
                 };
@@ -3710,20 +3975,28 @@ impl LakehouseReader {
                 (out_lines, next_m)
             } else {
                 let (dir_objs, mut next_m) = self
-                    .fetch_owner_directory_page_filtered(cp, acct_bytes, cap, start_marker, |v| {
-                        if v.get("LedgerEntryType").and_then(|x| x.as_str()) != Some("RippleState")
-                        {
-                            return false;
-                        }
-                        // Exclude lines deleted in the (cp, hi] delta so pagination counts only live lines.
-                        if let Some((key, _)) = format_ripple_state_line(v, account_str) {
-                            if matches!(lines_map.get(&key), Some(None)) {
+                    .fetch_owner_directory_page_filtered(
+                        cp,
+                        acct_bytes,
+                        owner_count,
+                        cap,
+                        start_marker,
+                        |v| {
+                            if v.get("LedgerEntryType").and_then(|x| x.as_str())
+                                != Some("RippleState")
+                            {
                                 return false;
                             }
-                            return true;
-                        }
-                        false
-                    })
+                            // Exclude lines deleted in the (cp, hi] delta so pagination counts only live lines.
+                            if let Some((key, _)) = format_ripple_state_line(v, account_str) {
+                                if matches!(lines_map.get(&key), Some(None)) {
+                                    return false;
+                                }
+                                return true;
+                            }
+                            false
+                        },
+                    )
                     .await?;
                 let mut out_lines: Vec<Value> = Vec::with_capacity(cap);
                 for (_, v) in dir_objs {
@@ -3748,15 +4021,13 @@ impl LakehouseReader {
                 }
                 (out_lines, next_m)
             }
-        } else {
-            (lines_map.into_values().flatten().take(cap).collect(), None)
         };
         let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
         let mut resp = json!({
             "status": "success",
             "account": account_str,
             "ledger_index": hi,
-            "checkpoint_ledger": cp_seq,
+            "checkpoint_ledger": cp,
             "lines": lines,
             "validated": true,
             "lakehouse": true,
@@ -4078,6 +4349,10 @@ impl LakehouseReader {
         target_seq: u32,
         tip_seq: u32,
     ) -> Result<Option<Value>, String> {
+        let _permit = self
+            .op_sem
+            .try_acquire()
+            .map_err(|_| "lakehouse concurrency limit".to_owned())?;
         let src = AccountId::from_base58(src_str).map_err(|_| "actMalformed".to_owned())?;
         let dst = AccountId::from_base58(dst_str).map_err(|_| "actMalformed".to_owned())?;
         let hi = if tip_seq > 0 {
@@ -4137,6 +4412,10 @@ impl LakehouseReader {
         target_seq: u32,
         tip_seq: u32,
     ) -> Result<Option<Value>, String> {
+        let _permit = self
+            .op_sem
+            .try_acquire()
+            .map_err(|_| "lakehouse concurrency limit".to_owned())?;
         let nft_upper = nft_id_hex.trim().to_ascii_uppercase();
         if nft_upper.len() != 64 || !nft_upper.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalidParams".to_owned());
@@ -4482,9 +4761,12 @@ impl LakehouseReader {
         }
 
         let cap = limit.clamp(10, 500);
-        let dir_objs = self
+        let Some(dir_objs) = self
             .fetch_owner_directory_objects(cp_seq, *acct.as_bytes(), 8_192)
-            .await;
+            .await?
+        else {
+            return Ok(None);
+        };
         for (_idx, v) in dir_objs {
             if problems.len() >= cap {
                 break;
@@ -4720,9 +5002,8 @@ impl LakehouseReader {
     ) -> Result<Option<Value>, String> {
         let _op_permit = self
             .op_sem
-            .acquire()
-            .await
-            .map_err(|_| "lakehouse closed".to_owned())?;
+            .try_acquire()
+            .map_err(|_| "lakehouse concurrency limit".to_owned())?;
         let nft_upper = q.nft_id.trim().to_ascii_uppercase();
         if nft_upper.len() != 64 || !nft_upper.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalidParams".to_owned());
@@ -7374,7 +7655,8 @@ mod local_tests {
             state_manifest_cache: RwLock::new(Some((Instant::now(), vec![cp_seq]))),
             state_index_cache: RwLock::new(HashMap::new()),
             state_block_cache: RwLock::new(BoundedLru::new(8)),
-            state_entry_cache: RwLock::new(BoundedLru::new(8)),
+            state_block_inflight: std::sync::Mutex::new(HashMap::new()),
+            state_entry_cache: RwLock::new(BoundedLru::new(32)),
             bloom_cache: RwLock::new(BoundedLru::new(8)),
             acct_idx_cache: RwLock::new(BoundedLru::new(8)),
             acct_idx_neg_cache: RwLock::new(HashMap::new()),
@@ -8361,5 +8643,450 @@ mod local_tests {
             2
         );
         assert!(objs_boundary["marker"].is_string());
+    }
+
+    #[tokio::test]
+    async fn account_state_rpcs_fail_closed_when_account_root_absent() {
+        let cp_seq = 90_000_000u32;
+        let tip_seq = 91_000_000u32;
+        let lh = make_test_reader_with_checkpoint(cp_seq);
+        let acct_str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let acct = AccountId::from_base58(acct_str).unwrap();
+
+        let mut acct_in = [0u8; 22];
+        acct_in[0] = 0x00;
+        acct_in[1] = b'a';
+        acct_in[2..22].copy_from_slice(acct.as_bytes());
+        let mut acct_keylet = [0u8; 32];
+        acct_keylet.copy_from_slice(&Sha512::digest(acct_in)[..32]);
+
+        lh.state_entry_cache
+            .write()
+            .await
+            .insert((cp_seq, acct_keylet), None);
+
+        assert!(lh
+            .handle_account_objects_rpc(acct_str, cp_seq, None, 10, None, tip_seq)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(lh
+            .handle_account_offers_rpc(acct_str, cp_seq, 10, None, tip_seq)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(lh
+            .handle_account_channels_rpc(acct_str, None, cp_seq, 10, tip_seq)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(lh
+            .handle_account_currencies_rpc(acct_str, cp_seq, tip_seq)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(lh
+            .handle_account_nfts_rpc(acct_str, cp_seq, 10, tip_seq)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(lh
+            .handle_gateway_balances_rpc(acct_str, &[], cp_seq, tip_seq)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(lh
+            .handle_account_lines_rpc(acct_str, cp_seq, 10, None, tip_seq)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn owner_directory_missing_or_corrupt_child_sle_returns_err() {
+        use xrpl_codec::{serialize, sf, LedgerEntryType, STAmount, STObject};
+
+        let cp_seq = 90_000_000u32;
+        let tip_seq = 91_000_000u32;
+        let lh = make_test_reader_with_checkpoint(cp_seq);
+        let acct_str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let acct = AccountId::from_base58(acct_str).unwrap();
+
+        let mut acct_in = [0u8; 22];
+        acct_in[0] = 0x00;
+        acct_in[1] = b'a';
+        acct_in[2..22].copy_from_slice(acct.as_bytes());
+        let mut acct_keylet = [0u8; 32];
+        acct_keylet.copy_from_slice(&Sha512::digest(acct_in)[..32]);
+
+        let mut acct_root = STObject::new();
+        acct_root
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        acct_root.set_account(sf::ACCOUNT, acct).unwrap();
+        acct_root.set_u32(sf::OWNER_COUNT, 2).unwrap();
+        acct_root
+            .set_amount(sf::BALANCE, STAmount::xrp(100_000_000).unwrap())
+            .unwrap();
+
+        let mut dir_root_in = [0u8; 22];
+        dir_root_in[0] = 0x00;
+        dir_root_in[1] = b'O';
+        dir_root_in[2..22].copy_from_slice(acct.as_bytes());
+        let mut dir_root_keylet = [0u8; 32];
+        dir_root_keylet.copy_from_slice(&Sha512::digest(dir_root_in)[..32]);
+
+        let good_key = [0xAAu8; 32];
+        let missing_key = [0xBBu8; 32];
+        let mut offer = STObject::new();
+        offer
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Offer.as_u16())
+            .unwrap();
+        offer.set_account(sf::ACCOUNT, acct).unwrap();
+        offer.set_u32(sf::SEQUENCE, 1).unwrap();
+        offer
+            .set_amount(sf::TAKER_GETS, STAmount::xrp(1_000_000).unwrap())
+            .unwrap();
+        offer
+            .set_amount(sf::TAKER_PAYS, STAmount::xrp(2_000_000).unwrap())
+            .unwrap();
+
+        let mut dir_sle = STObject::new();
+        dir_sle
+            .set_u16(
+                sf::LEDGER_ENTRY_TYPE,
+                LedgerEntryType::DirectoryNode.as_u16(),
+            )
+            .unwrap();
+        dir_sle
+            .set_vector256(
+                sf::INDEXES,
+                vec![xrpl_crypto::Hash256(good_key), xrpl_crypto::Hash256(missing_key)],
+            )
+            .unwrap();
+
+        {
+            let mut cache = lh.state_entry_cache.write().await;
+            cache.insert((cp_seq, acct_keylet), Some(serialize(&acct_root).unwrap()));
+            cache.insert(
+                (cp_seq, dir_root_keylet),
+                Some(serialize(&dir_sle).unwrap()),
+            );
+            cache.insert((cp_seq, good_key), Some(serialize(&offer).unwrap()));
+            cache.insert((cp_seq, missing_key), None);
+        }
+
+        assert!(lh
+            .handle_account_objects_rpc(acct_str, cp_seq, None, 10, None, tip_seq)
+            .await
+            .is_err());
+        assert!(lh
+            .handle_account_channels_rpc(acct_str, None, cp_seq, 10, tip_seq)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn account_info_lines_and_tx_fail_closed_on_missing_shards_or_no_checkpoint() {
+        use xrpl_codec::{serialize, sf, LedgerEntryType, STAmount, STObject};
+
+        let cp_seq = 90_000_000u32;
+        let target_seq = 90_005_000u32;
+        let tip_seq = 91_000_000u32;
+        let lh = make_test_reader_with_checkpoint(cp_seq);
+        let acct_str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let acct = AccountId::from_base58(acct_str).unwrap();
+
+        let mut acct_in = [0u8; 22];
+        acct_in[0] = 0x00;
+        acct_in[1] = b'a';
+        acct_in[2..22].copy_from_slice(acct.as_bytes());
+        let mut acct_keylet = [0u8; 32];
+        acct_keylet.copy_from_slice(&Sha512::digest(acct_in)[..32]);
+
+        let mut acct_root = STObject::new();
+        acct_root
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        acct_root.set_account(sf::ACCOUNT, acct).unwrap();
+        acct_root.set_u32(sf::OWNER_COUNT, 0).unwrap();
+        acct_root
+            .set_amount(sf::BALANCE, STAmount::xrp(100_000_000).unwrap())
+            .unwrap();
+
+        lh.state_entry_cache
+            .write()
+            .await
+            .insert((cp_seq, acct_keylet), Some(serialize(&acct_root).unwrap()));
+
+        // Missing acct_idx_v3 shards between cp_seq and target_seq must fail closed (Ok(None)),
+        // never returning stale checkpoint state stamped with target_seq and validated:true.
+        assert!(lh
+            .handle_account_info_rpc(acct_str, target_seq, tip_seq)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(lh
+            .handle_account_lines_rpc(acct_str, target_seq, 10, None, tip_seq)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Missing acct_idx_v3 shard in account_tx must also fail closed (Ok(None)).
+        assert!(lh
+            .handle_account_tx_rpc(AccountTxQuery {
+                account: acct_str,
+                ledger_min: Some(90_000_000),
+                ledger_max: Some(90_005_000),
+                limit: 10,
+                tip_seq,
+                binary: false,
+                forward: false,
+                api_version: 1,
+                marker: None,
+            })
+            .await
+            .unwrap()
+            .is_none());
+
+        // No checkpoint <= target_seq: handle_account_lines_rpc must return Ok(None).
+        *lh.state_manifest_cache.write().await = Some((Instant::now(), Vec::new()));
+        assert!(lh
+            .handle_account_lines_rpc(acct_str, target_seq, 10, None, tip_seq)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn op_sem_saturation_rejects_lakehouse_handlers_immediately() {
+        let cp_seq = 90_000_000u32;
+        let tip_seq = 91_000_000u32;
+        let lh = make_test_reader_with_checkpoint(cp_seq);
+        let acct_str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let nft_id = "00".repeat(32);
+
+        let _permits = lh.op_sem.acquire_many(4).await.unwrap();
+
+        assert_eq!(
+            lh.handle_account_currencies_rpc(acct_str, cp_seq, tip_seq)
+                .await
+                .unwrap_err(),
+            "lakehouse concurrency limit"
+        );
+        assert_eq!(
+            lh.handle_account_info_rpc(acct_str, cp_seq, tip_seq)
+                .await
+                .unwrap_err(),
+            "lakehouse concurrency limit"
+        );
+        assert_eq!(
+            lh.handle_account_offers_rpc(acct_str, cp_seq, 10, None, tip_seq)
+                .await
+                .unwrap_err(),
+            "lakehouse concurrency limit"
+        );
+        assert_eq!(
+            lh.handle_account_channels_rpc(acct_str, None, cp_seq, 10, tip_seq)
+                .await
+                .unwrap_err(),
+            "lakehouse concurrency limit"
+        );
+        assert_eq!(
+            lh.handle_account_nfts_rpc(acct_str, cp_seq, 10, tip_seq)
+                .await
+                .unwrap_err(),
+            "lakehouse concurrency limit"
+        );
+        assert_eq!(
+            lh.handle_nft_info_rpc(&nft_id, None, cp_seq, tip_seq)
+                .await
+                .unwrap_err(),
+            "lakehouse concurrency limit"
+        );
+    }
+
+    #[tokio::test]
+    async fn account_channels_and_nfts_fail_closed_when_exceeding_limit_and_dir_cycle_errors() {
+        use xrpl_codec::{serialize, sf, LedgerEntryType, STAmount, STObject};
+
+        let cp_seq = 90_000_000u32;
+        let tip_seq = 91_000_000u32;
+        let lh = make_test_reader_with_checkpoint(cp_seq);
+        let acct_str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let acct = AccountId::from_base58(acct_str).unwrap();
+        let dst = AccountId::from_base58("rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe").unwrap();
+
+        let mut acct_in = [0u8; 22];
+        acct_in[0] = 0x00;
+        acct_in[1] = b'a';
+        acct_in[2..22].copy_from_slice(acct.as_bytes());
+        let mut acct_keylet = [0u8; 32];
+        acct_keylet.copy_from_slice(&Sha512::digest(acct_in)[..32]);
+
+        let mut acct_root = STObject::new();
+        acct_root
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        acct_root.set_account(sf::ACCOUNT, acct).unwrap();
+        acct_root.set_u32(sf::OWNER_COUNT, 2).unwrap();
+        acct_root
+            .set_amount(sf::BALANCE, STAmount::xrp(100_000_000).unwrap())
+            .unwrap();
+
+        let make_ch = |amt: u64| {
+            let mut ch = STObject::new();
+            ch.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::PayChannel.as_u16())
+                .unwrap();
+            ch.set_account(sf::ACCOUNT, acct).unwrap();
+            ch.set_account(sf::DESTINATION, dst).unwrap();
+            ch.set_amount(sf::AMOUNT, STAmount::xrp(amt).unwrap())
+                .unwrap();
+            ch.set_amount(sf::BALANCE, STAmount::xrp(0).unwrap())
+                .unwrap();
+            ch.set_u32(sf::SETTLE_DELAY, 3600).unwrap();
+            serialize(&ch).unwrap()
+        };
+
+        let k1 = [0x11u8; 32];
+        let k2 = [0x22u8; 32];
+        let mut dir_root_in = [0u8; 22];
+        dir_root_in[0] = 0x00;
+        dir_root_in[1] = b'O';
+        dir_root_in[2..22].copy_from_slice(acct.as_bytes());
+        let mut dir_root_keylet = [0u8; 32];
+        dir_root_keylet.copy_from_slice(&Sha512::digest(dir_root_in)[..32]);
+
+        let mut dir_sle = STObject::new();
+        dir_sle
+            .set_u16(
+                sf::LEDGER_ENTRY_TYPE,
+                LedgerEntryType::DirectoryNode.as_u16(),
+            )
+            .unwrap();
+        dir_sle
+            .set_vector256(
+                sf::INDEXES,
+                vec![xrpl_crypto::Hash256(k1), xrpl_crypto::Hash256(k2)],
+            )
+            .unwrap();
+
+        {
+            let mut cache = lh.state_entry_cache.write().await;
+            cache.insert((cp_seq, acct_keylet), Some(serialize(&acct_root).unwrap()));
+            cache.insert(
+                (cp_seq, dir_root_keylet),
+                Some(serialize(&dir_sle).unwrap()),
+            );
+            cache.insert((cp_seq, k1), Some(make_ch(1_000_000)));
+            cache.insert((cp_seq, k2), Some(make_ch(2_000_000)));
+        }
+
+        // Exact limit (=2) succeeds with both channels; limit=1 (with 2 matching) fails closed.
+        let ch_exact = lh
+            .handle_account_channels_rpc(acct_str, None, cp_seq, 2, tip_seq)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ch_exact["channels"].as_array().unwrap().len(), 2);
+        assert!(lh
+            .handle_account_channels_rpc(acct_str, None, cp_seq, 1, tip_seq)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Seed an NFTokenPage with 2 NFTs in state_index_cache + state_block_cache.
+        let mut nft_page_k = [0u8; 32];
+        nft_page_k[..20].copy_from_slice(acct.as_bytes());
+        nft_page_k[31] = 1;
+        let mut tok1 = STObject::new();
+        tok1.set_h256(sf::NFTOKEN_ID, xrpl_crypto::Hash256([0x01u8; 32]))
+            .unwrap();
+        let mut tok2 = STObject::new();
+        tok2.set_h256(sf::NFTOKEN_ID, xrpl_crypto::Hash256([0x02u8; 32]))
+            .unwrap();
+        let mut nft_page = STObject::new();
+        nft_page
+            .set_u16(
+                sf::LEDGER_ENTRY_TYPE,
+                LedgerEntryType::NFTokenPage.as_u16(),
+            )
+            .unwrap();
+        let mut nft_arr = xrpl_codec::STArray::new();
+        nft_arr.push(sf::NFTOKEN, tok1).unwrap();
+        nft_arr.push(sf::NFTOKEN, tok2).unwrap();
+        nft_page.set_array(sf::NFTOKENS, nft_arr).unwrap();
+        let page_raw = serialize(&nft_page).unwrap();
+        let mut block_raw = Vec::with_capacity(36 + page_raw.len());
+        block_raw.extend_from_slice(&nft_page_k);
+        block_raw.extend_from_slice(&(page_raw.len() as u32).to_le_bytes());
+        block_raw.extend_from_slice(&page_raw);
+        let block_comp = zstd::bulk::compress(&block_raw, 1).unwrap();
+        lh.state_index_cache
+            .write()
+            .await
+            .insert(cp_seq, vec![(nft_page_k, 0, block_comp.len() as u32)]);
+        lh.state_block_cache
+            .write()
+            .await
+            .insert((cp_seq, 0), Arc::new(block_comp));
+
+        // Exact limit (=2) succeeds with both NFTs; limit=1 (with 2 matching) fails closed.
+        let nfts_exact = lh
+            .handle_account_nfts_rpc(acct_str, cp_seq, 2, tip_seq)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(nfts_exact["account_nfts"].as_array().unwrap().len(), 2);
+        assert!(lh
+            .handle_account_nfts_rpc(acct_str, cp_seq, 1, tip_seq)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Filtered OwnerDirectory cycle (page 0 -> page 1 -> page 1) must return Err.
+        let mut page1_in = [0u8; 42];
+        page1_in[0] = 0x00;
+        page1_in[1] = b'd';
+        page1_in[2..34].copy_from_slice(&dir_root_keylet);
+        page1_in[34..42].copy_from_slice(&1u64.to_be_bytes());
+        let mut page1_keylet = [0u8; 32];
+        page1_keylet.copy_from_slice(&Sha512::digest(page1_in)[..32]);
+
+        let mut dir0_cycle = STObject::new();
+        dir0_cycle
+            .set_u16(
+                sf::LEDGER_ENTRY_TYPE,
+                LedgerEntryType::DirectoryNode.as_u16(),
+            )
+            .unwrap();
+        dir0_cycle.set_u64(sf::INDEX_NEXT, 1).unwrap();
+        let mut dir1_cycle = STObject::new();
+        dir1_cycle
+            .set_u16(
+                sf::LEDGER_ENTRY_TYPE,
+                LedgerEntryType::DirectoryNode.as_u16(),
+            )
+            .unwrap();
+        dir1_cycle.set_u64(sf::INDEX_NEXT, 1).unwrap();
+        {
+            let mut cache = lh.state_entry_cache.write().await;
+            cache.insert(
+                (cp_seq, dir_root_keylet),
+                Some(serialize(&dir0_cycle).unwrap()),
+            );
+            cache.insert(
+                (cp_seq, page1_keylet),
+                Some(serialize(&dir1_cycle).unwrap()),
+            );
+        }
+        let cycle_err = lh
+            .handle_account_objects_rpc(acct_str, cp_seq, None, 10, None, tip_seq)
+            .await
+            .unwrap_err();
+        assert!(
+            cycle_err.contains("cycle"),
+            "expected cycle error, got: {cycle_err}"
+        );
     }
 }

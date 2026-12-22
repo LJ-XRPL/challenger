@@ -668,7 +668,7 @@ impl FlatState {
         self.checkpoint_seq = Some(ckpt_seq);
         self.checkpoint_bytes = total;
         self.since_checkpoint = 0;
-        self.prune_journal(remap, ranges_stale, ckpt_seq, ckpt_root)
+        self.prune_journal(remap, ranges_stale, ckpt_seq, ckpt_root, None)
     }
 
     /// Rewrites the journal keeping only entries inside the retention window
@@ -678,24 +678,36 @@ impl FlatState {
     /// The oldest kept entry loses its undo list: it points at the version
     /// before the window, whose records compaction is free to drop. When
     /// `ranges_stale` is set, only entries at or before `(ckpt_seq, ckpt_root)`
-    /// are marked `FLAG_RANGE_DROPPED`, preserving replayable ranges for any
-    /// newer ledgers committed while a background checkpoint was being written.
+    /// (bounded to `ckpt_journal_len` when provided) are marked
+    /// `FLAG_RANGE_DROPPED`, preserving replayable ranges for any newer ledgers
+    /// committed while a background checkpoint was being written.
     pub(crate) fn prune_journal(
         &mut self,
         remap: Option<&HashMap<Loc, Loc>>,
         ranges_stale: bool,
         ckpt_seq: u32,
         ckpt_root: crate::Hash,
+        ckpt_journal_len: Option<usize>,
     ) -> Result<(), FlatStateError> {
         let Some(oldest) = self.versions.front().map(|v| v.seq) else {
             return Ok(());
         };
         let keep_from = oldest.min(ckpt_seq);
-        let mut entries = self.journal.read_all()?;
-        entries.retain(|e| e.seq >= keep_from && e.kind != KIND_BULK_START);
-        let ckpt_idx = entries
-            .iter()
-            .position(|e| e.seq == ckpt_seq && e.root == ckpt_root);
+        let raw_entries = self.journal.read_all()?;
+        let search_limit = ckpt_journal_len
+            .unwrap_or(raw_entries.len())
+            .min(raw_entries.len());
+        let mut entries = Vec::with_capacity(raw_entries.len());
+        let mut ckpt_idx: Option<usize> = None;
+        for (raw_idx, e) in raw_entries.into_iter().enumerate() {
+            if e.seq >= keep_from && e.kind != KIND_BULK_START {
+                let kept_idx = entries.len();
+                if raw_idx < search_limit && e.seq == ckpt_seq && e.root == ckpt_root {
+                    ckpt_idx = Some(kept_idx);
+                }
+                entries.push(e);
+            }
+        }
         let mut saw_oldest = false;
         for (idx, e) in entries.iter_mut().enumerate() {
             if e.seq == keep_from && !saw_oldest {

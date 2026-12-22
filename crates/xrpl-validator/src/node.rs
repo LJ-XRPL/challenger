@@ -273,6 +273,7 @@ impl ValidatorNode {
         };
 
         let (cmd_tx, cmd_rx) = mpsc::channel(256);
+        let (admin_cmd_tx, admin_cmd_rx) = mpsc::channel(64);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (telemetry_tx, telemetry_rx) = watch::channel(None);
         let (proposed_tx_tx, _proposed_tx_rx) =
@@ -282,6 +283,7 @@ impl ValidatorNode {
 
         let mut handle = ValidatorHandle::new(
             cmd_tx,
+            admin_cmd_tx,
             shutdown_tx.clone(),
             telemetry_rx,
             proposed_tx_tx.clone(),
@@ -439,6 +441,7 @@ impl ValidatorNode {
             bulk_overlay_queue: VecDeque::new(),
             get_ledger_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_GET_LEDGER_READS)),
             cmd_rx,
+            admin_cmd_rx,
             shutdown_rx,
             telemetry_tx,
             proposed_tx_tx,
@@ -534,6 +537,7 @@ pub(crate) struct NodeRuntime {
     bulk_overlay_queue: VecDeque<OverlayEvent>,
     get_ledger_semaphore: Arc<Semaphore>,
     cmd_rx: mpsc::Receiver<QueuedCommand>,
+    admin_cmd_rx: mpsc::Receiver<QueuedCommand>,
     shutdown_rx: watch::Receiver<bool>,
     telemetry_tx: watch::Sender<Option<Arc<CachedTelemetry>>>,
     proposed_tx_tx: tokio::sync::broadcast::Sender<Arc<String>>,
@@ -680,22 +684,30 @@ impl NodeRuntime {
     }
 
     fn flush_store_queue(&mut self) {
-        let Some(tx) = self.store_tx.as_ref() else {
-            return;
-        };
-        while let Some(item) = self.pending_store_queue.pop_front() {
-            match tx.try_send(item) {
-                Ok(()) => {}
-                Err(std::sync::mpsc::TrySendError::Full(item)) => {
-                    self.pending_store_queue.push_front(item);
-                    break;
-                }
-                Err(std::sync::mpsc::TrySendError::Disconnected((hash, seq, _))) => {
-                    warn!(%hash, seq, "ledger-writer channel disconnected while flushing queue");
-                    let _ = self.ledger_mgr.mark_closed_persisted(hash);
-                    break;
+        let mut disconnected = false;
+        if let Some(tx) = self.store_tx.as_ref() {
+            while let Some(item) = self.pending_store_queue.pop_front() {
+                match tx.try_send(item) {
+                    Ok(()) => {}
+                    Err(std::sync::mpsc::TrySendError::Full(item)) => {
+                        self.pending_store_queue.push_front(item);
+                        break;
+                    }
+                    Err(std::sync::mpsc::TrySendError::Disconnected((hash, seq, _))) => {
+                        warn!(
+                            %hash,
+                            seq,
+                            "ledger-writer channel disconnected while flushing queue; preserving durability barrier"
+                        );
+                        disconnected = true;
+                        break;
+                    }
                 }
             }
+        }
+        if disconnected {
+            self.store_tx = None;
+            self.pending_store_queue.clear();
         }
     }
 
@@ -912,6 +924,14 @@ impl NodeRuntime {
                         warn!(error, "validator-list response ignored");
                     }
                     self.refresh_validator_list();
+                }
+                Some(queued) = self.admin_cmd_rx.recv() => {
+                    let wait_us = u64::try_from(queued.enqueued_at.elapsed().as_micros())
+                        .unwrap_or(u64::MAX);
+                    self.rpc_metrics.record_queue_wait_us(wait_us);
+                    let started = Instant::now();
+                    self.handle_command(queued.cmd).await;
+                    self.record_handler_elapsed("rpc", started);
                 }
                 Some(queued) = self.cmd_rx.recv() => {
                     let wait_us = u64::try_from(queued.enqueued_at.elapsed().as_micros())
@@ -3730,6 +3750,7 @@ mod tests {
         );
         let open_view = ledger_mgr.new_open_view().unwrap();
         let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (_admin_cmd_tx, admin_cmd_rx) = mpsc::channel(16);
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let (telemetry_tx, _telemetry_rx) = watch::channel(None);
         let (proposed_tx_tx, _proposed_tx_rx) = tokio::sync::broadcast::channel::<Arc<String>>(64);
@@ -3775,6 +3796,7 @@ mod tests {
             bulk_overlay_queue: VecDeque::new(),
             get_ledger_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_GET_LEDGER_READS)),
             cmd_rx,
+            admin_cmd_rx,
             shutdown_rx,
             telemetry_tx,
             proposed_tx_tx,
@@ -4908,6 +4930,60 @@ mod tests {
         assert_eq!(validated_seq.saturating_sub(durable_seq_after), 0);
 
         peer_overlay.shutdown().await;
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn flush_store_queue_on_disconnect_preserves_durability_barrier() {
+        let mut rt = build_test_runtime(false).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+
+        // Wire a 1-slot channel and saturate it so the closed ledger job queues into
+        // `pending_store_queue`, then drop the receiver to simulate a crashed writer thread.
+        let (store_tx, store_work_rx) = std::sync::mpsc::sync_channel(0);
+        rt.store_tx = Some(store_tx);
+
+        let now_s = rt.now_s();
+        let actions = rt.engine.simulate(now_s, 1_000, Some(100));
+        rt.process_actions(actions).await;
+
+        assert_eq!(
+            rt.pending_store_queue.len(),
+            1,
+            "closed ledger persist job should be buffered in pending_store_queue when store_tx is full"
+        );
+        let (validated_seq, _) = rt.ledger_mgr.validated();
+        let (durable_before, _) = rt.ledger_mgr.durable_validated();
+        assert_eq!(validated_seq, 2);
+        assert_eq!(durable_before, 1);
+
+        let validated_dat_path = db_dir.join("validated.dat");
+        let validated_dat_before = std::fs::read(&validated_dat_path).ok();
+
+        // Simulate ledger-writer exit/panic and run the 50ms flush tick.
+        drop(store_work_rx);
+        rt.flush_store_queue();
+
+        let (durable_after, _) = rt.ledger_mgr.durable_validated();
+        assert_eq!(
+            durable_after, 1,
+            "flush_store_queue must NOT advance durable_validated when ledger-writer disconnects"
+        );
+        assert!(
+            rt.store_tx.is_none(),
+            "store_tx should be cleared after disconnect"
+        );
+        assert!(
+            rt.pending_store_queue.is_empty(),
+            "pending_store_queue should be cleared after disconnect"
+        );
+        assert_eq!(
+            std::fs::read(&validated_dat_path).ok(),
+            validated_dat_before,
+            "validated.dat must remain unchanged when writer disconnects"
+        );
+
         rt.overlay.shutdown().await;
         let _ = std::fs::remove_dir_all(db_dir);
     }
