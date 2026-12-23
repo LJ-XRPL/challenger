@@ -53,7 +53,8 @@ impl PeerStats {
     }
 
     fn is_toxic(&self) -> bool {
-        self.bad_replies >= 2 || (self.obs >= 6 && self.timeout_ewma > 0.70)
+        self.bad_replies >= 2
+            || (self.obs >= 6 && (self.timeout_ewma > 0.70 || self.useful_ewma < 0.15))
     }
 }
 
@@ -201,14 +202,18 @@ impl PeerDecisionModel {
         self.peers.get(&peer).map(|st| st.rtt_ewma_ms)
     }
 
-    /// Counts how many connected peers currently have an EWMA RTT below `threshold_ms`.
+    /// Counts how many connected peers currently have an EWMA RTT below `threshold_ms`
+    /// and are actively useful (or newly connected with too few observations to judge).
     pub(crate) fn fast_peer_count(&self, peers: &[PeerInfo], threshold_ms: f64) -> usize {
         peers
             .iter()
             .filter(|p| {
-                self.peers
-                    .get(&p.id)
-                    .is_some_and(|st| !st.is_toxic() && st.rtt_ewma_ms <= threshold_ms)
+                self.peers.get(&p.id).is_some_and(|st| {
+                    !st.is_toxic()
+                        && st.rtt_ewma_ms <= threshold_ms
+                        && st.useful_ewma >= 0.40
+                        && (st.replies > 0 || st.obs < 3)
+                })
             })
             .count()
     }
@@ -303,5 +308,45 @@ mod tests {
         };
         assert!(m.score(fast, ctx) > m.score(slow, ctx));
         assert!(m.slot_timeout_ms(fast, 800) < m.slot_timeout_ms(slow, 800));
+    }
+
+    #[test]
+    fn zero_usefulness_low_rtt_peer_becomes_toxic_evictable_and_not_fast() {
+        let mut m = PeerDecisionModel::new();
+        let peer_id = PeerId(1);
+        m.observe_connect_rtt(peer_id, 30);
+        for _ in 0..8 {
+            m.record_reply(peer_id, 10, false, false);
+        }
+        let sk = xrpl_crypto::NodePrivateKey::from_secret_key(xrpl_crypto::SecretKey::random());
+        let pk = sk.derive_public_key(xrpl_crypto::KeyType::Secp256k1).unwrap();
+        let info = PeerInfo {
+            id: peer_id,
+            addr: "203.0.113.1:51235".parse().unwrap(),
+            direction: xrpl_overlay::PeerDirection::Outbound,
+            tls: true,
+            tls_version: Some("TLSv1.3".to_owned()),
+            user_agent: None,
+            state: xrpl_overlay::PeerState::Active,
+            protocol_version: xrpl_overlay::ProtocolVersion { major: 2, minor: 1 },
+            public_key: pk,
+            closed_ledger: None,
+            previous_ledger: None,
+            ledger_seq: None,
+            node_status: None,
+            tracking: xrpl_overlay::TrackingState::Diverged,
+            latency: None,
+        };
+        let peers = [info];
+        assert_eq!(
+            m.fast_peer_count(&peers, 80.0),
+            0,
+            "zero-usefulness low-RTT peer must not count as a fast peer"
+        );
+        let evicted = m.worst_eviction_candidate(&peers, 110.0, |_| false);
+        assert!(
+            matches!(evicted, Some((id, _)) if id == peer_id),
+            "zero-usefulness low-RTT peer must be selected for toxic eviction, got {evicted:?}"
+        );
     }
 }

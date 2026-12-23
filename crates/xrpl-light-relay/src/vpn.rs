@@ -257,10 +257,16 @@ impl Drop for ReservationGuard<'_> {
     }
 }
 
+#[derive(Default)]
+struct VpnRateLimitTable {
+    seq: u64,
+    entries: HashMap<IpAddr, (Instant, u32, u64)>,
+}
+
 pub struct VpnExitState {
     pub config: VpnExitConfig,
     store: Mutex<SessionStore>,
-    per_ip_recent: Mutex<HashMap<IpAddr, (Instant, u32)>>,
+    per_ip_recent: Mutex<VpnRateLimitTable>,
     wg_sem: Semaphore,
 }
 
@@ -362,7 +368,7 @@ impl VpnExitState {
         Self {
             config,
             store: Mutex::new(SessionStore::new()),
-            per_ip_recent: Mutex::new(HashMap::new()),
+            per_ip_recent: Mutex::new(VpnRateLimitTable::default()),
             wg_sem: Semaphore::new(4),
         }
     }
@@ -454,32 +460,55 @@ impl VpnExitState {
         }
     }
 
-    /// Bounded per-IP rate limiter: max 10 requests per 60s, hard cap on tracked IPs.
+    /// Bounded per-IP rate limiter: max 10 requests per 60s with bounded LRU eviction
+    /// so an IP-rotation flood can never globally lock out legitimate callers or evict
+    /// actively saturated attackers.
     fn check_rate_limit(&self, peer_ip: IpAddr) -> Result<(), (u16, &'static str, String)> {
+        const MAX_REQS_PER_WINDOW: u32 = 10;
+        const WINDOW: Duration = Duration::from_secs(60);
         let now = Instant::now();
-        let mut map = self.per_ip_recent.lock().map_err(|_| {
+        let mut table = self.per_ip_recent.lock().map_err(|_| {
             (
                 500,
                 "INTERNAL_ERROR",
                 "rate limiter unavailable".to_string(),
             )
         })?;
-        if map.len() >= MAX_RATE_LIMIT_ENTRIES && !map.contains_key(&peer_ip) {
-            map.retain(|_, (ts, _)| now.duration_since(*ts) < Duration::from_secs(60));
-            if map.len() >= MAX_RATE_LIMIT_ENTRIES {
-                return Err((
-                    429,
-                    "RATE_LIMITED",
-                    "global admission rate limit table full; retry shortly".to_string(),
-                ));
+        table.seq = table.seq.wrapping_add(1);
+        let seq = table.seq;
+
+        if !table.entries.contains_key(&peer_ip) && table.entries.len() >= MAX_RATE_LIMIT_ENTRIES {
+            table
+                .entries
+                .retain(|_, (ts, _, _)| now.duration_since(*ts) < WINDOW);
+            if table.entries.len() >= MAX_RATE_LIMIT_ENTRIES {
+                // Evict the oldest non-saturated bucket first so an IP-rotation flood
+                // cannot lock out legitimate IPs or evict actively throttled attackers;
+                // fall back to oldest overall if every bucket is saturated.
+                let victim = table
+                    .entries
+                    .iter()
+                    .filter(|(_, (_, count, _))| *count < MAX_REQS_PER_WINDOW)
+                    .min_by_key(|(_, (_, _, last_seq))| *last_seq)
+                    .or_else(|| {
+                        table
+                            .entries
+                            .iter()
+                            .min_by_key(|(_, (_, _, last_seq))| *last_seq)
+                    })
+                    .map(|(k, _)| *k);
+                if let Some(k) = victim {
+                    table.entries.remove(&k);
+                }
             }
         }
-        let entry = map.entry(peer_ip).or_insert((now, 0));
-        if now.duration_since(entry.0) >= Duration::from_secs(60) {
-            *entry = (now, 1);
+        let entry = table.entries.entry(peer_ip).or_insert((now, 0, seq));
+        if now.duration_since(entry.0) >= WINDOW {
+            *entry = (now, 1, seq);
             return Ok(());
         }
-        if entry.1 >= 10 {
+        if entry.1 >= MAX_REQS_PER_WINDOW {
+            entry.2 = seq;
             return Err((
                 429,
                 "RATE_LIMITED",
@@ -487,6 +516,7 @@ impl VpnExitState {
             ));
         }
         entry.1 += 1;
+        entry.2 = seq;
         Ok(())
     }
 
@@ -1943,5 +1973,41 @@ mod tests {
         assert_eq!(err.0, 400);
         assert_eq!(err.1, "INVALID_WG_PUBKEY");
         assert_eq!(state.info(1).active_sessions, 0);
+    }
+
+    #[test]
+    fn check_rate_limit_lru_eviction_prevents_global_lockout_and_keeps_saturated_attacker() {
+        let state = VpnExitState::new(VpnExitConfig::default());
+        let attacker: IpAddr = "198.51.100.1".parse().unwrap();
+        for _ in 0..10 {
+            assert!(state.check_rate_limit(attacker).is_ok());
+        }
+        let err = state.check_rate_limit(attacker).unwrap_err();
+        assert_eq!(err.0, 429);
+
+        // Fill the remaining MAX_RATE_LIMIT_ENTRIES - 1 slots with distinct 1-request IPs.
+        for i in 1..MAX_RATE_LIMIT_ENTRIES {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::new(
+                10,
+                ((i >> 16) & 0xff) as u8,
+                ((i >> 8) & 0xff) as u8,
+                (i & 0xff) as u8,
+            ));
+            assert!(state.check_rate_limit(ip).is_ok());
+        }
+
+        // A 4,097th legitimate IP must still be admitted via LRU eviction of non-saturated buckets.
+        let legit_ip: IpAddr = "203.0.113.200".parse().unwrap();
+        assert!(
+            state.check_rate_limit(legit_ip).is_ok(),
+            "legitimate IP must not be globally locked out when table is full"
+        );
+
+        // The already-saturated attacker IP must remain rate-limited (429).
+        let attacker_err = state.check_rate_limit(attacker).unwrap_err();
+        assert_eq!(
+            attacker_err.0, 429,
+            "saturated attacker bucket must not be evicted by non-saturated IP flood"
+        );
     }
 }

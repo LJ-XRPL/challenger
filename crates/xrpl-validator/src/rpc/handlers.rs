@@ -3,7 +3,9 @@
 use serde_json::{json, Value};
 use xrpl_codec::{deserialize, sf, stobject_to_json, transaction_id};
 use xrpl_consensus::ConsensusPhase;
-use xrpl_crypto::{AccountId, Hash256};
+#[cfg(test)]
+use xrpl_crypto::AccountId;
+use xrpl_crypto::Hash256;
 use xrpl_nodestore::LedgerSnapshot;
 use xrpl_overlay::messages::{TMTransaction, TransactionStatus};
 use xrpl_tx_engine::{ApplyFlags, Keylet, OpenView, ReadView, TER};
@@ -168,23 +170,55 @@ impl NodeRuntime {
                 });
             }
             NodeCommand::AccountInfo { params, reply } => {
-                let defaults_current_for_queue = params.get("queue").and_then(Value::as_bool)
-                    == Some(true)
-                    && params.get("ledger_hash").is_none()
-                    && params.get("ledger_index").is_none_or(Value::is_null);
-                if !defaults_current_for_queue {
-                    if let Some((header, snap, validated)) =
-                        self.try_resolve_bonneville_snapshot(&params, "validated")
-                    {
+                let include_queue = match crate::rpc::history::validate_account_info_queue(&params)
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                        return;
+                    }
+                };
+                let default_label = if include_queue {
+                    "current"
+                } else {
+                    "validated"
+                };
+                match self.resolve_state_target(&params, default_label) {
+                    Ok(ResolvedStateTarget::Bonneville {
+                        header,
+                        snap,
+                        validated,
+                    }) => {
                         tokio::task::spawn_blocking(move || {
                             let _ = reply.send(crate::rpc::history::account_info_from_snapshot(
                                 &header, &snap, validated, &params,
                             ));
                         });
-                        return;
+                    }
+                    Ok(ResolvedStateTarget::OpenView { view, .. }) => {
+                        tokio::task::spawn_blocking(move || {
+                            let _ = reply.send(crate::rpc::history::account_info_from_view(
+                                &view, &params,
+                            ));
+                        });
+                    }
+                    Ok(ResolvedStateTarget::LegacySnapshot {
+                        snap,
+                        is_open,
+                        validated,
+                    }) => {
+                        tokio::task::spawn_blocking(move || {
+                            let _ = reply.send(
+                                crate::rpc::history::account_info_from_legacy_snapshot(
+                                    &snap, is_open, validated, &params,
+                                ),
+                            );
+                        });
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
                     }
                 }
-                let _ = reply.send(self.handle_account_info_rpc(&params));
             }
             NodeCommand::AccountObjects { params, reply } => {
                 match self.resolve_state_target(&params, "validated") {
@@ -813,7 +847,7 @@ impl NodeRuntime {
             self.ledger_mgr.state_snapshot_for_hash(&hash)?
         } else {
             match params.get("ledger_index") {
-                None => match default_label {
+                None | Some(Value::Null) => match default_label {
                     "validated" => self.ledger_mgr.validated_state_snapshot()?,
                     "closed" => self
                         .ledger_mgr
@@ -872,7 +906,7 @@ impl NodeRuntime {
             false
         } else {
             match params.get("ledger_index") {
-                None => default_label == "current",
+                None | Some(Value::Null) => default_label == "current",
                 Some(Value::String(s)) => {
                     if let Ok(seq) = s.parse::<u32>() {
                         if seq == 0 {
@@ -1575,6 +1609,7 @@ impl NodeRuntime {
         Ok(Value::Object(res))
     }
 
+    #[cfg(test)]
     pub(crate) fn handle_account_info_rpc(&mut self, params: &Value) -> Result<Value, RpcError> {
         let acct_str = params
             .get("account")

@@ -322,9 +322,11 @@ pub(super) async fn handle_proof_request(
             c,
             CookieProofEntry {
                 proof_key,
+                generation,
                 queried_peers: HashMap::new(),
                 fallback_pending: peers.len() > 1,
                 last_error_resp: None,
+                unverified_resp: None,
             },
         );
         c

@@ -170,6 +170,83 @@ pub fn load_or_create_auth_token_at(path: &Path) -> String {
     token
 }
 
+/// Strips ANSI/OSC/CSI escape sequences and all C0/DEL/C1 control characters
+/// so untrusted remote or user strings cannot inject terminal control sequences.
+pub(crate) fn sanitize_terminal_text(s: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_chars));
+    let mut count = 0usize;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if count >= max_chars {
+            break;
+        }
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some(']') => {
+                    chars.next();
+                    while let Some(oc) = chars.next() {
+                        if oc == '\x07' {
+                            break;
+                        }
+                        if oc == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('[') => {
+                    chars.next();
+                    for cc in chars.by_ref() {
+                        if ('@'..='~').contains(&cc) {
+                            break;
+                        }
+                    }
+                }
+                Some('P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    while let Some(oc) = chars.next() {
+                        if oc == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if c == '\u{9d}' {
+            while let Some(oc) = chars.next() {
+                if oc == '\x07' || oc == '\u{9c}' {
+                    break;
+                }
+                if oc == '\x1b' && chars.peek() == Some(&'\\') {
+                    chars.next();
+                    break;
+                }
+            }
+            continue;
+        }
+        if c == '\u{9b}' {
+            for cc in chars.by_ref() {
+                if ('@'..='~').contains(&cc) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if c.is_control() {
+            continue;
+        }
+        out.push(c);
+        count += 1;
+    }
+    out.trim().to_owned()
+}
+
 pub fn load_or_create_identity(override_callsign: Option<&str>) -> NodeIdentity {
     let path = identity_path();
     let share_dir = data_share_dir();
@@ -206,8 +283,17 @@ pub fn load_or_create_identity(override_callsign: Option<&str>) -> NodeIdentity 
             }
         });
 
+    ident.callsign = {
+        let clean = sanitize_terminal_text(&ident.callsign, 28);
+        if clean.is_empty() {
+            generate_callsign(&ident.node_id)
+        } else {
+            clean
+        }
+    };
+
     if let Some(name) = override_callsign {
-        let clean: String = name.trim().chars().take(28).collect();
+        let clean = sanitize_terminal_text(name, 28);
         if !clean.is_empty() {
             ident.callsign = clean;
         }
@@ -252,8 +338,10 @@ pub async fn claim_pair_code_and_save(raw_code: &str) -> Result<NodeIdentity, St
         let msg = v
             .get("error")
             .and_then(Value::as_str)
-            .unwrap_or("pair claim failed");
-        return Err(msg.to_owned());
+            .map(|s| sanitize_terminal_text(s, 200))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "pair claim failed".to_owned());
+        return Err(msg);
     }
     let node_id = v
         .get("node_id")
@@ -277,7 +365,7 @@ pub async fn claim_pair_code_and_save(raw_code: &str) -> Result<NodeIdentity, St
     let callsign = v
         .get("callsign")
         .and_then(Value::as_str)
-        .map(|s| s.trim().chars().take(28).collect::<String>())
+        .map(|s| sanitize_terminal_text(s, 28))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| generate_callsign(&node_id));
 
@@ -441,8 +529,9 @@ pub fn spawn_leaderboard_loop(
                         s.tier = v
                             .get("tier")
                             .and_then(Value::as_str)
-                            .unwrap_or("Spark")
-                            .to_owned();
+                            .map(|t| sanitize_terminal_text(t, 24))
+                            .filter(|t| !t.is_empty())
+                            .unwrap_or_else(|| "Spark".to_owned());
                         s.uptime_s = v
                             .get("uptime_s")
                             .and_then(Value::as_u64)
@@ -493,8 +582,9 @@ pub fn spawn_leaderboard_loop(
                             s.tier = me
                                 .get("tier")
                                 .and_then(Value::as_str)
-                                .unwrap_or("Spark")
-                                .to_owned();
+                                .map(|t| sanitize_terminal_text(t, 24))
+                                .filter(|t| !t.is_empty())
+                                .unwrap_or_else(|| "Spark".to_owned());
                             s.uptime_s = me.get("uptime_s").and_then(Value::as_u64).unwrap_or(0);
                             s.streak_s = me.get("streak_s").and_then(Value::as_u64).unwrap_or(0);
                             s.ledgers_verified = me
@@ -512,19 +602,21 @@ pub fn spawn_leaderboard_loop(
                                         .get("node_id")
                                         .or_else(|| e.get("public_id"))
                                         .and_then(Value::as_str)
-                                        .unwrap_or("")
-                                        .to_owned(),
+                                        .map(|s| sanitize_terminal_text(s, 64))
+                                        .unwrap_or_default(),
                                     is_me: e.get("is_me").and_then(Value::as_bool).unwrap_or(false),
                                     callsign: e
                                         .get("callsign")
                                         .and_then(Value::as_str)
-                                        .unwrap_or("?")
-                                        .to_owned(),
+                                        .map(|s| sanitize_terminal_text(s, 28))
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| "?".to_owned()),
                                     tier: e
                                         .get("tier")
                                         .and_then(Value::as_str)
-                                        .unwrap_or("Spark")
-                                        .to_owned(),
+                                        .map(|s| sanitize_terminal_text(s, 24))
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| "Spark".to_owned()),
                                     uptime_s: e
                                         .get("uptime_s")
                                         .and_then(Value::as_u64)
@@ -540,8 +632,9 @@ pub fn spawn_leaderboard_loop(
                                     platform: e
                                         .get("platform")
                                         .and_then(Value::as_str)
-                                        .unwrap_or("web")
-                                        .to_owned(),
+                                        .map(|s| sanitize_terminal_text(s, 16))
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| "web".to_owned()),
                                     live: e.get("live").and_then(Value::as_bool).unwrap_or(false),
                                 })
                                 .collect();
@@ -1756,13 +1849,13 @@ async fn render_frame(
                     } else {
                         "PLAIN"
                     };
-                    let ua = p.user_agent.as_deref().unwrap_or("—");
+                    let ua = sanitize_terminal_text(p.user_agent.as_deref().unwrap_or("—"), 30);
                     f.push_str(&format!(
                         "   {c_acc}{:<8}{r} {c_ink}{:<24}{r} {c_ok}{:<10}{r} {c_mut}{:<30}{r}\n",
                         p.id,
                         p.addr.to_string(),
                         tls_label,
-                        ua.chars().take(30).collect::<String>()
+                        ua
                     ));
                 }
             }
@@ -2016,7 +2109,10 @@ fn render_leaderboard_table(
 
     if lb.entries.is_empty() {
         if let Some(err) = lb.last_error.as_deref() {
-            f.push_str(&format!(" {c_warn}Leaderboard sync retrying ({err})…{r}\n"));
+            let safe_err = sanitize_terminal_text(err, 120);
+            f.push_str(&format!(
+                " {c_warn}Leaderboard sync retrying ({safe_err})…{r}\n"
+            ));
         } else {
             f.push_str(&format!(
                 " {c_mut}Waiting for first leaderboard sync from challenger.lukejudges.com…{r}\n"
@@ -2037,20 +2133,32 @@ fn render_leaderboard_table(
                 _ => c_mut,
             };
             let name_col = if is_me { c_ok } else { c_ink };
+            let safe_callsign = {
+                let s = sanitize_terminal_text(&e.callsign, 28);
+                if s.is_empty() { "?".to_owned() } else { s }
+            };
+            let safe_tier = {
+                let s = sanitize_terminal_text(&e.tier, 24);
+                if s.is_empty() { "Spark".to_owned() } else { s }
+            };
+            let safe_platform = {
+                let s = sanitize_terminal_text(&e.platform, 16);
+                if s.is_empty() { "web".to_owned() } else { s }
+            };
             let label = if is_me {
-                format!("{} (YOU)", e.callsign)
+                format!("{safe_callsign} (YOU)")
             } else {
-                e.callsign.clone()
+                safe_callsign
             };
             f.push_str(&format!(
                 " {r_col}#{:<3}{r} {dot} {name_col}{:<22}{r} {c_warn}{:<11}{r} {c_ink}{:>9}{r} {c_mut}{:>9}{r} {c_ink}{:>10}{r}  {c_mut}{:<10}{r}\n",
                 e.rank,
                 label.chars().take(22).collect::<String>(),
-                e.tier,
+                safe_tier,
                 fmt_dur(e.uptime_s),
                 fmt_dur(e.streak_s),
                 fmt_num(e.ledgers_verified),
-                e.platform
+                safe_platform
             ));
         }
     }
@@ -2244,5 +2352,47 @@ mod tests {
         assert!(serving_card.contains("stop"));
         assert!(serving_card.contains("https://relay.example.com"));
         assert!(serving_card.contains("heartbeat ok 7s ago"));
+    }
+
+    #[test]
+    fn sanitize_terminal_text_strips_osc_csi_c0_and_c1_escapes() {
+        let malicious = "\x1b]52;c;SGVsbG8=\x07Bad\x1b[2J\n\r\u{9b}31m\u{9d}0;title\x07\x7fName";
+        let clean = sanitize_terminal_text(malicious, 28);
+        assert_eq!(clean, "BadName");
+        assert!(
+            !clean.chars().any(|c| c.is_control()),
+            "sanitized string still contains control chars: {clean:?}"
+        );
+
+        // Defense-in-depth: rendering a leaderboard entry with injected callsign/tier/platform
+        // never leaks raw ESC/BEL/control payloads into the rendered frame.
+        let pal = TuiTheme::default().palette();
+        let identity = NodeIdentity {
+            node_id: "0123456789abcdef".to_owned(),
+            callsign: "clean-node".to_owned(),
+            auth_token: String::new(),
+        };
+        let lb = LeaderboardSnapshot {
+            entries: vec![LeaderboardEntry {
+                rank: 1,
+                node_id: "fedcba9876543210".to_owned(),
+                is_me: false,
+                callsign: "\x1b]52;c;SGVsbG8=\x07Bad\x1b[2J\nName".to_owned(),
+                tier: "Gold\x1b[31m\r\n".to_owned(),
+                uptime_s: 60,
+                streak_s: 60,
+                ledgers_verified: 10,
+                platform: "linux\x07\u{9b}2J".to_owned(),
+                live: true,
+            }],
+            ..LeaderboardSnapshot::default()
+        };
+        let mut frame = String::new();
+        render_leaderboard_table(&mut frame, &lb, &identity, &pal);
+        assert!(frame.contains("BadName"));
+        assert!(!frame.contains("SGVsbG8="));
+        assert!(!frame.contains("\x1b[2J"));
+        assert!(!frame.contains('\x07'));
+        assert!(!frame.contains('\u{9b}'));
     }
 }

@@ -1616,8 +1616,13 @@ where
     Ok((out, None))
 }
 
-fn validate_account_info_queue(params: &Value) -> Result<bool, RpcError> {
-    let include_queue = flag(params, "queue")?;
+pub(crate) fn validate_account_info_queue(params: &Value) -> Result<bool, RpcError> {
+    let include_queue = match params.get("queue") {
+        None | Some(Value::Null) => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| RpcError::invalid_params("queue must be boolean"))?,
+    };
     if !include_queue {
         return Ok(false);
     }
@@ -1669,9 +1674,13 @@ fn account_info_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, R
         "account_data": acct_data,
         "account_flags": account_flags,
         "validated": state.validated(),
-        "ledger_index": header.ledger_seq,
-        "ledger_hash": hex::encode_upper(header.hash),
     });
+    if state.is_open() {
+        res["ledger_current_index"] = json!(header.ledger_seq);
+    } else {
+        res["ledger_index"] = json!(header.ledger_seq);
+        res["ledger_hash"] = Value::String(hex::encode_upper(header.hash));
+    }
     if let Some(list) = top_signer_lists {
         res["signer_lists"] = Value::Array(list);
     }
@@ -2372,6 +2381,59 @@ pub(crate) fn collect_open_view_leaves(
     Ok((
         items.into_iter().map(|(k, v)| (k, v.to_vec())).collect(),
         has_more,
+    ))
+}
+
+/// Implements `account_info` directly against a cloned open-ledger [`OpenView`].
+pub(crate) fn account_info_from_view(
+    view: &xrpl_tx_engine::OpenView,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    unwrap_no_miss(account_info_read(&OpenViewStateRead(view), params))
+}
+
+struct LegacySnapshotView<'a>(&'a LedgerSnapshot, bool, bool);
+
+impl StateRead for LegacySnapshotView<'_> {
+    fn header(&self) -> &LedgerHeader {
+        &self.0.header
+    }
+
+    fn validated(&self) -> bool {
+        self.2
+    }
+
+    fn is_open(&self) -> bool {
+        self.1
+    }
+
+    fn get_raw(&self, key: &[u8; 32]) -> Result<Option<RawBytes<'_>>, ReadErr> {
+        self.0.get_raw(key)
+    }
+
+    fn succ(&self, key: &[u8; 32], limit: Option<&[u8; 32]>) -> Result<Option<[u8; 32]>, ReadErr> {
+        self.0.succ(key, limit)
+    }
+
+    fn iter_leaves_after(
+        &self,
+        after: Option<&[u8; 32]>,
+        limit: usize,
+    ) -> Result<LeafPage<'_>, ReadErr> {
+        self.0.iter_leaves_after(after, limit)
+    }
+}
+
+/// Implements `account_info` directly against a legacy [`LedgerSnapshot`] off the event loop.
+pub(crate) fn account_info_from_legacy_snapshot(
+    snap: &LedgerSnapshot,
+    is_open: bool,
+    validated: bool,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    unwrap_no_miss(account_info_read(
+        &LegacySnapshotView(snap, is_open, validated),
+        params,
     ))
 }
 

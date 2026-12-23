@@ -820,6 +820,7 @@ struct PeerControlLimiter {
     misc_control_window: Option<(Instant, u32)>,
     ledger_data_window: Option<(Instant, u32, usize)>,
     get_object_by_hash_window: Option<(Instant, u32, usize)>,
+    proof_path_response_window: Option<(Instant, u32, usize)>,
     replay_delta_response_window: Option<(Instant, u32, usize)>,
     consensus_dedup: ConsensusDedupCache,
 }
@@ -934,6 +935,16 @@ impl PeerControlLimiter {
     fn allow_get_object_by_hash(&mut self, bytes: usize) -> bool {
         Self::check_frames_and_bytes(
             &mut self.get_object_by_hash_window,
+            bytes,
+            64,
+            4 * 1024 * 1024,
+            Duration::from_secs(1),
+        )
+    }
+
+    fn allow_proof_path_response(&mut self, bytes: usize) -> bool {
+        Self::check_frames_and_bytes(
+            &mut self.proof_path_response_window,
             bytes,
             64,
             4 * 1024 * 1024,
@@ -3316,6 +3327,16 @@ async fn process_buffered_frames(
                     continue;
                 }
             }
+            MessageType::MtProofPathResponse => {
+                if !control_limiter.allow_proof_path_response(payload.len()) {
+                    tracing::trace!(
+                        %peer_id,
+                        wire_bytes = payload.len(),
+                        "rate-limiting excess TMProofPathResponse at peer edge"
+                    );
+                    continue;
+                }
+            }
             MessageType::MtReplayDeltaResponse => {
                 if !control_limiter.allow_replay_delta_response(payload.len()) {
                     tracing::trace!(
@@ -3750,7 +3771,12 @@ async fn process_buffered_frames(
                     continue;
                 }
             }
-            _ => {}
+            PeerMessage::LedgerData(_)
+            | PeerMessage::GetObjectByHash(_)
+            | PeerMessage::ProofPathResponse(_)
+            | PeerMessage::ReplayDeltaResponse(_) => {
+                // Already rate-limited pre-decode by frame count and wire bytes above.
+            }
         }
 
         match send_event_with_wire_len_or_shutdown(
@@ -6735,6 +6761,167 @@ mod tests {
         assert!(
             event_rx.try_recv().is_err(),
             "empty TMTransactions batches must not be forwarded to bulk_tx"
+        );
+    }
+
+    #[tokio::test]
+    async fn proof_path_response_rate_limited_pre_decode_by_frames_and_bytes() {
+        use crate::messages::{TMLedgerMapType, TMProofPathResponse};
+
+        // 1. Direct unit check of PeerControlLimiter::allow_proof_path_response byte budget (4 MiB/s).
+        let mut lim = PeerControlLimiter::default();
+        assert!(!lim.allow_proof_path_response(5 * 1024 * 1024));
+        for _ in 0..4 {
+            assert!(lim.allow_proof_path_response(1024 * 1024));
+        }
+        assert!(!lim.allow_proof_path_response(1));
+
+        // 2. End-to-end frame-count cap: stream 200 valid TMProofPathResponse frames into
+        // process_buffered_frames within 1 second; at most 64 must be forwarded to event_rx.
+        let pk = test_pubkey();
+        let (event_tx, mut event_rx) = OverlayEventSender::channel(256, 256);
+        let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
+        let (write_tx, _write_rx) = mpsc::channel::<Bytes>(16);
+        let (bulk_write_tx, _bulk_write_rx) = mpsc::channel::<Bytes>(16);
+        let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
+        let (_peer_sd_tx, mut peer_sd_rx) = watch::channel(false);
+        let pings_sent = AtomicU64::new(0);
+        let gossip_stats = GossipStats::default();
+        let trusted = RwLock::new(None);
+        let info = Arc::new(RwLock::new(PeerInfo {
+            id: PeerId(12),
+            addr: "127.0.0.1:51235".parse().unwrap(),
+            direction: PeerDirection::Inbound,
+            tls: false,
+            tls_version: None,
+            user_agent: None,
+            state: PeerState::Active,
+            protocol_version: ProtocolVersion::V2_3,
+            public_key: pk,
+            closed_ledger: None,
+            previous_ledger: None,
+            ledger_seq: None,
+            node_status: None,
+            tracking: TrackingState::Unknown,
+            latency: None,
+        }));
+
+        let mut buf = BytesMut::new();
+        for i in 0..200u8 {
+            PeerMessage::ProofPathResponse(TMProofPathResponse {
+                key: Hash256([i; 32]),
+                ledger_hash: Hash256([0xAB; 32]),
+                map_type: TMLedgerMapType::LmAccountState,
+                ledger_header: None,
+                path: vec![vec![0x11; 32]],
+                error: None,
+            })
+            .encode_frame(&mut buf)
+            .unwrap();
+        }
+
+        let mut pending_ping = None;
+        let mut limiter = PeerControlLimiter::default();
+        let mut oversized = false;
+        process_buffered_frames(
+            PeerId(12),
+            pk,
+            &mut buf,
+            &mut oversized,
+            &mut pending_ping,
+            &mut limiter,
+            &info,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            false,
+            None,
+            None,
+            None,
+            &trusted,
+        )
+        .await
+        .expect("excess TMProofPathResponse frames should be dropped cleanly");
+
+        let mut forwarded = 0usize;
+        while let Ok(ev) = event_rx.try_recv() {
+            assert!(matches!(
+                ev,
+                OverlayEvent::Message {
+                    message: PeerMessage::ProofPathResponse(_),
+                    ..
+                }
+            ));
+            forwarded += 1;
+        }
+        assert_eq!(
+            forwarded, 64,
+            "per-peer TMProofPathResponse window must cap forwarded frames at 64/sec"
+        );
+
+        // 3. End-to-end byte cap: 6 large (~900 KiB) TMProofPathResponse frames (~5.4 MiB total)
+        // must be capped at 4 frames (<= 4 MiB) before protobuf decode / enqueueing.
+        let mut large_buf = BytesMut::new();
+        let large_node = vec![0xCD; 900 * 1024];
+        for i in 0..6u8 {
+            PeerMessage::ProofPathResponse(TMProofPathResponse {
+                key: Hash256([i; 32]),
+                ledger_hash: Hash256([0xEF; 32]),
+                map_type: TMLedgerMapType::LmAccountState,
+                ledger_header: None,
+                path: vec![large_node.clone()],
+                error: None,
+            })
+            .encode_frame(&mut large_buf)
+            .unwrap();
+        }
+
+        let mut large_limiter = PeerControlLimiter::default();
+        let mut large_oversized = false;
+        process_buffered_frames(
+            PeerId(12),
+            pk,
+            &mut large_buf,
+            &mut large_oversized,
+            &mut pending_ping,
+            &mut large_limiter,
+            &info,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            false,
+            None,
+            None,
+            None,
+            &trusted,
+        )
+        .await
+        .expect("large TMProofPathResponse burst should be rate-limited cleanly");
+
+        let mut large_forwarded = 0usize;
+        while let Ok(ev) = event_rx.try_recv() {
+            assert!(matches!(
+                ev,
+                OverlayEvent::Message {
+                    message: PeerMessage::ProofPathResponse(_),
+                    ..
+                }
+            ));
+            large_forwarded += 1;
+        }
+        assert_eq!(
+            large_forwarded, 4,
+            "per-peer TMProofPathResponse byte cap must allow at most 4 MiB/sec (4 x ~900 KiB)"
         );
     }
 }

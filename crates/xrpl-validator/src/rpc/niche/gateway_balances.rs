@@ -1070,6 +1070,24 @@ pub(super) fn account_currencies_from_snapshot(
     validated: bool,
     params: &Value,
 ) -> Result<Value, RpcError> {
+    account_currencies_from_snapshot_with_limits(
+        header,
+        snap,
+        validated,
+        params,
+        MAX_AGGREGATE_SCAN_ENTRIES,
+        MAX_AGGREGATE_DIR_PAGES,
+    )
+}
+
+fn account_currencies_from_snapshot_with_limits(
+    header: &LedgerHeader,
+    snap: &StateSnapshot,
+    validated: bool,
+    params: &Value,
+    max_scan_entries: usize,
+    max_dir_pages: usize,
+) -> Result<Value, RpcError> {
     let account = parse_account_field(params, "account")?;
     if snap
         .get(&Keylet::account(&account).key.0)
@@ -1122,8 +1140,9 @@ pub(super) fn account_currencies_from_snapshot(
     type PrefetchedDirMap = std::collections::HashMap<u64, Result<Option<Arc<[u8]>>, RpcError>>;
     let mut prefetched: PrefetchedDirMap = std::collections::HashMap::new();
     let mut completed = false;
-    for _ in 0..MAX_AGGREGATE_DIR_PAGES {
+    for _ in 0..max_dir_pages {
         if !visited.insert(page_idx) {
+            completed = true;
             break;
         }
         let raw_dir = if let Some(hit) = prefetched.remove(&page_idx) {
@@ -1185,13 +1204,14 @@ pub(super) fn account_currencies_from_snapshot(
             raw
         };
         if let Some((next_opt, indexes_raw)) = fast_parse_directory_node(&raw_dir) {
-            let remaining = MAX_AGGREGATE_SCAN_ENTRIES.saturating_sub(keys.len());
             let total_in_page = indexes_raw.len() / 32;
-            for &chunk in indexes_raw.as_chunks::<32>().0.iter().take(remaining) {
-                keys.push(Hash256::from_bytes(chunk));
+            if keys.len().saturating_add(total_in_page) > max_scan_entries {
+                return Err(RpcError::internal(
+                    "account_currencies exceeded maximum owner directory entry limit.",
+                ));
             }
-            if total_in_page > remaining || keys.len() >= MAX_AGGREGATE_SCAN_ENTRIES {
-                break;
+            for &chunk in indexes_raw.as_chunks::<32>().0 {
+                keys.push(Hash256::from_bytes(chunk));
             }
             match next_opt {
                 Some(next) if next != 0 => page_idx = next,
@@ -1204,12 +1224,12 @@ pub(super) fn account_currencies_from_snapshot(
             let dir = deserialize(&raw_dir)
                 .map_err(|e| RpcError::internal(format!("directory decode failed: {e}")))?;
             if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
-                let remaining = MAX_AGGREGATE_SCAN_ENTRIES.saturating_sub(keys.len());
-                let total_in_page = indexes.len();
-                keys.extend(indexes.iter().copied().take(remaining));
-                if total_in_page > remaining || keys.len() >= MAX_AGGREGATE_SCAN_ENTRIES {
-                    break;
+                if keys.len().saturating_add(indexes.len()) > max_scan_entries {
+                    return Err(RpcError::internal(
+                        "account_currencies exceeded maximum owner directory entry limit.",
+                    ));
                 }
+                keys.extend_from_slice(indexes);
             }
             match dir.get_u64(&sf::INDEX_NEXT) {
                 Some(next) if next != 0 => page_idx = next,
@@ -1219,6 +1239,11 @@ pub(super) fn account_currencies_from_snapshot(
                 }
             }
         }
+    }
+    if !completed {
+        return Err(RpcError::internal(
+            "account_currencies exceeded maximum owner directory page limit.",
+        ));
     }
 
     let mut located: Vec<(Hash256, u64)> = Vec::with_capacity(keys.len());
@@ -2325,6 +2350,125 @@ mod tests {
         let tip_res = try_incremental_gateway_balances(issuer, h100, &HashSet::new())
             .expect("tip cache hit at h100 must remain warm");
         assert_eq!(tip_res["obligations"]["USD"], "500");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn account_currencies_from_snapshot_fails_closed_on_cap_overflow_and_accepts_exact_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrpl_acct_curr_cap_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = xrpl_bonneville::FlatStateConfig::new(&dir);
+        cfg.sync = xrpl_bonneville::SyncMode::Never;
+        let mut flat = xrpl_bonneville::FlatState::create(cfg).unwrap();
+
+        let acct = AccountId::from_bytes([0x71; 20]);
+        let gw1 = AccountId::from_bytes([0x72; 20]);
+        let gw2 = AccountId::from_bytes([0x73; 20]);
+        let usd = Currency::from_iso("USD").unwrap();
+        let eur = Currency::from_iso("EUR").unwrap();
+
+        let mut acct_sle = STObject::new();
+        acct_sle
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        acct_sle.set_account(sf::ACCOUNT, acct).unwrap();
+        acct_sle
+            .set_amount(sf::BALANCE, STAmount::xrp(10_000_000).unwrap())
+            .unwrap();
+        let raw_acct = serialize(&acct_sle).unwrap();
+        let acct_key = Keylet::account(&acct).key.0;
+
+        let make_line = |peer: AccountId, cur: Currency, key_tag: u8| {
+            let (low, high) = if acct < peer { (acct, peer) } else { (peer, acct) };
+            let mut sle = STObject::new();
+            sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+                .unwrap();
+            let mut neutral = [0u8; 20];
+            neutral[19] = 1;
+            sle.set_amount(
+                sf::BALANCE,
+                STAmount::iou_from_u64(0, 0, false, cur, AccountId::from_bytes(neutral)).unwrap(),
+            )
+            .unwrap();
+            sle.set_amount(
+                sf::LOW_LIMIT,
+                STAmount::iou_from_u64(100, 0, false, cur, low).unwrap(),
+            )
+            .unwrap();
+            sle.set_amount(
+                sf::HIGH_LIMIT,
+                STAmount::iou_from_u64(100, 0, false, cur, high).unwrap(),
+            )
+            .unwrap();
+            let key = Hash256::from_bytes([key_tag; 32]);
+            (key, serialize(&sle).unwrap())
+        };
+        let (k1, raw1) = make_line(gw1, usd, 0x91);
+        let (k2, raw2) = make_line(gw2, eur, 0x92);
+
+        let mut dir_sle = STObject::new();
+        dir_sle
+            .set_u16(
+                sf::LEDGER_ENTRY_TYPE,
+                LedgerEntryType::DirectoryNode.as_u16(),
+            )
+            .unwrap();
+        dir_sle.set_vector256(sf::INDEXES, vec![k1, k2]).unwrap();
+        let raw_dir = serialize(&dir_sle).unwrap();
+        let dir_key = Keylet::owner_dir(&acct).key.0;
+
+        let mut state_map = xrpl_shamap::SHAMap::new(xrpl_shamap::SHAMapKind::State);
+        state_map.insert(acct_key, raw_acct.clone()).unwrap();
+        state_map.insert(dir_key, raw_dir.clone()).unwrap();
+        state_map.insert(k1.0, raw1.clone()).unwrap();
+        state_map.insert(k2.0, raw2.clone()).unwrap();
+        state_map.set_immutable();
+        let mut header = LedgerHeader {
+            ledger_seq: 12,
+            account_hash: state_map.root_hash(),
+            ..LedgerHeader::default()
+        };
+        header.update_hash();
+
+        flat.apply_ledger(
+            12,
+            &header.encode_raw(false),
+            &[
+                (acct_key, Some(raw_acct)),
+                (dir_key, Some(raw_dir)),
+                (k1.0, Some(raw1)),
+                (k2.0, Some(raw2)),
+            ],
+        )
+        .unwrap();
+        let snap = flat.snapshot().unwrap();
+        let params = json!({ "account": acct.to_base58() });
+
+        // Entry cap overflow (1 < 2 entries) must fail closed, not return truncated Ok.
+        let err_entries =
+            account_currencies_from_snapshot_with_limits(&header, &snap, false, &params, 1, 10)
+                .expect_err("entry cap overflow must fail closed");
+        assert_eq!(err_entries.error, "internal");
+
+        // Page cap overflow (0 < 1 page) must fail closed.
+        let err_pages =
+            account_currencies_from_snapshot_with_limits(&header, &snap, false, &params, 10, 0)
+                .expect_err("page cap overflow must fail closed");
+        assert_eq!(err_pages.error, "internal");
+
+        // Exact-cap final page (2 entries == cap, no INDEX_NEXT) must succeed with both currencies.
+        let ok =
+            account_currencies_from_snapshot_with_limits(&header, &snap, false, &params, 2, 1)
+                .expect("exact-cap final page must succeed");
+        assert_eq!(ok["receive_currencies"], json!(["EUR", "USD"]));
+        assert_eq!(ok["send_currencies"], json!(["EUR", "USD"]));
 
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -326,6 +326,26 @@ pub(crate) fn account_tx_from_store_with_bounds(
     validated_in_range: &[(u32, Hash256)],
     params: &Value,
 ) -> Result<Value, RpcError> {
+    account_tx_from_store_with_bounds_and_gate(
+        network_id,
+        store,
+        cache,
+        bounds,
+        validated_in_range,
+        params,
+        global_tx_store_scan_gate(),
+    )
+}
+
+pub(super) fn account_tx_from_store_with_bounds_and_gate(
+    network_id: u32,
+    store: &dyn NodeStore,
+    cache: &RecentTxCache,
+    bounds: (u32, u32),
+    validated_in_range: &[(u32, Hash256)],
+    params: &Value,
+    gate: &TxStoreScanGate,
+) -> Result<Value, RpcError> {
     let seq_to_hash: HashMap<u32, Hash256> = validated_in_range.iter().copied().collect();
     let p = parse_account_tx_params(bounds, params)?;
     if (p.start..=p.end).any(|seq| !seq_to_hash.contains_key(&seq)) {
@@ -333,6 +353,7 @@ pub(crate) fn account_tx_from_store_with_bounds(
             "requested validated history is not complete locally",
         ));
     }
+    let mut scan_permit: Option<TxStoreScanPermit<'_>> = None;
     account_tx_scan(network_id, &p, |seq, visit| {
         let ledger_hash = *seq_to_hash
             .get(&seq)
@@ -348,6 +369,9 @@ pub(crate) fn account_tx_from_store_with_bounds(
         if let Some(entry) = cache.get_ledger(&ledger_hash) {
             visit(&entry.header, &entry.tx_map, accounts.as_mut())?;
         } else {
+            if scan_permit.is_none() {
+                scan_permit = Some(gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?);
+            }
             let (header, tx_map) = load_ledger_header_and_tx_map(store, &ledger_hash.0)
                 .map_err(syntax)?
                 .ok_or_else(|| RpcError::lgr_not_found("validated ledger is not available"))?;
@@ -1552,20 +1576,20 @@ const RECENT_TX_CACHE_CAP: usize = 128;
 const RECENT_ACCOUNT_INDEX_CAP: usize = 1024;
 const RECENT_TX_INDEX_CAP: usize = 1024;
 const RECENT_NFT_INDEX_CAP: usize = 1024;
-const MAX_CONCURRENT_UNINDEXED_TX_SCANS: usize = 8;
+pub(super) const MAX_CONCURRENT_UNINDEXED_TX_SCANS: usize = 8;
 
-struct TxStoreScanGate {
+pub(super) struct TxStoreScanGate {
     in_flight: std::sync::atomic::AtomicUsize,
 }
 
 impl TxStoreScanGate {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             in_flight: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
-    fn try_acquire(&'static self, max_concurrent: usize) -> Result<TxStoreScanPermit, RpcError> {
+    pub(super) fn try_acquire(&self, max_concurrent: usize) -> Result<TxStoreScanPermit<'_>, RpcError> {
         use std::sync::atomic::Ordering;
         let mut current = self.in_flight.load(Ordering::Acquire);
         loop {
@@ -1587,9 +1611,9 @@ impl TxStoreScanGate {
     }
 }
 
-struct TxStoreScanPermit(&'static TxStoreScanGate);
+pub(super) struct TxStoreScanPermit<'a>(&'a TxStoreScanGate);
 
-impl Drop for TxStoreScanPermit {
+impl Drop for TxStoreScanPermit<'_> {
     fn drop(&mut self) {
         self.0
             .in_flight
@@ -1597,9 +1621,13 @@ impl Drop for TxStoreScanPermit {
     }
 }
 
-fn acquire_tx_store_scan_permit() -> Result<TxStoreScanPermit, RpcError> {
+fn global_tx_store_scan_gate() -> &'static TxStoreScanGate {
     static GATE: TxStoreScanGate = TxStoreScanGate::new();
-    GATE.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)
+    &GATE
+}
+
+fn acquire_tx_store_scan_permit() -> Result<TxStoreScanPermit<'static>, RpcError> {
+    global_tx_store_scan_gate().try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)
 }
 
 fn collect_nft_ids_from_page_fields(fields: &STObject, out: &mut HashSet<Hash256>) {
@@ -1796,7 +1824,7 @@ impl RecentTxCache {
         guard.tx_indexed_order.push_back((ledger_hash, tx_hashes));
     }
 
-    fn insert_tx_index(&self, ledger_hash: Hash256, tx_hashes: Vec<[u8; 32]>) {
+    pub(super) fn insert_tx_index(&self, ledger_hash: Hash256, tx_hashes: Vec<[u8; 32]>) {
         if let Ok(mut guard) = self.inner.write() {
             Self::insert_tx_index_locked(&mut guard, ledger_hash, tx_hashes);
         }
@@ -1862,7 +1890,7 @@ impl RecentTxCache {
         )
     }
 
-    fn insert_account_index(&self, ledger_hash: Hash256, accounts: Vec<AccountId>) {
+    pub(super) fn insert_account_index(&self, ledger_hash: Hash256, accounts: Vec<AccountId>) {
         let Ok(mut guard) = self.inner.write() else {
             return;
         };
@@ -1933,15 +1961,25 @@ fn format_tx_from_cached(
     tx_hash: &Hash256,
     binary: bool,
     api_version: u32,
+    node_net_id: u32,
 ) -> Result<Option<Value>, RpcError> {
     let Some(bytes) = cached.tx_map.get(&tx_hash.0) else {
         return Ok(None);
     };
-    format_tx_entry_versioned(&cached.header, tx_hash, bytes, binary, api_version, 0).map(Some)
+    format_tx_entry_versioned(
+        &cached.header,
+        tx_hash,
+        bytes,
+        binary,
+        api_version,
+        node_net_id,
+    )
+    .map(Some)
 }
 
 /// Pure-RAM O(1) `tx` lookup from [`RecentTxCache`]. Returns `None` on cache miss.
 pub(crate) fn try_tx_lookup_cached(
+    node_net_id: u32,
     cache: &RecentTxCache,
     params: &Value,
 ) -> Option<Result<Value, RpcError>> {
@@ -1960,7 +1998,7 @@ pub(crate) fn try_tx_lookup_cached(
         return None;
     };
     let cached = cache.get_ledger_for_tx(&tx_hash.0)?;
-    match format_tx_from_cached(&cached, &tx_hash, parsed.binary, api_version) {
+    match format_tx_from_cached(&cached, &tx_hash, parsed.binary, api_version, node_net_id) {
         Ok(Some(v)) => Some(Ok(v)),
         Ok(None) => None,
         Err(e) => Some(Err(e)),
@@ -1970,6 +2008,7 @@ pub(crate) fn try_tx_lookup_cached(
 /// Off-loop `tx` lookup directly against `TxLedgerStore` (`Arc<dyn NodeStore>`),
 /// populating [`RecentTxCache`] on miss so subsequent lookups hit RAM in O(1).
 pub(crate) fn tx_lookup_from_store(
+    node_net_id: u32,
     store: &dyn NodeStore,
     recent_validated: &[(u32, Hash256)],
     cache: &RecentTxCache,
@@ -1983,6 +2022,15 @@ pub(crate) fn tx_lookup_from_store(
             tx_index,
             network_id,
         } => {
+            if u32::from(network_id) != node_net_id {
+                return Err(RpcError {
+                    error: "wrongNetwork",
+                    code: Some(4),
+                    message: format!(
+                        "Wrong network. You should submit this request to a node running on NetworkID: {network_id}"
+                    ),
+                });
+            }
             if let Some(&(_, ledger_hash)) =
                 recent_validated.iter().find(|&&(seq, _)| seq == ledger_seq)
             {
@@ -2003,7 +2051,7 @@ pub(crate) fn tx_lookup_from_store(
                             bytes,
                             parsed.binary,
                             api_version,
-                            u32::from(network_id),
+                            node_net_id,
                         );
                     }
                 }
@@ -2034,6 +2082,7 @@ pub(crate) fn tx_lookup_from_store(
                                     &tx_hash,
                                     parsed.binary,
                                     api_version,
+                                    node_net_id,
                                 )? {
                                     return Ok(val);
                                 }
@@ -2047,9 +2096,13 @@ pub(crate) fn tx_lookup_from_store(
                                 continue;
                             };
                             let tmp = CachedTxLedger { header, tx_map };
-                            if let Some(val) =
-                                format_tx_from_cached(&tmp, &tx_hash, parsed.binary, api_version)?
-                            {
+                            if let Some(val) = format_tx_from_cached(
+                                &tmp,
+                                &tx_hash,
+                                parsed.binary,
+                                api_version,
+                                node_net_id,
+                            )? {
                                 return Ok(val);
                             }
                             continue;
@@ -2057,9 +2110,13 @@ pub(crate) fn tx_lookup_from_store(
                         None => {}
                     }
                     if let Some(entry) = cache.get_ledger(&ledger_hash) {
-                        if let Some(val) =
-                            format_tx_from_cached(&entry, &tx_hash, parsed.binary, api_version)?
-                        {
+                        if let Some(val) = format_tx_from_cached(
+                            &entry,
+                            &tx_hash,
+                            parsed.binary,
+                            api_version,
+                            node_net_id,
+                        )? {
                             return Ok(val);
                         }
                         continue;
@@ -2076,18 +2133,26 @@ pub(crate) fn tx_lookup_from_store(
                     let hashes: Vec<[u8; 32]> = tx_map.iter().map(|(k, _)| *k).collect();
                     cache.insert_tx_index(ledger_hash, hashes);
                     let tmp = CachedTxLedger { header, tx_map };
-                    if let Some(val) =
-                        format_tx_from_cached(&tmp, &tx_hash, parsed.binary, api_version)?
-                    {
+                    if let Some(val) = format_tx_from_cached(
+                        &tmp,
+                        &tx_hash,
+                        parsed.binary,
+                        api_version,
+                        node_net_id,
+                    )? {
                         return Ok(val);
                     }
                 }
                 return Ok(txn_not_found_with_searched_all(searched_all));
             }
             if let Some(cached) = cache.get_ledger_for_tx(&tx_hash.0) {
-                if let Some(val) =
-                    format_tx_from_cached(&cached, &tx_hash, parsed.binary, api_version)?
-                {
+                if let Some(val) = format_tx_from_cached(
+                    &cached,
+                    &tx_hash,
+                    parsed.binary,
+                    api_version,
+                    node_net_id,
+                )? {
                     return Ok(val);
                 }
             }
@@ -2098,9 +2163,13 @@ pub(crate) fn tx_lookup_from_store(
                         load_ledger_header_and_tx_map(store, &lgr_hash.0).map_err(syntax)?
                     {
                         let tmp = CachedTxLedger { header, tx_map };
-                        if let Some(val) =
-                            format_tx_from_cached(&tmp, &tx_hash, parsed.binary, api_version)?
-                        {
+                        if let Some(val) = format_tx_from_cached(
+                            &tmp,
+                            &tx_hash,
+                            parsed.binary,
+                            api_version,
+                            node_net_id,
+                        )? {
                             return Ok(val);
                         }
                     }
@@ -2108,13 +2177,47 @@ pub(crate) fn tx_lookup_from_store(
             }
             let mut scan_permit: Option<TxStoreScanPermit> = None;
             for (offset, &(_seq, ledger_hash)) in recent_validated.iter().rev().enumerate() {
-                if cache.is_tx_indexed(&ledger_hash) {
-                    continue;
+                match cache.ledger_has_tx(&ledger_hash, &tx_hash.0) {
+                    Some(false) => continue,
+                    Some(true) => {
+                        if let Some(entry) = cache.get_ledger(&ledger_hash) {
+                            if let Some(val) = format_tx_from_cached(
+                                &entry,
+                                &tx_hash,
+                                parsed.binary,
+                                api_version,
+                                node_net_id,
+                            )? {
+                                return Ok(val);
+                            }
+                            continue;
+                        }
+                        if let Some((header, tx_map)) =
+                            load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
+                        {
+                            let tmp = CachedTxLedger { header, tx_map };
+                            if let Some(val) = format_tx_from_cached(
+                                &tmp,
+                                &tx_hash,
+                                parsed.binary,
+                                api_version,
+                                node_net_id,
+                            )? {
+                                return Ok(val);
+                            }
+                        }
+                        continue;
+                    }
+                    None => {}
                 }
                 if let Some(entry) = cache.get_ledger(&ledger_hash) {
-                    if let Some(val) =
-                        format_tx_from_cached(&entry, &tx_hash, parsed.binary, api_version)?
-                    {
+                    if let Some(val) = format_tx_from_cached(
+                        &entry,
+                        &tx_hash,
+                        parsed.binary,
+                        api_version,
+                        node_net_id,
+                    )? {
                         return Ok(val);
                     }
                     continue;
@@ -2129,18 +2232,26 @@ pub(crate) fn tx_lookup_from_store(
                 };
                 if offset < RECENT_TX_CACHE_CAP {
                     let cached = cache.insert(ledger_hash, header, tx_map);
-                    if let Some(val) =
-                        format_tx_from_cached(&cached, &tx_hash, parsed.binary, api_version)?
-                    {
+                    if let Some(val) = format_tx_from_cached(
+                        &cached,
+                        &tx_hash,
+                        parsed.binary,
+                        api_version,
+                        node_net_id,
+                    )? {
                         return Ok(val);
                     }
                 } else {
                     let hashes: Vec<[u8; 32]> = tx_map.iter().map(|(k, _)| *k).collect();
                     cache.insert_tx_index(ledger_hash, hashes);
                     let tmp = CachedTxLedger { header, tx_map };
-                    if let Some(val) =
-                        format_tx_from_cached(&tmp, &tx_hash, parsed.binary, api_version)?
-                    {
+                    if let Some(val) = format_tx_from_cached(
+                        &tmp,
+                        &tx_hash,
+                        parsed.binary,
+                        api_version,
+                        node_net_id,
+                    )? {
                         return Ok(val);
                     }
                 }

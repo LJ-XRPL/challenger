@@ -1824,9 +1824,11 @@ struct CheapRpcSnapshot {
 #[derive(Debug, Clone)]
 pub(crate) struct CookieProofEntry {
     pub(crate) proof_key: ProofKey,
+    pub(crate) generation: u64,
     pub(crate) queried_peers: HashMap<PeerId, Instant>,
     pub(crate) fallback_pending: bool,
     pub(crate) last_error_resp: Option<TMProofPathResponse>,
+    pub(crate) unverified_resp: Option<TMProofPathResponse>,
 }
 
 struct AppState {
@@ -1859,6 +1861,8 @@ struct AppState {
     compact_clients: AtomicUsize,
     mesh_clients: AtomicUsize,
     rpc_stream_subscribers: AtomicUsize,
+    active_path_find_subs: std::sync::Mutex<HashMap<IpAddr, usize>>,
+    active_path_find_total: AtomicUsize,
     mesh_connections_total: AtomicU64,
     rpc_telemetry: RpcTelemetry,
     active_per_ip: std::sync::Mutex<HashMap<IpAddr, usize>>,
@@ -1908,6 +1912,41 @@ impl Drop for PerIpInflightGuard {
                     *count -= 1;
                 }
             }
+        }
+    }
+}
+
+const MAX_WS_PATH_FIND_PER_IP: usize = 2;
+const MAX_WS_PATH_FIND_GLOBAL: usize = 16;
+
+impl AppState {
+    fn try_acquire_path_find_sub(&self, ip: IpAddr) -> bool {
+        let mut map = self
+            .active_path_find_subs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let total = self.active_path_find_total.load(Ordering::Relaxed);
+        let per_ip = map.get(&ip).copied().unwrap_or(0);
+        if total >= MAX_WS_PATH_FIND_GLOBAL || per_ip >= MAX_WS_PATH_FIND_PER_IP {
+            return false;
+        }
+        *map.entry(ip).or_insert(0) += 1;
+        self.active_path_find_total.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    fn release_path_find_sub(&self, ip: IpAddr) {
+        let mut map = self
+            .active_path_find_subs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cnt) = map.get_mut(&ip) {
+            if *cnt <= 1 {
+                map.remove(&ip);
+            } else {
+                *cnt -= 1;
+            }
+            self.active_path_find_total.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
@@ -2612,6 +2651,8 @@ async fn main() {
         compact_clients: AtomicUsize::new(0),
         mesh_clients: AtomicUsize::new(0),
         rpc_stream_subscribers: AtomicUsize::new(0),
+            active_path_find_subs: std::sync::Mutex::new(HashMap::new()),
+            active_path_find_total: AtomicUsize::new(0),
         mesh_connections_total: AtomicU64::new(0),
         rpc_telemetry: RpcTelemetry::new(),
         active_per_ip: std::sync::Mutex::new(HashMap::new()),
@@ -3603,6 +3644,53 @@ async fn handle_ws_client(
         }
     }
 
+    #[derive(Default)]
+    struct PathFindSubState {
+        generation: u64,
+        params: Option<serde_json::Value>,
+        slot_held: bool,
+    }
+    struct PathFindSubGuard {
+        state: Arc<AppState>,
+        ip: IpAddr,
+        inner: Arc<std::sync::Mutex<PathFindSubState>>,
+    }
+    impl PathFindSubGuard {
+        fn begin_create(&self) -> Option<u64> {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.slot_held {
+                if !self.state.try_acquire_path_find_sub(self.ip) {
+                    return None;
+                }
+                st.slot_held = true;
+            }
+            st.generation = st.generation.wrapping_add(1);
+            st.params = None;
+            Some(st.generation)
+        }
+        fn close(&self) -> bool {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let had_active = st.params.take().is_some() || st.slot_held;
+            if had_active {
+                st.generation = st.generation.wrapping_add(1);
+                if st.slot_held {
+                    st.slot_held = false;
+                    self.state.release_path_find_sub(self.ip);
+                }
+            }
+            had_active
+        }
+        fn active_snapshot(&self) -> Option<(u64, serde_json::Value)> {
+            let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.params.clone().map(|p| (st.generation, p))
+        }
+    }
+    impl Drop for PathFindSubGuard {
+        fn drop(&mut self) {
+            self.close();
+        }
+    }
+
     let active = slot.active;
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut rx = state.broadcast_tx.subscribe();
@@ -3614,11 +3702,15 @@ async fn handle_ws_client(
     let mut rpc_sub_accounts: HashSet<String> = HashSet::new();
     let mut rpc_sub_accounts_proposed: HashSet<String> = HashSet::new();
     let mut rpc_api_version: u32 = 1;
-    let mut active_path_find: Option<serde_json::Value> = None;
-    let path_find_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let path_find_busy_gen = Arc::new(AtomicU64::new(0));
     let mut stream_sub_guard = StreamSubGuard {
         state: Arc::clone(&state),
         registered: false,
+    };
+    let path_find_sub_guard = PathFindSubGuard {
+        state: Arc::clone(&state),
+        ip,
+        inner: Arc::new(std::sync::Mutex::new(PathFindSubState::default())),
     };
     let mut last_rpc_seq: u32 = 0;
     let mut seen_ledger_hashes: VecDeque<[u8; 32]> = VecDeque::with_capacity(32);
@@ -3771,7 +3863,8 @@ async fn handle_ws_client(
                         frame: bytes,
                         txn_count,
                     }) => {
-                        if !rpc_mode || (!rpc_sub_ledger && active_path_find.is_none()) {
+                        let active_pf_snapshot = path_find_sub_guard.active_snapshot();
+                        if !rpc_mode || (!rpc_sub_ledger && active_pf_snapshot.is_none()) {
                             continue;
                         }
                         if bytes.len() >= 119 && bytes[0] == BIN_TAG_LEDGER_HEADER {
@@ -3807,42 +3900,84 @@ async fn handle_ws_client(
                                         }
                                     }
                                 }
-                                if let Some(pf_params) = active_path_find.clone() {
-                                    if path_find_busy
-                                        .compare_exchange(
-                                            false,
-                                            true,
-                                            Ordering::AcqRel,
-                                            Ordering::Relaxed,
-                                        )
-                                        .is_ok()
+                                if let Some((pf_gen, pf_params)) = active_pf_snapshot {
+                                    // Enforce IP ban, RPC rate limit, and per-connection inflight
+                                    // budget on every ledger-close path_find update so idle WS
+                                    // subscriptions cannot unthrottledly exhaust `heavy_hub_sem`.
+                                    if !state.is_ip_banned(ip).await
+                                        && state.check_rpc_rate_limit(ip).await
                                     {
-                                        let st = Arc::clone(&state);
-                                        let reply_tx = direct_tx.clone();
-                                        let mut closed_rx = ws_closed_rx.clone();
-                                        let busy = Arc::clone(&path_find_busy);
-                                        tokio::spawn(async move {
-                                            struct ResetBusy(Arc<std::sync::atomic::AtomicBool>);
-                                            impl Drop for ResetBusy {
-                                                fn drop(&mut self) {
-                                                    self.0.store(false, Ordering::Release);
-                                                }
+                                        if let Ok(conn_permit) =
+                                            Arc::clone(&conn_inflight).try_acquire_owned()
+                                        {
+                                            // Only one background update may be in flight for this
+                                            // generation (`pf_gen`); an older stale generation does
+                                            // not block or clear a newer generation.
+                                            let prev_busy = path_find_busy_gen.load(Ordering::Acquire);
+                                            if prev_busy != pf_gen
+                                                && path_find_busy_gen
+                                                    .compare_exchange(
+                                                        prev_busy,
+                                                        pf_gen,
+                                                        Ordering::AcqRel,
+                                                        Ordering::Relaxed,
+                                                    )
+                                                    .is_ok()
+                                            {
+                                                let st = Arc::clone(&state);
+                                                let reply_tx = direct_tx.clone();
+                                                let mut closed_rx = ws_closed_rx.clone();
+                                                let busy_gen = Arc::clone(&path_find_busy_gen);
+                                                let pf_inner = Arc::clone(&path_find_sub_guard.inner);
+                                                tokio::spawn(async move {
+                                                    struct ResetBusyGen {
+                                                        busy: Arc<AtomicU64>,
+                                                        my_gen: u64,
+                                                    }
+                                                    impl Drop for ResetBusyGen {
+                                                        fn drop(&mut self) {
+                                                            let _ = self.busy.compare_exchange(
+                                                                self.my_gen,
+                                                                0,
+                                                                Ordering::AcqRel,
+                                                                Ordering::Relaxed,
+                                                            );
+                                                        }
+                                                    }
+                                                    let _conn_permit = conn_permit;
+                                                    let _guard = ResetBusyGen {
+                                                        busy: busy_gen,
+                                                        my_gen: pf_gen,
+                                                    };
+                                                    if reply_tx.is_closed() {
+                                                        return;
+                                                    }
+                                                    let push_opt = tokio::select! {
+                                                        biased;
+                                                        _ = closed_rx.changed() => return,
+                                                        out = rpc::run_ws_path_find_update(&st, &pf_params) => out,
+                                                    };
+                                                    // Check generation before emitting so `close` or
+                                                    // a replacement `create` immediately invalidates
+                                                    // any in-flight background update.
+                                                    let still_current = pf_inner
+                                                        .lock()
+                                                        .map(|g| {
+                                                            g.generation == pf_gen
+                                                                && g.params.is_some()
+                                                        })
+                                                        .unwrap_or(false);
+                                                    if still_current {
+                                                        if let Some(ev) = push_opt {
+                                                            if !reply_tx.is_closed() {
+                                                                let _ = reply_tx
+                                                                    .try_send(ev.to_string());
+                                                            }
+                                                        }
+                                                    }
+                                                });
                                             }
-                                            let _guard = ResetBusy(busy);
-                                            if reply_tx.is_closed() {
-                                                return;
-                                            }
-                                            let push_opt = tokio::select! {
-                                                biased;
-                                                _ = closed_rx.changed() => return,
-                                                out = rpc::run_ws_path_find_update(&st, &pf_params) => out,
-                                            };
-                                            if let Some(ev) = push_opt {
-                                                if !reply_tx.is_closed() {
-                                                    let _ = reply_tx.try_send(ev.to_string());
-                                                }
-                                            }
-                                        });
+                                        }
                                     }
                                 }
                             }
@@ -4123,8 +4258,7 @@ async fn handle_ws_client(
                                                     || rpc_sub_transactions
                                                     || rpc_sub_transactions_proposed
                                                     || !rpc_sub_accounts.is_empty()
-                                                    || !rpc_sub_accounts_proposed.is_empty()
-                                                    || active_path_find.is_some(),
+                                                    || !rpc_sub_accounts_proposed.is_empty(),
                                             );
                                             debug!(
                                                 %ip,
@@ -4167,8 +4301,7 @@ async fn handle_ws_client(
                                                     || rpc_sub_transactions
                                                     || rpc_sub_transactions_proposed
                                                     || !rpc_sub_accounts.is_empty()
-                                                    || !rpc_sub_accounts_proposed.is_empty()
-                                                    || active_path_find.is_some(),
+                                                    || !rpc_sub_accounts_proposed.is_empty(),
                                             );
                                             debug!(
                                                 %ip,
@@ -4189,24 +4322,83 @@ async fn handle_ws_client(
                                                 .and_then(|s| s.as_str());
                                             match subcmd {
                                                 Some("create") => {
-                                                    let valid_src = val
-                                                        .get("source_account")
-                                                        .and_then(|v| v.as_str())
-                                                        .is_some_and(|s| !s.is_empty());
-                                                    if !valid_src {
-                                                        let err_j = serde_json::json!({
-                                                            "id": id,
-                                                            "status": "error",
-                                                            "type": "response",
-                                                            "error": "invalidParams",
-                                                            "error_code": 31,
-                                                            "error_message": "Missing field 'source_account'."
-                                                        })
-                                                        .to_string();
-                                                        if !ws_send_timeout(&state, &mut ws_tx, Message::Text(err_j)).await {
-                                                            break;
+                                                    match val.get("source_account") {
+                                                        None => {
+                                                            let err_j = serde_json::json!({
+                                                                "id": id,
+                                                                "status": "error",
+                                                                "type": "response",
+                                                                "error": "srcActMissing",
+                                                                "error_code": 66,
+                                                                "error_message": "Missing field 'source_account'."
+                                                            })
+                                                            .to_string();
+                                                            if !ws_send_timeout(&state, &mut ws_tx, Message::Text(err_j)).await {
+                                                                break;
+                                                            }
+                                                            continue;
                                                         }
-                                                        continue;
+                                                        Some(v)
+                                                            if !v.as_str().is_some_and(|s| {
+                                                                s.len() <= 40
+                                                                    && xrpl_crypto::AccountId::from_base58(s)
+                                                                        .is_ok()
+                                                            }) =>
+                                                        {
+                                                            let err_j = serde_json::json!({
+                                                                "id": id,
+                                                                "status": "error",
+                                                                "type": "response",
+                                                                "error": "srcActMalformed",
+                                                                "error_code": 65,
+                                                                "error_message": "Malformed field 'source_account'."
+                                                            })
+                                                            .to_string();
+                                                            if !ws_send_timeout(&state, &mut ws_tx, Message::Text(err_j)).await {
+                                                                break;
+                                                            }
+                                                            continue;
+                                                        }
+                                                        Some(_) => {}
+                                                    }
+                                                    match val.get("destination_account") {
+                                                        None => {
+                                                            let err_j = serde_json::json!({
+                                                                "id": id,
+                                                                "status": "error",
+                                                                "type": "response",
+                                                                "error": "dstActMissing",
+                                                                "error_code": 49,
+                                                                "error_message": "Missing field 'destination_account'."
+                                                            })
+                                                            .to_string();
+                                                            if !ws_send_timeout(&state, &mut ws_tx, Message::Text(err_j)).await {
+                                                                break;
+                                                            }
+                                                            continue;
+                                                        }
+                                                        Some(v)
+                                                            if !v.as_str().is_some_and(|s| {
+                                                                s.len() <= 40
+                                                                    && xrpl_crypto::AccountId::from_base58(s)
+                                                                        .is_ok()
+                                                            }) =>
+                                                        {
+                                                            let err_j = serde_json::json!({
+                                                                "id": id,
+                                                                "status": "error",
+                                                                "type": "response",
+                                                                "error": "dstActMalformed",
+                                                                "error_code": 48,
+                                                                "error_message": "Malformed field 'destination_account'."
+                                                            })
+                                                            .to_string();
+                                                            if !ws_send_timeout(&state, &mut ws_tx, Message::Text(err_j)).await {
+                                                                break;
+                                                            }
+                                                            continue;
+                                                        }
+                                                        Some(_) => {}
                                                     }
                                                     if val.get("destination_amount").is_none() {
                                                         let err_j = serde_json::json!({
@@ -4223,22 +4415,9 @@ async fn handle_ws_client(
                                                         }
                                                         continue;
                                                     }
-                                                    let mut pf_map =
-                                                        val.as_object().cloned().unwrap_or_default();
-                                                    pf_map.remove("command");
-                                                    pf_map.remove("id");
-                                                    pf_map.remove("subcommand");
-                                                    let pf_params =
-                                                        serde_json::Value::Object(pf_map);
-                                                    active_path_find = Some(pf_params.clone());
-                                                    stream_sub_guard.set_active(
-                                                        rpc_sub_ledger
-                                                            || rpc_sub_transactions
-                                                            || rpc_sub_transactions_proposed
-                                                            || !rpc_sub_accounts.is_empty()
-                                                            || !rpc_sub_accounts_proposed.is_empty()
-                                                            || active_path_find.is_some(),
-                                                    );
+                                                    // Acquire per-connection inflight permit BEFORE
+                                                    // mutating subscription state or reserving a
+                                                    // PathFindSubGuard slot.
                                                     let Ok(conn_permit) =
                                                         Arc::clone(&conn_inflight)
                                                             .try_acquire_owned()
@@ -4258,9 +4437,37 @@ async fn handle_ws_client(
                                                         }
                                                         continue;
                                                     };
+                                                    let Some(create_gen) =
+                                                        path_find_sub_guard.begin_create()
+                                                    else {
+                                                        state
+                                                            .rate_limited_requests
+                                                            .fetch_add(1, Ordering::Relaxed);
+                                                        let err_j = serde_json::json!({
+                                                            "id": id,
+                                                            "status": "error",
+                                                            "type": "response",
+                                                            "error": "slowDown",
+                                                            "error_message": "too many active path_find subscriptions; try again shortly"
+                                                        })
+                                                        .to_string();
+                                                        if !ws_send_timeout(&state, &mut ws_tx, Message::Text(err_j)).await {
+                                                            break;
+                                                        }
+                                                        continue;
+                                                    };
+                                                    let mut pf_map =
+                                                        val.as_object().cloned().unwrap_or_default();
+                                                    pf_map.remove("command");
+                                                    pf_map.remove("id");
+                                                    pf_map.remove("subcommand");
+                                                    let pf_params =
+                                                        serde_json::Value::Object(pf_map);
                                                     let st = Arc::clone(&state);
                                                     let reply_tx = direct_tx.clone();
                                                     let mut closed_rx = ws_closed_rx.clone();
+                                                    let pf_inner =
+                                                        Arc::clone(&path_find_sub_guard.inner);
                                                     tokio::spawn(async move {
                                                         let _conn_permit = conn_permit;
                                                         if reply_tx.is_closed() {
@@ -4279,6 +4486,22 @@ async fn handle_ws_client(
                                                             .get("status")
                                                             .and_then(|s| s.as_str())
                                                             == Some("success");
+                                                        // Commit subscription only if initial `create`
+                                                        // succeeded and generation is still current;
+                                                        // otherwise roll back the reserved slot.
+                                                        {
+                                                            let mut g = pf_inner
+                                                                .lock()
+                                                                .unwrap_or_else(|e| e.into_inner());
+                                                            if g.generation == create_gen {
+                                                                if ok {
+                                                                    g.params = Some(pf_params);
+                                                                } else if g.slot_held {
+                                                                    g.slot_held = false;
+                                                                    st.release_path_find_sub(ip);
+                                                                }
+                                                            }
+                                                        }
                                                         st.rpc_telemetry.record_with_backend(
                                                             "path_find",
                                                             backend,
@@ -4290,7 +4513,8 @@ async fn handle_ws_client(
                                                     continue;
                                                 }
                                                 Some("status") => {
-                                                    let Some(pf_params) = active_path_find.clone()
+                                                    let Some((_, pf_params)) =
+                                                        path_find_sub_guard.active_snapshot()
                                                     else {
                                                         let err_j = serde_json::json!({
                                                             "id": id,
@@ -4357,16 +4581,7 @@ async fn handle_ws_client(
                                                     continue;
                                                 }
                                                 Some("close") => {
-                                                    let resp_j = if active_path_find.take().is_some()
-                                                    {
-                                                        stream_sub_guard.set_active(
-                                                            rpc_sub_ledger
-                                                                || rpc_sub_transactions
-                                                                || rpc_sub_transactions_proposed
-                                                                || !rpc_sub_accounts.is_empty()
-                                                                || !rpc_sub_accounts_proposed
-                                                                    .is_empty(),
-                                                        );
+                                                    let resp_j = if path_find_sub_guard.close() {
                                                         serde_json::json!({
                                                             "id": id,
                                                             "status": "success",
@@ -5047,6 +5262,8 @@ mod tests {
             compact_clients: AtomicUsize::new(0),
             mesh_clients: AtomicUsize::new(0),
             rpc_stream_subscribers: AtomicUsize::new(0),
+            active_path_find_subs: std::sync::Mutex::new(HashMap::new()),
+            active_path_find_total: AtomicUsize::new(0),
             mesh_connections_total: AtomicU64::new(0),
             rpc_telemetry: RpcTelemetry::new(),
             active_per_ip: std::sync::Mutex::new(HashMap::new()),
@@ -5299,6 +5516,8 @@ mod tests {
             compact_clients: AtomicUsize::new(0),
             mesh_clients: AtomicUsize::new(0),
             rpc_stream_subscribers: AtomicUsize::new(0),
+            active_path_find_subs: std::sync::Mutex::new(HashMap::new()),
+            active_path_find_total: AtomicUsize::new(0),
             mesh_connections_total: AtomicU64::new(0),
             rpc_telemetry: RpcTelemetry::new(),
             active_per_ip: std::sync::Mutex::new(HashMap::new()),
@@ -5362,11 +5581,26 @@ mod tests {
         assert_eq!(busy_res["error"], "slowDown");
 
         let addr: SocketAddr = "203.0.113.55:44321".parse().unwrap();
-        let resp = http_rpc_handler(
+        // Local-only HTTP RPC (`ping`) does NOT consume hub_rpc_sem and succeeds even when saturated.
+        let local_resp = http_rpc_handler(
             HeaderMap::new(),
             ConnectInfo(addr),
             State(Arc::clone(&state)),
             axum::body::Bytes::from_static(br#"{"method":"ping"}"#),
+        )
+        .await;
+        assert_eq!(local_resp.status(), StatusCode::OK);
+
+        // Hub-proxied HTTP RPC (`tx`) fails fast with 429 slowDown when hub_rpc_sem is saturated.
+        let tx_body = format!(
+            r#"{{"method":"tx","params":[{{"transaction":"{}"}}]}}"#,
+            "aa".repeat(32)
+        );
+        let resp = http_rpc_handler(
+            HeaderMap::new(),
+            ConnectInfo(addr),
+            State(Arc::clone(&state)),
+            axum::body::Bytes::from(tx_body),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -5452,6 +5686,8 @@ mod tests {
             compact_clients: AtomicUsize::new(0),
             mesh_clients: AtomicUsize::new(0),
             rpc_stream_subscribers: AtomicUsize::new(0),
+            active_path_find_subs: std::sync::Mutex::new(HashMap::new()),
+            active_path_find_total: AtomicUsize::new(0),
             mesh_connections_total: AtomicU64::new(0),
             rpc_telemetry: RpcTelemetry::new(),
             active_per_ip: std::sync::Mutex::new(HashMap::new()),
@@ -5748,6 +5984,8 @@ mod tests {
             compact_clients: AtomicUsize::new(0),
             mesh_clients: AtomicUsize::new(0),
             rpc_stream_subscribers: AtomicUsize::new(0),
+            active_path_find_subs: std::sync::Mutex::new(HashMap::new()),
+            active_path_find_total: AtomicUsize::new(0),
             mesh_connections_total: AtomicU64::new(0),
             rpc_telemetry: RpcTelemetry::new(),
             active_per_ip: std::sync::Mutex::new(HashMap::new()),
@@ -5919,5 +6157,48 @@ mod tests {
         let empty = HeaderMap::new();
         assert!(status::is_metrics_access_allowed(&empty, mapped_lo));
         assert!(!status::is_metrics_access_allowed(&empty, mapped_pub));
+    }
+
+    #[tokio::test]
+    async fn ws_path_find_subscription_caps_and_isolation_from_tx_stream_subscribers() {
+        let state = build_test_app_state(vec![]).await;
+        let ip1: IpAddr = "203.0.113.10".parse().unwrap();
+
+        // Per-IP cap (MAX_WS_PATH_FIND_PER_IP = 2) enforced.
+        for _ in 0..MAX_WS_PATH_FIND_PER_IP {
+            assert!(state.try_acquire_path_find_sub(ip1));
+        }
+        assert!(
+            !state.try_acquire_path_find_sub(ip1),
+            "exceeding MAX_WS_PATH_FIND_PER_IP must be rejected"
+        );
+        // Active path_find subscriptions must NOT increment rpc_stream_subscribers.
+        assert_eq!(
+            state.rpc_stream_subscribers.load(Ordering::Relaxed),
+            0,
+            "path_find subscriptions must not trigger tx stream subscriber accounting"
+        );
+
+        // Global cap (MAX_WS_PATH_FIND_GLOBAL = 16) enforced across distinct IPs.
+        let mut acquired_ips = vec![ip1; MAX_WS_PATH_FIND_PER_IP];
+        for i in 1..=20u8 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, i));
+            while state.try_acquire_path_find_sub(ip) {
+                acquired_ips.push(ip);
+            }
+        }
+        assert_eq!(acquired_ips.len(), MAX_WS_PATH_FIND_GLOBAL);
+        assert_eq!(
+            state.active_path_find_total.load(Ordering::Relaxed),
+            MAX_WS_PATH_FIND_GLOBAL
+        );
+
+        // Release all and verify clean zero state.
+        for ip in acquired_ips {
+            state.release_path_find_sub(ip);
+        }
+        assert_eq!(state.active_path_find_total.load(Ordering::Relaxed), 0);
+        assert!(state.try_acquire_path_find_sub(ip1));
+        state.release_path_find_sub(ip1);
     }
 }

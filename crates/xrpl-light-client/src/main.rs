@@ -483,6 +483,25 @@ fn create_secure_upgrade_temp_dir(
     Ok((tmp_dir, rand_hex))
 }
 
+/// Builds the Windows PowerShell `Expand-Archive` command passing paths via environment
+/// variables and `-LiteralPath` so spaces and PowerShell metacharacters in `%TEMP%` are
+/// never parsed as script syntax.
+fn build_windows_expand_archive_command(
+    archive_path: &std::path::Path,
+    dest_dir: &std::path::Path,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Expand-Archive -Force -LiteralPath $env:CHALLENGER_ZIP -DestinationPath $env:CHALLENGER_DEST",
+    ])
+    .env("CHALLENGER_ZIP", archive_path)
+    .env("CHALLENGER_DEST", dest_dir);
+    cmd
+}
+
 async fn run_self_upgrade() -> Result<(), String> {
     let (asset_name, bin_name, is_zip) = release_asset_info()?;
     println!("Checking latest Challenger Light release on GitHub...");
@@ -573,17 +592,7 @@ async fn run_self_upgrade() -> Result<(), String> {
     println!("SHA-256 verified ({}...).", &actual_sha[..16]);
 
     if is_zip {
-        let st = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "Expand-Archive",
-                "-Force",
-                "-Path",
-            ])
-            .arg(&archive_path)
-            .arg("-DestinationPath")
-            .arg(&tmp_dir)
+        let st = build_windows_expand_archive_command(&archive_path, &tmp_dir)
             .status()
             .map_err(|e| format!("failed to run Expand-Archive: {e}"))?;
         if !st.success() {
@@ -4324,5 +4333,56 @@ mod tests {
         assert!(acquire_tx_set_permit(&sem, Duration::from_millis(20))
             .await
             .is_ok());
+    }
+
+    #[test]
+    fn windows_expand_archive_command_passes_paths_via_env_and_literal_path() {
+        use std::ffi::OsStr;
+        use std::path::Path;
+
+        let dir = Path::new("/tmp/temp dir;Start-Process calc $(whoami)[0]");
+        let archive = dir.join("challenger-light-windows-x86_64.zip");
+        let cmd = build_windows_expand_archive_command(&archive, dir);
+
+        assert_eq!(cmd.get_program(), OsStr::new("powershell"));
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().any(|a| a == "-NoProfile"));
+        assert!(args.iter().any(|a| a == "-NonInteractive"));
+        assert!(
+            args.iter().any(|a| {
+                a.contains("Expand-Archive")
+                    && a.contains("-LiteralPath $env:CHALLENGER_ZIP")
+                    && a.contains("-DestinationPath $env:CHALLENGER_DEST")
+            }),
+            "unexpected powershell args: {args:?}"
+        );
+        // Paths containing spaces / metacharacters must never appear in CLI arguments.
+        for a in &args {
+            assert!(
+                !a.contains("temp dir") && !a.contains("Start-Process") && !a.contains("whoami"),
+                "untrusted path leaked into powershell command args: {a:?}"
+            );
+        }
+
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|vv| vv.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(envs.contains(&(
+            "CHALLENGER_ZIP".to_owned(),
+            Some(archive.to_string_lossy().into_owned())
+        )));
+        assert!(envs.contains(&(
+            "CHALLENGER_DEST".to_owned(),
+            Some(dir.to_string_lossy().into_owned())
+        )));
     }
 }

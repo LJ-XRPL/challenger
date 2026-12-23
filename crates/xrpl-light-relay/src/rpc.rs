@@ -17,10 +17,12 @@ pub(crate) fn rippled_error_code(code: &str) -> Option<i32> {
         "channelMalformed" => Some(45),
         "channelAmtMalformed" => Some(46),
         "dstActMalformed" => Some(48),
+        "dstActMissing" => Some(49),
         "dstActNotFound" => Some(50),
         "lgrIdxsInvalid" => Some(57),
         "publicMalformed" => Some(62),
         "srcActMalformed" => Some(65),
+        "srcActMissing" => Some(66),
         "srcActNotFound" => Some(67),
         "internal" => Some(73),
         "excessiveLgrRange" => Some(78),
@@ -28,6 +30,7 @@ pub(crate) fn rippled_error_code(code: &str) -> Option<i32> {
         "objectNotFound" => Some(92),
         "transactionSigned" => Some(96),
         "entryNotFound" => Some(98),
+        "unexpectedLedgerType" => Some(99),
         "transactionNotFound" => None,
         _ => None,
     }
@@ -856,10 +859,22 @@ fn is_cacheable_hub_result(cmd: &str, result: &serde_json::Value) -> bool {
 }
 
 fn is_heavy_hub_rpc(cmd: &str, ws_req: &serde_json::Value) -> bool {
+    let is_historical = parse_numeric_ledger_index(ws_req).is_some();
     cmd == "ledger_data"
         || cmd == "ripple_path_find"
-        || ((cmd == "gateway_balances" || cmd == "account_currencies")
-            && parse_numeric_ledger_index(ws_req).is_some())
+        || ((cmd == "gateway_balances"
+            || cmd == "account_currencies"
+            || cmd == "noripple_check"
+            || cmd == "book_offers")
+            && is_historical)
+        || (cmd == "account_objects"
+            && is_historical
+            && (ws_req.get("type").is_some()
+                || ws_req
+                    .get("deletion_blockers_only")
+                    .and_then(|v| v.as_bool())
+                    == Some(true)))
+        || (cmd == "account_lines" && is_historical && ws_req.get("peer").is_some())
         || (cmd == "ledger"
             && (ws_req.get("transactions").and_then(|v| v.as_bool()) == Some(true)
                 || ws_req.get("expand").and_then(|v| v.as_bool()) == Some(true)))
@@ -914,6 +929,29 @@ fn is_client_validation_rpc_error(err_resp: &serde_json::Value) -> bool {
     )
 }
 
+/// Rewrites our synthetic forward-mode open-pack boundary marker `{ledger: open_pack_base, seq: 0}`
+/// into `ledger_index_min = max(ledger_index_min, open_pack_base)` with no `marker` before
+/// forwarding to a live rippled hub, while preserving genuine upstream markers untouched.
+fn rewrite_synthetic_open_pack_marker_for_hub(
+    cmd: &str,
+    ws_req: &serde_json::Value,
+    tip_seq: u32,
+    param_obj: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    if cmd != "account_tx" || tip_seq == 0 {
+        return;
+    }
+    let Ok(p) = parse_account_tx_params(ws_req) else {
+        return;
+    };
+    let open_pack_base = (tip_seq / 1_000) * 1_000;
+    if p.forward && p.marker == Some((open_pack_base, 0)) {
+        param_obj.remove("marker");
+        let new_min = p.ledger_min.unwrap_or(open_pack_base).max(open_pack_base);
+        param_obj.insert("ledger_index_min".to_owned(), serde_json::json!(new_min));
+    }
+}
+
 fn parse_account_tx_params(
     ws_req: &serde_json::Value,
 ) -> Result<ParsedAccountTxParams, (&'static str, &'static str)> {
@@ -934,7 +972,11 @@ fn parse_account_tx_params(
             return Err(("lgrIdxsInvalid", "Ledger indexes invalid."));
         }
     }
-    let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+    let limit = ws_req
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(20)
+        .clamp(1, 400) as usize;
     let binary = ws_req
         .get("binary")
         .and_then(|v| v.as_bool())
@@ -1158,12 +1200,22 @@ async fn try_lakehouse_state_rpc(
                 _ => None,
             }
         }
-        "ledger_entry" => lh
+        "ledger_entry" => match lh
             .handle_ledger_entry_rpc_req(ws_req, seq, tip_seq)
             .await
-            .ok()
-            .flatten()
-            .map(ok),
+        {
+            Ok(Some(res)) => Some(ok(res)),
+            Err(e) if e == "unexpectedLedgerType" => Some((
+                build_rpc_error_envelope(
+                    id,
+                    "unexpectedLedgerType",
+                    "Unexpected ledger entry type.",
+                    None,
+                ),
+                RpcBackend::Lakehouse,
+            )),
+            _ => None,
+        },
         "account_objects" => {
             let unsupported = ws_req
                 .get("deletion_blockers_only")
@@ -2640,9 +2692,16 @@ async fn proxy_rippled_rpc_inner(
             // Leader failed or dropped; fall through to query hub directly.
         }
     }
+    // For forward-mode `account_tx` carrying our synthetic open-pack boundary marker
+    // `{ledger: open_pack_base, seq: 0}`, strip the synthetic marker and advance
+    // `ledger_index_min` to `open_pack_base` before forwarding to a live rippled hub
+    // (rippled requires markers to point to an exact account tx and skips everything if
+    // `seq: 0` is not a real tx). Genuine upstream markers are preserved untouched.
+    let mut forwarded_param_obj = param_obj;
+    rewrite_synthetic_open_pack_marker_for_hub(cmd, ws_req, tip_seq, &mut forwarded_param_obj);
     let http_body = serde_json::json!({
         "method": cmd,
-        "params": [serde_json::Value::Object(param_obj)],
+        "params": [serde_json::Value::Object(forwarded_param_obj)],
     });
 
     // Acquire heavy_hub_sem with non-blocking try_acquire BEFORE both the Lakehouse fast-path
@@ -2952,8 +3011,15 @@ async fn proxy_rippled_rpc_inner(
                                     .get("transactions")
                                     .and_then(|t| t.as_array())
                                     .map_or(0, Vec::len);
-                                let lh_marker_none = res.get("marker").is_none();
-                                if lh_marker_none
+                                let lh_marker_at_open_pack = match res.get("marker") {
+                                    None => true,
+                                    Some(m) => {
+                                        m.get("ledger").and_then(|v| v.as_u64())
+                                            == Some(u64::from(open_pack_base))
+                                            && m.get("seq").and_then(|v| v.as_u64()) == Some(0)
+                                    }
+                                };
+                                if lh_marker_at_open_pack
                                     && lh_len < p.limit
                                     && effective_hi >= open_pack_base
                                     && !state.config.rpc_fallbacks.is_empty()
@@ -2970,7 +3036,9 @@ async fn proxy_rippled_rpc_inner(
                                     );
                                     tail_params.insert(
                                         "limit".to_owned(),
-                                        serde_json::json!(p.limit.saturating_sub(lh_len).max(1)),
+                                        serde_json::json!(
+                                            p.limit.saturating_sub(lh_len).clamp(1, 400)
+                                        ),
                                     );
                                     tail_params
                                         .insert("forward".to_owned(), serde_json::json!(true));
@@ -3070,6 +3138,8 @@ async fn proxy_rippled_rpc_inner(
                                                                             "marker".to_owned(),
                                                                             hub_marker.clone(),
                                                                         );
+                                                                    } else {
+                                                                        obj.remove("marker");
                                                                     }
                                                                     obj.insert(
                                                                         "stitched_lakehouse"
@@ -3230,6 +3300,7 @@ async fn proxy_rippled_rpc_inner(
     let mut saw_503 = false;
     let mut hub_error_resp: Option<serde_json::Value> = None;
     let mut retained_empty_acct_tx: Option<serde_json::Value> = None;
+    let mut lakehouse_acct_tx_err: Option<String> = None;
     for url in &state.config.rpc_fallbacks {
         let _hub_permit = if already_holds_hub_permit {
             None
@@ -3333,7 +3404,7 @@ async fn proxy_rippled_rpc_inner(
                                         (hub_min, ws_req.get("account").and_then(|v| v.as_str()))
                                     {
                                         if hm > p.ledger_min.unwrap_or(32_570) {
-                                            if let Ok(Some(lh_res)) = lh
+                                            match lh
                                                 .handle_account_tx_rpc(lakehouse::AccountTxQuery {
                                                     account: acct,
                                                     ledger_min: p.ledger_min,
@@ -3347,83 +3418,97 @@ async fn proxy_rippled_rpc_inner(
                                                 })
                                                 .await
                                             {
-                                                let mut stitched = result.clone();
-                                                if let Some(obj) = stitched.as_object_mut() {
-                                                    let mut seen: HashSet<String> = HashSet::new();
-                                                    if let Some(arr) = obj
-                                                        .get("transactions")
-                                                        .and_then(|t| t.as_array())
-                                                    {
-                                                        for entry in arr {
-                                                            if let Some(h) =
-                                                                extract_account_tx_hash(entry)
-                                                            {
-                                                                seen.insert(h.to_ascii_uppercase());
-                                                            }
-                                                        }
-                                                    }
-                                                    if let (Some(dst), Some(src)) = (
-                                                        obj.get_mut("transactions")
-                                                            .and_then(|t| t.as_array_mut()),
-                                                        lh_res
+                                                Ok(Some(lh_res)) => {
+                                                    let mut stitched = result.clone();
+                                                    if let Some(obj) = stitched.as_object_mut() {
+                                                        let mut seen: HashSet<String> =
+                                                            HashSet::new();
+                                                        if let Some(arr) = obj
                                                             .get("transactions")
-                                                            .and_then(|t| t.as_array()),
-                                                    ) {
-                                                        for entry in src {
-                                                            let is_dup =
-                                                                extract_account_tx_hash(entry)
-                                                                    .is_some_and(|h| {
-                                                                        !seen.insert(
-                                                                            h.to_ascii_uppercase(),
-                                                                        )
-                                                                    });
-                                                            if !is_dup {
-                                                                dst.push(entry.clone());
+                                                            .and_then(|t| t.as_array())
+                                                        {
+                                                            for entry in arr {
+                                                                if let Some(h) =
+                                                                    extract_account_tx_hash(entry)
+                                                                {
+                                                                    seen.insert(
+                                                                        h.to_ascii_uppercase(),
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                        if let (Some(dst), Some(src)) = (
+                                                            obj.get_mut("transactions")
+                                                                .and_then(|t| t.as_array_mut()),
+                                                            lh_res
+                                                                .get("transactions")
+                                                                .and_then(|t| t.as_array()),
+                                                        ) {
+                                                            for entry in src {
+                                                                let is_dup =
+                                                                    extract_account_tx_hash(entry)
+                                                                        .is_some_and(|h| {
+                                                                            !seen.insert(
+                                                                                h.to_ascii_uppercase(
+                                                                                ),
+                                                                            )
+                                                                        });
+                                                                if !is_dup {
+                                                                    dst.push(entry.clone());
+                                                                }
+                                                            }
+                                                        }
+                                                        if let Some(lh_min) =
+                                                            lh_res.get("ledger_index_min")
+                                                        {
+                                                            obj.insert(
+                                                                "ledger_index_min".to_owned(),
+                                                                lh_min.clone(),
+                                                            );
+                                                        }
+                                                        if let Some(lh_marker) =
+                                                            lh_res.get("marker")
+                                                        {
+                                                            obj.insert(
+                                                                "marker".to_owned(),
+                                                                lh_marker.clone(),
+                                                            );
+                                                        }
+                                                        obj.insert(
+                                                            "stitched_lakehouse".to_owned(),
+                                                            serde_json::json!(true),
+                                                        );
+                                                    }
+                                                    if is_singleflight_leader {
+                                                        if let Some(ref key) = hub_cache_key {
+                                                            if is_cacheable_hub_result(
+                                                                cmd, &stitched,
+                                                            ) {
+                                                                store_hub_read_cache(
+                                                                    state,
+                                                                    key,
+                                                                    tip_seq,
+                                                                    RpcBackend::Hub,
+                                                                    &stitched,
+                                                                )
+                                                                .await;
                                                             }
                                                         }
                                                     }
-                                                    if let Some(lh_min) =
-                                                        lh_res.get("ledger_index_min")
-                                                    {
-                                                        obj.insert(
-                                                            "ledger_index_min".to_owned(),
-                                                            lh_min.clone(),
-                                                        );
-                                                    }
-                                                    if let Some(lh_marker) = lh_res.get("marker") {
-                                                        obj.insert(
-                                                            "marker".to_owned(),
-                                                            lh_marker.clone(),
-                                                        );
-                                                    }
-                                                    obj.insert(
-                                                        "stitched_lakehouse".to_owned(),
-                                                        serde_json::json!(true),
+                                                    return (
+                                                        serde_json::json!({
+                                                            "id": id,
+                                                            "status": "success",
+                                                            "type": "response",
+                                                            "result": stitched,
+                                                        }),
+                                                        RpcBackend::Hub,
                                                     );
                                                 }
-                                                if is_singleflight_leader {
-                                                    if let Some(ref key) = hub_cache_key {
-                                                        if is_cacheable_hub_result(cmd, &stitched) {
-                                                            store_hub_read_cache(
-                                                                state,
-                                                                key,
-                                                                tip_seq,
-                                                                RpcBackend::Hub,
-                                                                &stitched,
-                                                            )
-                                                            .await;
-                                                        }
-                                                    }
+                                                Ok(None) => {}
+                                                Err(e) => {
+                                                    lakehouse_acct_tx_err = Some(e);
                                                 }
-                                                return (
-                                                    serde_json::json!({
-                                                        "id": id,
-                                                        "status": "success",
-                                                        "type": "response",
-                                                        "result": stitched,
-                                                    }),
-                                                    RpcBackend::Hub,
-                                                );
                                             }
                                         }
                                     }
@@ -3492,6 +3577,25 @@ async fn proxy_rippled_rpc_inner(
                                     }
                                 }
                             }
+                        }
+                        // Never return or cache a retention-truncated hub `account_tx` response
+                        // (empty OR nonempty) when Lakehouse stitching failed with `Err`.
+                        if let Some(lh_err) = lakehouse_acct_tx_err.take() {
+                            drop(_hub_inflight_guard);
+                            let err_code = if lh_err.contains("concurrency") {
+                                "slowDown"
+                            } else {
+                                "internal"
+                            };
+                            return (
+                                build_rpc_error_envelope(
+                                    id,
+                                    err_code,
+                                    &format!("historical archive temporarily unavailable: {lh_err}"),
+                                    None,
+                                ),
+                                RpcBackend::Lakehouse,
+                            );
                         }
                         // If hub returned empty `account_tx` and the requested range overlaps
                         // archived packs (< open_pack_base), retain the valid hub result and
@@ -3638,7 +3742,7 @@ async fn proxy_rippled_rpc_inner(
                                 );
                             }
                         };
-                        if let Ok(Some(res)) = lh
+                        match lh
                             .handle_account_tx_rpc(lakehouse::AccountTxQuery {
                                 account: acct,
                                 ledger_min: p.ledger_min,
@@ -3652,27 +3756,33 @@ async fn proxy_rippled_rpc_inner(
                             })
                             .await
                         {
-                            if is_singleflight_leader {
-                                if let Some(ref key) = hub_cache_key {
-                                    store_hub_read_cache(
-                                        state,
-                                        key,
-                                        tip_seq,
-                                        RpcBackend::Lakehouse,
-                                        &res,
-                                    )
-                                    .await;
+                            Ok(Some(res)) => {
+                                if is_singleflight_leader {
+                                    if let Some(ref key) = hub_cache_key {
+                                        store_hub_read_cache(
+                                            state,
+                                            key,
+                                            tip_seq,
+                                            RpcBackend::Lakehouse,
+                                            &res,
+                                        )
+                                        .await;
+                                    }
                                 }
+                                return (
+                                    serde_json::json!({
+                                        "id": id,
+                                        "status": "success",
+                                        "type": "response",
+                                        "result": res,
+                                    }),
+                                    RpcBackend::Lakehouse,
+                                );
                             }
-                            return (
-                                serde_json::json!({
-                                    "id": id,
-                                    "status": "success",
-                                    "type": "response",
-                                    "result": res,
-                                }),
-                                RpcBackend::Lakehouse,
-                            );
+                            Ok(None) => {}
+                            Err(e) => {
+                                lakehouse_acct_tx_err = Some(e);
+                            }
                         }
                     }
                 }
@@ -3734,6 +3844,26 @@ async fn proxy_rippled_rpc_inner(
     }
 
     if let Some(empty_res) = retained_empty_acct_tx {
+        // Never return or cache a bounded-retention hub's truncated empty `account_tx`
+        // when Lakehouse errored transiently (e.g. `op_sem` saturation or R2 outage);
+        // fail closed with a retryable error instead.
+        if let Some(lh_err) = lakehouse_acct_tx_err {
+            drop(_hub_inflight_guard);
+            let err_code = if lh_err.contains("concurrency") {
+                "slowDown"
+            } else {
+                "internal"
+            };
+            return (
+                build_rpc_error_envelope(
+                    id,
+                    err_code,
+                    &format!("historical archive temporarily unavailable: {lh_err}"),
+                    None,
+                ),
+                RpcBackend::Lakehouse,
+            );
+        }
         if is_singleflight_leader {
             if let Some(ref key) = hub_cache_key {
                 if is_cacheable_hub_result(cmd, &empty_res) {
@@ -3850,40 +3980,12 @@ pub(super) async fn http_rpc_handler(
     ws_obj.insert("command".to_owned(), serde_json::json!(method));
 
     let ws_req = serde_json::Value::Object(ws_obj);
-    // Acquire heavy_hub_sem BEFORE hub_rpc_sem (both non-blocking try_acquire) so heavy RPC
-    // bursts fail fast with 429 slowDown without ever consuming or blocking hub_rpc_sem.
-    // Both permits stay alive until handle_rippled_rpc_inner (including body reads) completes.
-    let _heavy_permit = if is_heavy_hub_rpc(method, &ws_req) {
-        match state.heavy_hub_sem.try_acquire() {
-            Ok(p) => Some(p),
-            Err(_) => {
-                state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
-                return (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    resp_headers,
-                    r#"{"result":{"status":"error","error":"slowDown","error_message":"heavy RPC concurrency limit reached; try again shortly"}}"#
-                        .to_owned(),
-                )
-                    .into_response();
-            }
-        }
-    } else {
-        None
-    };
-    let Ok(_hub_permit) = state.hub_rpc_sem.try_acquire() else {
-        state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            resp_headers,
-            r#"{"result":{"status":"error","error":"slowDown","error_message":"relay busy; try again shortly"}}"#
-                .to_owned(),
-        )
-            .into_response();
-    };
-
+    // Defer `heavy_hub_sem` and `hub_rpc_sem` acquisition to `handle_rippled_rpc_inner`
+    // (`already_holds_hub_permit = false`) so HTTP cache hits, local-only RPCs, and
+    // singleflight followers never hold upstream semaphore permits.
     let param_keys = extract_param_keys(&ws_req);
     let t0 = Instant::now();
-    let (res, backend) = handle_rippled_rpc_inner(&state, client_ip, ws_req, true).await;
+    let (res, backend) = handle_rippled_rpc_inner(&state, client_ip, ws_req, false).await;
     let ok = res.get("status").and_then(|s| s.as_str()) == Some("success");
     let err_code = (!ok)
         .then(|| {
@@ -4471,6 +4573,8 @@ mod tests {
             compact_clients: AtomicUsize::new(0),
             mesh_clients: AtomicUsize::new(0),
             rpc_stream_subscribers: AtomicUsize::new(0),
+            active_path_find_subs: std::sync::Mutex::new(HashMap::new()),
+            active_path_find_total: AtomicUsize::new(0),
             mesh_connections_total: AtomicU64::new(0),
             rpc_telemetry: RpcTelemetry::new(),
             active_per_ip: std::sync::Mutex::new(HashMap::new()),
@@ -5035,8 +5139,8 @@ mod tests {
         assert_eq!(resp_open["status"], "success");
         assert_eq!(resp_open["result"]["transactions"], serde_json::json!([]));
 
-        // 2) Default reverse range (no ledger_index_min/max) with Lakehouse enabled also returns
-        // hub's authoritative empty list instead of error:"internal".
+        // 2) Default reverse range (no ledger_index_min/max) when hub_min (100_000_100) is in
+        // the open pack and Lakehouse returns Ok(None) (not Err) returns hub's empty result.
         let req_default = serde_json::json!({
             "id": 2,
             "command": "account_tx",
@@ -5050,8 +5154,9 @@ mod tests {
         assert_eq!(resp_def["result"]["transactions"], serde_json::json!([]));
         assert_eq!(hits.load(Ordering::Relaxed), 2);
 
-        // 3) Historical gateway_balances / account_currencies are classified as heavy RPCs
-        // and fail fast with slowDown when heavy_hub_sem is saturated.
+        // 3) Historical gateway_balances / account_currencies / noripple_check / book_offers /
+        // filtered owner-directory scans are classified as heavy RPCs and fail fast with slowDown
+        // when heavy_hub_sem is saturated.
         assert!(is_heavy_hub_rpc(
             "gateway_balances",
             &serde_json::json!({"ledger_index": 90_000_000})
@@ -5060,15 +5165,39 @@ mod tests {
             "account_currencies",
             &serde_json::json!({"ledger_index": 90_000_000})
         ));
+        assert!(is_heavy_hub_rpc(
+            "noripple_check",
+            &serde_json::json!({"ledger_index": 90_000_000})
+        ));
+        assert!(is_heavy_hub_rpc(
+            "book_offers",
+            &serde_json::json!({"ledger_index": 90_000_000})
+        ));
+        assert!(is_heavy_hub_rpc(
+            "account_objects",
+            &serde_json::json!({"ledger_index": 90_000_000, "type": "state"})
+        ));
+        assert!(is_heavy_hub_rpc(
+            "account_lines",
+            &serde_json::json!({"ledger_index": 90_000_000, "peer": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"})
+        ));
+        assert_eq!(
+            parse_account_tx_params(&serde_json::json!({"limit": 50_000}))
+                .unwrap()
+                .limit,
+            400,
+            "parse_account_tx_params must clamp limit to 400"
+        );
         let avail = state.heavy_hub_sem.available_permits();
         let _held = state.heavy_hub_sem.acquire_many(avail as u32).await.unwrap();
         let (heavy_resp, heavy_backend) = proxy_rippled_rpc(
             &state,
-            "gateway_balances",
+            "noripple_check",
             &serde_json::json!({
                 "id": 3,
-                "command": "gateway_balances",
+                "command": "noripple_check",
                 "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+                "role": "gateway",
                 "ledger_index": 90_000_000,
             }),
             &serde_json::json!(3),
@@ -5078,5 +5207,369 @@ mod tests {
         assert_eq!(heavy_resp["error"], "slowDown");
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn retained_empty_acct_tx_fails_closed_when_lakehouse_op_sem_saturated() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"result":{"account":"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh","ledger_index_min":99990000,"ledger_index_max":100000500,"status":"success","transactions":[],"validated":true}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let lh = crate::lakehouse::LakehouseReader::new_for_test(90_000_000);
+        let state =
+            make_test_rpc_state(vec![format!("http://{addr}")], Some(lh), None).await;
+        state
+            .latest_ledger_seq
+            .store(100_000_500, Ordering::Relaxed);
+        // Saturate Lakehouse op_sem so handle_account_tx_rpc returns Err("lakehouse concurrency limit").
+        let lh_ref = state.lakehouse.as_ref().unwrap();
+        let lh_permits = lh_ref.op_sem.available_permits();
+        let _lh_held = lh_ref.op_sem.acquire_many(lh_permits as u32).await.unwrap();
+
+        let req = serde_json::json!({
+            "id": 10,
+            "command": "account_tx",
+            "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+            "ledger_index_min": 50_000_000,
+            "ledger_index_max": 99_995_000,
+        });
+        let (resp, _backend) =
+            proxy_rippled_rpc(&state, "account_tx", &req, &serde_json::json!(10)).await;
+        assert_eq!(
+            resp["status"], "error",
+            "truncated empty hub account_tx must fail closed when Lakehouse errors, got {resp}"
+        );
+        assert_eq!(resp["error"], "slowDown");
+        // Ensure hub_read_cache did NOT cache an empty success.
+        let param_obj = sanitize_forwarded_rpc_params(&req);
+        let cache_key = hub_read_cache_key("account_tx", &param_obj, 100_000_500).unwrap();
+        assert!(
+            state.hub_read_cache.read().await.entries.get(&cache_key).is_none(),
+            "failed Lakehouse lookup must never cache truncated empty success"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn http_rpc_handler_coalesces_duplicate_heavy_requests_without_exhausting_heavy_sem() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_c = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    hits_c.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let body = r#"{"result":{"alternatives":[],"destination_account":"rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe","status":"success","validated":true}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state = make_test_rpc_state(vec![format!("http://{addr}")], None, None).await;
+        state.latest_ledger_seq.store(95_000_000, Ordering::Relaxed);
+
+        let dup_body = axum::body::Bytes::from_static(
+            br#"{"method":"ripple_path_find","params":[{"source_account":"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh","destination_account":"rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe","destination_amount":"1000000"}]}"#,
+        );
+        let distinct_body = axum::body::Bytes::from_static(
+            br#"{"method":"ripple_path_find","params":[{"source_account":"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh","destination_account":"rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe","destination_amount":"2000000"}]}"#,
+        );
+
+        // Fire 26 identical concurrent HTTP POST /rpc requests (> 24-permit heavy_hub_sem)
+        // from distinct IPs + 1 distinct ripple_path_find request.
+        let mut tasks = Vec::new();
+        for i in 0..26u8 {
+            let st = Arc::clone(&state);
+            let b = dup_body.clone();
+            tasks.push(tokio::spawn(async move {
+                let peer = SocketAddr::from(([198, 51, 100, i + 1], 40000));
+                http_rpc_handler(HeaderMap::new(), ConnectInfo(peer), State(st), b).await
+            }));
+        }
+        {
+            let st = Arc::clone(&state);
+            tasks.push(tokio::spawn(async move {
+                let peer = SocketAddr::from(([198, 51, 100, 200], 40000));
+                http_rpc_handler(
+                    HeaderMap::new(),
+                    ConnectInfo(peer),
+                    State(st),
+                    distinct_body,
+                )
+                .await
+            }));
+        }
+
+        for t in tasks {
+            let resp = t.await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "coalesced HTTP heavy requests must not exhaust heavy_hub_sem with 429 slowDown"
+            );
+        }
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            2,
+            "26 identical + 1 distinct HTTP ripple_path_find must issue only 2 upstream hub calls"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn forward_synthetic_open_pack_marker_rewrites_for_hub_and_preserves_real_markers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut raw_bytes = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break raw_bytes.len();
+                        }
+                        raw_bytes.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let hdr_str = String::from_utf8_lossy(&raw_bytes[..header_end]);
+                    let content_len: usize = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while raw_bytes.len() < header_end + content_len {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw_bytes.extend_from_slice(&tmp[..n]);
+                    }
+                    let body_str =
+                        String::from_utf8_lossy(&raw_bytes[header_end..raw_bytes.len()]);
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(&body_str).unwrap_or_default();
+                    let p0 = &parsed["params"][0];
+                    // Model rippled behavior: if a synthetic marker `{ledger: 100000000, seq: 0}`
+                    // is forwarded, rippled finds no matching tx at seq 0 and returns empty;
+                    // if stripped with `ledger_index_min == 100000000`, it returns the real tx
+                    // at ledger 100000007 (several ledgers into the open pack).
+                    let txs = if p0.get("marker").is_some() {
+                        serde_json::json!([])
+                    } else if p0["ledger_index_min"] == serde_json::json!(100_000_000)
+                        && p0["forward"] == serde_json::json!(true)
+                    {
+                        serde_json::json!([{
+                            "tx": { "hash": "AA".repeat(32), "ledger_index": 100_000_007 },
+                            "validated": true
+                        }])
+                    } else {
+                        serde_json::json!([])
+                    };
+                    let body = serde_json::json!({
+                        "result": {
+                            "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+                            "ledger_index_min": p0["ledger_index_min"],
+                            "ledger_index_max": p0["ledger_index_max"],
+                            "status": "success",
+                            "transactions": txs,
+                            "validated": true
+                        }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state = make_test_rpc_state(vec![format!("http://{addr}")], None, None).await;
+        state
+            .record_quorum_header(Hash256([0x22; 32]), 100_000_500, Arc::new(vec![0u8; 119]))
+            .await;
+
+        // 1) Synthetic open-pack boundary marker {ledger: 100000000, seq: 0} is stripped and
+        // ledger_index_min is advanced to 100000000 so the hub returns the tx at ledger 100000007.
+        let req = serde_json::json!({
+            "id": 1,
+            "command": "account_tx",
+            "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+            "ledger_index_min": 99_999_000,
+            "ledger_index_max": 100_000_500,
+            "forward": true,
+            "marker": { "ledger": 100_000_000, "seq": 0 },
+        });
+        let (resp, backend) =
+            proxy_rippled_rpc(&state, "account_tx", &req, &serde_json::json!(1)).await;
+        assert_eq!(backend, RpcBackend::Hub);
+        assert_eq!(resp["status"], "success");
+        assert_eq!(
+            resp["result"]["transactions"].as_array().map(Vec::len),
+            Some(1),
+            "hub must return tx at ledger 100000007 once synthetic marker is rewritten"
+        );
+
+        // 2) Genuine upstream marker (seq != 0) must be preserved untouched.
+        let real_marker_req = serde_json::json!({
+            "command": "account_tx",
+            "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+            "forward": true,
+            "marker": { "ledger": 100_000_000, "seq": 4 },
+        });
+        let mut p = sanitize_forwarded_rpc_params(&real_marker_req);
+        rewrite_synthetic_open_pack_marker_for_hub("account_tx", &real_marker_req, 100_000_500, &mut p);
+        assert_eq!(
+            p.get("marker"),
+            Some(&serde_json::json!({ "ledger": 100_000_000, "seq": 4 })),
+            "genuine upstream marker with seq != 0 must not be stripped"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn nonempty_retention_truncated_hub_account_tx_fails_closed_on_lakehouse_error() {
+        let (url, _hits, handle) = spawn_mock_hub(
+            "200 OK",
+            r#"{"result":{"account":"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh","ledger_index_min":99990000,"ledger_index_max":100000500,"status":"success","transactions":[{"tx":{"hash":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"},"validated":true}],"validated":true}}"#,
+        )
+        .await;
+        let lh = lakehouse::LakehouseReader::new_for_test(90_000_000);
+        let state = make_test_rpc_state(vec![url], Some(lh), None).await;
+        state
+            .latest_ledger_seq
+            .store(100_000_500, Ordering::Relaxed);
+
+        let lh_ref = state.lakehouse.as_ref().unwrap();
+        let lh_permits = lh_ref.op_sem.available_permits();
+        let _lh_held = lh_ref.op_sem.acquire_many(lh_permits as u32).await.unwrap();
+
+        let req = serde_json::json!({
+            "id": 22,
+            "command": "account_tx",
+            "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+            "ledger_index_min": 50_000_000,
+            "ledger_index_max": 100_000_500,
+            "limit": 20,
+        });
+        let (resp, backend) =
+            proxy_rippled_rpc(&state, "account_tx", &req, &serde_json::json!(22)).await;
+        assert_eq!(backend, RpcBackend::Lakehouse);
+        assert_eq!(resp["status"], "error");
+        assert_eq!(resp["error"], "slowDown");
+        let param_obj = sanitize_forwarded_rpc_params(&req);
+        let cache_key = hub_read_cache_key("account_tx", &param_obj, 100_000_500).unwrap();
+        assert!(
+            state.hub_read_cache.read().await.entries.get(&cache_key).is_none(),
+            "nonempty retention-truncated hub response must not be cached on Lakehouse stitch error"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn try_lakehouse_state_rpc_propagates_unexpected_ledger_type_with_code_99() {
+        use xrpl_codec::{LedgerEntryType, STObject, serialize, sf};
+
+        assert_eq!(rippled_error_code("unexpectedLedgerType"), Some(99));
+        assert_eq!(rippled_error_code("srcActMissing"), Some(66));
+        assert_eq!(rippled_error_code("dstActMissing"), Some(49));
+
+        let cp_seq = 90_000_000u32;
+        let tip_seq = 90_005_000u32;
+        let lh = lakehouse::LakehouseReader::new_for_test(cp_seq);
+        let acct = xrpl_crypto::AccountId([0x88u8; 20]);
+        let mut buf = [0u8; 22];
+        buf[1] = b'a';
+        buf[2..22].copy_from_slice(acct.as_bytes());
+        let h = <sha2::Sha512 as sha2::Digest>::digest(buf);
+        let mut acct_keylet = [0u8; 32];
+        acct_keylet.copy_from_slice(&h[..32]);
+
+        let mut acct_sle = STObject::new();
+        acct_sle
+            .set_u16(
+                sf::LEDGER_ENTRY_TYPE,
+                LedgerEntryType::AccountRoot.as_u16(),
+            )
+            .unwrap();
+        acct_sle.set_account(sf::ACCOUNT, acct).unwrap();
+        acct_sle.set_u32(sf::SEQUENCE, 1).unwrap();
+        lh.state_entry_cache
+            .write()
+            .await
+            .insert((cp_seq, acct_keylet), Some(serialize(&acct_sle).unwrap()));
+
+        let req = serde_json::json!({
+            "command": "ledger_entry",
+            "escrow": hex::encode_upper(acct_keylet),
+            "ledger_index": cp_seq,
+        });
+        let (env, backend) = try_lakehouse_state_rpc(
+            &lh,
+            "ledger_entry",
+            &req,
+            cp_seq,
+            tip_seq,
+            &serde_json::json!(7),
+        )
+        .await
+        .expect("unexpectedLedgerType must be propagated rather than swallowed");
+        assert_eq!(backend, RpcBackend::Lakehouse);
+        assert_eq!(env["status"], "error");
+        assert_eq!(env["error"], "unexpectedLedgerType");
+        assert_eq!(env["error_code"], 99);
     }
 }

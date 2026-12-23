@@ -48,6 +48,9 @@ impl RpcClient {
     /// Parses an `http://host[:port][/path]` URL into an [`RpcClient`].
     pub fn new(url: &str) -> Result<Self, RpcClientError> {
         let trimmed = url.trim();
+        if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err(RpcClientError::InvalidUrl(trimmed.to_owned()));
+        }
         let rest = trimmed
             .strip_prefix("http://")
             .ok_or_else(|| RpcClientError::InvalidUrl(trimmed.to_owned()))?;
@@ -125,7 +128,19 @@ impl RpcClient {
 
     /// Synchronous variant used inside [`xrpl_tx_engine::StateBacking`] lazy lookups.
     pub fn call_blocking(&self, method: &str, params: Value) -> Result<Value, RpcClientError> {
-        use std::io::{Read as _, Write as _};
+        self.call_blocking_with_timeout(method, params, RPC_TIMEOUT)
+    }
+
+    fn call_blocking_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, RpcClientError> {
+        use std::io::{ErrorKind, Read as _, Write as _};
+        use std::time::Instant;
+
+        let deadline = Instant::now() + timeout;
         let payload = json!({
             "method": method,
             "params": [params],
@@ -138,24 +153,86 @@ impl RpcClient {
             self.host_header(),
             body.len()
         );
-        let mut stream = std::net::TcpStream::connect((self.host.as_str(), self.port))?;
-        stream.set_read_timeout(Some(RPC_TIMEOUT))?;
-        stream.set_write_timeout(Some(RPC_TIMEOUT))?;
-        stream.write_all(req.as_bytes())?;
-        stream.write_all(&body)?;
-        stream.flush()?;
+
+        let addrs = resolve_addrs_with_deadline(&self.host, self.port, deadline)?;
+        if addrs.is_empty() {
+            return Err(RpcClientError::Io(std::io::Error::new(
+                ErrorKind::AddrNotAvailable,
+                format!("no socket addresses resolved for {}:{}", self.host, self.port),
+            )));
+        }
+        let mut stream_opt = None;
+        let mut last_err: Option<std::io::Error> = None;
+        for addr in addrs {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(RpcClientError::Timeout);
+            }
+            match std::net::TcpStream::connect_timeout(&addr, rem) {
+                Ok(s) => {
+                    stream_opt = Some(s);
+                    break;
+                }
+                Err(e) => {
+                    if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+                        && Instant::now() >= deadline
+                    {
+                        return Err(RpcClientError::Timeout);
+                    }
+                    last_err = Some(e);
+                }
+            }
+        }
+        let mut stream = match stream_opt {
+            Some(s) => s,
+            None => {
+                let err = last_err.unwrap_or_else(|| {
+                    std::io::Error::new(ErrorKind::NotConnected, "failed to connect")
+                });
+                if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                    return Err(RpcClientError::Timeout);
+                }
+                return Err(RpcClientError::Io(err));
+            }
+        };
+
+        write_all_with_deadline(&mut stream, req.as_bytes(), deadline)?;
+        write_all_with_deadline(&mut stream, &body, deadline)?;
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(RpcClientError::Timeout);
+        }
+        stream.set_write_timeout(Some(rem))?;
+        stream.flush().map_err(|e| {
+            if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                RpcClientError::Timeout
+            } else {
+                RpcClientError::Io(e)
+            }
+        })?;
 
         let mut raw = Vec::with_capacity(4096);
         let mut buf = [0u8; 8192];
         loop {
-            let n = stream.read(&mut buf)?;
-            if n == 0 {
-                break;
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(RpcClientError::Timeout);
             }
-            if raw.len().saturating_add(n) > MAX_RESPONSE_BYTES {
-                return Err(RpcClientError::Protocol("response exceeded 16 MiB".into()));
+            stream.set_read_timeout(Some(rem))?;
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if raw.len().saturating_add(n) > MAX_RESPONSE_BYTES {
+                        return Err(RpcClientError::Protocol("response exceeded 16 MiB".into()));
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                    return Err(RpcClientError::Timeout);
+                }
+                Err(e) => return Err(RpcClientError::Io(e)),
             }
-            raw.extend_from_slice(&buf[..n]);
         }
         parse_rpc_response(&raw)
     }
@@ -187,6 +264,70 @@ impl RpcClient {
         }
         Ok(raw)
     }
+}
+
+fn resolve_addrs_with_deadline(
+    host: &str,
+    port: u16,
+    deadline: std::time::Instant,
+) -> Result<Vec<std::net::SocketAddr>, RpcClientError> {
+    use std::net::{IpAddr, SocketAddr, ToSocketAddrs as _};
+    use std::sync::mpsc;
+
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+    if rem.is_zero() {
+        return Err(RpcClientError::Timeout);
+    }
+    let host_owned = host.to_owned();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let res = (host_owned.as_str(), port)
+            .to_socket_addrs()
+            .map(|iter| iter.collect::<Vec<_>>());
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(rem) {
+        Ok(Ok(addrs)) => Ok(addrs),
+        Ok(Err(e)) => Err(RpcClientError::Io(e)),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(RpcClientError::Timeout),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(RpcClientError::Io(std::io::Error::other(
+            "DNS resolution thread terminated",
+        ))),
+    }
+}
+
+fn write_all_with_deadline(
+    stream: &mut std::net::TcpStream,
+    mut data: &[u8],
+    deadline: std::time::Instant,
+) -> Result<(), RpcClientError> {
+    use std::io::{ErrorKind, Write as _};
+
+    while !data.is_empty() {
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            return Err(RpcClientError::Timeout);
+        }
+        stream.set_write_timeout(Some(rem))?;
+        match stream.write(data) {
+            Ok(0) => {
+                return Err(RpcClientError::Io(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "failed to write whole request buffer",
+                )));
+            }
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                return Err(RpcClientError::Timeout);
+            }
+            Err(e) => return Err(RpcClientError::Io(e)),
+        }
+    }
+    Ok(())
 }
 
 fn parse_rpc_response(raw: &[u8]) -> Result<Value, RpcClientError> {
@@ -281,5 +422,99 @@ mod tests {
         assert!(RpcClient::new("http://[]:5005").is_err());
         assert!(RpcClient::new("http://[::1]:notaport").is_err());
         assert!(RpcClient::new("http://[::1]junk").is_err());
+    }
+
+    #[test]
+    fn rejects_crlf_and_whitespace_in_url() {
+        for bad in [
+            "http://127.0.0.1:5005/rpc\r\nX-Injected: 1",
+            "http://127.0.0.1:5005/rpc\nGET / HTTP/1.1",
+            "http://127.0.0.1:5005/rpc HTTP/1.1",
+            "http://127.0.0.1:5005/\tbad",
+            "http://127.0.0.1:5005/\x00bad",
+            "http://127.0.0.1\r\n:5005/",
+        ] {
+            assert!(
+                matches!(RpcClient::new(bad), Err(RpcClientError::InvalidUrl(_))),
+                "expected InvalidUrl for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn call_blocking_enforces_wall_clock_deadline_against_slow_drip_server() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let payload = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"result\":{\"status\":\"success\"}}";
+                for &b in payload {
+                    if stream.write_all(&[b]).is_err() {
+                        break;
+                    }
+                    let _ = stream.flush();
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        });
+
+        let client = RpcClient::new(&format!("http://{addr}/")).unwrap();
+        let start = Instant::now();
+        let err = client
+            .call_blocking_with_timeout("server_info", json!({}), Duration::from_millis(160))
+            .unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(err, RpcClientError::Timeout),
+            "expected RpcClientError::Timeout, got: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "deadline was not enforced promptly: {elapsed:?}"
+        );
+        let _ = server.join();
+    }
+
+    #[test]
+    fn write_all_with_deadline_times_out_when_peer_stalls_reads() {
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let _accepted = listener.accept().ok();
+            // Hold socket open without reading so the client's TCP send buffer fills.
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        let big_payload = vec![0x42u8; 32 * 1024 * 1024];
+        let start = Instant::now();
+        let err = write_all_with_deadline(
+            &mut client,
+            &big_payload,
+            Instant::now() + Duration::from_millis(120),
+        )
+        .unwrap_err();
+        let elapsed = start.elapsed();
+
+        let _ = done_tx.send(());
+        let _ = server.join();
+
+        assert!(
+            matches!(err, RpcClientError::Timeout),
+            "expected RpcClientError::Timeout on stalled write, got: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "write deadline was not enforced promptly: {elapsed:?}"
+        );
     }
 }

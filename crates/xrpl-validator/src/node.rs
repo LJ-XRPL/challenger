@@ -2281,6 +2281,12 @@ impl NodeRuntime {
                             continue;
                         }
                     }
+                    if let Some((header, tx_map)) =
+                        self.ledger_mgr.get_cached_header_and_tx_map(&ledger_hash)
+                    {
+                        self.recent_tx_cache
+                            .insert_if_absent(ledger_hash, header, tx_map);
+                    }
                     self.publish_validated_tip();
                     if let Some(header) = self.ledger_mgr.get_header(&ledger_hash) {
                         self.sync

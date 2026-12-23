@@ -321,7 +321,7 @@ fn ripple_path_find_on_view_with_budget(
         }
         let is_direct_xrp = matches!(src_issue, Issue::Xrp) && matches!(deliver.issue(), Issue::Xrp);
         if !is_direct_xrp && *eval_budget == 0 {
-            break;
+            continue;
         }
 
         // Compute sender's spendable budget for this source issue.
@@ -1417,5 +1417,34 @@ mod tests {
         assert_eq!(err.error, "tooBusy");
         permits.pop();
         assert!(TEST_PF_GATE.try_acquire(MAX_CONCURRENT_PATHFINDS).is_ok());
+    }
+
+    #[test]
+    fn ripple_path_find_evaluates_trailing_direct_xrp_when_eval_budget_exhausted() {
+        let (view, header, alice, bob, gw, _mm) = setup_dex_view();
+        let mut budget = 0usize;
+        let params = json!({
+            "source_account": alice.to_base58(),
+            "destination_account": bob.to_base58(),
+            "destination_amount": "1000000",
+            "source_currencies": [
+                { "currency": "USD", "issuer": gw.to_base58() },
+                { "currency": "XRP" }
+            ]
+        });
+        let res = ripple_path_find_on_view_with_budget(
+            &view,
+            &header,
+            false,
+            true,
+            &params,
+            &mut budget,
+        )
+        .unwrap();
+        let alts = res["alternatives"].as_array().unwrap();
+        assert!(
+            alts.iter().any(|a| a["source_amount"] == "1000000"),
+            "trailing direct XRP alternative must still be evaluated when eval_budget == 0, got {alts:?}"
+        );
     }
 }

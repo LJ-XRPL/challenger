@@ -221,6 +221,9 @@ fn resolve_published_snapshot(
 }
 
 fn targets_published_validated_tip(params: &Value, tip: &PublishedTip) -> bool {
+    if params.get("ledger_hash").is_some() && params.get("ledger_index").is_some() {
+        return false;
+    }
     if let Some(hash_val) = params.get("ledger_hash") {
         return hash_val
             .as_str()
@@ -449,7 +452,10 @@ impl ValidatorHandle {
                         .get("accounts")
                         .and_then(Value::as_bool)
                         .unwrap_or(false)
-                    || params.get("full").and_then(Value::as_bool).unwrap_or(false);
+                    || params.get("full").and_then(Value::as_bool).unwrap_or(false)
+                    || params
+                        .get("binary")
+                        .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
                 let non_v1_api = params
                     .get("api_version")
                     .is_some_and(|v| !v.is_null() && v.as_u64() != Some(1));
@@ -563,10 +569,13 @@ impl ValidatorHandle {
             if self.cmd_tx.is_closed() {
                 return Err(RpcError::bad_syntax("validator node has shut down"));
             }
-            if let Some(res) = history_rpc::try_tx_lookup_cached(&self.recent_tx_cache, &params) {
+            let tip = self.validated_tip_rx.borrow().clone();
+            let network_id = tip.network_id.unwrap_or(0);
+            if let Some(res) =
+                history_rpc::try_tx_lookup_cached(network_id, &self.recent_tx_cache, &params)
+            {
                 return res;
             }
-            let tip = self.validated_tip_rx.borrow().clone();
             if !tip.recent_validated.is_empty() {
                 let store = Arc::clone(&tip.tx_store);
                 let recent = Arc::clone(&tip.recent_validated);
@@ -574,6 +583,7 @@ impl ValidatorHandle {
                 let params_owned = params;
                 return tokio::task::spawn_blocking(move || {
                     history_rpc::tx_lookup_from_store(
+                        network_id,
                         store.as_ref(),
                         &recent,
                         tx_cache.as_ref(),
@@ -826,6 +836,11 @@ impl ValidatorHandle {
         if method == "ledger" {
             if self.cmd_tx.is_closed() {
                 return Err(RpcError::bad_syntax("validator node has shut down"));
+            }
+            if params.get("ledger_hash").is_some() && params.get("ledger_index").is_some() {
+                return Err(RpcError::invalid_params(
+                    "Specify at most one of 'ledger_hash' or 'ledger_index'.",
+                ));
             }
             let tip = self.validated_tip_rx.borrow().clone();
             if targets_published_validated_tip(&params, &tip) {
@@ -1380,6 +1395,134 @@ mod tests {
         let cmd_acct_tx = rx.await.unwrap().unwrap();
         assert_eq!(cmd_acct_tx["status"], "success");
         assert!(cmd_acct_tx["transactions"].is_array());
+
+        running.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn call_rpc_raw_rejects_binary_ledger_and_conflicting_ledger_specifiers() {
+        let dir = temp_handle_dir("raw_binary_and_conflict");
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.rpc_addr = None;
+        cfg.peer_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.start_fresh = true;
+        let running = ValidatorNode::start(cfg).await.unwrap();
+        let handle = running.handle();
+        let tip = handle.validated_tip_rx.borrow().clone();
+        let tip_hash = tip.validated_hash.to_string();
+
+        // 1. `ledger` with `binary: true` must bypass call_rpc_raw JSON envelope and return binary ledger_data.
+        let mut out = Vec::new();
+        assert!(
+            handle
+                .call_rpc_raw("ledger", &json!({ "binary": true }), &mut out)
+                .is_none(),
+            "call_rpc_raw must not serve JSON envelope when binary=true"
+        );
+        let bin_res = handle
+            .call_rpc("ledger", json!({ "binary": true }))
+            .await
+            .unwrap();
+        assert_eq!(bin_res["status"], "success");
+        assert!(
+            bin_res["ledger"]["ledger_data"].is_string(),
+            "binary=true ledger RPC must return hex ledger_data, got {bin_res}"
+        );
+
+        // 2. Specifying both `ledger_hash` and `ledger_index` must bypass call_rpc_raw and fail with invalidParams.
+        let conflicting = json!({ "ledger_hash": tip_hash, "ledger_index": 999_999 });
+        assert!(!targets_published_validated_tip(&conflicting, &tip));
+        assert!(handle.call_rpc_raw("ledger", &conflicting, &mut out).is_none());
+        let err = handle
+            .call_rpc("ledger", conflicting)
+            .await
+            .expect_err("conflicting ledger_hash + ledger_index must fail");
+        assert_eq!(err.error, "invalidParams");
+
+        let conflicting_acct = json!({
+            "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+            "ledger_hash": tip_hash,
+            "ledger_index": 999_999
+        });
+        assert!(
+            handle
+                .call_rpc_raw("account_info", &conflicting_acct, &mut out)
+                .is_none()
+        );
+
+        running.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn account_info_current_and_queue_run_off_loop_with_parity() {
+        let dir = temp_handle_dir("acct_info_current_queue");
+        let ini = format!(
+            "[node_db]\ntype = bonneville\npath = {}/nodes\n[database_path]\n{}/db\n",
+            dir.display(),
+            dir.display()
+        );
+        let mut cfg = ValidatorConfig::from_ini_str(&ini, &dir).unwrap();
+        cfg.rpc_addr = None;
+        cfg.peer_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.standalone = true;
+        cfg.start_fresh = true;
+        let running = ValidatorNode::start(cfg).await.unwrap();
+        let handle = running.handle();
+        let genesis = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+
+        // 1. ledger_index: "current" + signer_lists: true (v1)
+        let cur_res = handle
+            .call_rpc(
+                "account_info",
+                json!({
+                    "account": genesis,
+                    "ledger_index": "current",
+                    "signer_lists": true
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cur_res["status"], "success");
+        assert_eq!(cur_res["validated"], false);
+        assert!(cur_res["ledger_current_index"].is_u64());
+        assert!(cur_res.get("ledger_hash").is_none());
+        assert!(cur_res["account_data"]["signer_lists"].is_array());
+
+        // 2. queue: true + signer_lists: true (v2) defaults to current ledger
+        let queue_res = handle
+            .call_rpc(
+                "account_info",
+                json!({
+                    "account": genesis,
+                    "queue": true,
+                    "signer_lists": true,
+                    "api_version": 2
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(queue_res["status"], "success");
+        assert_eq!(queue_res["validated"], false);
+        assert!(queue_res["ledger_current_index"].is_u64());
+        assert_eq!(queue_res["queue_data"]["txn_count"], 0);
+        assert!(queue_res["signer_lists"].is_array());
+
+        // 3. queue: true with explicit validated ledger must fail with invalidParams
+        let err = handle
+            .call_rpc(
+                "account_info",
+                json!({
+                    "account": genesis,
+                    "queue": true,
+                    "ledger_index": "validated"
+                }),
+            )
+            .await
+            .expect_err("queue=true on validated ledger must fail");
+        assert_eq!(err.error, "invalidParams");
 
         running.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(dir);

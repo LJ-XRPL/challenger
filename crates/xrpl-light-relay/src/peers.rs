@@ -522,11 +522,23 @@ fn check_proof_response_bounds(resp: &TMProofPathResponse) -> bool {
     total_bytes <= MAX_PROOF_BYTES
 }
 
-async fn verify_proof_for_cache(state: &AppState, resp: &TMProofPathResponse) -> Option<bool> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProofCacheVerdict {
+    /// Cryptographically verified against a quorum-validated ledger header.
+    Verified,
+    /// Cryptographically invalid against a quorum-validated ledger header.
+    Corrupt,
+    /// Quorum-validated ledger whose `LiBase` header is still in flight (`LightError::NotReady`).
+    HeaderInFlight,
+    /// Ledger is not in `edge_verifier`'s quorum-validated set (e.g. historical query).
+    NotQuorumTracked,
+}
+
+async fn verify_proof_for_cache(state: &AppState, resp: &TMProofPathResponse) -> ProofCacheVerdict {
     let ev = state.edge_verifier.read().await;
     let lh = resp.ledger_hash.as_bytes();
     if !ev.is_quorum_validated(lh) {
-        return None;
+        return ProofCacheVerdict::NotQuorumTracked;
     }
     let res = match resp.map_type {
         TMLedgerMapType::LmAccountState => ev
@@ -547,10 +559,10 @@ async fn verify_proof_for_cache(state: &AppState, resp: &TMProofPathResponse) ->
             .map(|_| ()),
     };
     match res {
-        Ok(_) => Some(true),
+        Ok(_) => ProofCacheVerdict::Verified,
         // Missing header (in-flight LiBase) is not a corrupt peer proof.
-        Err(xrpl_light_core::LightError::NotReady(_)) => None,
-        Err(_) => Some(false),
+        Err(xrpl_light_core::LightError::NotReady(_)) => ProofCacheVerdict::HeaderInFlight,
+        Err(_) => ProofCacheVerdict::Corrupt,
     }
 }
 
@@ -600,6 +612,7 @@ pub(super) async fn run_overlay_loop(
                 if let Ok(mut pm) = state.peer_model.lock() {
                     pm.remove_peer(peer_id);
                 }
+                prune_disconnected_peer_from_cookies(&state, peer_id);
                 warn!(peer_id = %peer_id, reason = %reason, "peer disconnected");
                 broadcast_peer_list(&state).await;
             }
@@ -979,9 +992,54 @@ pub(super) async fn run_overlay_loop(
     }
 }
 
+/// Removes a disconnected peer from all in-flight proof cookies and immediately completes
+/// any cookie that now has no remaining queried peers and no pending fallback.
+pub(crate) fn prune_disconnected_peer_from_cookies(state: &AppState, peer_id: PeerId) {
+    let cookies_to_check: Vec<u32> = {
+        let mut guard = state
+            .cookie_to_proof
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut ready = Vec::new();
+        for (&cookie, entry) in guard.iter_mut() {
+            if entry.queried_peers.remove(&peer_id).is_some()
+                && !entry.fallback_pending
+                && entry.queried_peers.is_empty()
+            {
+                ready.push(cookie);
+            }
+        }
+        ready
+    };
+    for cookie in cookies_to_check {
+        maybe_complete_failed_cookie(state, cookie);
+    }
+}
+
+/// Removes waiters for `proof_key` ONLY if `pending_proofs` still holds `expected_gen`,
+/// preventing a late completion from an expired cookie from removing a newer generation's waiters.
+fn take_pending_waiters_if_generation(
+    state: &AppState,
+    proof_key: &ProofKey,
+    expected_gen: u64,
+) -> Option<Vec<oneshot::Sender<TMProofPathResponse>>> {
+    let mut pending = state
+        .pending_proofs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if pending
+        .get(proof_key)
+        .is_some_and(|(gen_id, _)| *gen_id == expected_gen)
+    {
+        pending.remove(proof_key).map(|(_, waiters)| waiters)
+    } else {
+        None
+    }
+}
+
 /// Centralized cookie completion: when `fallback_pending` is false and all queried peers
 /// have failed or been removed, immediately remove the cookie and resolve waiting clients
-/// with the last error response (or a synthetic `ReNoLedger` error if none was received).
+/// with any stashed unverified reply, else the last error response (or a synthetic `ReNoLedger`).
 pub(crate) fn maybe_complete_failed_cookie(state: &AppState, cookie: u32) {
     let completed = {
         let mut guard = state
@@ -999,19 +1057,19 @@ pub(crate) fn maybe_complete_failed_cookie(state: &AppState, cookie: u32) {
     };
     if let Some(entry) = completed {
         let (ledger_hash, key, map_type) = entry.proof_key;
-        let resp = entry.last_error_resp.unwrap_or(TMProofPathResponse {
-            key,
-            ledger_hash,
-            map_type,
-            ledger_header: None,
-            path: Vec::new(),
-            error: Some(xrpl_overlay::messages::TMReplyError::ReNoLedger),
-        });
-        if let Some((_, waiters)) = state
-            .pending_proofs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&entry.proof_key)
+        let resp = entry
+            .unverified_resp
+            .or(entry.last_error_resp)
+            .unwrap_or(TMProofPathResponse {
+                key,
+                ledger_hash,
+                map_type,
+                ledger_header: None,
+                path: Vec::new(),
+                error: Some(xrpl_overlay::messages::TMReplyError::ReNoLedger),
+            });
+        if let Some(waiters) =
+            take_pending_waiters_if_generation(state, &entry.proof_key, entry.generation)
         {
             for tx in waiters {
                 let _ = tx.send(resp.clone());
@@ -1020,18 +1078,35 @@ pub(crate) fn maybe_complete_failed_cookie(state: &AppState, cookie: u32) {
     }
 }
 
+fn penalize_bad_proof_peer(state: &AppState, cookie: u32, peer_id: PeerId, sent_at: Instant) {
+    if let Some(e) = state
+        .cookie_to_proof
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(&cookie)
+    {
+        e.queried_peers.remove(&peer_id);
+    }
+    if let Ok(mut pm) = state.peer_model.lock() {
+        pm.record_reply(peer_id, sent_at.elapsed().as_millis() as u64, false, true);
+    }
+    maybe_complete_failed_cookie(state, cookie);
+}
+
 async fn handle_proof_ledger_data(
     state: &Arc<AppState>,
     peer_id: PeerId,
     data: xrpl_overlay::messages::TMLedgerData,
 ) {
-    if data.nodes.len() > MAX_LEDGER_DATA_NODES {
-        return;
-    }
-    let raw_bytes: usize = data.nodes.iter().map(|n| n.nodedata.len()).sum();
-    if raw_bytes > MAX_LEDGER_DATA_BYTES {
-        return;
-    }
+    handle_proof_ledger_data_with_verdict(state, peer_id, data, None).await;
+}
+
+async fn handle_proof_ledger_data_with_verdict(
+    state: &Arc<AppState>,
+    peer_id: PeerId,
+    data: xrpl_overlay::messages::TMLedgerData,
+    verdict_override: Option<ProofCacheVerdict>,
+) {
     let Some(cookie) = data.request_cookie else {
         return;
     };
@@ -1044,12 +1119,19 @@ async fn handle_proof_ledger_data(
             e.queried_peers
                 .get(&peer_id)
                 .copied()
-                .map(|sent_at| (e.proof_key, sent_at))
+                .map(|sent_at| (e.proof_key, e.generation, sent_at))
         })
     };
-    let Some((proof_key, sent_at)) = entry else {
+    let Some((proof_key, expected_gen, sent_at)) = entry else {
         return;
     };
+    // Enforce node/byte bounds AFTER verifying (cookie, peer_id) so oversized replies from a
+    // queried peer still incur a `bad_peer` penalty and do not leave `queried_peers` stale.
+    let raw_bytes: usize = data.nodes.iter().map(|n| n.nodedata.len()).sum();
+    if data.nodes.len() > MAX_LEDGER_DATA_NODES || raw_bytes > MAX_LEDGER_DATA_BYTES {
+        penalize_bad_proof_peer(state, cookie, peer_id, sent_at);
+        return;
+    }
     let expected_info_type = match proof_key.2 {
         TMLedgerMapType::LmAccountState => TMLedgerInfoType::LiAsNode,
         TMLedgerMapType::LmTransaction => TMLedgerInfoType::LiTxNode,
@@ -1057,12 +1139,13 @@ async fn handle_proof_ledger_data(
     if data.info_type != expected_info_type || data.ledger_hash != proof_key.0 {
         return;
     }
-    if !state
+    let pending_matches_gen = state
         .pending_proofs
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains_key(&proof_key)
-    {
+        .get(&proof_key)
+        .is_some_and(|(gen_id, _)| *gen_id == expected_gen);
+    if !pending_matches_gen {
         state
             .cookie_to_proof
             .lock()
@@ -1070,39 +1153,24 @@ async fn handle_proof_ledger_data(
             .remove(&cookie);
         return;
     }
+    let had_raw_nodes = !data.nodes.is_empty();
+    let raw_error = data.error;
     let mut resp = ledger_data_to_proof_response(proof_key, data);
     if resp.ledger_header.is_none() {
         resp.ledger_header = state.get_cached_header_raw(&proof_key.0).await;
     }
     if !check_proof_response_bounds(&resp) {
+        penalize_bad_proof_peer(state, cookie, peer_id, sent_at);
+        return;
+    }
+    // An `error: None` reply whose non-empty nodes all failed decoding/prefix checks is
+    // malformed garbage — penalize the peer rather than treating it as a benign empty reply.
+    if raw_error.is_none() && had_raw_nodes && resp.path.is_empty() {
+        penalize_bad_proof_peer(state, cookie, peer_id, sent_at);
         return;
     }
     let has_proof_payload = resp.error.is_none() && !resp.path.is_empty();
-    let cache_verdict = if has_proof_payload {
-        verify_proof_for_cache(state, &resp).await
-    } else {
-        None
-    };
-    let is_corrupt = has_proof_payload && cache_verdict == Some(false);
-    // Always penalize genuinely corrupt proof payloads BEFORE checking remaining peers,
-    // removing only this peer from the pending set so other queried peers can still fulfill.
-    if is_corrupt {
-        if let Some(e) = state
-            .cookie_to_proof
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&cookie)
-        {
-            e.queried_peers.remove(&peer_id);
-        }
-        if let Ok(mut pm) = state.peer_model.lock() {
-            pm.record_reply(peer_id, sent_at.elapsed().as_millis() as u64, false, true);
-        }
-        maybe_complete_failed_cookie(state, cookie);
-        return;
-    }
-    let is_usable = has_proof_payload;
-    if !is_usable {
+    if !has_proof_payload {
         if let Ok(mut pm) = state.peer_model.lock() {
             pm.record_reply(peer_id, sent_at.elapsed().as_millis() as u64, false, false);
         }
@@ -1118,25 +1186,64 @@ async fn handle_proof_ledger_data(
         maybe_complete_failed_cookie(state, cookie);
         return;
     }
-    state
-        .cookie_to_proof
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&cookie);
-    if let Ok(mut pm) = state.peer_model.lock() {
-        pm.record_reply(peer_id, sent_at.elapsed().as_millis() as u64, true, false);
-    }
-    if cache_verdict == Some(true) {
-        state.put_cached_proof(proof_key, resp.clone()).await;
-    }
-    if let Some((_, waiters)) = state
-        .pending_proofs
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&proof_key)
-    {
-        for tx in waiters {
-            let _ = tx.send(resp.clone());
+    let cache_verdict = match verdict_override {
+        Some(v) => v,
+        None => verify_proof_for_cache(state, &resp).await,
+    };
+    match cache_verdict {
+        ProofCacheVerdict::Corrupt => {
+            penalize_bad_proof_peer(state, cookie, peer_id, sent_at);
+        }
+        ProofCacheVerdict::HeaderInFlight => {
+            // Do not reward `useful=true` RTT or abort pending honest peers during a
+            // header-in-flight window. Stash the unverified reply as a fallback and wait for
+            // remaining peers (or complete immediately if this was the last queried peer).
+            if let Some(e) = state
+                .cookie_to_proof
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&cookie)
+            {
+                e.queried_peers.remove(&peer_id);
+                if e.unverified_resp.is_none() {
+                    e.unverified_resp = Some(resp);
+                }
+            }
+            maybe_complete_failed_cookie(state, cookie);
+        }
+        ProofCacheVerdict::Verified => {
+            state
+                .cookie_to_proof
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&cookie);
+            if let Ok(mut pm) = state.peer_model.lock() {
+                pm.record_reply(peer_id, sent_at.elapsed().as_millis() as u64, true, false);
+            }
+            state.put_cached_proof(proof_key, resp.clone()).await;
+            if let Some(waiters) =
+                take_pending_waiters_if_generation(state, &proof_key, expected_gen)
+            {
+                for tx in waiters {
+                    let _ = tx.send(resp.clone());
+                }
+            }
+        }
+        ProofCacheVerdict::NotQuorumTracked => {
+            // Historical/non-quorum ledger: deliver to waiters without caching or awarding
+            // `useful=true` RTT reduction in PeerDecisionModel.
+            state
+                .cookie_to_proof
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&cookie);
+            if let Some(waiters) =
+                take_pending_waiters_if_generation(state, &proof_key, expected_gen)
+            {
+                for tx in waiters {
+                    let _ = tx.send(resp.clone());
+                }
+            }
         }
     }
 }
@@ -1369,6 +1476,8 @@ mod tests {
             compact_clients: AtomicUsize::new(0),
             mesh_clients: AtomicUsize::new(0),
             rpc_stream_subscribers: AtomicUsize::new(0),
+            active_path_find_subs: std::sync::Mutex::new(HashMap::new()),
+            active_path_find_total: AtomicUsize::new(0),
             mesh_connections_total: AtomicU64::new(0),
             rpc_telemetry: RpcTelemetry::new(),
             active_per_ip: std::sync::Mutex::new(HashMap::new()),
@@ -1731,6 +1840,7 @@ mod tests {
             cookie,
             CookieProofEntry {
                 proof_key,
+                generation: 1,
                 queried_peers: HashMap::from([
                     (PeerId(1), now),
                     (PeerId(2), now),
@@ -1738,6 +1848,7 @@ mod tests {
                 ]),
                 fallback_pending: false,
                 last_error_resp: None,
+                unverified_resp: None,
             },
         );
         state.peer_model.lock().unwrap().observe_connect_rtt(PeerId(2), 200);
@@ -1859,5 +1970,298 @@ mod tests {
             "must not evict any peer when seed hub is already connected"
         );
         assert_eq!(connector.prune_seed_ids(&live_peers), 1);
+    }
+
+    #[tokio::test]
+    async fn oversized_and_malformed_proof_replies_penalize_peer_and_complete_waiter() {
+        let (state, _rx) = make_test_relay_state(vec![], 4).await;
+        let peer_id = PeerId(7);
+        state
+            .peer_model
+            .lock()
+            .unwrap()
+            .observe_connect_rtt(peer_id, 20);
+
+        let ledger_hash = Hash256([0x11; 32]);
+        let key = Hash256([0x22; 32]);
+        let proof_key: ProofKey = (ledger_hash, key, TMLedgerMapType::LmAccountState);
+
+        // (a) Oversized TMLedgerData (257 nodes > MAX_LEDGER_DATA_NODES)
+        let cookie_a = 9001u32;
+        let (tx_a, mut rx_a) = oneshot::channel();
+        state
+            .pending_proofs
+            .lock()
+            .unwrap()
+            .insert(proof_key, (1, vec![tx_a]));
+        state.cookie_to_proof.lock().unwrap().insert(
+            cookie_a,
+            CookieProofEntry {
+                proof_key,
+                generation: 1,
+                queried_peers: HashMap::from([(peer_id, Instant::now())]),
+                fallback_pending: false,
+                last_error_resp: None,
+                unverified_resp: None,
+            },
+        );
+        let oversized_nodes = vec![
+            xrpl_overlay::messages::TMLedgerNode {
+                nodedata: vec![0u8; 4],
+                nodeid: None,
+                id: None,
+                depth: None,
+            };
+            MAX_LEDGER_DATA_NODES + 1
+        ];
+        handle_proof_ledger_data(
+            &state,
+            peer_id,
+            xrpl_overlay::messages::TMLedgerData {
+                ledger_hash,
+                ledger_seq: 95_000_000,
+                info_type: TMLedgerInfoType::LiAsNode,
+                nodes: oversized_nodes,
+                request_cookie: Some(cookie_a),
+                error: None,
+            },
+        )
+        .await;
+        assert!(
+            !state.cookie_to_proof.lock().unwrap().contains_key(&cookie_a),
+            "oversized reply must remove peer and complete cookie"
+        );
+        assert!(
+            rx_a.try_recv().is_ok(),
+            "waiter must complete immediately without waiting for PROOF_TIMEOUT"
+        );
+
+        // (b) Malformed-node reply (error: None with 1 undecodable node collapsing to path: [])
+        let cookie_b = 9002u32;
+        let (tx_b, mut rx_b) = oneshot::channel();
+        state
+            .pending_proofs
+            .lock()
+            .unwrap()
+            .insert(proof_key, (2, vec![tx_b]));
+        state.cookie_to_proof.lock().unwrap().insert(
+            cookie_b,
+            CookieProofEntry {
+                proof_key,
+                generation: 2,
+                queried_peers: HashMap::from([(peer_id, Instant::now())]),
+                fallback_pending: false,
+                last_error_resp: None,
+                unverified_resp: None,
+            },
+        );
+        handle_proof_ledger_data(
+            &state,
+            peer_id,
+            xrpl_overlay::messages::TMLedgerData {
+                ledger_hash,
+                ledger_seq: 95_000_000,
+                info_type: TMLedgerInfoType::LiAsNode,
+                nodes: vec![xrpl_overlay::messages::TMLedgerNode {
+                    nodedata: vec![0xFF], // too short / undecodable node
+                    nodeid: Some(vec![0xAA; 5]), // invalid nodeid length
+                    id: None,
+                    depth: None,
+                }],
+                request_cookie: Some(cookie_b),
+                error: None,
+            },
+        )
+        .await;
+        assert!(
+            !state.cookie_to_proof.lock().unwrap().contains_key(&cookie_b),
+            "malformed-node reply must remove peer and complete cookie"
+        );
+        assert!(
+            rx_b.try_recv().is_ok(),
+            "waiter must complete immediately on malformed-node reply"
+        );
+
+        // After 2 bad_peer faults, PeerDecisionModel must classify peer_id as toxic for eviction.
+        let sk = NodePrivateKey::from_secret_key(SecretKey::random());
+        let pk = sk.derive_public_key(KeyType::Secp256k1).unwrap();
+        let info = xrpl_overlay::PeerInfo {
+            id: peer_id,
+            addr: "203.0.113.7:51235".parse().unwrap(),
+            direction: xrpl_overlay::PeerDirection::Outbound,
+            tls: true,
+            tls_version: Some("TLSv1.3".to_owned()),
+            user_agent: None,
+            state: xrpl_overlay::PeerState::Active,
+            protocol_version: xrpl_overlay::ProtocolVersion { major: 2, minor: 1 },
+            public_key: pk,
+            closed_ledger: None,
+            previous_ledger: None,
+            ledger_seq: None,
+            node_status: None,
+            tracking: xrpl_overlay::TrackingState::Diverged,
+            latency: None,
+        };
+        let evicted = state
+            .peer_model
+            .lock()
+            .unwrap()
+            .worst_eviction_candidate(&[info], 110.0, |_| false);
+        assert!(
+            matches!(evicted, Some((id, _)) if id == peer_id),
+            "2 faults (oversized + malformed) must make peer toxic and evictable, got {evicted:?}"
+        );
+
+        // (c) PeerDisconnected prunes peer_id from cookie_to_proof and completes waiter.
+        let cookie_c = 9003u32;
+        let (tx_c, mut rx_c) = oneshot::channel();
+        state
+            .pending_proofs
+            .lock()
+            .unwrap()
+            .insert(proof_key, (3, vec![tx_c]));
+        state.cookie_to_proof.lock().unwrap().insert(
+            cookie_c,
+            CookieProofEntry {
+                proof_key,
+                generation: 3,
+                queried_peers: HashMap::from([(peer_id, Instant::now())]),
+                fallback_pending: false,
+                last_error_resp: None,
+                unverified_resp: None,
+            },
+        );
+        prune_disconnected_peer_from_cookies(&state, peer_id);
+        assert!(!state.cookie_to_proof.lock().unwrap().contains_key(&cookie_c));
+        assert!(rx_c.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn unverified_proof_reply_during_header_inflight_does_not_reward_rtt_or_abort_honest_peer()
+    {
+        let (state, _rx) = make_test_relay_state(vec![], 4).await;
+        let ledger_hash = Hash256([0x44; 32]);
+        let key = Hash256([0x55; 32]);
+
+        let proof_key: ProofKey = (ledger_hash, key, TMLedgerMapType::LmAccountState);
+        let cookie = 9100u32;
+        let (tx, mut rx_waiter) = oneshot::channel();
+        state
+            .pending_proofs
+            .lock()
+            .unwrap()
+            .insert(proof_key, (1, vec![tx]));
+        state.cookie_to_proof.lock().unwrap().insert(
+            cookie,
+            CookieProofEntry {
+                proof_key,
+                generation: 1,
+                queried_peers: HashMap::from([
+                    (PeerId(1), Instant::now()),
+                    (PeerId(2), Instant::now()),
+                ]),
+                fallback_pending: false,
+                last_error_resp: None,
+                unverified_resp: None,
+            },
+        );
+        state
+            .peer_model
+            .lock()
+            .unwrap()
+            .observe_connect_rtt(PeerId(1), 200);
+        let rtt_before = state
+            .peer_model
+            .lock()
+            .unwrap()
+            .peer_rtt_ms(PeerId(1))
+            .unwrap();
+
+        // Fast PeerId(1) replies with a forged 1-leaf payload during header-in-flight window.
+        let mut forged_leaf = vec![0xBE; 16];
+        forged_leaf.extend_from_slice(key.as_bytes());
+        forged_leaf.push(1u8);
+        let root_nid = xrpl_shamap::SHAMapNodeID::new(0, *key.as_bytes())
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+        handle_proof_ledger_data_with_verdict(
+            &state,
+            PeerId(1),
+            xrpl_overlay::messages::TMLedgerData {
+                ledger_hash,
+                ledger_seq: 95_000_000,
+                info_type: TMLedgerInfoType::LiAsNode,
+                nodes: vec![xrpl_overlay::messages::TMLedgerNode {
+                    nodedata: forged_leaf,
+                    nodeid: Some(root_nid),
+                    id: None,
+                    depth: None,
+                }],
+                request_cookie: Some(cookie),
+                error: None,
+            },
+            Some(ProofCacheVerdict::HeaderInFlight),
+        )
+        .await;
+
+        let rtt_after = state
+            .peer_model
+            .lock()
+            .unwrap()
+            .peer_rtt_ms(PeerId(1))
+            .unwrap();
+        assert_eq!(
+            rtt_after, rtt_before,
+            "unverified proof reply during header-in-flight must NOT earn useful=true RTT reduction"
+        );
+        assert!(
+            rx_waiter.try_recv().is_err(),
+            "unverified reply must not abort pending honest PeerId(2)"
+        );
+        assert!(
+            state.cookie_to_proof.lock().unwrap().contains_key(&cookie),
+            "cookie must remain open for PeerId(2)"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_cookie_generation_cannot_complete_newer_pending_waiters() {
+        let (state, _rx) = make_test_relay_state(vec![], 4).await;
+        let ledger_hash = Hash256([0x66; 32]);
+        let key = Hash256([0x77; 32]);
+        let proof_key: ProofKey = (ledger_hash, key, TMLedgerMapType::LmAccountState);
+
+        // Newer generation (gen = 2) is currently waiting in pending_proofs.
+        let (tx_new, mut rx_new) = oneshot::channel();
+        state
+            .pending_proofs
+            .lock()
+            .unwrap()
+            .insert(proof_key, (2, vec![tx_new]));
+
+        // Stale cookie from expired generation (gen = 1) completes with an error.
+        let stale_cookie = 9200u32;
+        state.cookie_to_proof.lock().unwrap().insert(
+            stale_cookie,
+            CookieProofEntry {
+                proof_key,
+                generation: 1,
+                queried_peers: HashMap::new(),
+                fallback_pending: false,
+                last_error_resp: None,
+                unverified_resp: None,
+            },
+        );
+        maybe_complete_failed_cookie(&state, stale_cookie);
+
+        assert!(
+            rx_new.try_recv().is_err(),
+            "stale gen=1 cookie completion must not resolve gen=2 waiters"
+        );
+        assert!(
+            state.pending_proofs.lock().unwrap().contains_key(&proof_key),
+            "gen=2 pending_proofs entry must remain intact"
+        );
     }
 }

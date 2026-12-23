@@ -3610,3 +3610,117 @@ fn bench_deep_suite() {
     );
     let _ = std::fs::remove_dir_all(dir_soak);
 }
+
+#[test]
+fn bonneville_pending_flat_persist_validated_pairs_and_tx_cache() {
+    let dir = temp_dir("bonneville_pending_flat_persist");
+    let ini = format!(
+        "[node_db]\ntype = bonneville\npath = {}/nodes\n[database_path]\n{}/db\n",
+        dir.display(),
+        dir.display()
+    );
+    let mut cfg = ValidatorConfig::from_ini_str(&ini, &dir).unwrap();
+    cfg.start_fresh = true;
+    cfg.standalone = true;
+    let mut mgr = LedgerManager::open_or_init(&cfg).unwrap();
+    assert!(mgr.has_bonneville());
+
+    let (gen_pk, gen_sk) = Seed::from_passphrase("masterpassphrase")
+        .derive_account_keypair(KeyType::Secp256k1)
+        .unwrap();
+    let gen_id = gen_pk.account_id();
+    let dst_id = Seed::from_passphrase("bonneville_pending_dst")
+        .derive_account_keypair(KeyType::Secp256k1)
+        .unwrap()
+        .0
+        .account_id();
+
+    let mut pay = STObject::new();
+    pay.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+        .unwrap();
+    pay.set_account(sf::ACCOUNT, gen_id).unwrap();
+    pay.set_account(sf::DESTINATION, dst_id).unwrap();
+    pay.set_amount(sf::AMOUNT, xrpl_codec::STAmount::xrp(50_000_000).unwrap())
+        .unwrap();
+    pay.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+        .unwrap();
+    pay.set_u32(sf::SEQUENCE, 1).unwrap();
+    pay.set_vl(sf::SIGNING_PUB_KEY, gen_pk.as_bytes().to_vec())
+        .unwrap();
+    sign_transaction(&mut pay, gen_pk.as_public_key(), gen_sk.as_secret_key()).unwrap();
+    let raw_tx = serialize(&pay).unwrap();
+
+    let mut tx_set = TxSet::new();
+    tx_set.insert_raw(raw_tx).unwrap();
+    let ordered = canonical_tx_order(&tx_set).unwrap();
+    let tx_id = ordered[0].tx_id;
+    let parent = mgr.get_header(&mgr.lcl().1).unwrap();
+    let req = CloseLedgerRequest {
+        parent_header: parent.clone(),
+        tx_set,
+        ordered_txs: ordered,
+        close_time: parent.close_time + 10,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+
+    // Close WITHOUT persisting PreparedLedgerStore (simulating in-flight async ledger-writer).
+    let (closed, prepared) = mgr.close_ledger_deferred(&req).unwrap();
+    assert!(prepared.is_some());
+    let closed_hash = Hash256(closed.header.hash);
+    let closed_seq = closed.header.ledger_seq;
+
+    // Mark validated before async disk persistence finishes.
+    let _ = mgr
+        .mark_validated_deferred_io(closed_hash, closed_seq)
+        .unwrap();
+
+    // 1. pending_persist_validated_pairs must include the unpersisted Bonneville ledger.
+    let pending = mgr.pending_persist_validated_pairs();
+    assert!(
+        pending
+            .iter()
+            .any(|(h, hdr, _)| *h == closed_hash && hdr.ledger_seq == closed_seq && hdr.validated),
+        "pending_persist_validated_pairs must include validated pending_flat_persist Bonneville ledger"
+    );
+
+    // 2. Seeding RecentTxCache from get_cached_header_and_tx_map serves off-loop tx/account_tx
+    //    even against an empty store (before disk persistence completes).
+    let (hdr, tx_map) = mgr
+        .get_cached_header_and_tx_map(&closed_hash)
+        .expect("flat_tx_cache must have newly validated Bonneville ledger");
+    assert!(hdr.validated);
+
+    let cache = crate::rpc::history::RecentTxCache::default();
+    cache.insert_if_absent(closed_hash, hdr, tx_map);
+    let empty_store = xrpl_nodestore::MemoryNodeStore::new();
+    let recent = vec![(closed_seq, closed_hash)];
+
+    let tx_res = crate::rpc::history::tx_lookup_from_store(
+        0,
+        &empty_store,
+        &recent,
+        &cache,
+        &serde_json::json!({ "transaction": tx_id.to_string() }),
+    )
+    .expect("off-loop tx must succeed from RecentTxCache before disk persist");
+    assert_eq!(tx_res["status"], "success");
+    assert_eq!(tx_res["ledger_index"], closed_seq);
+
+    let acct_tx_res = crate::rpc::history::account_tx_from_store(
+        0,
+        &empty_store,
+        &cache,
+        &recent,
+        &serde_json::json!({
+            "account": gen_id.to_base58(),
+            "ledger_index_min": closed_seq,
+            "ledger_index_max": closed_seq
+        }),
+    )
+    .expect("off-loop account_tx must succeed from RecentTxCache before disk persist");
+    assert_eq!(acct_tx_res["transactions"].as_array().unwrap().len(), 1);
+
+    let _ = std::fs::remove_dir_all(dir);
+}

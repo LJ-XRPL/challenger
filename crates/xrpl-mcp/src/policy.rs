@@ -154,9 +154,11 @@ pub struct AgentPolicy {
     /// Always enforced, even if also present in `allowed_iou_issuers`.
     #[serde(default)]
     pub blocked_iou_issuers: Vec<String>,
-    /// When `false` (default, fail-closed), denies value-moving transaction types without a
-    /// verifiable `Destination` field (`PaymentChannelFund`, `OfferCreate`) whenever
-    /// `allowed_destinations` is non-empty. Set to `true` to explicitly opt in.
+    /// When `false` (default, fail-closed), denies value-moving or untargeted transaction types
+    /// without a verifiable `Destination` field (e.g. `PaymentChannelFund`, `PaymentChannelClaim`,
+    /// `EscrowFinish`, `OfferCreate`; everything except destination-bearing txs and non-value
+    /// cancellations like `OfferCancel` / `EscrowCancel`) whenever `allowed_destinations` is
+    /// non-empty. Set to `true` to explicitly opt in.
     #[serde(default)]
     pub allow_untargeted_value_txs: bool,
 }
@@ -285,7 +287,9 @@ impl AgentPolicy {
             tx_type,
             Some("Payment" | "PaymentChannelCreate" | "EscrowCreate")
         );
-        let untargeted_value_tx = matches!(tx_type, Some("PaymentChannelFund" | "OfferCreate"));
+        let non_value_untargeted_tx = matches!(tx_type, Some("OfferCancel" | "EscrowCancel"));
+        let untargeted_value_tx =
+            tx_type.is_some() && !requires_destination && !non_value_untargeted_tx;
         if !self.allowed_destinations.is_empty()
             && untargeted_value_tx
             && !self.allow_untargeted_value_txs
@@ -1899,5 +1903,68 @@ mod tests {
                 "expected malformed decimal {bad:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn allowed_destinations_rejects_payment_channel_claim_and_escrow_finish_by_default() {
+        let strict_policy = AgentPolicy {
+            allowed_destinations: vec![BOB.to_owned()],
+            ..AgentPolicy::default()
+        };
+        let opt_in_policy = AgentPolicy {
+            allowed_destinations: vec![BOB.to_owned()],
+            allow_untargeted_value_txs: true,
+            ..AgentPolicy::default()
+        };
+
+        let claim_tx = json!({
+            "TransactionType": "PaymentChannelClaim",
+            "Account": ALICE,
+            "Channel": "5DB01B7FFED6B67E6B0414DED11E051D2EE2B7619CE0EAA6286D67A3A4D5BDB3",
+            "Balance": "1000000",
+            "Fee": "12"
+        });
+        let escrow_finish_tx = json!({
+            "TransactionType": "EscrowFinish",
+            "Account": ALICE,
+            "Owner": ALICE,
+            "OfferSequence": 42,
+            "Fee": "12"
+        });
+        let offer_cancel_tx = json!({
+            "TransactionType": "OfferCancel",
+            "Account": ALICE,
+            "OfferSequence": 7,
+            "Fee": "12"
+        });
+
+        let v_claim = strict_policy.evaluate(&claim_tx, Some(&ok_sim()));
+        assert!(!v_claim.allowed);
+        assert!(v_claim
+            .reasons
+            .iter()
+            .any(|r| r.contains("PaymentChannelClaim") && r.contains("allowed_destinations")));
+
+        let v_escrow = strict_policy.evaluate(&escrow_finish_tx, Some(&ok_sim()));
+        assert!(!v_escrow.allowed);
+        assert!(v_escrow
+            .reasons
+            .iter()
+            .any(|r| r.contains("EscrowFinish") && r.contains("allowed_destinations")));
+
+        // Non-value cancellation remains allowed even with strict allowed_destinations.
+        let v_cancel = strict_policy.evaluate(&offer_cancel_tx, Some(&ok_sim()));
+        assert!(v_cancel.allowed, "unexpected reasons: {:?}", v_cancel.reasons);
+
+        // Explicit opt-in allows PaymentChannelClaim and EscrowFinish.
+        let v_claim_opt = opt_in_policy.evaluate(&claim_tx, Some(&ok_sim()));
+        assert!(v_claim_opt.allowed, "unexpected reasons: {:?}", v_claim_opt.reasons);
+
+        let v_escrow_opt = opt_in_policy.evaluate(&escrow_finish_tx, Some(&ok_sim()));
+        assert!(
+            v_escrow_opt.allowed,
+            "unexpected reasons: {:?}",
+            v_escrow_opt.reasons
+        );
     }
 }

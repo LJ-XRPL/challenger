@@ -1536,7 +1536,8 @@ impl LedgerManager {
 
     /// Returns any validated `(hash, header, tx_map)` still awaiting async disk persistence.
     pub(crate) fn pending_persist_validated_pairs(&self) -> Vec<(Hash256, LedgerHeader, SHAMap)> {
-        self.pending_persist
+        let mut out: Vec<(Hash256, LedgerHeader, SHAMap)> = self
+            .pending_persist
             .iter()
             .filter(|(hash, snap)| self.is_hash_validated(snap.header.ledger_seq, hash))
             .map(|(hash, snap)| {
@@ -1545,7 +1546,21 @@ impl LedgerManager {
                 hdr.validated = true;
                 (*hash, hdr, snap.tx_map.clone())
             })
-            .collect()
+            .collect();
+        for hash in &self.pending_flat_persist {
+            if self.pending_persist.contains_key(hash) {
+                continue;
+            }
+            if let Some((hdr, tx_map)) = self.flat_tx_cache.get(hash) {
+                if self.is_hash_validated(hdr.ledger_seq, hash) {
+                    let mut hdr = hdr.clone();
+                    hdr.accepted = true;
+                    hdr.validated = true;
+                    out.push((*hash, hdr, tx_map.clone()));
+                }
+            }
+        }
+        out
     }
 
     /// Begins a two-phase background Bonneville compaction pass if any segment meets `opts`.
