@@ -1,6 +1,7 @@
 //! Local fee admission and bounded transaction queue. Consensus replay is not fee-scaled.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
 
 use xrpl_codec::{deserialize, sf, STAmount, STObject};
 use xrpl_consensus::SeqProxy;
@@ -91,6 +92,46 @@ impl TxQueue {
             fee_levels.sort_unstable();
             self.median_level = fee_levels[fee_levels.len() / 2].max(self.min_escalation);
         }
+        let cap = self.capacity();
+        if self.txs.len() > cap {
+            // Evict in O(n log n) while respecting per-account sequence dependencies
+            // (matching rippled TxQ.cpp:762-773): only an account's highest-sequence
+            // tail (or independent ticket transactions) is eligible for eviction so
+            // shrinking never orphans higher-sequence successors.
+            let mut per_account_seqs: BTreeMap<AccountId, Vec<(u32, u128, Hash256)>> =
+                BTreeMap::new();
+            let mut heap: BinaryHeap<Reverse<(u128, Hash256, Option<AccountId>)>> =
+                BinaryHeap::new();
+            for (&id, q) in &self.txs {
+                if q.identity.1.is_ticket {
+                    heap.push(Reverse((q.level, id, None)));
+                } else {
+                    per_account_seqs
+                        .entry(q.identity.0)
+                        .or_default()
+                        .push((q.identity.1.value, q.level, id));
+                }
+            }
+            for (acct, chain) in &mut per_account_seqs {
+                chain.sort_unstable_by_key(|&(seq, _, _)| seq);
+                if let Some((_, level, id)) = chain.pop() {
+                    heap.push(Reverse((level, id, Some(*acct))));
+                }
+            }
+            while self.txs.len() > cap {
+                let Some(Reverse((_, id, acct_opt))) = heap.pop() else {
+                    break;
+                };
+                self.txs.remove(&id);
+                if let Some(acct) = acct_opt {
+                    if let Some(chain) = per_account_seqs.get_mut(&acct) {
+                        if let Some((_, level, next_id)) = chain.pop() {
+                            heap.push(Reverse((level, next_id, Some(acct))));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Computes live `rippled`-compatible `fee` RPC metrics for the current open ledger.
@@ -127,7 +168,9 @@ impl TxQueue {
         }
         let n = current as u128;
         let target = self.target as u128;
-        self.median_level.saturating_mul(n).saturating_mul(n) / (target * target)
+        (self.median_level.saturating_mul(n).saturating_mul(n) / (target * target))
+            .max(self.median_level)
+            .max(BASE_LEVEL)
     }
 
     pub(crate) fn open_ledger_level(&self, view: &OpenView) -> u128 {
@@ -244,26 +287,79 @@ impl TxQueue {
     }
 
     pub(crate) fn drain(&mut self, view: &OpenView) -> Vec<(Hash256, QueuedTx, STObject)> {
-        let mut ready: Vec<_> = std::mem::take(&mut self.txs)
-            .into_iter()
-            .filter_map(|(id, mut item)| {
-                let tx = deserialize(&item.raw).ok()?;
-                if tx
-                    .get_u32(&sf::LAST_LEDGER_SEQUENCE)
-                    .is_some_and(|seq| seq < view.seq())
-                {
-                    return None;
+        let mut by_account: BTreeMap<AccountId, Vec<(Hash256, QueuedTx, STObject)>> =
+            BTreeMap::new();
+        let mut tickets: Vec<(Hash256, QueuedTx, STObject)> = Vec::new();
+        let mut total = 0usize;
+
+        for (id, mut item) in std::mem::take(&mut self.txs) {
+            let Ok(tx) = deserialize(&item.raw) else {
+                continue;
+            };
+            if tx
+                .get_u32(&sf::LAST_LEDGER_SEQUENCE)
+                .is_some_and(|seq| seq < view.seq())
+            {
+                continue;
+            }
+            let Some(level) = Self::fee_level(view, &tx) else {
+                continue;
+            };
+            item.level = level;
+            total += 1;
+            if item.identity.1.is_ticket {
+                tickets.push((id, item, tx));
+            } else {
+                by_account
+                    .entry(item.identity.0)
+                    .or_default()
+                    .push((id, item, tx));
+            }
+        }
+
+        // Preserve strict per-account ascending Sequence order while selecting the
+        // highest fee-level eligible transaction across accounts and tickets.
+        let mut acct_queues: Vec<std::vec::IntoIter<(Hash256, QueuedTx, STObject)>> =
+            Vec::with_capacity(by_account.len());
+        let mut heads: Vec<Option<(Hash256, QueuedTx, STObject)>> =
+            Vec::with_capacity(by_account.len() + tickets.len());
+        let mut heap: BinaryHeap<(u128, Reverse<Hash256>, usize)> =
+            BinaryHeap::with_capacity(by_account.len() + tickets.len());
+
+        for mut txs in by_account.into_values() {
+            txs.sort_unstable_by_key(|(id, item, _)| (item.identity.1.value, *id));
+            let mut iter = txs.into_iter();
+            if let Some(first) = iter.next() {
+                let slot = heads.len();
+                heap.push((first.1.level, Reverse(first.0), slot));
+                heads.push(Some(first));
+                acct_queues.push(iter);
+            }
+        }
+        let acct_slot_count = acct_queues.len();
+        for ticket in tickets {
+            let slot = heads.len();
+            heap.push((ticket.1.level, Reverse(ticket.0), slot));
+            heads.push(Some(ticket));
+        }
+
+        let mut ready = Vec::with_capacity(total);
+        while let Some((_, _, slot)) = heap.pop() {
+            if let Some(entry) = heads[slot].take() {
+                ready.push(entry);
+            }
+            if slot < acct_slot_count {
+                if let Some(next_entry) = acct_queues[slot].next() {
+                    heap.push((next_entry.1.level, Reverse(next_entry.0), slot));
+                    heads[slot] = Some(next_entry);
                 }
-                item.level = Self::fee_level(view, &tx)?;
-                Some((id, item, tx))
-            })
-            .collect();
-        ready.sort_unstable_by(|a, b| b.1.level.cmp(&a.1.level).then(a.0.cmp(&b.0)));
+            }
+        }
         ready
     }
 
     pub(crate) fn retry(&mut self, id: Hash256, mut tx: QueuedTx) {
-        if tx.ttl > 1 {
+        if tx.ttl > 1 && (self.txs.len() < self.capacity() || self.txs.contains_key(&id)) {
             tx.ttl -= 1;
             self.txs.insert(id, tx);
         }
@@ -625,5 +721,83 @@ mod tests {
             "entry with ttl == 1 must expire and be dropped on retry"
         );
         assert!(q.txs.is_empty());
+    }
+
+    #[test]
+    fn drain_preserves_per_account_sequence_order_even_when_later_seq_has_higher_fee() {
+        let view = OpenView::genesis(Rules::default(), FeeSettings::default(), false);
+        let mut q = TxQueue::new(false);
+
+        // Account 1: seq 1 has a LOWER fee (100) than seq 2 (1_000) and seq 3 (2_000).
+        let (a1_s1_id, a1_s1_obj, a1_s1_raw) = make_tx(1, 1, 100);
+        let (a1_s2_id, a1_s2_obj, a1_s2_raw) = make_tx(1, 2, 1_000);
+        let (a1_s3_id, a1_s3_obj, a1_s3_raw) = make_tx(1, 3, 2_000);
+        // Account 2: seq 1 has a medium fee (500).
+        let (a2_s1_id, a2_s1_obj, a2_s1_raw) = make_tx(2, 1, 500);
+
+        assert_eq!(q.enqueue(&view, a1_s2_id, &a1_s2_obj, a1_s2_raw), TER::TerQueued);
+        assert_eq!(q.enqueue(&view, a1_s3_id, &a1_s3_obj, a1_s3_raw), TER::TerQueued);
+        assert_eq!(q.enqueue(&view, a1_s1_id, &a1_s1_obj, a1_s1_raw), TER::TerQueued);
+        assert_eq!(q.enqueue(&view, a2_s1_id, &a2_s1_obj, a2_s1_raw), TER::TerQueued);
+
+        let drained = q.drain(&view);
+        assert_eq!(drained.len(), 4);
+
+        // Account 2 (head fee 500) precedes Account 1 (head fee 100); once Account 1's seq 1
+        // is drained, its higher-fee seq 2 and seq 3 unlock in strict ascending sequence order.
+        let order: Vec<(u8, u32)> = drained
+            .iter()
+            .map(|(_, item, _)| (item.identity.0 .0[0], item.identity.1.value))
+            .collect();
+        assert_eq!(order, vec![(2, 1), (1, 1), (1, 2), (1, 3)]);
+    }
+
+    #[test]
+    fn capacity_shrink_trims_lowest_fee_and_retry_respects_capacity_and_huge_target_escalation() {
+        let view = OpenView::genesis(Rules::default(), FeeSettings::default(), false);
+        let mut q = TxQueue::new(false);
+
+        // Huge target saturation must never drop open_ledger_level below median_level / BASE_LEVEL.
+        q.target = 1usize << 61;
+        q.median_level = BASE_LEVEL * 500;
+        let escalated = q.compute_open_ledger_level(q.target + 1, true);
+        assert!(
+            escalated >= q.median_level && escalated >= BASE_LEVEL,
+            "escalated level underflowed on huge target: {escalated}"
+        );
+
+        // Reset to normal queue, expand target so capacity > MIN_CAPACITY, fill past MIN_CAPACITY.
+        let mut q = TxQueue::new(false);
+        q.target_cap = 0;
+        q.ledgers_in_queue = 2;
+        q.update_from_closed_ledger(600, vec![BASE_LEVEL]);
+        let expanded_cap = q.capacity();
+        assert_eq!(expanded_cap, 1200);
+        let max_per_acct = q.max_per_account;
+        for i in 0..expanded_cap {
+            let acct = (i / max_per_acct) as u8;
+            let seq = (i % max_per_acct) as u32 + 1;
+            let fee = if i < 200 { 100 } else { 500 };
+            let (id, obj, raw) = make_tx(acct, seq, fee);
+            assert_eq!(q.enqueue(&view, id, &obj, raw), TER::TerQueued);
+        }
+        assert_eq!(q.txs.len(), expanded_cap);
+
+        // Shrinking target trims lowest-fee entries immediately so len <= capacity().
+        q.update_from_closed_ledger(10, vec![BASE_LEVEL]);
+        assert_eq!(q.capacity(), MIN_CAPACITY);
+        assert_eq!(q.txs.len(), MIN_CAPACITY);
+
+        // retry() must also respect capacity() and never push len past capacity().
+        let (extra_id, extra_obj, extra_raw) = make_tx(0xFE, 1, 999);
+        let extra_item = QueuedTx {
+            raw: extra_raw,
+            ttl: RETRIES,
+            identity: TxQueue::identity(&extra_obj).unwrap(),
+            level: TxQueue::fee_level(&view, &extra_obj).unwrap(),
+        };
+        q.retry(extra_id, extra_item);
+        assert_eq!(q.txs.len(), MIN_CAPACITY);
+        assert!(!q.txs.contains_key(&extra_id));
     }
 }

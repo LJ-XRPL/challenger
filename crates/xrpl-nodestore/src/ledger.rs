@@ -262,7 +262,7 @@ pub fn load_shamap_leaf(
     }
     let expected_type = expected_node_object_type(kind);
     let mut cur_hash = root_hash;
-    for depth in 0..64u8 {
+    for depth in 0..=64u8 {
         let obj = store
             .fetch(&cur_hash)?
             .ok_or(NodeStoreError::MissingNode { hash: cur_hash })?;
@@ -277,13 +277,24 @@ pub fn load_shamap_leaf(
         }
         match decoded {
             DecodedNode::Leaf {
+                kind: leaf_kind,
                 key: leaf_key,
                 data,
                 ..
             } => {
+                if leaf_kind != kind {
+                    return Err(NodeStoreError::DataCorrupt(format!(
+                        "SHAMap leaf kind mismatch: expected {kind:?}, got {leaf_kind:?}"
+                    )));
+                }
                 return Ok((&leaf_key == key).then_some(data));
             }
             DecodedNode::Inner { child_hashes, .. } => {
+                if depth == 64 {
+                    return Err(NodeStoreError::DataCorrupt(
+                        "SHAMap inner node at depth 64 exceeds MAX_DEPTH".to_owned(),
+                    ));
+                }
                 let next_hash = child_hashes[select_branch(depth, key) as usize];
                 if next_hash == [0u8; 32] {
                     return Ok(None);
@@ -421,4 +432,64 @@ fn validate_shamap_object_type(
         expected: expected_str,
         actual,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::MemoryNodeStore;
+
+    #[test]
+    fn load_shamap_leaf_reads_depth_64_leaves_and_rejects_mismatched_leaf_kind() {
+        let store = MemoryNodeStore::new();
+        let mut map = SHAMap::new(SHAMapKind::State);
+
+        // Two keys differing ONLY in the 64th (final) nibble force an inner node at depth 63
+        // and leaves at depth 64 (MAX_DEPTH).
+        let mut k1 = [0xAAu8; 32];
+        let mut k2 = [0xAAu8; 32];
+        k1[31] = 0xA0;
+        k2[31] = 0xA1;
+        let v1 = vec![0x11u8; 24];
+        let v2 = vec![0x22u8; 24];
+        map.insert(k1, v1.clone()).unwrap();
+        map.insert(k2, v2.clone()).unwrap();
+        map.set_immutable();
+
+        save_shamap(&store, &map, None).unwrap();
+        let root = map.root_hash();
+
+        assert_eq!(
+            load_shamap_leaf(&store, SHAMapKind::State, root, &k1).unwrap(),
+            Some(v1)
+        );
+        assert_eq!(
+            load_shamap_leaf(&store, SHAMapKind::State, root, &k2).unwrap(),
+            Some(v2)
+        );
+
+        // A TransactionWithMeta leaf stored under HotUnknown must be rejected when
+        // querying SHAMapKind::State via load_shamap_leaf.
+        let mut tx_map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        let tx_key = [0x55u8; 32];
+        tx_map.insert(tx_key, vec![0x33u8; 24]).unwrap();
+        tx_map.set_immutable();
+        let tx_root = tx_map.root_hash();
+        tx_map
+            .visit_new_nodes(None, |info| {
+                store
+                    .store(NodeObject::new(
+                        NodeObjectType::HotUnknown,
+                        info.hash,
+                        info.prefixed_bytes,
+                    ))
+                    .unwrap();
+                true
+            })
+            .unwrap();
+        assert!(matches!(
+            load_shamap_leaf(&store, SHAMapKind::State, tx_root, &tx_key),
+            Err(NodeStoreError::DataCorrupt(_))
+        ));
+    }
 }

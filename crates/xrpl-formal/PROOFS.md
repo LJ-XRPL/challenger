@@ -29,6 +29,7 @@ Run with `make tla`:
 | `specs/ValidatorLifecycle.tla` | 19,241 | 3,752 | `TypeOK`, `SyncBeforeValidate`, `NoEquivocationAcrossCrashRestart`, `QuorumOverrideAlwaysPositive` | **PROVEN** (0 errors) |
 | `specs/Txrr2Gossip.tla` | 1,123,002 | 102,904 | `TypeOK`, `NoDroppedTxOnShed`, `BoundedPullAmplification` (bounded announcements + re-announce), `BoundedEagerFanout` (dynamic low-RTT + rotated eager selection), `CompactTxSetRootIntegrity` *(prospective XLS-txrr2 spec)* | **PROVEN** (0 errors) |
 | `specs/MeshProbeScheduler.tla` | 4,397,931 | 392,869 | `TypeOK`, `NoStaleHealthOverwrite`, `NoUrlTogglePriorityJump`, `NoSlowLorisStarvation` (variable admissions, timeout permit occupancy, clock stuttering) | **PROVEN** (0 errors) |
+| `specs/TxQueueFeeEscalation.tla` | 4,469,803 | 249,729 | `TypeOK`, `BoundedQueueCapacity`, `FeeEscalationMonotonicUnderLoad`, `EvictionRemovesLowestFeeLevel`, `NoDuplicateTxInQueue`, `PerAccountSequenceMonotonic` | **PROVEN** (0 errors) |
 
 ---
 
@@ -180,19 +181,24 @@ Run with `make test` (50/50 proptest & stateful suites in `xrpl-formal` + full `
 | `xrpl-validator::ledger_store::tests` (25 tests) | — | `genesis_account_id` determinism, `online_delete` & in-memory eviction never prune validated tip / retained window | **PASSED** |
 | `xrpl-validator::simulate_rpc::tests` (6 tests) | — | `simulate` zero state mutation (root hash & SLE bytes bit-identical), malformed/oversized/negative-fee rejection | **PASSED** |
 | `xrpl-validator::init::tests` (3 tests) | — | Valid node/validator key generation, loopback defaults, `0600` secret file permissions | **PASSED** |
+| `xrpl-tx-engine::deep_invariants` (10 tests) | — | Stateful multi-party DEX crossing (`TransferRate`, `tfFillOrKill\|tfSell`, `tfPassive`, `tfIOC`), Payment rippling/`DeliverMin`, Batch, Credentials, PermissionedDomain, Vault, LendingProtocol, 200 adversarial txs | **PASSED** |
+| `xrpl-validator::adversarial_rpc_p2p` (5 probe suites) | — | Isolated `127.0.0.1:0` multi-vector live probes: 16 admin methods HTTP+WS, DNS rebinding/CSRF/CSWSH, 512-deep JSON bombs, oversized frames, 24 concurrent slowloris, 30 concurrent `simulate` isolation, XSS/CRLF/path traversal, P2P TLS slowloris | **PASSED** |
 
 ---
 
 ## 5. ASan `cargo-fuzz` Targets (`fuzz/fuzz_targets/`)
 
-Run with `cargo +nightly fuzz run <target>` (11.1M+ total runs across 7 targets, 0 crashes):
+Run with `cargo +nightly fuzz run <target>` (10 targets, 11.71M+ fresh ASan runs across 8 targets in Phase 2 + 11.1M baseline, 0 crashes):
 
 | Target | Surface Fuzzed | Verified Runs | Crashes |
 |---|---|---|---|
-| `fuzz_codec` | `xrpl-codec` `deserialize`/`serialize`, `decode_vl_len`, `STAmount::decode`, header decode | — (part of 9.58M baseline) | **0** |
-| `fuzz_overlay` | `xrpl-overlay::framing::try_decode_header` untrusted P2P frame headers | — (part of 9.58M baseline) | **0** |
-| `fuzz_shamap` | `SHAMapNodeID::from_bytes`, `DecodedNode::from_wire_bytes` | — (part of 9.58M baseline) | **0** |
+| `fuzz_codec` | `xrpl-codec` `deserialize`/`serialize`, `decode_vl_len`, `STAmount::decode`, header decode | 1,133,523 (70.8k exec/s) | **0** |
+| `fuzz_overlay` | `xrpl-overlay::framing::try_decode_header` untrusted P2P frame headers | 4,957,161 (309.8k exec/s) | **0** |
+| `fuzz_overlay_proto` | `try_decode_frame`, `ProtoReader`, `TMHaveShortTxs`, `TMGetShortTxs`, `TMTransaction`, `TMValidation`, `siphash_2_4` | 823,253 (39.2k exec/s) | **0** |
+| `fuzz_tx_engine` | Arbitrary `STObject` -> `preflight_tx` + `apply_transaction` (unseeded & funded, `ENFORCE_INVARIANTS`) | 797,937 (38.0k exec/s) | **0** |
+| `fuzz_archive_bloom_xrpp` | `bloom_insert`/`bloom_contains` (20B/32B, wrong-sized & valid), `decode_binary_ledger`, `CHALPACK`, `CHALNFT1` | 893,255 (42.5k exec/s) | **0** |
+| `fuzz_shamap` | `SHAMapNodeID::from_bytes`, `DecodedNode::from_wire_bytes` | 1,833,313 (114.6k exec/s) | **0** |
 | `fuzz_archive` | `CHALPACK` footer/slot reads and `decode_binary_ledger` | — (part of 9.58M baseline) | **0** |
 | `fuzz_light` | `LightVerifier` UNL JSON, manifests, proposals, validations, ledger headers, keylets | 222,242 (13.9k exec/s) | **0** |
-| `fuzz_rpc` | Arbitrary JSON -> `amount_from_json` / `stobject_from_json` -> binary round-trip -> JSON | 1,295,439 (81.0k exec/s) | **0** |
-| `fuzz_bonneville` | Corrupt `journal.log` / `checkpoint.bin` / `objects-000001.log` recovery via `FlatState::open` + `verify_all` | 8,741 (546 exec/s) | **0** |
+| `fuzz_rpc` | Arbitrary JSON -> `amount_from_json` / `stobject_from_json` -> binary round-trip -> JSON | 1,258,840 (78.7k exec/s) | **0** |
+| `fuzz_bonneville` | Corrupt `journal.log` / `checkpoint.bin` / `objects-000001.log` recovery via `FlatState::open` + `verify_all` | 14,744 (921 exec/s) | **0** |

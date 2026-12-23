@@ -741,7 +741,7 @@ impl SyncEngine {
             .entry(peer_id)
             .and_modify(|ewma| {
                 // 3/4 old + 1/4 new EWMA smooths single-packet jitter while tracking fast peers.
-                *ewma = (*ewma * 3 + sample_ms) / 4;
+                *ewma = ((u128::from(*ewma) * 3 + u128::from(sample_ms)) / 4) as u64;
             })
             .or_insert(sample_ms);
     }
@@ -5489,5 +5489,20 @@ mod tests {
             p_ov.shutdown().await;
         }
         overlay.shutdown().await;
+    }
+
+    #[test]
+    fn record_peer_rtt_is_overflow_free_at_u64_max() {
+        let mut sync = SyncEngine::new();
+        let peer = PeerId(99);
+        sync.record_peer_rtt(peer, u64::MAX);
+        assert_eq!(sync.peer_rtt_ms.get(&peer), Some(&u64::MAX));
+        sync.record_peer_rtt(peer, u64::MAX);
+        assert_eq!(sync.peer_rtt_ms.get(&peer), Some(&u64::MAX));
+        sync.record_peer_rtt(peer, 0);
+        assert_eq!(
+            sync.peer_rtt_ms.get(&peer),
+            Some(&((u128::from(u64::MAX) * 3 / 4) as u64))
+        );
     }
 }

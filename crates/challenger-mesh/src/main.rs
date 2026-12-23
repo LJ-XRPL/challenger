@@ -394,12 +394,14 @@ impl AppState {
 
     async fn check_register_rate_limit(&self, ip: IpAddr, now: u64) -> bool {
         let mut limits = self.register_rate_limits.lock().await;
-        if limits.len() >= REGISTER_RATE_LIMIT_MAX_IPS {
+        if !limits.contains_key(&ip) && limits.len() >= REGISTER_RATE_LIMIT_MAX_IPS {
             limits.retain(|_, (window_start, _)| {
                 now.saturating_sub(*window_start) < REGISTER_RATE_LIMIT_WINDOW_SECS
             });
             if limits.len() >= REGISTER_RATE_LIMIT_MAX_IPS {
-                limits.clear();
+                // Fail-closed when the table is saturated with active entries so an
+                // IP-rotation flood cannot clear existing rate-limit counters.
+                return false;
             }
         }
         let entry = limits.entry(ip).or_insert((now, 0));
@@ -652,6 +654,8 @@ fn is_disallowed_ssrf_ipv6(v6: Ipv6Addr) -> bool {
         || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
         || (seg[0] & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local
         || (seg[0] == 0x2001 && seg[1] == 0x0db8) // 2001:db8::/32 documentation
+        || (seg[0] == 0x2001 && seg[1] == 0x0000) // 2001::/32 Teredo
+        || seg[0] == 0x2002 // 2002::/16 6to4
         || (seg[0] == 0x0064
             && seg[1] == 0xff9b
             && seg[2] == 0
@@ -659,6 +663,7 @@ fn is_disallowed_ssrf_ipv6(v6: Ipv6Addr) -> bool {
             && seg[4] == 0
             && seg[5] == 0) // 64:ff9b::/96 NAT64 well-known prefix
         || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001) // 64:ff9b:1::/48 NAT64 local-use prefix
+        || seg[..6] == [0, 0, 0, 0, 0, 0] // ::/96 IPv4-compatible
 }
 
 /// Checks whether a client IP is allowed to access private endpoints such as `/metrics`.
@@ -3632,6 +3637,56 @@ mod tests {
         assert!(
             legit_after.last_probe_attempt_at >= prev_checked_at,
             "URL change must preserve last_probe_attempt_at"
+        );
+    }
+
+    #[tokio::test]
+    async fn ssrf_blocks_teredo_6to4_and_ipv4_compatible_and_rate_limit_fails_closed() {
+        for bad in [
+            "https://[2001::1]/health",
+            "https://[2002:7f00:0001::1]/health",
+            "https://[::127.0.0.1]/health",
+            "https://[::ffff:169.254.169.254]/health",
+            "https://[64:ff9b:1::10.0.0.1]/health",
+        ] {
+            assert!(
+                validate_https_public_url(bad).is_err(),
+                "expected SSRF URL {bad} to be rejected"
+            );
+        }
+
+        // Saturating the register rate-limit table with active IPs must fail closed
+        // instead of clearing existing rate-limited attacker entries.
+        let state = test_state();
+        let now = 1_700_000_000u64;
+        let attacker = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        for _ in 0..REGISTER_RATE_LIMIT_MAX_REQS {
+            assert!(state.check_register_rate_limit(attacker, now).await);
+        }
+        assert!(
+            !state.check_register_rate_limit(attacker, now).await,
+            "attacker should be rate-limited"
+        );
+
+        // Fill table to REGISTER_RATE_LIMIT_MAX_IPS with distinct active IPs.
+        for i in 1..REGISTER_RATE_LIMIT_MAX_IPS {
+            let ip = IpAddr::V4(Ipv4Addr::new(
+                203,
+                0,
+                ((i >> 8) & 0xff) as u8,
+                (i & 0xff) as u8,
+            ));
+            let _ = state.check_register_rate_limit(ip, now).await;
+        }
+        // New IP beyond table capacity must be rejected (fail-closed), and attacker MUST remain limited.
+        let overflow_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 250));
+        assert!(
+            !state.check_register_rate_limit(overflow_ip, now).await,
+            "overflow IP must fail closed when active rate-limit table is full"
+        );
+        assert!(
+            !state.check_register_rate_limit(attacker, now).await,
+            "existing rate-limited attacker must not be wiped by IP-rotation flood"
         );
     }
 }

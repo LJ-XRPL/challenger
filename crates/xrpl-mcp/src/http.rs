@@ -199,14 +199,9 @@ pub fn is_allowed_origin(origin_header: &str, bind_ip: IpAddr, public_url: &str)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    let da = openssl::sha::sha256(a);
+    let db = openssl::sha::sha256(b);
+    openssl::memcmp::eq(&da, &db)
 }
 
 fn check_bearer_auth(auth_header: Option<&str>, expected_token: &str) -> bool {
@@ -484,9 +479,11 @@ async fn handle_conn(
     let is_post_tool_route = method == "POST" && (path == "/mcp" || path.starts_with("/tools/"));
     if is_post_tool_route {
         let is_json = content_type.as_deref().is_some_and(|ct| {
-            ct.trim()
-                .to_ascii_lowercase()
-                .starts_with("application/json")
+            ct.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("application/json")
         });
         if !is_json {
             write_response(
@@ -495,7 +492,7 @@ async fn handle_conn(
                 "Unsupported Media Type",
                 "application/json",
                 allowed_origin,
-                br#"{"error":"unsupported_media_type","message":"Content-Type must start with application/json"}"#,
+                br#"{"error":"unsupported_media_type","message":"Content-Type must be application/json"}"#,
             )
             .await?;
             return Ok(());

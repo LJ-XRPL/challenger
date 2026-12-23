@@ -152,7 +152,8 @@ fn is_disallowed_ssrf_ipv6(v6: Ipv6Addr) -> bool {
         || (seg[0] == 0x2001 && seg[1] == 0x0db8) // 2001:db8::/32 documentation
         || (seg[0] == 0x2001 && seg[1] == 0x0000) // 2001::/32 Teredo
         || seg[0] == 0x2002 // 2002::/16 6to4
-        || seg[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] // 64:ff9b::/96 NAT64
+        || seg[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] // 64:ff9b::/96 NAT64 well-known
+        || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001) // 64:ff9b:1::/48 NAT64 local-use
         || seg[..6] == [0, 0, 0, 0, 0, 0] // ::/96 IPv4-compatible
 }
 
@@ -232,9 +233,11 @@ pub fn parse_and_validate_https_url(url: &str) -> Result<ParsedHttpsUrl, String>
 
     if host_trimmed.is_empty()
         || host_trimmed == "localhost"
+        || host_trimmed == "ip6-localhost"
         || host_trimmed.ends_with(".localhost")
         || host_trimmed.ends_with(".local")
         || host_trimmed.ends_with(".internal")
+        || host_trimmed.ends_with(".localdomain")
         || host_trimmed == "metadata.google.internal"
     {
         return Err(format!(
@@ -247,6 +250,24 @@ pub fn parse_and_validate_https_url(url: &str) -> Result<ParsedHttpsUrl, String>
             return Err(format!(
                 "SSRF blocked: IP `{ip}` is private, loopback, or link-local"
             ));
+        }
+    } else {
+        if !host_trimmed.contains('.') {
+            return Err(format!(
+                "SSRF blocked: host `{host_trimmed}` must be a fully qualified domain name or public IP"
+            ));
+        }
+        for label in host_trimmed.split('.') {
+            if label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            {
+                return Err(format!("invalid hostname `{host_trimmed}`"));
+            }
         }
     }
 
@@ -2576,5 +2597,27 @@ mod tests {
                 "expected bad label {bad_label:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn ssrf_validator_blocks_nat64_local_use_single_label_and_localdomain() {
+        for bad in [
+            "https://[64:ff9b:1::127.0.0.1]/health",
+            "https://[64:ff9b::169.254.169.254]/latest",
+            "https://[::ffff:127.0.0.1]/health",
+            "https://[2001::1]/health",
+            "https://[2002:7f00:0001::1]/health",
+            "https://ip6-localhost/health",
+            "https://service.localdomain/health",
+            "https://metadata/computeMetadata/v1/",
+            "https://redis:6379/",
+            "https://-bad.example.com/",
+        ] {
+            assert!(
+                parse_and_validate_https_url(bad).is_err(),
+                "expected SSRF URL {bad} to be rejected"
+            );
+        }
+        assert!(parse_and_validate_https_url("https://light.lukejudges.com/health").is_ok());
     }
 }

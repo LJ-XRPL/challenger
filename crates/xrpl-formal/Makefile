@@ -24,6 +24,7 @@ tla:
 	$(TLC) -config specs/ValidatorLifecycle.cfg specs/ValidatorLifecycle.tla
 	$(TLC) -config specs/Txrr2Gossip.cfg specs/Txrr2Gossip.tla
 	$(TLC) -config specs/MeshProbeScheduler.cfg specs/MeshProbeScheduler.tla
+	$(TLC) -config specs/TxQueueFeeEscalation.cfg specs/TxQueueFeeEscalation.tla
 
 kani-fast:
 	for h in \

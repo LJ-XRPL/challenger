@@ -2937,9 +2937,13 @@ fn vpn_cors_origin_for_mutation(
 
 fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
-    raw.strip_prefix("Bearer ")
-        .or_else(|| raw.strip_prefix("bearer "))
-        .map(str::trim)
+    let (scheme, token) = raw.split_once(char::is_whitespace)?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        let tok = token.trim();
+        (!tok.is_empty()).then_some(tok)
+    } else {
+        None
+    }
 }
 
 fn vpn_json_response(status: StatusCode, cors_origin: Option<&str>, body: String) -> Response {
@@ -3181,11 +3185,20 @@ fn is_origin_allowed(headers: &HeaderMap, allowed: &[String]) -> bool {
     if allowed.is_empty() {
         return true;
     }
-    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(first) = origins.next() else {
         return true;
     };
+    if origins.next().is_some() {
+        // Reject ambiguous duplicate Origin headers (fail-closed).
+        return false;
+    }
+    let Ok(origin) = first.to_str() else {
+        // Non-UTF8 Origin header is present; fail closed rather than treating as absent.
+        return false;
+    };
     let norm = origin.trim().trim_end_matches('/').to_ascii_lowercase();
-    allowed.iter().any(|a| a == &norm)
+    !norm.is_empty() && allowed.iter().any(|a| a == &norm)
 }
 
 async fn ws_handler(
@@ -5635,5 +5648,61 @@ mod tests {
         );
         assert_eq!(ev_test["network_id"], 1);
         assert!(ev_test.get("fee_ref").is_none());
+    }
+
+    #[test]
+    fn origin_allowlist_fails_closed_on_non_utf8_empty_or_duplicate_origin() {
+        let allowed = vec!["https://light.lukejudges.com".to_owned()];
+
+        // Absent Origin (non-browser client) is allowed.
+        let empty_hdrs = HeaderMap::new();
+        assert!(is_origin_allowed(&empty_hdrs, &allowed));
+
+        // Valid allowlisted Origin is allowed.
+        let mut ok_hdrs = HeaderMap::new();
+        ok_hdrs.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://light.lukejudges.com/"),
+        );
+        assert!(is_origin_allowed(&ok_hdrs, &allowed));
+
+        // Non-UTF8 Origin header MUST fail closed (not treated as absent).
+        let mut non_utf8 = HeaderMap::new();
+        non_utf8.insert(header::ORIGIN, HeaderValue::from_bytes(&[0xFF, 0xFE]).unwrap());
+        assert!(!is_origin_allowed(&non_utf8, &allowed));
+
+        // Duplicate Origin headers MUST fail closed.
+        let mut dup_hdrs = HeaderMap::new();
+        dup_hdrs.append(
+            header::ORIGIN,
+            HeaderValue::from_static("https://light.lukejudges.com"),
+        );
+        dup_hdrs.append(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
+        assert!(!is_origin_allowed(&dup_hdrs, &allowed));
+
+        // Empty Origin header MUST fail closed.
+        let mut blank_hdrs = HeaderMap::new();
+        blank_hdrs.insert(header::ORIGIN, HeaderValue::from_static("   "));
+        assert!(!is_origin_allowed(&blank_hdrs, &allowed));
+    }
+
+    #[test]
+    fn extract_bearer_token_handles_case_insensitive_scheme_and_metrics_ip_handles_v4_mapped() {
+        let mut h = HeaderMap::new();
+        h.insert(header::AUTHORIZATION, HeaderValue::from_static("BEARER tok123"));
+        assert_eq!(extract_bearer_token(&h), Some("tok123"));
+
+        let mut h_empty = HeaderMap::new();
+        h_empty.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer   "));
+        assert_eq!(extract_bearer_token(&h_empty), None);
+
+        let mapped_lo: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        let mapped_pub: IpAddr = "::ffff:8.8.8.8".parse().unwrap();
+        let empty = HeaderMap::new();
+        assert!(status::is_metrics_access_allowed(&empty, mapped_lo));
+        assert!(!status::is_metrics_access_allowed(&empty, mapped_pub));
     }
 }

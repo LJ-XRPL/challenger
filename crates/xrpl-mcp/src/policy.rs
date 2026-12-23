@@ -50,8 +50,50 @@ pub const DEFAULT_ALLOWED_TX_TYPES: &[&str] = &[
     "OfferCancel",
 ];
 
-const FORBIDDEN_SECRET_KEYS: &[&str] =
-    &["secret", "seed", "master_seed", "private_key", "passphrase"];
+const FORBIDDEN_SECRET_KEYS: &[&str] = &[
+    "secret",
+    "seed",
+    "master_seed",
+    "master_key",
+    "private_key",
+    "passphrase",
+    "seed_hex",
+    "mnemonic",
+];
+
+const MAX_DECIMAL_LEN: usize = 128;
+const MAX_JSON_INSPECT_DEPTH: usize = 32;
+
+fn find_forbidden_secret_key<'a>(val: &'a Value, depth: usize) -> Option<&'a str> {
+    if depth > MAX_JSON_INSPECT_DEPTH {
+        return Some("<nesting_depth_exceeded>");
+    }
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if FORBIDDEN_SECRET_KEYS
+                    .iter()
+                    .any(|forbidden| k.eq_ignore_ascii_case(forbidden))
+                {
+                    return Some(k.as_str());
+                }
+                if let Some(found) = find_forbidden_secret_key(v, depth + 1) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(found) = find_forbidden_secret_key(item, depth + 1) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
 
 fn default_max_xrp_per_tx_drops() -> u64 {
     DEFAULT_MAX_XRP_PER_TX_DROPS
@@ -168,23 +210,31 @@ impl AgentPolicy {
             };
         };
 
-        // 1. Never allow secret material in transaction payloads.
-        for key in FORBIDDEN_SECRET_KEYS {
-            if obj.contains_key(*key) {
-                reasons.push(format!("tx_json contains forbidden secret field `{key}`"));
-            }
+        // 1. Never allow secret material anywhere in transaction payloads (case-insensitive, recursive).
+        if let Some(key) = find_forbidden_secret_key(tx_json, 0) {
+            reasons.push(format!("tx_json contains forbidden secret field `{key}`"));
         }
 
-        // 2. TransactionType allowlist check (fail-closed on missing/non-string/unknown).
+        // 2. TransactionType allowlist check (fail-closed on missing/non-string/whitespace/unknown).
         let tx_type = match obj.get("TransactionType").and_then(Value::as_str) {
-            Some(s) if !s.trim().is_empty() => {
-                let s = s.trim();
-                if !self.allowed_tx_types.iter().any(|allowed| allowed == s) {
+            Some(s) if !s.is_empty() && s == s.trim() => {
+                if !self
+                    .allowed_tx_types
+                    .iter()
+                    .any(|allowed| allowed.trim() == s)
+                {
                     reasons.push(format!("TransactionType `{s}` is not permitted by policy"));
                 }
                 Some(s)
             }
-            _ => {
+            Some(_) => {
+                reasons.push(
+                    "`TransactionType` must not be empty or contain leading/trailing whitespace"
+                        .to_owned(),
+                );
+                None
+            }
+            None => {
                 reasons.push("missing or non-string `TransactionType`".to_owned());
                 None
             }
@@ -250,13 +300,13 @@ impl AgentPolicy {
                 if AccountId::from_base58(dest).is_err() {
                     reasons.push(format!("invalid `Destination` classic address `{dest}`"));
                 } else {
-                    if self.blocked_destinations.iter().any(|b| b == dest) {
+                    if self.blocked_destinations.iter().any(|b| b.trim() == dest) {
                         reasons.push(format!(
                             "Destination `{dest}` is explicitly blocked by policy"
                         ));
                     }
                     if !self.allowed_destinations.is_empty()
-                        && !self.allowed_destinations.iter().any(|a| a == dest)
+                        && !self.allowed_destinations.iter().any(|a| a.trim() == dest)
                     {
                         reasons.push(format!(
                             "Destination `{dest}` is not in policy allowed_destinations"
@@ -405,7 +455,7 @@ impl PartialOrd for PositiveDecimal {
 
 fn parse_positive_decimal(raw: &str, field: &str) -> Result<PositiveDecimal, String> {
     let s = raw.trim();
-    if s.is_empty() {
+    if s.is_empty() || s.len() > MAX_DECIMAL_LEN {
         return Err(format!("`{field}` must be a finite positive decimal number"));
     }
     let s = if let Some(rest) = s.strip_prefix('+') {
@@ -485,9 +535,16 @@ fn validate_iou_object<'a>(
     let currency = obj
         .get("currency")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| format!("`{field}.currency` must be a non-empty string"))?;
-    if currency.eq_ignore_ascii_case("XRP") {
+        .filter(|s| {
+            !s.is_empty()
+                && *s == s.trim()
+                && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+        })
+        .ok_or_else(|| format!("`{field}.currency` must be a non-empty string without whitespace"))?;
+    if currency.eq_ignore_ascii_case("XRP")
+        || (currency.len() == 40
+            && currency.eq_ignore_ascii_case("0000000000000000000000005852500000000000"))
+    {
         return Err(format!(
             "`{field}` IOU object cannot use currency `XRP`; specify drops string instead"
         ));
@@ -511,15 +568,24 @@ fn validate_iou_object<'a>(
 }
 
 fn check_iou_issuer_policy(policy: &AgentPolicy, issuer: &str, field: &str) -> Result<(), String> {
-    if policy.blocked_iou_issuers.iter().any(|b| b == issuer)
-        || policy.blocked_destinations.iter().any(|b| b == issuer)
+    if policy
+        .blocked_iou_issuers
+        .iter()
+        .any(|b| b.trim() == issuer)
+        || policy
+            .blocked_destinations
+            .iter()
+            .any(|b| b.trim() == issuer)
     {
         return Err(format!(
             "`{field}.issuer` `{issuer}` is explicitly blocked by policy"
         ));
     }
     if !policy.allowed_iou_issuers.is_empty()
-        && !policy.allowed_iou_issuers.iter().any(|a| a == issuer)
+        && !policy
+            .allowed_iou_issuers
+            .iter()
+            .any(|a| a.trim() == issuer)
     {
         return Err(format!(
             "`{field}.issuer` `{issuer}` is not in policy allowed_iou_issuers"
@@ -550,6 +616,10 @@ fn extract_effective_xrp_drops(
             if let Some(send_max) = obj.get("SendMax") {
                 let sm_drops = parse_strict_drops(send_max, "SendMax")?;
                 drops = drops.max(sm_drops);
+            }
+            if let Some(deliver_min) = obj.get("DeliverMin") {
+                let dm_drops = parse_strict_drops(deliver_min, "DeliverMin")?;
+                drops = drops.max(dm_drops);
             }
             Ok(drops)
         }
@@ -623,14 +693,10 @@ fn extract_effective_xrp_drops(
 }
 
 fn reject_forbidden_secrets(args: &Value) -> Result<(), String> {
-    if let Some(obj) = args.as_object() {
-        for key in FORBIDDEN_SECRET_KEYS {
-            if obj.contains_key(*key) {
-                return Err(format!(
-                    "refusing to accept `{key}`: challenger-mcp never handles private keys"
-                ));
-            }
-        }
+    if let Some(key) = find_forbidden_secret_key(args, 0) {
+        return Err(format!(
+            "refusing to accept `{key}`: challenger-mcp never handles private keys"
+        ));
     }
     Ok(())
 }
@@ -1629,5 +1695,209 @@ mod tests {
         };
         assert!(opt_in.evaluate(&fund_tx, Some(&ok_sim())).allowed);
         assert!(opt_in.evaluate(&offer_tx, Some(&ok_sim())).allowed);
+    }
+
+    #[test]
+    fn policy_rejects_case_variant_and_nested_secret_fields() {
+        let policy = AgentPolicy::default();
+        for bad_tx in [
+            json!({
+                "TransactionType": "Payment",
+                "Account": ALICE,
+                "Destination": BOB,
+                "Amount": "1000",
+                "Fee": "12",
+                "Secret": "sEdT..."
+            }),
+            json!({
+                "TransactionType": "Payment",
+                "Account": ALICE,
+                "Destination": BOB,
+                "Amount": "1000",
+                "Fee": "12",
+                "PRIVATE_KEY": "deadbeef"
+            }),
+            json!({
+                "TransactionType": "Payment",
+                "Account": ALICE,
+                "Destination": BOB,
+                "Amount": "1000",
+                "Fee": "12",
+                "Memos": [{"Memo": {"seed_hex": "001122"}}]
+            }),
+            json!({
+                "TransactionType": "Payment",
+                "Account": ALICE,
+                "Destination": BOB,
+                "Amount": "1000",
+                "Fee": "12",
+                "Memos": [{"Memo": {"Mnemonic": "word1 word2"}}]
+            }),
+        ] {
+            let v = policy.evaluate(&bad_tx, Some(&ok_sim()));
+            assert!(!v.allowed, "expected secret payload to be rejected: {bad_tx}");
+            assert!(
+                v.reasons.iter().any(|r| r.contains("forbidden secret")),
+                "expected forbidden secret reason, got: {:?}",
+                v.reasons
+            );
+        }
+    }
+
+    #[test]
+    fn policy_rejects_whitespace_bypass_deliver_min_and_conflicting_deliver_max() {
+        let policy = AgentPolicy {
+            max_xrp_per_tx_drops: 10_000_000,
+            blocked_destinations: vec![format!("  {BOB}  ")],
+            ..AgentPolicy::default()
+        };
+
+        // Whitespace in policy blocked_destinations still blocks BOB.
+        let v_blocked = policy.evaluate(&base_payment(), Some(&ok_sim()));
+        assert!(!v_blocked.allowed);
+        assert!(v_blocked.reasons.iter().any(|r| r.contains("blocked")));
+
+        // Leading/trailing whitespace in TransactionType is rejected.
+        let base_policy = AgentPolicy {
+            max_xrp_per_tx_drops: 10_000_000,
+            ..AgentPolicy::default()
+        };
+        let v_ws_tt = base_policy.evaluate(
+            &json!({
+                "TransactionType": " Payment ",
+                "Account": ALICE,
+                "Destination": BOB,
+                "Amount": "1000",
+                "Fee": "12"
+            }),
+            Some(&ok_sim()),
+        );
+        assert!(!v_ws_tt.allowed);
+
+        // DeliverMin exceeding max_xrp_per_tx_drops is rejected.
+        let v_dm = base_policy.evaluate(
+            &json!({
+                "TransactionType": "Payment",
+                "Account": ALICE,
+                "Destination": BOB,
+                "Amount": "1000",
+                "DeliverMin": "10000001",
+                "Fee": "12"
+            }),
+            Some(&ok_sim()),
+        );
+        assert!(!v_dm.allowed);
+        assert_eq!(v_dm.effective_xrp_drops, 10_000_001);
+
+        // Conflicting Amount and DeliverMax are rejected.
+        let v_conflict = base_policy.evaluate(
+            &json!({
+                "TransactionType": "Payment",
+                "Account": ALICE,
+                "Destination": BOB,
+                "Amount": "1000",
+                "DeliverMax": "2000",
+                "Fee": "12"
+            }),
+            Some(&ok_sim()),
+        );
+        assert!(!v_conflict.allowed);
+        assert!(v_conflict.reasons.iter().any(|r| r.contains("conflicting")));
+
+        // Whitespace-padded XRP currency or 40-hex XRP currency in IOU is rejected.
+        let iou_policy = AgentPolicy {
+            allow_iou_offers: true,
+            ..AgentPolicy::default()
+        };
+        for bad_ccy in [" XRP ", "XRP", "xrp", "0000000000000000000000005852500000000000"] {
+            let v_ccy = iou_policy.evaluate(
+                &json!({
+                    "TransactionType": "OfferCreate",
+                    "Account": ALICE,
+                    "TakerGets": { "currency": bad_ccy, "issuer": BOB, "value": "10" },
+                    "TakerPays": "1000",
+                    "Fee": "12"
+                }),
+                Some(&ok_sim()),
+            );
+            assert!(!v_ccy.allowed, "expected currency {bad_ccy:?} to be rejected");
+        }
+    }
+
+    #[test]
+    fn positive_decimal_handles_scientific_notation_ordering_and_rejects_malformed() {
+        // Exact equivalence across scientific notation and leading/trailing zeros.
+        assert_eq!(
+            parse_positive_decimal("001.500", "v").unwrap(),
+            parse_positive_decimal("15e-1", "v").unwrap()
+        );
+        assert_eq!(
+            parse_positive_decimal("0.001", "v").unwrap(),
+            parse_positive_decimal("1E-3", "v").unwrap()
+        );
+        assert_eq!(
+            parse_positive_decimal("+100.0", "v").unwrap(),
+            parse_positive_decimal("1e+2", "v").unwrap()
+        );
+
+        // Strict ordering across exponents, fractional prefixes, and 30-digit integers.
+        let ordered = [
+            "1e-100",
+            "0.0000001",
+            "0.999999999999999999999",
+            "1",
+            "1.000000000000000000001",
+            "1.2",
+            "1.23",
+            "1.9",
+            "9.9999",
+            "10",
+            "9007199254740992",
+            "9007199254740993",
+            "123456789012345678901234567890",
+            "123456789012345678901234567891",
+            "1e+100",
+        ];
+        for pair in ordered.windows(2) {
+            let a = parse_positive_decimal(pair[0], "v").unwrap();
+            let b = parse_positive_decimal(pair[1], "v").unwrap();
+            assert!(a < b, "expected {} < {}", pair[0], pair[1]);
+        }
+
+        // Malformed, zero, negative, NaN/Inf, out-of-range exponent, and oversized inputs fail closed.
+        let huge_zeros = format!("0.{}1", "0".repeat(MAX_DECIMAL_LEN + 10));
+        for bad in [
+            "",
+            "   ",
+            "0",
+            "0.0",
+            "-0",
+            "+0",
+            "0e10",
+            "-1",
+            "-1e5",
+            "NaN",
+            "nan",
+            "inf",
+            "Infinity",
+            "-Infinity",
+            "1e",
+            "1e+",
+            "1e-",
+            "1e10001",
+            "1e-10001",
+            "1e999999999999999999999999",
+            "1.2.3",
+            ".",
+            "++1",
+            "1_000",
+            "1e+ 2",
+            huge_zeros.as_str(),
+        ] {
+            assert!(
+                parse_positive_decimal(bad, "v").is_err(),
+                "expected malformed decimal {bad:?} to be rejected"
+            );
+        }
     }
 }

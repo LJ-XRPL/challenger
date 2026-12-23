@@ -10,11 +10,14 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
+bytes = "1"
 libfuzzer-sys = "0.4"
 serde_json = "1"
 xrpl-codec = { path = "../../xrpl-codec" }
+xrpl-crypto = { path = "../../xrpl-crypto" }
 xrpl-overlay = { path = "../../xrpl-overlay" }
 xrpl-shamap = { path = "../../xrpl-shamap" }
+xrpl-tx-engine = { path = "../../xrpl-tx-engine" }
 xrpl-light-core = { path = "../../xrpl-light-core" }
 xrpl-bonneville = { path = "../../xrpl-bonneville" }
 challenger-archive = { path = "../../challenger-archive" }
@@ -30,13 +33,28 @@ path = "fuzz_targets/fuzz_overlay.rs"
 doc = false
 
 [[bin]]
+name = "fuzz_overlay_proto"
+path = "fuzz_targets/fuzz_overlay_proto.rs"
+doc = false
+
+[[bin]]
 name = "fuzz_shamap"
 path = "fuzz_targets/fuzz_shamap.rs"
 doc = false
 
 [[bin]]
+name = "fuzz_tx_engine"
+path = "fuzz_targets/fuzz_tx_engine.rs"
+doc = false
+
+[[bin]]
 name = "fuzz_archive"
 path = "fuzz_targets/fuzz_archive.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_archive_bloom_xrpp"
+path = "fuzz_targets/fuzz_archive_bloom_xrpp.rs"
 doc = false
 
 [[bin]]

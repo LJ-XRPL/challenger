@@ -46,7 +46,7 @@ jobs:
         run: cargo test --manifest-path Cargo.toml
 
   tla-model-check:
-    name: TLA+ / TLC Model Checking (12 specs)
+    name: TLA+ / TLC Model Checking (13 specs)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -66,7 +66,7 @@ jobs:
           curl -fsSL -o "$HOME/.local/share/tla/tla2tools.jar" \
             "https://github.com/tlaplus/tlaplus/releases/download/${TLA_VERSION}/tla2tools.jar"
           echo "${TLA_SHA256}  $HOME/.local/share/tla/tla2tools.jar" | sha256sum -c -
-      - name: Run all 12 TLA+ specs
+      - name: Run all 13 TLA+ specs
         working-directory: crates/xrpl-formal
         run: make tla
 

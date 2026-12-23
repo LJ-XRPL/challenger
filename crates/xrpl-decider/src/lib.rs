@@ -214,28 +214,29 @@ impl MiniJevDecider {
         if !d_h.iter().all(|v| v.is_finite()) {
             return;
         }
+        const WEIGHT_BOUND: f32 = 32.0;
         let lr = self.lr;
         for c in 0..OUT_DIM {
             let db2 = lr * d_logits[c];
             if db2.is_finite() {
-                self.b2[c] -= db2;
+                self.b2[c] = (self.b2[c] - db2).clamp(-WEIGHT_BOUND, WEIGHT_BOUND);
             }
             for j in 0..HIDDEN_DIM {
                 let dw2 = lr * d_logits[c] * h[j];
                 if dw2.is_finite() {
-                    self.w2[c][j] -= dw2;
+                    self.w2[c][j] = (self.w2[c][j] - dw2).clamp(-WEIGHT_BOUND, WEIGHT_BOUND);
                 }
             }
         }
         for j in 0..HIDDEN_DIM {
             let db1 = lr * d_h[j];
             if db1.is_finite() {
-                self.b1[j] -= db1;
+                self.b1[j] = (self.b1[j] - db1).clamp(-WEIGHT_BOUND, WEIGHT_BOUND);
             }
             for i in 0..IN_DIM {
                 let dw1 = lr * d_h[j] * x[i];
                 if dw1.is_finite() {
-                    self.w1[j][i] -= dw1;
+                    self.w1[j][i] = (self.w1[j][i] - dw1).clamp(-WEIGHT_BOUND, WEIGHT_BOUND);
                 }
             }
         }
@@ -256,11 +257,17 @@ fn sigmoid(z: f32) -> f32 {
 
 fn softmax(logits: &[f32; OUT_DIM]) -> [f32; OUT_DIM] {
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    if !max.is_finite() {
+        return [1.0 / OUT_DIM as f32; OUT_DIM];
+    }
     let mut exps = [0.0f32; OUT_DIM];
     let mut sum = 0.0f32;
     for i in 0..OUT_DIM {
         exps[i] = (logits[i] - max).exp();
         sum += exps[i];
+    }
+    if !sum.is_finite() || sum <= 0.0 {
+        return [1.0 / OUT_DIM as f32; OUT_DIM];
     }
     for e in &mut exps {
         *e /= sum;
@@ -353,5 +360,27 @@ mod tests {
         let healthy = d.classify_peer(&peer(35.0, 0.35, 0.9, 0.0, 0.0));
         assert_eq!(healthy.value, PeerAction::Keep);
         assert!(healthy.prob.is_finite() && healthy.confidence > 0.85);
+    }
+
+    #[test]
+    fn sustained_online_sgd_keeps_weights_bounded_and_probabilities_finite() {
+        let mut d = MiniJevDecider::new();
+        let sample = peer(100.0, 0.5, 0.5, 0.1, 0.1);
+        for step in 0..10_000usize {
+            let target = PeerAction::ALL[step % OUT_DIM];
+            d.update_peer_outcome(&sample, target);
+        }
+        for w in d.w1.iter().flatten().chain(d.b1.iter()).chain(d.w2.iter().flatten()).chain(d.b2.iter()) {
+            assert!(w.is_finite() && w.abs() <= 32.0, "weight out of bounds: {w}");
+        }
+        let decision = d.classify_peer(&sample);
+        assert!(decision.prob.is_finite() && (0.0..=1.0).contains(&decision.prob));
+        assert!(decision.confidence.is_finite() && (0.0..=1.0).contains(&decision.confidence));
+
+        // Direct softmax guard on non-finite logits returns a valid uniform distribution.
+        let probs = softmax(&[f32::INFINITY, f32::INFINITY, 0.0, f32::NAN]);
+        for p in probs {
+            assert!(p.is_finite() && (p - 0.25).abs() < 1e-6);
+        }
     }
 }

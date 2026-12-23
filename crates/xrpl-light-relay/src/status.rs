@@ -106,9 +106,19 @@ fn is_internal_metrics_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let o = v4.octets();
-            v4.is_private() || (o[0] == 100 && (o[1] & 0xc0) == 64)
+            v4.is_private() || v4.is_link_local() || (o[0] == 100 && (o[1] & 0xc0) == 64)
         }
-        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                let o = mapped.octets();
+                return mapped.is_loopback()
+                    || mapped.is_private()
+                    || mapped.is_link_local()
+                    || (o[0] == 100 && (o[1] & 0xc0) == 64);
+            }
+            let seg0 = v6.segments()[0];
+            (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+        }
     }
 }
 

@@ -4,6 +4,7 @@
 //! verify UNL manifests, `VAL\0` validator signatures, 80% quorum, `LWR\0` headers, and
 //! 16-way SHAMap Merkle proofs natively on-device.
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use xrpl_light_core::{account_to_keylet_hex, fee_settings_keylet_hex, LightVerifier};
@@ -12,8 +13,25 @@ uniffi::setup_scaffolding!();
 
 const MAX_UNL_JSON: usize = 2 * 1024 * 1024;
 const MAX_HASH_HEX: usize = 128;
-const MAX_PROOF_NODES: usize = 64;
+const MAX_ADDRESS_LEN: usize = 128;
+const MAX_MANIFEST_BYTES: usize = 16 * 1024;
+const MAX_VALIDATION_BYTES: usize = 16 * 1024;
+const MAX_LEDGER_HEADER_BYTES: usize = 256;
+/// Maximum SHAMap inclusion proof node count: up to 64 inner nodes (`MAX_DEPTH`) plus 1 leaf.
+const MAX_PROOF_NODES: usize = 65;
 const MAX_PROOF_TOTAL_BYTES: usize = 256 * 1024;
+
+fn ffi_catch_unwind<T>(f: impl FnOnce() -> Result<T, FfiLightError>) -> Result<T, FfiLightError> {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        Err(FfiLightError::Verification {
+            msg: "internal verifier panic caught at FFI boundary".to_owned(),
+        })
+    })
+}
+
+fn saturating_u32(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
 
 fn check_max_len(label: &str, len: usize, max: usize) -> Result<(), FfiLightError> {
     if len > max {
@@ -189,8 +207,8 @@ fn map_validation_result(r: xrpl_light_core::ValidationResult) -> FfiValidationR
         ledger_seq: r.ledger_seq,
         validator_master: r.validator_master,
         signing_key: r.signing_key,
-        quorum_count: r.quorum_count as u32,
-        quorum_required: r.quorum_required as u32,
+        quorum_count: saturating_u32(r.quorum_count),
+        quorum_required: saturating_u32(r.quorum_required),
         quorum_met: r.quorum_met,
         total_verified_sigs: r.total_verified_sigs,
     }
@@ -201,14 +219,16 @@ impl ChallengerLightVerifier {
     /// Creates a new verifier pinned to `publisher_key_hex` (33-byte hex public key).
     #[uniffi::constructor]
     pub fn new(publisher_key_hex: String) -> Result<Self, FfiLightError> {
-        check_max_len(
-            "publisher_key_hex",
-            publisher_key_hex.trim().len(),
-            MAX_HASH_HEX,
-        )?;
-        let v = LightVerifier::new(&publisher_key_hex)?;
-        Ok(Self {
-            inner: RwLock::new(v),
+        ffi_catch_unwind(|| {
+            check_max_len(
+                "publisher_key_hex",
+                publisher_key_hex.trim().len(),
+                MAX_HASH_HEX,
+            )?;
+            let v = LightVerifier::new(&publisher_key_hex)?;
+            Ok(Self {
+                inner: RwLock::new(v),
+            })
         })
     }
 
@@ -218,22 +238,27 @@ impl ChallengerLightVerifier {
         unl_json: String,
         now_ripple_epoch: u32,
     ) -> Result<FfiUnlSummary, FfiLightError> {
-        check_max_len("unl_json", unl_json.len(), MAX_UNL_JSON)?;
-        let mut guard = self.write_inner()?;
-        let s = guard.ingest_unl(&unl_json, now_ripple_epoch)?;
-        Ok(FfiUnlSummary {
-            sequence: s.sequence,
-            expiration: s.expiration,
-            validator_count: s.validator_count as u32,
-            quorum_required: s.quorum_required as u32,
-            manifests_verified: s.manifests_verified as u32,
+        ffi_catch_unwind(|| {
+            check_max_len("unl_json", unl_json.len(), MAX_UNL_JSON)?;
+            let mut guard = self.write_inner()?;
+            let s = guard.ingest_unl(&unl_json, now_ripple_epoch)?;
+            Ok(FfiUnlSummary {
+                sequence: s.sequence,
+                expiration: s.expiration,
+                validator_count: saturating_u32(s.validator_count),
+                quorum_required: saturating_u32(s.quorum_required),
+                manifests_verified: saturating_u32(s.manifests_verified),
+            })
         })
     }
 
     /// Cryptographically verifies a live `TMManifest` (`MNF\0`) blob.
     pub fn ingest_manifest_bytes(&self, bytes: Vec<u8>) -> Result<bool, FfiLightError> {
-        let mut guard = self.write_inner()?;
-        Ok(guard.ingest_manifest_bytes(&bytes))
+        ffi_catch_unwind(|| {
+            check_max_len("manifest bytes", bytes.len(), MAX_MANIFEST_BYTES)?;
+            let mut guard = self.write_inner()?;
+            Ok(guard.ingest_manifest_bytes(&bytes))
+        })
     }
 
     /// Verifies a raw `STValidation` signature (`VAL\0`) and updates 80% UNL quorum.
@@ -241,9 +266,17 @@ impl ChallengerLightVerifier {
         &self,
         bytes: Vec<u8>,
     ) -> Result<FfiValidationResult, FfiLightError> {
-        let mut guard = self.write_inner()?;
-        let r = guard.verify_validation_bytes(&bytes)?;
-        Ok(map_validation_result(r))
+        ffi_catch_unwind(|| {
+            if bytes.is_empty() {
+                return Err(FfiLightError::Encoding {
+                    msg: "validation bytes must not be empty".to_owned(),
+                });
+            }
+            check_max_len("validation bytes", bytes.len(), MAX_VALIDATION_BYTES)?;
+            let mut guard = self.write_inner()?;
+            let r = guard.verify_validation_bytes(&bytes)?;
+            Ok(map_validation_result(r))
+        })
     }
 
     /// Verifies a raw `STValidation` signature (`VAL\0`) with explicit `±300s` `SigningTime`
@@ -253,9 +286,17 @@ impl ChallengerLightVerifier {
         raw_bytes: Vec<u8>,
         now_ripple_epoch: u32,
     ) -> Result<FfiValidationResult, FfiLightError> {
-        let mut guard = self.write_inner()?;
-        let r = guard.verify_validation_bytes_at(&raw_bytes, now_ripple_epoch)?;
-        Ok(map_validation_result(r))
+        ffi_catch_unwind(|| {
+            if raw_bytes.is_empty() {
+                return Err(FfiLightError::Encoding {
+                    msg: "validation bytes must not be empty".to_owned(),
+                });
+            }
+            check_max_len("validation bytes", raw_bytes.len(), MAX_VALIDATION_BYTES)?;
+            let mut guard = self.write_inner()?;
+            let r = guard.verify_validation_bytes_at(&raw_bytes, now_ripple_epoch)?;
+            Ok(map_validation_result(r))
+        })
     }
 
     /// Verifies a 118-byte (or 150-byte) raw `LedgerHeader` (`LWR\0`).
@@ -263,18 +304,21 @@ impl ChallengerLightVerifier {
         &self,
         bytes: Vec<u8>,
     ) -> Result<FfiHeaderResult, FfiLightError> {
-        let mut guard = self.write_inner()?;
-        let h = guard.verify_ledger_header_bytes(&bytes)?;
-        Ok(FfiHeaderResult {
-            ledger_seq: h.ledger_seq,
-            hash: h.hash,
-            parent_hash: h.parent_hash,
-            account_hash: h.account_hash,
-            tx_hash: h.tx_hash,
-            drops: h.drops,
-            close_time: h.close_time,
-            quorum_validated: h.quorum_validated,
-            parent_linked: h.parent_linked,
+        ffi_catch_unwind(|| {
+            check_max_len("ledger header bytes", bytes.len(), MAX_LEDGER_HEADER_BYTES)?;
+            let mut guard = self.write_inner()?;
+            let h = guard.verify_ledger_header_bytes(&bytes)?;
+            Ok(FfiHeaderResult {
+                ledger_seq: h.ledger_seq,
+                hash: h.hash,
+                parent_hash: h.parent_hash,
+                account_hash: h.account_hash,
+                tx_hash: h.tx_hash,
+                drops: h.drops,
+                close_time: h.close_time,
+                quorum_validated: h.quorum_validated,
+                parent_linked: h.parent_linked,
+            })
         })
     }
 
@@ -286,30 +330,36 @@ impl ChallengerLightVerifier {
         address: String,
         path_nodes: Vec<Vec<u8>>,
     ) -> Result<FfiAccountProof, FfiLightError> {
-        let lh = decode_hash32(&ledger_hash_hex, "ledger_hash")?;
-        check_proof_nodes(&path_nodes)?;
-        let guard = self.read_inner()?;
-        let p = guard.verify_account_proof_bytes(
-            &lh,
-            ledger_header_bytes.as_deref(),
-            &address,
-            &path_nodes,
-        )?;
-        Ok(FfiAccountProof {
-            verified: p.verified,
-            quorum_validated: p.quorum_validated,
-            included: p.included,
-            address: p.address,
-            keylet: p.keylet,
-            ledger_seq: p.ledger_seq,
-            ledger_hash: p.ledger_hash,
-            account_hash: p.account_hash,
-            path_depth: p.path_depth as u32,
-            balance_drops: p.balance_drops,
-            balance_xrp: p.balance_xrp,
-            sequence: p.sequence,
-            owner_count: p.owner_count,
-            flags: p.flags,
+        ffi_catch_unwind(|| {
+            let lh = decode_hash32(&ledger_hash_hex, "ledger_hash")?;
+            check_max_len("address", address.len(), MAX_ADDRESS_LEN)?;
+            if let Some(ref hdr) = ledger_header_bytes {
+                check_max_len("ledger header bytes", hdr.len(), MAX_LEDGER_HEADER_BYTES)?;
+            }
+            check_proof_nodes(&path_nodes)?;
+            let guard = self.read_inner()?;
+            let p = guard.verify_account_proof_bytes(
+                &lh,
+                ledger_header_bytes.as_deref(),
+                &address,
+                &path_nodes,
+            )?;
+            Ok(FfiAccountProof {
+                verified: p.verified,
+                quorum_validated: p.quorum_validated,
+                included: p.included,
+                address: p.address,
+                keylet: p.keylet,
+                ledger_seq: p.ledger_seq,
+                ledger_hash: p.ledger_hash,
+                account_hash: p.account_hash,
+                path_depth: saturating_u32(p.path_depth),
+                balance_drops: p.balance_drops,
+                balance_xrp: p.balance_xrp,
+                sequence: p.sequence,
+                owner_count: p.owner_count,
+                flags: p.flags,
+            })
         })
     }
 
@@ -321,23 +371,28 @@ impl ChallengerLightVerifier {
         keylet_hex: String,
         path_nodes: Vec<Vec<u8>>,
     ) -> Result<FfiStateProof, FfiLightError> {
-        let lh = decode_hash32(&ledger_hash_hex, "ledger_hash")?;
-        let key = decode_hash32(&keylet_hex, "keylet")?;
-        check_proof_nodes(&path_nodes)?;
-        let guard = self.read_inner()?;
-        let p = guard.verify_state_proof_bytes(
-            &lh,
-            header_bytes_opt.as_deref(),
-            &key,
-            &path_nodes,
-        )?;
-        Ok(FfiStateProof {
-            included: p.entry.is_some(),
-            quorum_validated: p.quorum_validated,
-            ledger_seq: p.header.ledger_seq,
-            ledger_hash: hex::encode(p.header.hash),
-            raw_sle_opt: p.raw_sle,
-            path_depth: p.path_depth as u32,
+        ffi_catch_unwind(|| {
+            let lh = decode_hash32(&ledger_hash_hex, "ledger_hash")?;
+            let key = decode_hash32(&keylet_hex, "keylet")?;
+            if let Some(ref hdr) = header_bytes_opt {
+                check_max_len("ledger header bytes", hdr.len(), MAX_LEDGER_HEADER_BYTES)?;
+            }
+            check_proof_nodes(&path_nodes)?;
+            let guard = self.read_inner()?;
+            let p = guard.verify_state_proof_bytes(
+                &lh,
+                header_bytes_opt.as_deref(),
+                &key,
+                &path_nodes,
+            )?;
+            Ok(FfiStateProof {
+                included: p.entry.is_some(),
+                quorum_validated: p.quorum_validated,
+                ledger_seq: p.header.ledger_seq,
+                ledger_hash: hex::encode(p.header.hash),
+                raw_sle_opt: p.raw_sle,
+                path_depth: saturating_u32(p.path_depth),
+            })
         })
     }
 
@@ -349,45 +404,57 @@ impl ChallengerLightVerifier {
         tx_hash_hex: String,
         path_nodes: Vec<Vec<u8>>,
     ) -> Result<FfiTxProof, FfiLightError> {
-        let lh = decode_hash32(&ledger_hash_hex, "ledger_hash")?;
-        let tx_hash = decode_hash32(&tx_hash_hex, "tx_hash")?;
-        check_proof_nodes(&path_nodes)?;
-        let guard = self.read_inner()?;
-        let p = guard.verify_tx_proof_bytes(
-            &lh,
-            header_bytes_opt.as_deref(),
-            &tx_hash,
-            &path_nodes,
-        )?;
-        Ok(FfiTxProof {
-            included: p.tx.is_some(),
-            quorum_validated: p.quorum_validated,
-            ledger_seq: p.header.ledger_seq,
-            ledger_hash: hex::encode(p.header.hash),
-            tx_hash: hex::encode(tx_hash),
-            raw_tx_opt: p.raw_tx,
-            raw_meta_opt: p.raw_meta,
-            path_depth: p.path_depth as u32,
+        ffi_catch_unwind(|| {
+            let lh = decode_hash32(&ledger_hash_hex, "ledger_hash")?;
+            let tx_hash = decode_hash32(&tx_hash_hex, "tx_hash")?;
+            if let Some(ref hdr) = header_bytes_opt {
+                check_max_len("ledger header bytes", hdr.len(), MAX_LEDGER_HEADER_BYTES)?;
+            }
+            check_proof_nodes(&path_nodes)?;
+            let guard = self.read_inner()?;
+            let p = guard.verify_tx_proof_bytes(
+                &lh,
+                header_bytes_opt.as_deref(),
+                &tx_hash,
+                &path_nodes,
+            )?;
+            Ok(FfiTxProof {
+                included: p.tx.is_some(),
+                quorum_validated: p.quorum_validated,
+                ledger_seq: p.header.ledger_seq,
+                ledger_hash: hex::encode(p.header.hash),
+                tx_hash: hex::encode(tx_hash),
+                raw_tx_opt: p.raw_tx,
+                raw_meta_opt: p.raw_meta,
+                path_depth: saturating_u32(p.path_depth),
+            })
         })
     }
 
     /// Returns `true` if the publisher is revoked or the loaded UNL is expired at `now_ripple_epoch`.
     pub fn is_unl_expired(&self, now_ripple_epoch: u32) -> Result<bool, FfiLightError> {
-        let guard = self.read_inner()?;
-        Ok(guard.is_unl_expired(now_ripple_epoch))
+        ffi_catch_unwind(|| {
+            let guard = self.read_inner()?;
+            Ok(guard.is_unl_expired(now_ripple_epoch))
+        })
     }
 
     /// Returns the latest quorum-validated ledger sequence number (or `0` if none yet).
     pub fn latest_quorum_seq(&self) -> Result<u32, FfiLightError> {
-        let guard = self.read_inner()?;
-        Ok(guard.latest_quorum_tip().map_or(0, |(_, seq)| seq))
+        ffi_catch_unwind(|| {
+            let guard = self.read_inner()?;
+            Ok(guard.latest_quorum_tip().map_or(0, |(_, seq)| seq))
+        })
     }
 }
 
 /// Converts a classic `r...` XRPL address into its 32-byte `AccountRoot` SHAMap keylet hex.
 #[uniffi::export]
 pub fn account_to_keylet(address: String) -> Result<String, FfiLightError> {
-    account_to_keylet_hex(&address).map_err(Into::into)
+    ffi_catch_unwind(|| {
+        check_max_len("address", address.len(), MAX_ADDRESS_LEN)?;
+        account_to_keylet_hex(&address).map_err(Into::into)
+    })
 }
 
 /// Returns the canonical 32-byte `FeeSettings` SHAMap keylet hex.
@@ -499,6 +566,128 @@ mod tests {
                 vec![vec![0u8; MAX_PROOF_TOTAL_BYTES + 1]],
             ),
             Err(FfiLightError::Encoding { .. })
+        ));
+    }
+
+    #[test]
+    fn ffi_rejects_zero_length_and_oversized_buffers_on_every_entrypoint() {
+        let v = ChallengerLightVerifier::new(xrpl_light_core::MAINNET_PUBLISHER_KEY.to_owned())
+            .unwrap();
+        let fake_hash = "aa".repeat(32);
+
+        // Zero-length buffers fail cleanly without panicking.
+        assert!(!v.ingest_manifest_bytes(Vec::new()).unwrap());
+        assert!(matches!(
+            v.verify_validation_bytes(Vec::new()),
+            Err(FfiLightError::Encoding { .. })
+        ));
+        assert!(matches!(
+            v.verify_validation_bytes_at(Vec::new(), 800_000_000),
+            Err(FfiLightError::Encoding { .. })
+        ));
+        assert!(matches!(
+            v.verify_ledger_header_bytes(Vec::new()),
+            Err(FfiLightError::Encoding { .. })
+        ));
+        assert!(matches!(
+            v.ingest_unl(String::new(), 800_000_000),
+            Err(FfiLightError::Encoding { .. })
+        ));
+        assert!(matches!(
+            account_to_keylet(String::new()),
+            Err(FfiLightError::Encoding { .. })
+        ));
+
+        // Oversized inputs are rejected before decoding/verifying on every FFI entrypoint.
+        assert!(matches!(
+            v.ingest_manifest_bytes(vec![0u8; MAX_MANIFEST_BYTES + 1]),
+            Err(FfiLightError::Encoding { .. })
+        ));
+        assert!(matches!(
+            v.verify_validation_bytes(vec![0u8; MAX_VALIDATION_BYTES + 1]),
+            Err(FfiLightError::Encoding { .. })
+        ));
+        assert!(matches!(
+            v.verify_validation_bytes_at(vec![0u8; MAX_VALIDATION_BYTES + 1], 800_000_000),
+            Err(FfiLightError::Encoding { .. })
+        ));
+        assert!(matches!(
+            v.verify_ledger_header_bytes(vec![0u8; MAX_LEDGER_HEADER_BYTES + 1]),
+            Err(FfiLightError::Encoding { .. })
+        ));
+        assert!(matches!(
+            v.verify_account_proof(
+                fake_hash.clone(),
+                Some(vec![0u8; MAX_LEDGER_HEADER_BYTES + 1]),
+                "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh".to_owned(),
+                vec![],
+            ),
+            Err(FfiLightError::Encoding { .. })
+        ));
+        assert!(matches!(
+            v.verify_account_proof(
+                fake_hash.clone(),
+                None,
+                "r".repeat(MAX_ADDRESS_LEN + 1),
+                vec![],
+            ),
+            Err(FfiLightError::Encoding { .. })
+        ));
+        assert!(matches!(
+            v.verify_state_proof(
+                fake_hash.clone(),
+                Some(vec![0u8; MAX_LEDGER_HEADER_BYTES + 1]),
+                fee_settings_keylet(),
+                vec![],
+            ),
+            Err(FfiLightError::Encoding { .. })
+        ));
+        assert!(matches!(
+            v.verify_tx_proof(
+                fake_hash,
+                Some(vec![0u8; MAX_LEDGER_HEADER_BYTES + 1]),
+                "bb".repeat(32),
+                vec![],
+            ),
+            Err(FfiLightError::Encoding { .. })
+        ));
+        assert!(matches!(
+            account_to_keylet("r".repeat(MAX_ADDRESS_LEN + 1)),
+            Err(FfiLightError::Encoding { .. })
+        ));
+        // Maximum-depth SHAMap proof has 64 inner nodes + 1 leaf = 65 nodes; 66 must be rejected.
+        assert!(check_proof_nodes(&vec![vec![0u8; 32]; 65]).is_ok());
+        assert!(matches!(
+            check_proof_nodes(&vec![vec![0u8; 32]; 66]),
+            Err(FfiLightError::Encoding { .. })
+        ));
+    }
+
+    #[test]
+    fn ffi_catch_unwind_and_poisoned_lock_never_unwind() {
+        let caught: Result<(), FfiLightError> = ffi_catch_unwind(|| {
+            panic!("simulated internal panic");
+        });
+        assert!(matches!(caught, Err(FfiLightError::Verification { .. })));
+
+        // Poisoning the internal RwLock returns a clean Verification error instead of panicking.
+        let v = ChallengerLightVerifier::new(xrpl_light_core::MAINNET_PUBLISHER_KEY.to_owned())
+            .unwrap();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = v.inner.write().unwrap();
+            panic!("poison write lock");
+        }));
+        assert!(matches!(
+            v.latest_quorum_seq(),
+            Err(FfiLightError::Verification { .. })
+        ));
+        assert!(matches!(
+            v.is_unl_expired(800_000_000),
+            Err(FfiLightError::Verification { .. })
+        ));
+        assert!(matches!(
+            v.ingest_manifest_bytes(vec![1, 2, 3]),
+            Err(FfiLightError::Verification { .. })
         ));
     }
 }
