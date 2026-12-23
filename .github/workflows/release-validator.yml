@@ -50,7 +50,8 @@ jobs:
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -145,7 +146,7 @@ jobs:
           tar -xzf artifacts/challenger-linux-arm64.tar.gz -C docker-ctx/bin/arm64
           cp /etc/ssl/certs/ca-certificates.crt docker-ctx/ca-certificates.crt
           cat > docker-ctx/Dockerfile <<'EOF'
-          FROM ubuntu:24.04
+          FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
           ARG BIN_DIR
           COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
           COPY --chmod=755 bin/${BIN_DIR}/challenger /usr/local/bin/challenger

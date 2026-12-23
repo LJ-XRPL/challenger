@@ -18,6 +18,11 @@ on:
       - "tools/xrpl-pitwall/**"
       - "scripts/verify-all.sh"
       - "Cargo.lock"
+      - "crates/xrpl-formal/Cargo.lock"
+      - "crates/xrpl-light-ffi/Cargo.lock"
+      - "crates/xrpl-light-wasm/Cargo.lock"
+      - "crates/challenger-mesh/Cargo.lock"
+      - "bench/storebench/Cargo.lock"
       - ".github/workflows/formal-verify.yml"
   pull_request:
     branches: ["main"]
@@ -130,6 +135,19 @@ jobs:
       - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Audit excluded & standalone Cargo.lock files
+        run: |
+          cargo install --locked --version 0.23.0 cargo-audit
+          for lockfile in \
+            crates/xrpl-formal/Cargo.lock \
+            crates/xrpl-light-ffi/Cargo.lock \
+            crates/xrpl-light-wasm/Cargo.lock \
+            crates/challenger-mesh/Cargo.lock \
+            bench/storebench/Cargo.lock; do
+            echo "Auditing ${lockfile}..."
+            cargo audit --deny yanked -f "${lockfile}"
+          done
 
   closed-loop-gate:
     name: Closed-Loop Verification Gate

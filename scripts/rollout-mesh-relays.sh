@@ -9,9 +9,19 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/challenger_mainnet}"
-SSH_OPTS=(-i "$SSH_KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10)
+SSH_KNOWN_HOSTS="${SSH_KNOWN_HOSTS:-$HOME/.ssh/known_hosts}"
+SSH_OPTS=(-i "$SSH_KEY" -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=${SSH_KNOWN_HOSTS}" -o ConnectTimeout=10)
 STAGE_CTR="challenger-light-smoke-stage"
 STAGE_PORT="18448"
+SMOKE_TMP_HTML=""
+
+cleanup_all() {
+  if [[ -n "${SMOKE_TMP_HTML:-}" ]]; then
+    rm -f "$SMOKE_TMP_HTML"
+    SMOKE_TMP_HTML=""
+  fi
+}
+trap cleanup_all EXIT
 
 smoke_check_http() {
   local base_url="$1"
@@ -19,9 +29,12 @@ smoke_check_http() {
   echo "  [smoke] Checking ${label} (${base_url})..."
 
   # 1. GET / must return 200 text/html with <html
-  local root_ct
-  root_ct=$(curl -fsS -m 5 -D - -o /tmp/challenger-smoke-root.html "${base_url}/" | tr -d '\r' | awk -F': ' 'tolower($1)=="content-type"{print tolower($2)}' | tail -n1)
-  if [[ "$root_ct" != *"text/html"* ]] || ! grep -qi "<html" /tmp/challenger-smoke-root.html; then
+  local root_ct tmp_html
+  tmp_html=$(mktemp -t challenger-smoke-root.XXXXXX.html)
+  SMOKE_TMP_HTML="$tmp_html"
+  trap 'rm -f "${tmp_html:-}"; SMOKE_TMP_HTML=""' RETURN
+  root_ct=$(curl -fsS -m 5 -D - -o "$tmp_html" "${base_url}/" | tr -d '\r' | awk -F': ' 'tolower($1)=="content-type"{print tolower($2)}' | tail -n1)
+  if [[ "$root_ct" != *"text/html"* ]] || ! grep -qi "<html" "$tmp_html"; then
     echo "FAIL: ${label} GET / did not return HTML (content-type=${root_ct})" >&2
     return 1
   fi
@@ -44,7 +57,6 @@ smoke_check_http() {
     return 1
   fi
 
-  rm -f /tmp/challenger-smoke-root.html
   echo "  [smoke] PASS: ${label}"
 }
 
@@ -58,11 +70,19 @@ if [[ "${1:-}" == "--rollback" ]]; then
   echo "==> Rolling back challenger-light:latest to challenger-light:prev..."
   sudo -n docker tag challenger-light:prev challenger-light:latest
   (cd /home/luke/sites && sudo -n docker compose up -d --no-build --force-recreate challenger-light)
-  deploy_remote "root@5.78.219.226" "/opt/challenger-relay" "challenger-relay" &
-  deploy_remote "root@87.99.138.114" "/opt/challenger-relay" "challenger-relay" &
-  deploy_remote "root@5.223.55.175" "/opt/challenger-relay" "challenger-relay" &
-  deploy_remote "test@tests-mac-pro" "/Users/test/.challenger-gcc-relay/docker" "challenger-gcc-relay" &
-  wait
+  pids=()
+  deploy_remote "root@5.78.219.226" "/opt/challenger-relay" "challenger-relay" & pids+=("$!")
+  deploy_remote "root@87.99.138.114" "/opt/challenger-relay" "challenger-relay" & pids+=("$!")
+  deploy_remote "root@5.223.55.175" "/opt/challenger-relay" "challenger-relay" & pids+=("$!")
+  deploy_remote "test@tests-mac-pro" "/Users/test/.challenger-gcc-relay/docker" "challenger-gcc-relay" & pids+=("$!")
+  failed=0
+  for pid in "${pids[@]}"; do
+    wait "$pid" || failed=1
+  done
+  if (( failed != 0 )); then
+    echo "FAIL: One or more regional rollbacks failed." >&2
+    exit 1
+  fi
   echo "==> Rollback complete across all 5 regions."
   exit 0
 fi
@@ -73,13 +93,16 @@ if sudo -n docker image inspect challenger-light:latest >/dev/null 2>&1; then
 fi
 
 echo "==> [2/5] Running Rust unit & router tests..."
-(cd "$REPO_ROOT" && cargo test -p xrpl-light-relay)
+(cd "$REPO_ROOT" && cargo test --locked -p xrpl-light-relay)
 
 echo "==> [3/5] Building challenger-light:latest..."
 (cd "$REPO_ROOT" && sudo -n docker build -t challenger-light:latest -f crates/xrpl-light-relay/Dockerfile .)
 
 echo "==> [4/5] Running local staging smoke test on 127.0.0.1:${STAGE_PORT}..."
-cleanup_stage() { sudo -n docker rm -f "$STAGE_CTR" >/dev/null 2>&1 || true; }
+cleanup_stage() {
+  sudo -n docker rm -f "$STAGE_CTR" >/dev/null 2>&1 || true
+  cleanup_all
+}
 trap cleanup_stage EXIT
 cleanup_stage
 sudo -n docker run -d --name "$STAGE_CTR" -p "127.0.0.1:${STAGE_PORT}:8080" \
@@ -88,7 +111,7 @@ sudo -n docker run -d --name "$STAGE_CTR" -p "127.0.0.1:${STAGE_PORT}:8080" \
 sleep 2
 smoke_check_http "http://127.0.0.1:${STAGE_PORT}" "local-staging"
 cleanup_stage
-trap - EXIT
+trap cleanup_all EXIT
 
 echo "==> [5/5] Wave 1 Canary: deploying to us-west (5.78.219.226)..."
 deploy_remote "root@5.78.219.226" "/opt/challenger-relay" "challenger-relay"
@@ -96,11 +119,19 @@ sleep 4
 smoke_check_http "https://us-west.light.lukejudges.com" "canary-us-west"
 
 echo "==> Wave 2: deploying to EU, US-East, APAC, and GCC in parallel..."
-(cd /home/luke/sites && sudo -n docker compose up -d --no-build --force-recreate challenger-light) &
-deploy_remote "root@87.99.138.114" "/opt/challenger-relay" "challenger-relay" &
-deploy_remote "root@5.223.55.175" "/opt/challenger-relay" "challenger-relay" &
-deploy_remote "test@tests-mac-pro" "/Users/test/.challenger-gcc-relay/docker" "challenger-gcc-relay" &
-wait
+pids=()
+(cd /home/luke/sites && sudo -n docker compose up -d --no-build --force-recreate challenger-light) & pids+=("$!")
+deploy_remote "root@87.99.138.114" "/opt/challenger-relay" "challenger-relay" & pids+=("$!")
+deploy_remote "root@5.223.55.175" "/opt/challenger-relay" "challenger-relay" & pids+=("$!")
+deploy_remote "test@tests-mac-pro" "/Users/test/.challenger-gcc-relay/docker" "challenger-gcc-relay" & pids+=("$!")
+failed=0
+for pid in "${pids[@]}"; do
+  wait "$pid" || failed=1
+done
+if (( failed != 0 )); then
+  echo "FAIL: One or more Wave 2 regional deployments failed." >&2
+  exit 1
+fi
 
 sleep 3
 smoke_check_http "http://127.0.0.1:8447" "eu-local"

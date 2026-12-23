@@ -1,7 +1,7 @@
 # Multi-stage hardened image for Challenger (XRPL Rust Validator).
 # Final stage is minimal non-root (UID 65532) Debian slim.
 
-FROM rust:1.89-bookworm AS builder
+FROM rust:1.89-bookworm@sha256:948f9b08a66e7fe01b03a98ef1c7568292e07ec2e4fe90d88c07bb14563c84ff AS builder
 WORKDIR /src
 
 # Build dependencies for vendored OpenSSL (perl, make, gcc)
@@ -19,10 +19,11 @@ ARG RUSTFLAGS=""
 RUN RUSTFLAGS="${RUSTFLAGS}" cargo build --release --locked -p xrpl-validator \
     && strip target/release/challenger
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/*
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && install -d -o 65532 -g 65532 -m 0750 /data
 COPY --from=builder /src/target/release/challenger /usr/local/bin/challenger
 RUN chmod 0555 /usr/local/bin/challenger
 
