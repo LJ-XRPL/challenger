@@ -310,6 +310,18 @@ impl Journal {
         entries: &[Entry],
         durable: bool,
     ) -> Result<(), FlatStateError> {
+        self.rewrite_with_dir_sync(entries, durable, sync_dir)
+    }
+
+    fn rewrite_with_dir_sync<F>(
+        &mut self,
+        entries: &[Entry],
+        durable: bool,
+        dir_sync: F,
+    ) -> Result<(), FlatStateError>
+    where
+        F: FnOnce(&Path) -> io::Result<()>,
+    {
         let tmp = self.dir.join(JOURNAL_TMP);
         let file = OpenOptions::new()
             .read(true)
@@ -326,12 +338,16 @@ impl Journal {
             file.sync_all()?;
         }
         std::fs::rename(&tmp, self.dir.join(JOURNAL_FILE))?;
-        if durable {
-            sync_dir(&self.dir)?;
-        }
+        // Install the newly renamed handle immediately after `rename` succeeds so
+        // `self.file` never stays pinned to the unlinked old journal inode if
+        // `dir_sync` subsequently fails. Leave `dirty = true` until `dir_sync` succeeds.
         self.file = file;
         self.len = buf.len() as u64;
-        self.dirty.store(!durable, Ordering::Release);
+        self.dirty.store(true, Ordering::Release);
+        if durable {
+            dir_sync(&self.dir)?;
+            self.dirty.store(false, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -395,5 +411,38 @@ mod tests {
         let mut flipped = bytes.clone();
         flipped[20] ^= 0x40;
         assert!(parse_entries(&flipped).0.is_empty());
+    }
+
+    #[test]
+    fn rewrite_failed_dir_sync_still_switches_to_new_inode() {
+        let dir =
+            std::env::temp_dir().join(format!("bonneville-journal-h1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut j = Journal::create(&dir).unwrap();
+        j.append(&sample(1)).unwrap();
+
+        let err = j
+            .rewrite_with_dir_sync(&[sample(2)], true, |_| {
+                Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "injected sync_dir failure",
+                ))
+            })
+            .unwrap_err();
+        assert!(matches!(err, FlatStateError::Io(_)));
+        assert!(j.dirty.load(Ordering::Acquire));
+
+        // Subsequent appends MUST go to the newly renamed journal file, not the unlinked old inode.
+        j.append(&sample(3)).unwrap();
+        drop(j);
+
+        let (_j2, entries) = Journal::open(&dir).unwrap().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].seq, 2);
+        assert_eq!(entries[1].seq, 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

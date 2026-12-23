@@ -51,6 +51,10 @@ mod proptests_consensus_engine;
 #[cfg(all(test, not(miri)))]
 mod proptests_light;
 #[cfg(all(test, not(miri)))]
+mod proptests_bonneville;
+#[cfg(all(test, not(miri)))]
+mod proptests_overlay_archive;
+#[cfg(all(test, not(miri)))]
 mod proptests_tx_engine;
 #[cfg(all(test, not(miri)))]
 mod proptests_tx_engine_ext;

@@ -20,19 +20,21 @@ Run with `make tla`:
 | `specs/XRPLConsensus.tla` | 4,559,952 | 665,664 | `TypeOK`, `Agreement` (no conflicting honest validations), `NoHonestEquivocation` (`SeqEnforcer`), `AvalancheBounds` | **PROVEN** (0 errors) |
 | `specs/PreferredBranch.tla` | 24,577 | 4,096 | `TypeOK`, `NoSplitQuorum` (conflicting forks cannot both reach 80%), `QuorumImpliesPreferred` | **PROVEN** (0 errors) |
 | `specs/NegativeUNL.tla` | 19,486,171 | 905,418 | `TypeOK`, `DisabledBound` (`|Disabled| <= (N-1)/4`), `EffectiveQuorumSafety` (`2*Q_eff > N + |Byzantine|`), `AcquiringExcludesPartialAndDisabled`, `PartialAndNegativeUNLNeverPreempt` | **PROVEN** (0 errors) |
-| `specs/BonnevilleCrash.tla` | 77,616 | 22,677 | `TypeOK`, `DurableMatchesCommitted`, `NoTornCommit`, `CheckpointIntegrity`, `CompactionGuardMutualExclusion` (`compaction_commit_in_flight` + `checkpoint.tmp` vs `checkpoint.state.<gen>.tmp` isolation across `reseed_bulk_load`), `StaleCompactionNeverOverwritesCheckpoint` | **PROVEN** (0 errors) |
+| `specs/BonnevilleCrash.tla` | 367,798 | 89,851 | `TypeOK`, `DurableMatchesCommitted`, `NoTornCommit`, `CheckpointIntegrity`, `CompactionGuardMutualExclusion`, `StaleCompactionNeverOverwritesCheckpoint`, `AtomicCompactionPrepare`, `NoLostReplacementHeader`, `CrashRecoveryPreservesCanonicalHeader` (persisted journal scan vs ghost oracle), `CheckpointAcyclicity` (explicit arena graph reachability) | **PROVEN** (0 errors) |
 | `specs/LedgerSync.tla` | 82 | 40 | `TypeOK`, ledger catchup/sync convergence and validated-prefix monotonicity | **PROVEN** (0 errors) |
 | `specs/PaymentSandbox.tla` | 18 | 18 | `TypeOK`, deferred-credit isolation and atomic rollback/apply semantics | **PROVEN** (0 errors) |
 | `specs/TicketPool.tla` | 1,177 | 343 | `TypeOK`, non-double-spend and monotonic ticket allocation/consumption invariants | **PROVEN** (0 errors) |
 | `specs/OnlineDelete.tla` | 3,378 | 688 | `TypeOK`, `OnlineDeleteNeverPrunesTip`, `OnlineDeleteNeverPrunesPinnedSnapshot`, `RetentionWindowPreserved` | **PROVEN** (0 errors) |
-| `specs/ConsensusLifecycle.tla` | 2,466,448 | 302,540 | `TypeOK`, `NoDoubleSignAcrossRounds`, `AcceptedRequiresQuorumOrSolo`, `SwitchLCLResetsToOpen` | **PROVEN** (0 errors) |
+| `specs/ConsensusLifecycle.tla` | 9,324,748 | 523,636 | `TypeOK`, `NoDoubleSignAcrossRounds`, `AcceptedRequiresQuorumOrSolo`, `SwitchLCLResetsToOpen`, `PhaseOpenCloseParity`, `ValidationCountsConsistent` (incremental vs oracle), `TruncatedTrieSpanNonZeroPreferred` (real `ZeroHashTip` fallback), `BadSeqNeverMutatesValidatedState` (non-blocking), `OpenToEstablishRequiresShouldClose`, `AcceptRoundRequiresActiveQuorum` | **PROVEN** (0 errors) |
 | `specs/ValidatorLifecycle.tla` | 19,241 | 3,752 | `TypeOK`, `SyncBeforeValidate`, `NoEquivocationAcrossCrashRestart`, `QuorumOverrideAlwaysPositive` | **PROVEN** (0 errors) |
+| `specs/Txrr2Gossip.tla` | 1,123,002 | 102,904 | `TypeOK`, `NoDroppedTxOnShed`, `BoundedPullAmplification` (bounded announcements + re-announce), `BoundedEagerFanout` (dynamic low-RTT + rotated eager selection), `CompactTxSetRootIntegrity` *(prospective XLS-txrr2 spec)* | **PROVEN** (0 errors) |
+| `specs/MeshProbeScheduler.tla` | 4,397,931 | 392,869 | `TypeOK`, `NoStaleHealthOverwrite`, `NoUrlTogglePriorityJump`, `NoSlowLorisStarvation` (variable admissions, timeout permit occupancy, clock stuttering) | **PROVEN** (0 errors) |
 
 ---
 
 ## 2. Kani Symbolic Proofs on Live Rust Crates (`src/kani_*.rs`)
 
-Run with `make kani-fast` (38/38 verified, 0 failures):
+Run with `make kani-fast` (70/70 verified, 0 failures) and `make kani-extended` (2/2 verified, 0 failures; 72 total):
 
 | Module | Harness | Property Formally Proven (All Symbolic Inputs) | Status |
 |---|---|---|---|
@@ -74,12 +76,46 @@ Run with `make kani-fast` (38/38 verified, 0 failures):
 | `src/kani_archive.rs` | `proof_archive_decode_footer_arbitrary_no_panic` | `challenger_archive::pack::decode_footer` never panics on arbitrary bytes | **VERIFIED** |
 | `src/kani_archive.rs` | `proof_archive_read_ledger_corrupt_slot_no_panic` | `read_ledger_from_pack_with_dict` never panics or OOB-indexes on corrupt slot offsets/lengths | **VERIFIED** |
 | `src/kani_archive.rs` | `proof_archive_bloom_index_in_bounds` | `CHALBLOOM` bit/byte indexing stays strictly within allocated filter bounds | **VERIFIED** |
+| `src/kani_consensus.rs` | `proof_should_close_ledger_rippled_parity` | Production `should_close_ledger` matches `XRPLF/rippled` `Consensus.cpp:47-84` across all symbolic timing/proposer inputs | **VERIFIED** |
+| `src/kani_consensus.rs` | `proof_validation_tracker_mismatched_seq_bad_seq_no_mutation` | Production `check_validation_pre_mutation` + `SeqEnforcer`: mismatched seq returns `ValStatus::BadSeq` with zero mutation and preserves subsequent valid advance | **VERIFIED** |
+| `src/kani_consensus.rs` | `proof_consensus_timing_resolution_and_timer_monotonic` | Production close-time resolution & consensus timer monotonicity | **VERIFIED** |
+| `src/kani_consensus.rs` | `proof_check_consensus_bounds_and_monotonic_convergence` | Production `check_consensus` classification (`Yes`/`MovedOn`/`Expired`/`No`), zero-proposer & solo-UNL bounds without artificial `finished <= proposers` coupling | **VERIFIED** |
+| `src/kani_consensus.rs` | `proof_ledger_trie_get_preferred_no_zero_hash_on_truncated_spans` *(extended)* | Production `LedgerTrie::get_preferred` over shared positive-seq ancestor + truncated competing spans always returns `Some` non-zero tip with exact equal-support fallback | **VERIFIED** |
+| `src/kani_dispute.rs` | `proof_disputed_tx_stable_under_byzantine_minority_flips` | Production `apply_peer_vote_delta` + `update_dispute_vote` stability under Byzantine minority flips | **VERIFIED** |
+| `src/kani_invariants.rs` | `proof_invariant_xrp_not_created_and_fee_check_deltas` | Production `check_transaction_fee_predicate` + `check_xrp_not_created_delta` (`i128` signed drop conservation) with 4/4 `cover!` | **VERIFIED** |
+| `src/kani_invariants.rs` | `proof_invariant_no_bad_offers_symbolic_deltas` | Production `check_offer_amounts_valid` across `Xrp`/`Iou`/`Mpt` with 2/2 `cover!` | **VERIFIED** |
+| `src/kani_invariants.rs` | `proof_invariant_no_zero_escrow_all_asset_types` | Production `check_escrow_amount_valid` across `Xrp`/`Iou`/`Mpt` with 2/2 `cover!` | **VERIFIED** |
+| `src/kani_invariants.rs` | `proof_invariant_account_roots_not_deleted_full_matrix` | Production `check_account_roots_not_deleted_rule` across tx types, `TER`, and deletion counts with 2/2 `cover!` | **VERIFIED** |
+| `src/kani_tx_engine.rs` | `proof_tx_engine_cosign_proposal_owner_count_reserve_accounting` | Production `proposal_owner_count_for_tx_type` (10 for Batch, 5 otherwise) + `FeeSettings::account_reserve` monotonicity with 2/2 `cover!` | **VERIFIED** |
+| `src/kani_tx_engine.rs` | `proof_tx_engine_amm_lp_rounding_and_zero_holds_reserve_check` | Production `amm_deposit_zero_holds_reserve_check` + `amm_math` rounding + `FeeSettings::account_reserve`/`xrp_liquid` with 2/2 `cover!` | **VERIFIED** |
+| `src/kani_tx_engine.rs` | `proof_tx_engine_stamount_iou_canonical_and_fee_scaling` | Production `canonicalize_iou` + `LoadFeeTrack::scale_fee_load` bounds and overflow freedom | **VERIFIED** |
+| `src/kani_tx_engine.rs` | `proof_tx_engine_mptoken_key_epoch_monotonicity` | Production `next_mptoken_key_epoch` strict increment, `u32::MAX` saturation rejection (`TecInternal`), and unchanged path with 3/3 `cover!` | **VERIFIED** |
+| `src/kani_shamap.rs` | `proof_shamap_node_id_select_branch_bijection` | Production `select_branch`/`try_select_branch`/`child`/`shared_prefix_len` nibble bijection & sibling disjointness | **VERIFIED** |
+| `src/kani_shamap.rs` | `proof_shamap_get_node_fat_bounded_budget_and_termination` | Production `FatBudget` (`try_push`/`remaining_bytes`/`is_exhausted`) strict `max_nodes`/`max_bytes` bounds & overflow freedom | **VERIFIED** |
+| `src/kani_shamap.rs` | `proof_shamap_wire_and_proof_decode_no_panic` | Production `wire_leaf_key`, `DecodedNode::from_wire_bytes_strict`, `SHAMapNodeID::from_bytes` panic-freedom + valid fixture acceptance | **VERIFIED** |
+| `src/kani_keylet.rs` | `proof_keylet_ripple_state_symmetry_symbolic` | Production `Keylet::ripple_state(a, b, cur) == Keylet::ripple_state(b, a, cur)` canonical preimage ordering over all symbolic inputs | **VERIFIED** |
+| `src/kani_keylet.rs` | `proof_keylet_amm_symmetry_all_issue_variants` | Production `Keylet::amm(a, b) == Keylet::amm(b, a)` across all 9 `Issue` variant pairs | **VERIFIED** |
+| `src/kani_keylet.rs` | `proof_keylet_page_owner_dir_tx_proposal_uniqueness` | Production `Keylet::{page, owner_dir, tx_proposal, account}` canonical preimage uniqueness & cross-namespace domain separation | **VERIFIED** |
+| `src/kani_light.rs` | `proof_light_try_pack_proposal_wire_bounds_and_rejections` | Production `validate_proposal_wire_lengths` + `try_pack_proposal_wire` exact 1024B cap & overflow/oversize rejection | **VERIFIED** |
+| `src/kani_light.rs` | `proof_light_try_pack_proposal_wire_symbolic_payload_roundtrip` | Production `try_pack_proposal_wire` byte-for-byte preservation on symbolic payloads | **VERIFIED** |
+| `src/kani_light.rs` | `proof_light_unl_epoch_bounds_and_active_window` | Production `unl_window_is_active` & `is_unl_expired` across revocation, missing endpoints, `now == 0`, and `[eff, exp)` boundaries | **VERIFIED** |
+| `src/kani_light.rs` | `proof_light_quorum_bft_safety_and_liveness_256` | Production `quorum_required(n)` BFT intersection & liveness for `n in 0..=256` | **VERIFIED** |
+| `src/kani_overlay.rs` | `proof_overlay_max_payload_len_bounds` | Production `MessageType::from_u16` bijection & per-type payload caps over all 65,536 `u16` codes | **VERIFIED** |
+| `src/kani_overlay.rs` | `proof_overlay_try_decode_header_enforces_per_type_limits` | Production `try_decode_header` uncompressed 6B per-type limit & `MtPing` framing enforcement | **VERIFIED** |
+| `src/kani_overlay.rs` | `proof_overlay_try_decode_header_compressed_limits` | Production `try_decode_header` compressed 10B LZ4 marker + compressed/uncompressed limit enforcement | **VERIFIED** |
+| `src/kani_overlay.rs` | `proof_overlay_proto_reader_varint_and_tag_no_panic` | Production `ProtoReader::{read_raw_varint, read_tag}` panic-freedom & malformed varint/wire-type rejection | **VERIFIED** |
+| `src/kani_overlay.rs` | `proof_overlay_proto_reader_read_bytes_bounds_no_panic` | Production `ProtoReader::read_bytes` `MAX_MESSAGE_SIZE` & truncation rejection | **VERIFIED** |
+| `src/kani_overlay.rs` | `proof_overlay_negotiate_protocol_version_maximal_common` | Production `negotiate_protocol_version` soundness, completeness, and maximality | **VERIFIED** |
+| `src/kani_overlay.rs` | `proof_overlay_siphash_2_4_and_short_tx_id_determinism_no_panic` | Production `siphash_2_4` & `short_tx_id` symbolic panic-freedom, repeated-call determinism, equivalence, and RFC test vector | **VERIFIED** |
+| `src/kani_archive.rs` | `proof_archive_parse_xrpp_directory_bounds_and_no_panic` | XRPP directory bounds + 2-segment continuity acceptance/rejection (256B bound, 2/2 `cover!`) | **VERIFIED** |
+| `src/kani_archive.rs` | `proof_archive_bloom_window_and_zero_false_negative` | Production `bloom_insert`/`bloom_contains`/`bloom_set_indices`/`bloom_test_indices` fail-closed length guard, zero-false-negative & monotonicity | **VERIFIED** |
+| `src/kani_archive.rs` | `proof_archive_xtc1_decode_bounded_no_panic` *(extended)* | XTC1 5-byte LEB128 varint + structured nonempty tx decoding (`tx_count >= 1`) & `RECORD_MAX`/`SECTION_MAX` rejection (3/3 `cover!`) | **VERIFIED** |
 
 ---
 
 ## 3. Miri UB & Conformance Verification (`src/conformance.rs`)
 
-Run with `make miri` and `make test` (9/9 passed under Miri; 37/37 total tests passed under `make test`):
+Run with `make miri` and `make test` (14/14 passed under Miri with 0 UB; 64/64 total tests passed under `make test`):
 
 | Test | What It Verifies | Status |
 |---|---|---|
@@ -92,12 +128,17 @@ Run with `make miri` and `make test` (9/9 passed under Miri; 37/37 total tests p
 | `conformance_seq_enforcer_restart_safety` | `SeqEnforcer` restart watermark prevents double-signing | **PASSED (Miri)** |
 | `conformance_shamap_proof_soundness` | SHAMap inclusion/non-inclusion proof verification & tampered-root rejection | **PASSED (Miri)** |
 | `miri_codec_and_fee_track_safety` | Codec VL/XRP edge values & `LoadFeeTrack` scaling under Miri | **PASSED (Miri)** |
+| `miri_crypto_secret_lifecycle_and_zeroize_on_drop` | `#[repr(transparent)]` `SecretKey`/`Seed` zeroize-on-drop memory verification, exact `[REDACTED]` `Debug` output, constant-time Base58Check checksum, Ed25519/secp256k1 sign+verify | **PASSED (Miri)** |
+| `miri_shamap_try_delete_unloaded_rollback_and_fat_bounded` | `SHAMap::try_delete` atomic rollback on `Unloaded` sibling & `get_node_fat_bounded` under Miri | **PASSED (Miri)** |
+| `miri_light_proposal_wire_unl_epoch_and_quorum` | `try_pack_proposal_wire` boundaries, `ingest_unl` epoch/expiry, `quorum_required` under Miri | **PASSED (Miri)** |
+| `miri_overlay_header_proto_reader_and_siphash` | `try_decode_header`, `ProtoReader`/`ProtoWriter`, SipHash-2-4 vectors & `short_tx_id` under Miri | **PASSED (Miri)** |
+| `miri_archive_bloom_insert_and_contains` | `bloom_insert`/`bloom_contains` (20B/32B) zero-UB & fail-closed wrong-size rejection under Miri | **PASSED (Miri)** |
 
 ---
 
 ## 4. Property-Based Testing (`src/proptests.rs`)
 
-Run with `make test` (28/28 proptest suites in `xrpl-formal` + full `xrpl-validator` invariant tests passed):
+Run with `make test` (50/50 proptest & stateful suites in `xrpl-formal` + full `xrpl-validator` invariant tests passed; 64/64 total `xrpl-formal` tests):
 
 | Property | Cases | What It Verifies | Status |
 |---|---|---|---|
@@ -129,6 +170,8 @@ Run with `make test` (28/28 proptest suites in `xrpl-formal` + full `xrpl-valida
 | `prop_disputed_tx_randomized_votes_match_reference_map` | 256 | Live `xrpl_consensus::DisputedTx`: `yays()`/`nays()` match reference `BTreeMap` across 80-op sequences and `avalanche_state` never regresses | **PASSED** |
 | `prop_light_verifier_never_reaches_quorum_below_threshold` | 256 | Live signed-UNL `LightVerifier` (Ed25519+Secp256k1): `< quorum_required()` distinct sigs (plus replays) never reach quorum; rogue/tampered sigs rejected | **PASSED** |
 | `prop_light_verifier_rejects_expired_unl_and_bad_headers` | 256 | Live `LightVerifier` rejects expired/not-yet-effective UNLs and truncated/tampered 150-byte ledger headers | **PASSED** |
+| `proptests_bonneville` (6 stateful & deterministic tests) | 48 each | Stateful `FlatState` ledger/replacement/compaction/abort/drop-replay/`SyncMode::PerLedger`/log-rebuild model vs `BTreeMap` + `SHAMap` oracle + guaranteed 3-phase compaction & abort coverage | **PASSED** |
+| `proptests_overlay_archive` (16 stateful & adversarial tests) | 64–256 | `TxDedupFilter`/`ConsensusDedupCache` shedding & small-capacity boundaries, `TMHaveShortTxs`/`TMGetShortTxs`/`TMTransaction`/`TMValidation` roundtrips & malleability, `SHAMap::try_delete` `Unloaded` rollback & `get_node_fat_bounded`, `CHALBLOOM`/`CHALPACK` fuzzing | **PASSED** |
 | `xrpl-validator::tx_queue::tests` (5 tests) | — | Fee-level/escalation monotonicity & overflow freedom (`u64::MAX`/`u128::MAX`), queue capacity/eviction order, duplicate hash & TTL | **PASSED** |
 | `xrpl-validator::validator_list::tests` (5 tests) | — | Manifest sequence monotonicity, permanent `u32::MAX` revocation, fail-closed wrong-publisher/expired/rollback UNL checks | **PASSED** |
 | `xrpl-validator::sync::{coordinator,peer_model}::tests` (29 tests) | — | Bounded in-flight window, disjoint batches, fail-closed corrupt root/shard rejection, finite peer scores, monotonic capped cooldown | **PASSED** |

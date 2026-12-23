@@ -1,16 +1,16 @@
 //! Kani symbolic proofs for `xrpl-consensus::DisputedTx` vote tallying and avalanche transitions.
 //!
-//! Note: `std::collections::BTreeMap` inside `DisputedTx` causes CBMC state explosion in Kani 0.68.0,
-//! so these harnesses verify the exact `DisputedTx` vote-tally and avalanche state-machine logic
-//! (calling live `ConsensusParms::get_needed_weight` and `ConsensusParms::cutoff`) over bounded
-//! peer tables and symbolic vote counts. Full `DisputedTx` + `BTreeMap` randomized state-machine
-//! checks live in `proptests_consensus::prop_disputed_tx_randomized_votes_match_reference_map`.
+//! Calls the REAL production `xrpl_consensus::dispute::{apply_peer_vote_delta, update_dispute_vote}`
+//! logic (shared directly with `DisputedTx::{set_vote, un_vote, update_vote}`) over bounded
+//! peer slot tables and interleaved vote-update sequences.
 
+use xrpl_consensus::dispute::{apply_peer_vote_delta, update_dispute_vote};
 use xrpl_consensus::parms::{AvalancheState, ConsensusParms};
 
-/// Exact mirror of `xrpl_consensus::dispute::DisputedTx` with a fixed-capacity peer slot table
-/// instead of `BTreeMap<[u8; 20], bool>` so CBMC verifies symbolically in <5s.
-struct DisputedTxModel<const N: usize> {
+/// Bounded peer-table wrapper delegating all vote-tally and avalanche decision logic directly
+/// to the REAL production `apply_peer_vote_delta` and `update_dispute_vote` functions in
+/// `xrpl_consensus::dispute`.
+struct DisputedTxHarness<const N: usize> {
     our_vote: bool,
     yays: usize,
     nays: usize,
@@ -20,7 +20,7 @@ struct DisputedTxModel<const N: usize> {
     avalanche_counter: usize,
 }
 
-impl<const N: usize> DisputedTxModel<N> {
+impl<const N: usize> DisputedTxHarness<N> {
     const fn new(our_vote: bool) -> Self {
         Self {
             our_vote,
@@ -33,81 +33,31 @@ impl<const N: usize> DisputedTxModel<N> {
         }
     }
 
-    /// Mirrors `DisputedTx::set_vote`.
+    /// Delegates directly to production `xrpl_consensus::dispute::apply_peer_vote_delta`.
     fn set_vote(&mut self, peer_idx: usize, votes_yes: bool) -> bool {
-        match &mut self.votes[peer_idx] {
-            None => {
-                self.votes[peer_idx] = Some(votes_yes);
-                if votes_yes {
-                    self.yays += 1;
-                } else {
-                    self.nays += 1;
-                }
-                true
-            }
-            Some(existing) if *existing != votes_yes => {
-                if votes_yes {
-                    self.nays -= 1;
-                    self.yays += 1;
-                } else {
-                    self.yays -= 1;
-                    self.nays += 1;
-                }
-                *existing = votes_yes;
-                true
-            }
-            Some(_) => false,
-        }
+        let prev = self.votes[peer_idx].replace(votes_yes);
+        apply_peer_vote_delta(&mut self.yays, &mut self.nays, prev, Some(votes_yes))
     }
 
-    /// Mirrors `DisputedTx::un_vote`.
+    /// Delegates directly to production `xrpl_consensus::dispute::apply_peer_vote_delta`.
     fn un_vote(&mut self, peer_idx: usize) {
-        if let Some(was_yes) = self.votes[peer_idx].take() {
-            if was_yes {
-                self.yays -= 1;
-            } else {
-                self.nays -= 1;
-            }
-        }
+        let prev = self.votes[peer_idx].take();
+        let _ = apply_peer_vote_delta(&mut self.yays, &mut self.nays, prev, None);
     }
 
-    /// Mirrors `DisputedTx::update_vote`, calling live `ConsensusParms::get_needed_weight`.
+    /// Delegates directly to production `xrpl_consensus::dispute::update_dispute_vote`.
     fn update_vote(&mut self, percent_time: i32, proposing: bool, parms: &ConsensusParms) -> bool {
-        if self.our_vote && self.nays == 0 {
-            return false;
-        }
-        if !self.our_vote && self.yays == 0 {
-            return false;
-        }
-
-        self.avalanche_counter += 1;
-        let (required_pct, new_state) = parms.get_needed_weight(
-            self.avalanche_state,
+        update_dispute_vote(
+            &mut self.our_vote,
+            self.yays,
+            self.nays,
+            &mut self.current_vote_counter,
+            &mut self.avalanche_state,
+            &mut self.avalanche_counter,
             percent_time,
-            self.avalanche_counter,
-            parms.av_min_rounds,
-        );
-        if let Some(next_state) = new_state {
-            self.avalanche_state = next_state;
-            self.avalanche_counter = 0;
-        }
-
-        let new_position = if proposing {
-            let weight = ((self.yays * 100) + if self.our_vote { 100 } else { 0 })
-                / (self.nays + self.yays + 1);
-            weight > required_pct
-        } else {
-            self.yays > self.nays
-        };
-
-        if new_position == self.our_vote {
-            self.current_vote_counter += 1;
-            false
-        } else {
-            self.current_vote_counter = 0;
-            self.our_vote = new_position;
-            true
-        }
+            proposing,
+            parms,
+        )
     }
 }
 
@@ -131,18 +81,21 @@ fn any_avalanche_state() -> AvalancheState {
 fn proof_disputed_tx_vote_tally_no_double_count() {
     const NUM_PEERS: usize = 4;
     let init_vote: bool = kani::any();
-    let mut dtx = DisputedTxModel::<NUM_PEERS>::new(init_vote);
+    let mut dtx = DisputedTxHarness::<NUM_PEERS>::new(init_vote);
     let mut shadow: [Option<bool>; NUM_PEERS] = [None; NUM_PEERS];
+    let parms = ConsensusParms::default();
 
     for _ in 0..6 {
-        let idx: usize = kani::any();
-        kani::assume(idx < NUM_PEERS);
-        let is_set: bool = kani::any();
+        let op: u8 = kani::any();
+        kani::assume(op < 3);
 
         let prev_yays = dtx.yays;
         let prev_nays = dtx.nays;
+        let prev_state = dtx.avalanche_state;
 
-        if is_set {
+        if op == 0 {
+            let idx: usize = kani::any();
+            kani::assume(idx < NUM_PEERS);
             let vote: bool = kani::any();
             let changed = dtx.set_vote(idx, vote);
             match shadow[idx] {
@@ -174,7 +127,9 @@ fn proof_disputed_tx_vote_tally_no_double_count() {
                 }
             }
             shadow[idx] = Some(vote);
-        } else {
+        } else if op == 1 {
+            let idx: usize = kani::any();
+            kani::assume(idx < NUM_PEERS);
             dtx.un_vote(idx);
             match shadow[idx] {
                 None => {
@@ -191,6 +146,16 @@ fn proof_disputed_tx_vote_tally_no_double_count() {
                 }
             }
             shadow[idx] = None;
+        } else {
+            // Interleaved real production `update_dispute_vote` step in the sequence.
+            let percent_time: i32 = kani::any();
+            let proposing: bool = kani::any();
+            let prev_vote = dtx.our_vote;
+            let flipped = dtx.update_vote(percent_time, proposing, &parms);
+            assert_eq!(flipped, dtx.our_vote != prev_vote);
+            assert!(dtx.avalanche_state >= prev_state);
+            assert_eq!(dtx.yays, prev_yays);
+            assert_eq!(dtx.nays, prev_nays);
         }
 
         let mut expected_yays = 0usize;
@@ -218,7 +183,7 @@ fn proof_disputed_tx_unanimous_never_flips() {
     let supporting_peers: usize = kani::any();
     kani::assume(supporting_peers <= 256);
 
-    let mut dtx = DisputedTxModel::<0>::new(our_vote);
+    let mut dtx = DisputedTxHarness::<0>::new(our_vote);
     if our_vote {
         dtx.yays = supporting_peers;
         dtx.nays = 0;
@@ -265,7 +230,7 @@ fn proof_disputed_tx_avalanche_flip_requires_threshold() {
     let nays: usize = kani::any();
     kani::assume(yays <= 256 && nays <= 256);
 
-    let mut dtx = DisputedTxModel::<0>::new(init_vote);
+    let mut dtx = DisputedTxHarness::<0>::new(init_vote);
     dtx.yays = yays;
     dtx.nays = nays;
     dtx.avalanche_state = any_avalanche_state();
@@ -323,4 +288,102 @@ fn proof_disputed_tx_avalanche_flip_requires_threshold() {
             assert_eq!(dtx.current_vote_counter, prev_vote_counter + 1);
         }
     }
+}
+
+/// Proves `DisputedTx` vote stability under `< 20%` Byzantine minority flips (`5 * f < n_total`):
+/// 1. When all honest validators vote NO (`our_vote == false`, `yays <= f`), `< 20%` Byzantine
+///    validators flipping arbitrarily between YES and NO NEVER flip `our_vote` to YES across
+///    ALL avalanche stages (`Init`, `Mid`, `Late`, `Stuck`) and BOTH `ConsensusParms::default()`
+///    and `ConsensusParms::rippled_modern()`.
+/// 2. When all honest validators vote YES (`our_vote == true`, `nays <= f`), `< 20%` Byzantine
+///    validators flipping arbitrarily NEVER flip `our_vote` to NO in any non-`Stuck` avalanche
+///    stage (`Init`, `Mid`, `Late`, where `required_pct <= 75 < 80`) when the next transition
+///    does not enter `Stuck`.
+/// 3. When observing (`proposing == false`), BOTH honest unanimous YES and honest unanimous NO
+///    are strictly stable against `< 20%` Byzantine minority flips.
+#[kani::proof]
+fn proof_disputed_tx_stable_under_byzantine_minority_flips() {
+    let n_peers: usize = kani::any();
+    kani::assume((4..=255).contains(&n_peers));
+    let n_total = n_peers + 1;
+
+    let f: usize = kani::any();
+    kani::assume(f <= n_peers && 5 * f < n_total);
+
+    let use_modern: bool = kani::any();
+    let parms = if use_modern {
+        ConsensusParms::rippled_modern()
+    } else {
+        ConsensusParms::default()
+    };
+
+    // Case 1: Honest unanimous NO (our_vote == false). Up to `f` Byzantine peers flip to YES.
+    let byz_yes_1: usize = kani::any();
+    let byz_yes_2: usize = kani::any();
+    kani::assume(byz_yes_1 <= f && byz_yes_2 <= f);
+
+    let mut dtx_no = DisputedTxHarness::<0>::new(false);
+    dtx_no.avalanche_state = any_avalanche_state();
+    dtx_no.avalanche_counter = kani::any();
+    kani::assume(dtx_no.avalanche_counter <= 16);
+
+    let pct_1: i32 = kani::any();
+    let pct_2: i32 = kani::any();
+    let proposing: bool = kani::any();
+
+    dtx_no.yays = byz_yes_1;
+    dtx_no.nays = n_peers - byz_yes_1;
+    let flipped_1 = dtx_no.update_vote(pct_1, proposing, &parms);
+    assert!(!flipped_1);
+    assert!(!dtx_no.our_vote);
+
+    // Byzantine peers flip votes in the next round.
+    dtx_no.yays = byz_yes_2;
+    dtx_no.nays = n_peers - byz_yes_2;
+    let flipped_2 = dtx_no.update_vote(pct_2, proposing, &parms);
+    assert!(!flipped_2);
+    assert!(!dtx_no.our_vote);
+
+    // Case 2: Honest unanimous YES (our_vote == true). Up to `f` Byzantine peers flip to NO.
+    let byz_no_1: usize = kani::any();
+    let byz_no_2: usize = kani::any();
+    kani::assume(byz_no_1 <= f && byz_no_2 <= f);
+
+    let mut dtx_yes = DisputedTxHarness::<0>::new(true);
+    let stage_tag: u8 = kani::any();
+    kani::assume(stage_tag < 3); // Init, Mid, Late
+    dtx_yes.avalanche_state = match stage_tag {
+        0 => AvalancheState::Init,
+        1 => AvalancheState::Mid,
+        _ => AvalancheState::Late,
+    };
+    dtx_yes.avalanche_counter = kani::any();
+    kani::assume(dtx_yes.avalanche_counter <= 16);
+
+    // Stay before Stuck threshold (percent_time < av_stuck_time_pct == 200) so required_pct <= 75.
+    let pct_yes_1: i32 = kani::any();
+    let pct_yes_2: i32 = kani::any();
+    kani::assume(pct_yes_1 < parms.av_stuck_time_pct);
+    kani::assume(pct_yes_2 < parms.av_stuck_time_pct);
+
+    dtx_yes.nays = byz_no_1;
+    dtx_yes.yays = n_peers - byz_no_1;
+    let flipped_yes_1 = dtx_yes.update_vote(pct_yes_1, proposing, &parms);
+    assert!(!flipped_yes_1);
+    assert!(dtx_yes.our_vote);
+
+    dtx_yes.nays = byz_no_2;
+    dtx_yes.yays = n_peers - byz_no_2;
+    let flipped_yes_2 = dtx_yes.update_vote(pct_yes_2, proposing, &parms);
+    assert!(!flipped_yes_2);
+    assert!(dtx_yes.our_vote);
+
+    // Case 3: Observing (`proposing == false`) is stable for YES even in Stuck stage.
+    let mut dtx_obs = DisputedTxHarness::<0>::new(true);
+    dtx_obs.avalanche_state = AvalancheState::Stuck;
+    dtx_obs.nays = byz_no_1;
+    dtx_obs.yays = n_peers - byz_no_1;
+    let flipped_obs = dtx_obs.update_vote(pct_1, false, &parms);
+    assert!(!flipped_obs);
+    assert!(dtx_obs.our_vote);
 }

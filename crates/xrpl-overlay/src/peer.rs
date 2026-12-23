@@ -699,8 +699,14 @@ impl PeerTable {
 /// (`TMValidation` and `TMProposeSet` suppression IDs).
 const PEER_CONSENSUS_DEDUP_CAP: usize = 4_096;
 
+/// Bounded two-generation rotating set for per-peer consensus message deduplication
+/// (`TMValidation` and `TMProposeSet` suppression IDs).
+///
+/// Each generation is capped at `max_gen = (cap / 2).max(1)`, so the effective total
+/// capacity across both generations is `2 * max_gen` (minimum 2 entries; odd `cap`
+/// values round down to the nearest even capacity).
 #[derive(Debug)]
-struct ConsensusDedupCache {
+pub struct ConsensusDedupCache {
     current: HashSet<[u8; 32]>,
     previous: HashSet<[u8; 32]>,
     max_gen: usize,
@@ -713,7 +719,9 @@ impl Default for ConsensusDedupCache {
 }
 
 impl ConsensusDedupCache {
-    fn new(cap: usize) -> Self {
+    /// Creates a new two-generation consensus dedup cache with total capacity `cap`.
+    #[must_use]
+    pub fn new(cap: usize) -> Self {
         Self {
             current: HashSet::new(),
             previous: HashSet::new(),
@@ -721,11 +729,14 @@ impl ConsensusDedupCache {
         }
     }
 
-    fn contains(&self, key: &[u8; 32]) -> bool {
+    /// Returns `true` if `key` is present in either generation.
+    #[must_use]
+    pub fn contains(&self, key: &[u8; 32]) -> bool {
         self.current.contains(key) || self.previous.contains(key)
     }
 
-    fn insert(&mut self, key: [u8; 32]) {
+    /// Inserts `key` into the current generation, rotating generations if `current` is full.
+    pub fn insert(&mut self, key: [u8; 32]) {
         if self.current.contains(&key) || self.previous.contains(&key) {
             return;
         }
@@ -733,6 +744,18 @@ impl ConsensusDedupCache {
             self.previous = std::mem::take(&mut self.current);
         }
         self.current.insert(key);
+    }
+
+    /// Returns the total number of keys currently tracked across both generations.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.current.len() + self.previous.len()
+    }
+
+    /// Returns `true` when no keys are tracked in either generation.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.current.is_empty() && self.previous.is_empty()
     }
 }
 
@@ -1412,7 +1435,7 @@ const TX_DEDUP_SHARDS: usize = 16;
 /// Avoids extra per-transaction heap allocations while suppressing echo-backs
 /// to peers that sent duplicates concurrently before relay.
 #[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct SeenPeers {
+pub struct SeenPeers {
     peers: [u64; 8],
     len: u8,
 }
@@ -1436,7 +1459,9 @@ impl SeenPeers {
         }
     }
 
-    pub(crate) fn contains(&self, peer_id: PeerId) -> bool {
+    /// Returns `true` if `peer_id` is recorded as already holding this transaction.
+    #[must_use]
+    pub fn contains(&self, peer_id: PeerId) -> bool {
         self.peers[..usize::from(self.len)].contains(&peer_id.0)
     }
 }
@@ -1509,7 +1534,6 @@ impl RotatingTxMap {
             .unwrap_or_default()
     }
 
-    #[cfg(test)]
     fn len(&self) -> usize {
         self.current.len() + self.previous.len()
     }
@@ -1523,14 +1547,26 @@ impl RotatingTxMap {
 /// `Mutex<RotatingTxMap>` shards by the first hash byte to minimize contention
 /// across concurrent peer reader tasks. Also records which peers have already
 /// sent each transaction so outbound relays never echo back to them.
+///
+/// # Capacity, Peer-Tracking, and Concurrency Semantics
+/// - **Minimum capacity & generation rounding:** Each of the 16 shards has capacity
+///   `shard_cap = (total_capacity / 16).max(2)` and per-generation limit
+///   `max_gen = (shard_cap / 2).max(1)`, giving a minimum total capacity of 32 entries
+///   (2 per shard) and rounding each shard's effective capacity to `2 * max_gen`.
+/// - **Per-transaction peer limit:** [`SeenPeers`] stores at most 8 distinct peer IDs
+///   inline per transaction hash; additional peers beyond 8 are ignored for echo suppression.
+/// - **Non-atomic `len()` / `is_empty()`:** [`Self::len`] acquires shard locks sequentially,
+///   so under concurrent insertions or rotations it returns an approximate point-in-time sum.
 #[derive(Debug)]
-pub(crate) struct TxDedupFilter {
+pub struct TxDedupFilter {
     shards: [std::sync::Mutex<RotatingTxMap>; TX_DEDUP_SHARDS],
     dropped_duplicates: AtomicU64,
 }
 
 impl TxDedupFilter {
-    pub(crate) fn new(total_capacity: usize) -> Self {
+    /// Creates a new sharded transaction deduplication filter with `total_capacity`.
+    #[must_use]
+    pub fn new(total_capacity: usize) -> Self {
         let shard_cap = (total_capacity / TX_DEDUP_SHARDS).max(2);
         let shards = std::array::from_fn(|_| std::sync::Mutex::new(RotatingTxMap::new(shard_cap)));
         Self {
@@ -1542,7 +1578,7 @@ impl TxDedupFilter {
     /// Checks whether `tx_hash` has already been seen without inserting it if unseen.
     /// If already seen, records `peer_id` for outbound relay suppression, increments the
     /// dropped-duplicate counter, and returns `true`. If unseen, returns `false`.
-    pub(crate) fn check_seen_from(&self, tx_hash: &[u8; 32], peer_id: PeerId) -> bool {
+    pub fn check_seen_from(&self, tx_hash: &[u8; 32], peer_id: PeerId) -> bool {
         let shard_idx = (tx_hash[0] as usize) & (TX_DEDUP_SHARDS - 1);
         let is_seen = self.shards[shard_idx]
             .lock()
@@ -1557,7 +1593,7 @@ impl TxDedupFilter {
     /// Marks `tx_hash` as seen from `peer_id` without incrementing the inbound duplicate
     /// drop counter (called only after the transaction has been admitted to the overlay
     /// event queue).
-    pub(crate) fn mark_seen_from(&self, tx_hash: [u8; 32], peer_id: PeerId) {
+    pub fn mark_seen_from(&self, tx_hash: [u8; 32], peer_id: PeerId) {
         let shard_idx = (tx_hash[0] as usize) & (TX_DEDUP_SHARDS - 1);
         let _ = self.shards[shard_idx]
             .lock()
@@ -1567,7 +1603,7 @@ impl TxDedupFilter {
 
     /// Increments the inbound duplicate drop counter (used for intra-batch duplicates
     /// filtered at the peer edge before enqueue).
-    pub(crate) fn record_duplicate_drop(&self) {
+    pub fn record_duplicate_drop(&self) {
         self.dropped_duplicates.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1586,7 +1622,7 @@ impl TxDedupFilter {
 
     /// Marks `tx_hash` as seen without incrementing the inbound duplicate drop counter
     /// (used when the local node broadcasts a transaction so peer echoes are dropped).
-    pub(crate) fn mark_seen(&self, tx_hash: [u8; 32]) {
+    pub fn mark_seen(&self, tx_hash: [u8; 32]) {
         let shard_idx = (tx_hash[0] as usize) & (TX_DEDUP_SHARDS - 1);
         let _ = self.shards[shard_idx]
             .lock()
@@ -1595,7 +1631,8 @@ impl TxDedupFilter {
     }
 
     /// Returns the set of peers already known to hold `tx_hash`.
-    pub(crate) fn known_peers(&self, tx_hash: &[u8; 32]) -> SeenPeers {
+    #[must_use]
+    pub fn known_peers(&self, tx_hash: &[u8; 32]) -> SeenPeers {
         let shard_idx = (tx_hash[0] as usize) & (TX_DEDUP_SHARDS - 1);
         self.shards[shard_idx]
             .lock()
@@ -1604,8 +1641,24 @@ impl TxDedupFilter {
     }
 
     /// Returns the total number of duplicate inbound transactions dropped at the peer edge.
-    pub(crate) fn dropped_duplicates(&self) -> u64 {
+    #[must_use]
+    pub fn dropped_duplicates(&self) -> u64 {
         self.dropped_duplicates.load(Ordering::Relaxed)
+    }
+
+    /// Returns the total number of transaction hashes currently tracked across all shards.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).len())
+            .sum()
+    }
+
+    /// Returns `true` when no transaction hashes are tracked across any shard.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -2865,46 +2918,46 @@ async fn send_event_with_wire_len_or_shutdown(
         if peer_down || *manager_shutdown_rx.borrow() || lane_tx.is_closed() {
             return SendEventOutcome::ClosedOrShutdown;
         }
-        let (byte_permits, peer_byte_permits) =
-            if let Some((lane_budget, lane_max_kb)) = event_tx.budget_for(&event) {
-                let cost_kb = event_tx.permit_cost_kb(&event, wire_bytes, lane_max_kb);
-                if cost_kb > 0 {
-                    // Enforce per-peer in-flight byte quota before touching the shared lane budget
-                    // so a single peer cannot starve honest peers' data_tx/bulk_tx capacity.
-                    let peer_permit =
-                        if let Some((peer_budget, peer_max_kb)) = event_tx.peer_budget_for(&event) {
-                            if cost_kb > peer_max_kb {
-                                return SendEventOutcome::Shed;
-                            }
-                            match peer_budget.try_acquire_many_owned(cost_kb) {
-                                Ok(permit) => Some(permit),
-                                Err(tokio::sync::TryAcquireError::NoPermits) => {
-                                    return SendEventOutcome::Shed;
-                                }
-                                Err(tokio::sync::TryAcquireError::Closed) => {
-                                    return SendEventOutcome::ClosedOrShutdown;
-                                }
-                            }
-                        } else {
-                            None
-                        };
-                    let global_permit = match Arc::clone(lane_budget).try_acquire_many_owned(cost_kb)
-                    {
-                        Ok(permit) => Some(permit),
-                        Err(tokio::sync::TryAcquireError::NoPermits) => {
+        let (byte_permits, peer_byte_permits) = if let Some((lane_budget, lane_max_kb)) =
+            event_tx.budget_for(&event)
+        {
+            let cost_kb = event_tx.permit_cost_kb(&event, wire_bytes, lane_max_kb);
+            if cost_kb > 0 {
+                // Enforce per-peer in-flight byte quota before touching the shared lane budget
+                // so a single peer cannot starve honest peers' data_tx/bulk_tx capacity.
+                let peer_permit =
+                    if let Some((peer_budget, peer_max_kb)) = event_tx.peer_budget_for(&event) {
+                        if cost_kb > peer_max_kb {
                             return SendEventOutcome::Shed;
                         }
-                        Err(tokio::sync::TryAcquireError::Closed) => {
-                            return SendEventOutcome::ClosedOrShutdown;
+                        match peer_budget.try_acquire_many_owned(cost_kb) {
+                            Ok(permit) => Some(permit),
+                            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                                return SendEventOutcome::Shed;
+                            }
+                            Err(tokio::sync::TryAcquireError::Closed) => {
+                                return SendEventOutcome::ClosedOrShutdown;
+                            }
                         }
+                    } else {
+                        None
                     };
-                    (global_permit, peer_permit)
-                } else {
-                    (None, None)
-                }
+                let global_permit = match Arc::clone(lane_budget).try_acquire_many_owned(cost_kb) {
+                    Ok(permit) => Some(permit),
+                    Err(tokio::sync::TryAcquireError::NoPermits) => {
+                        return SendEventOutcome::Shed;
+                    }
+                    Err(tokio::sync::TryAcquireError::Closed) => {
+                        return SendEventOutcome::ClosedOrShutdown;
+                    }
+                };
+                (global_permit, peer_permit)
             } else {
                 (None, None)
-            };
+            }
+        } else {
+            (None, None)
+        };
         return match lane_tx.try_send(QueuedEvent {
             event,
             _byte_permits: byte_permits,
@@ -4849,7 +4902,9 @@ mod tests {
             bulk_write_tx.capacity() > 0,
             "bulk_write_tx must retain headroom under TMHaveShortTxs flood"
         );
-        assert!(bulk_write_tx.try_send(Bytes::from_static(b"ledger")).is_ok());
+        assert!(bulk_write_tx
+            .try_send(Bytes::from_static(b"ledger"))
+            .is_ok());
 
         // Count queued TMGetShortTxs frames (must be bounded by the 1024-ID burst = <= 4 frames).
         let mut queued_get_frames = 0usize;
@@ -5265,7 +5320,9 @@ mod tests {
         .await
         .expect("peer 2 retransmission of single tx should succeed");
 
-        let ev = event_rx.try_recv().expect("expected retransmitted tx_shed_single");
+        let ev = event_rx
+            .try_recv()
+            .expect("expected retransmitted tx_shed_single");
         assert!(matches!(
             ev,
             OverlayEvent::Message {
@@ -5312,7 +5369,9 @@ mod tests {
         .await
         .expect("peer 2 retransmission of batch tx should succeed");
 
-        let ev = event_rx.try_recv().expect("expected retransmitted tx_shed_batch");
+        let ev = event_rx
+            .try_recv()
+            .expect("expected retransmitted tx_shed_batch");
         assert!(matches!(
             ev,
             OverlayEvent::Message {

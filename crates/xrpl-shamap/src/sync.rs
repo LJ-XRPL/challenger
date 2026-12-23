@@ -714,38 +714,66 @@ where
     }
 }
 
-struct FatBudget {
+/// Bounded node-count and serialized-byte budget used by [`SHAMap::get_node_fat_bounded`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FatBudget {
     max_nodes: usize,
     max_bytes: usize,
     total_bytes: usize,
+    count: usize,
     exhausted: bool,
 }
 
 impl FatBudget {
-    const fn new(max_nodes: usize, max_bytes: usize) -> Self {
+    /// Creates a new fat-node budget capped at `max_nodes` nodes and `max_bytes` wire bytes.
+    #[must_use]
+    pub const fn new(max_nodes: usize, max_bytes: usize) -> Self {
         Self {
             max_nodes,
             max_bytes,
             total_bytes: 0,
+            count: 0,
             exhausted: false,
         }
     }
 
-    const fn remaining_bytes(&self) -> usize {
+    /// Returns the remaining serialized byte budget.
+    #[must_use]
+    pub const fn remaining_bytes(&self) -> usize {
         self.max_bytes.saturating_sub(self.total_bytes)
     }
 
-    fn try_push(
-        &mut self,
-        out: &mut Vec<(SHAMapNodeID, Vec<u8>)>,
-        id: SHAMapNodeID,
-        wire: Vec<u8>,
-    ) -> bool {
-        if self.exhausted || out.len() >= self.max_nodes {
+    /// Returns `true` once any node-count or byte-budget limit has been reached.
+    #[must_use]
+    pub const fn is_exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    /// Returns the number of nodes accepted into this budget so far.
+    #[must_use]
+    pub const fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Returns the total serialized wire bytes accepted into this budget so far.
+    #[must_use]
+    pub const fn bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Latches the budget as exhausted so all subsequent pushes are rejected.
+    pub fn mark_exhausted(&mut self) {
+        self.exhausted = true;
+    }
+
+    /// Reserves space for a single node of `wire_len` bytes against the budget.
+    /// Latches `is_exhausted()` and returns `false` if the node-count or byte cap would be exceeded.
+    pub fn try_reserve(&mut self, wire_len: usize) -> bool {
+        if self.exhausted || self.count >= self.max_nodes {
             self.exhausted = true;
             return false;
         }
-        let Some(new_bytes) = self.total_bytes.checked_add(wire.len()) else {
+        let Some(new_bytes) = self.total_bytes.checked_add(wire_len) else {
             self.exhausted = true;
             return false;
         };
@@ -754,6 +782,21 @@ impl FatBudget {
             return false;
         }
         self.total_bytes = new_bytes;
+        self.count += 1;
+        true
+    }
+
+    /// Attempts to push `(id, wire)` into `out` if within `max_nodes` and `max_bytes`.
+    pub fn try_push(
+        &mut self,
+        out: &mut Vec<(SHAMapNodeID, Vec<u8>)>,
+        id: SHAMapNodeID,
+        wire: Vec<u8>,
+    ) -> bool {
+        if out.len() >= self.max_nodes || !self.try_reserve(wire.len()) {
+            self.exhausted = true;
+            return false;
+        }
         out.push((id, wire));
         true
     }

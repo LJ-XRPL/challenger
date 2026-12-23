@@ -73,7 +73,7 @@ pub(crate) fn secret_sha512_half(chunks: &[&[u8]]) -> Zeroizing<[u8; 32]> {
     out
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     use k256::elliptic_curve::subtle::ConstantTimeEq;
     a.len() == b.len() && bool::from(a.ct_eq(b))
 }
@@ -616,6 +616,7 @@ impl<'de> Deserialize<'de> for PublicKey {
 }
 
 /// A 32-byte secret key (zeroized on drop, redacted in `Debug`).
+#[repr(transparent)]
 #[derive(Clone)]
 pub struct SecretKey([u8; 32]);
 
@@ -1008,6 +1009,7 @@ define_private_key_wrapper!(
 );
 
 /// A 128-bit (16-byte) XRPL `FamilySeed` (`s...`), zeroized on drop and redacted in `Debug`.
+#[repr(transparent)]
 #[derive(Clone)]
 pub struct Seed([u8; 16]);
 

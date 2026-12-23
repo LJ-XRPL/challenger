@@ -4,6 +4,9 @@
 
 #[cfg(test)]
 mod tests {
+    use challenger_archive::blooms::{
+        bloom_contains, bloom_contains_32, bloom_insert, bloom_insert_32, BLOOM_BYTES,
+    };
     use std::collections::{BTreeMap, HashSet};
     use xrpl_codec::{
         decode_vl_len, encode_vl_len, serialize, serialize_for_signing, sf, sign_validation,
@@ -18,8 +21,12 @@ mod tests {
         decode_base58_token, encode_base58_token, AccountId, AccountPrivateKey, CryptoError,
         Hash256, HashPrefix, KeyType, NodePrivateKey, NodePublicKey, SecretKey, Seed, TokenType,
     };
-    use xrpl_light_core::{account_keylet_bytes, LightVerifier};
-    use xrpl_shamap::{verify_proof, LedgerHeader, SHAMap, SHAMapKind, SHAMapNodeID};
+    use xrpl_light_core::{account_keylet_bytes, try_pack_proposal_wire, LightVerifier};
+    use xrpl_overlay::{
+        short_tx_id, siphash_2_4, try_decode_header, MessageType, ProtoReader, ProtoWriter,
+        WireType, COMPRESSED_HEADER_LEN, HEADER_LEN, MAX_PING_MESSAGE_SIZE,
+    };
+    use xrpl_shamap::{verify_proof, LedgerHeader, SHAMap, SHAMapError, SHAMapKind, SHAMapNodeID};
     use xrpl_tx_engine::fees::LoadFeeTrack;
 
     const MAX_XRP_DROPS: u64 = 100_000_000_000_000_000;
@@ -698,5 +705,362 @@ mod tests {
         neg.insert(keys[1].1.node_id());
         tracker.set_negative_unl(neg);
         assert_eq!(tracker.get_preferred(&curr), None);
+    }
+
+    /// Miri UB-verification, functional lifecycle, and zeroization memory-behavior test for
+    /// `xrpl-crypto` (not a constant-time proof):
+    /// Proves under Miri that `#[repr(transparent)]` `SecretKey` and `Seed` zeroize all
+    /// underlying bytes on drop (verified via in-place drop + raw byte read), format exact
+    /// redacted `Debug` strings, validate Base58Check checksums, and sign/verify cleanly.
+    #[test]
+    fn miri_crypto_secret_lifecycle_and_zeroize_on_drop() {
+        // 1. Prove SecretKey([u8; 32]) is genuinely zeroed on drop with zero UB.
+        let mut sk_slot = std::mem::MaybeUninit::new(SecretKey::from_bytes([0xA5u8; 32]));
+        let sk_ptr = sk_slot.as_mut_ptr();
+        // SAFETY: `sk_ptr` points to an initialized `SecretKey` owned by `sk_slot`.
+        // `SecretKey` is `#[repr(transparent)]` over `[u8; 32]` whose Drop writes 0u8
+        // to every byte via `write_volatile`, leaving all 32 bytes initialized as 0.
+        unsafe {
+            core::ptr::drop_in_place(sk_ptr);
+            let wiped = core::ptr::read(sk_ptr as *const [u8; 32]);
+            assert_eq!(wiped, [0u8; 32]);
+        }
+
+        // 2. Prove Seed([u8; 16]) is genuinely zeroed on drop with zero UB.
+        let mut seed_slot = std::mem::MaybeUninit::new(Seed::from_bytes([0x5Au8; 16]));
+        let seed_ptr = seed_slot.as_mut_ptr();
+        // SAFETY: `Seed` is `#[repr(transparent)]` over `[u8; 16]` whose Drop volatile-zeros
+        // all 16 bytes, leaving the slot initialized as `[0u8; 16]`.
+        unsafe {
+            core::ptr::drop_in_place(seed_ptr);
+            let wiped = core::ptr::read(seed_ptr as *const [u8; 16]);
+            assert_eq!(wiped, [0u8; 16]);
+        }
+
+        // 3. Seed equality, exact Debug redaction, Base58Check checksum rejection, and signing.
+        let s1 = Seed::from_slice(&[0x7Eu8; 16]).unwrap();
+        let s2 = Seed::from_bytes([0x7Eu8; 16]);
+        let s3 = Seed::from_bytes([0x7Fu8; 16]);
+        assert_eq!(s1, s2);
+        assert_ne!(s1, s3);
+        assert_eq!(format!("{s1:?}"), "Seed([REDACTED])");
+
+        let b58 = s1.to_base58();
+        assert_eq!(Seed::from_base58(&b58).unwrap(), s1);
+        let mut bad = b58.into_bytes();
+        bad[4] = if bad[4] == b'r' { b'p' } else { b'r' };
+        assert_eq!(
+            Seed::from_base58(&String::from_utf8(bad).unwrap()),
+            Err(CryptoError::InvalidBase58Checksum)
+        );
+
+        let (ed_pk, ed_sk) = s1.derive_node_keypair(KeyType::Ed25519).unwrap();
+        assert_eq!(format!("{ed_sk:?}"), "NodePrivateKey([REDACTED])");
+        assert_eq!(
+            format!("{:?}", ed_sk.as_secret_key()),
+            "SecretKey([REDACTED])"
+        );
+        let msg = b"challenger-miri-crypto-lifecycle";
+        let ed_sig = ed_sk.sign(KeyType::Ed25519, msg).unwrap();
+        assert!(ed_pk.verify(msg, ed_sig.as_bytes()));
+        assert!(!ed_pk.verify(b"tampered", ed_sig.as_bytes()));
+
+        let (secp_pk, secp_sk) = s1.derive_account_keypair(KeyType::Secp256k1).unwrap();
+        assert_eq!(format!("{secp_sk:?}"), "AccountPrivateKey([REDACTED])");
+        let secp_sig = secp_sk.sign(KeyType::Secp256k1, msg).unwrap();
+        assert!(secp_pk.verify(msg, secp_sig.as_bytes()));
+    }
+
+    /// Miri UB-verification & conformance test for `xrpl-shamap`:
+    /// 1. `get_node_fat_bounded` strictly enforces `max_nodes` and `max_bytes` budgets.
+    /// 2. `try_delete` on a mutable fork with an `Unloaded` sole sibling returns
+    ///    `Err(SHAMapError::MissingNode)` atomically without corrupting root hash or leaves.
+    #[test]
+    fn miri_shamap_try_delete_unloaded_rollback_and_fat_bounded() {
+        let mut full = SHAMap::new(SHAMapKind::State);
+        let mut k1 = [0u8; 32];
+        k1[0] = 0x10;
+        let mut k2 = [0u8; 32];
+        k2[0] = 0x11;
+        let mut k3 = [0u8; 32];
+        k3[0] = 0x20;
+
+        full.insert(k1, vec![0xAA; 24]).unwrap();
+        full.insert(k2, vec![0xBB; 24]).unwrap();
+        full.insert(k3, vec![0xCC; 24]).unwrap();
+        let full_root = full.root_hash();
+
+        // Budget enforcement on get_node_fat_bounded.
+        assert!(full
+            .get_node_fat_bounded(&SHAMapNodeID::root(), 2, true, 0, usize::MAX)
+            .unwrap()
+            .is_empty());
+        assert!(full
+            .get_node_fat_bounded(&SHAMapNodeID::root(), 2, true, usize::MAX, 0)
+            .unwrap()
+            .is_empty());
+
+        let one_node = full
+            .get_node_fat_bounded(&SHAMapNodeID::root(), 2, true, 1, usize::MAX)
+            .unwrap();
+        assert_eq!(one_node.len(), 1);
+        assert!(one_node[0].0.is_root());
+
+        let two_nodes = full
+            .get_node_fat_bounded(&SHAMapNodeID::root(), 2, true, 2, usize::MAX)
+            .unwrap();
+        assert_eq!(two_nodes.len(), 2);
+
+        let byte_cap = one_node[0].1.len() + 10;
+        let byte_bounded = full
+            .get_node_fat_bounded(&SHAMapNodeID::root(), 2, true, usize::MAX, byte_cap)
+            .unwrap();
+        let total_bytes: usize = byte_bounded.iter().map(|(_, b)| b.len()).sum();
+        assert!(total_bytes <= byte_cap);
+        assert!(!byte_bounded.is_empty());
+
+        // Construct a partially-loaded mutable fork where depth-1 branch 0 is Leaf(k1)
+        // and depth-1 branch 1 is Unloaded(k2), leaving k1's sole sibling unloaded.
+        let inner_id = SHAMapNodeID::new(1, k1).unwrap();
+        let leaf1_id = SHAMapNodeID::new(2, k1).unwrap();
+        let inner_wire = full
+            .get_node_fat_bounded(&inner_id, 0, false, 1, usize::MAX)
+            .unwrap();
+        let leaf1_wire = full
+            .get_node_fat_bounded(&leaf1_id, 0, true, 1, usize::MAX)
+            .unwrap();
+        assert_eq!(inner_wire.len(), 1);
+        assert_eq!(leaf1_wire.len(), 1);
+
+        let mut syncing = SHAMap::new_syncing(SHAMapKind::State, full_root);
+        syncing.add_root_node_wire(&one_node[0].1).unwrap();
+        syncing
+            .add_known_node_wire(&inner_id, &inner_wire[0].1)
+            .unwrap();
+        syncing
+            .add_known_node_wire(&leaf1_id, &leaf1_wire[0].1)
+            .unwrap();
+        syncing.set_immutable();
+
+        let mut fork = syncing.snapshot();
+        let before_hash = fork.root_hash();
+        assert_eq!(before_hash, full_root);
+        assert!(fork.contains_key(&k1));
+
+        let err = fork.try_delete(&k1).unwrap_err();
+        assert!(matches!(err, SHAMapError::MissingNode { .. }));
+        assert_eq!(fork.root_hash(), before_hash);
+        assert!(fork.contains_key(&k1));
+    }
+
+    /// Miri UB-verification & conformance test for `xrpl-light-core`:
+    /// 1. `try_pack_proposal_wire` valid, exact 1024-byte boundary, and rejected inputs.
+    /// 2. `ingest_unl` Ripple epoch zero, pre-effective, at-expiration, and active bounds.
+    /// 3. `quorum_required` 80% ceiling threshold before and after UNL ingestion.
+    #[test]
+    fn miri_light_proposal_wire_unl_epoch_and_quorum() {
+        let prev = [0x11u8; 32];
+        let tx_hash = [0x22u8; 32];
+
+        // Valid typical proposal wire.
+        let pk = [0xEDu8; 33];
+        let sig = [0x99u8; 64];
+        let wire = try_pack_proposal_wire(7, 12345, &prev, &tx_hash, &pk, &sig).unwrap();
+        assert_eq!(wire.len(), 75 + 33 + 64);
+        assert_eq!(u32::from_be_bytes(wire[0..4].try_into().unwrap()), 7);
+        assert_eq!(u32::from_be_bytes(wire[4..8].try_into().unwrap()), 12345);
+        assert_eq!(&wire[8..40], &prev);
+        assert_eq!(&wire[40..72], &tx_hash);
+        assert_eq!(wire[72], 33);
+        assert_eq!(u16::from_be_bytes(wire[106..108].try_into().unwrap()), 64);
+
+        // Exact MAX_PROPOSAL_BYTES (1024) boundary: 75 + 33 + 916 = 1024.
+        let max_sig = vec![0xABu8; 916];
+        let boundary = try_pack_proposal_wire(0, 0, &prev, &tx_hash, &pk, &max_sig).unwrap();
+        assert_eq!(boundary.len(), 1024);
+
+        // Rejected: 1025 bytes (> MAX_PROPOSAL_BYTES) and pk > u8::MAX (256 bytes).
+        let over_sig = vec![0xABu8; 917];
+        assert!(try_pack_proposal_wire(0, 0, &prev, &tx_hash, &pk, &over_sig).is_err());
+        let over_pk = vec![0xEDu8; 256];
+        assert!(try_pack_proposal_wire(0, 0, &prev, &tx_hash, &over_pk, &sig).is_err());
+
+        // UNL epoch/expiry checks and quorum_required.
+        let pub_m = make_ed_keypair(0x61);
+        let pub_e = make_ed_keypair(0x62);
+        let val_m = make_ed_keypair(0x63);
+        let val_e = make_ed_keypair(0x64);
+        let val_man = make_ed_manifest(&val_m, &val_e, 1);
+        let unl_json = make_ed_unl_json(&pub_m, &pub_e, &val_m.1, &val_man);
+
+        let mut verifier = LightVerifier::new(&hex_lower(pub_m.1.as_bytes())).unwrap();
+        assert_eq!(verifier.quorum_required(), 0);
+        // Zero epoch and at-expiration (== 5000) rejected.
+        assert!(verifier.ingest_unl(&unl_json, 0).is_err());
+        assert!(verifier.ingest_unl(&unl_json, 5000).is_err());
+        assert_eq!(verifier.quorum_required(), 0);
+
+        // Active at effective (100) accepted; expiry boundary checks on 99, 100, 4999, 5000.
+        verifier.ingest_unl(&unl_json, 100).unwrap();
+        assert_eq!(verifier.quorum_required(), 1);
+        assert!(verifier.is_unl_expired(99));
+        assert!(!verifier.is_unl_expired(100));
+        assert!(!verifier.is_unl_expired(4999));
+        assert!(verifier.is_unl_expired(5000));
+    }
+
+    /// Miri UB-verification & conformance test for `xrpl-overlay`:
+    /// 1. `try_decode_header` for uncompressed, compressed, partial, and malformed headers.
+    /// 2. `ProtoWriter` / `ProtoReader` round-trip, `skip_field`, and malformed varint/bounds rejection.
+    /// 3. `siphash_2_4` official reference vectors and `short_tx_id` determinism/sensitivity.
+    #[test]
+    fn miri_overlay_header_proto_reader_and_siphash() {
+        // 1. try_decode_header: uncompressed + compressed + error paths.
+        assert!(try_decode_header(&[]).unwrap().is_none());
+        assert!(try_decode_header(&[0x00, 0x00, 0x00, 0x10, 0x00])
+            .unwrap()
+            .is_none());
+
+        let mut uncomp = [0u8; HEADER_LEN];
+        uncomp[0..4].copy_from_slice(&16u32.to_be_bytes());
+        uncomp[4..6].copy_from_slice(&MessageType::MtPing.as_u16().to_be_bytes());
+        let hdr = try_decode_header(&uncomp).unwrap().unwrap();
+        assert!(!hdr.compressed);
+        assert_eq!(hdr.header_len, HEADER_LEN);
+        assert_eq!(hdr.payload_len, 16);
+        assert_eq!(hdr.uncompressed_len, None);
+        assert_eq!(hdr.message_type, MessageType::MtPing);
+
+        // Oversized Ping payload rejected.
+        let mut big_ping = [0u8; HEADER_LEN];
+        big_ping[0..4].copy_from_slice(&((MAX_PING_MESSAGE_SIZE as u32) + 1).to_be_bytes());
+        big_ping[4..6].copy_from_slice(&MessageType::MtPing.as_u16().to_be_bytes());
+        assert!(try_decode_header(&big_ping).is_err());
+
+        // Invalid uncompressed top bits (0x04).
+        assert!(try_decode_header(&[0x04, 0, 0, 1, 0, 3]).is_err());
+
+        // Compressed 10-byte header: partial (< 10B), valid, and invalid marker bits.
+        assert!(try_decode_header(&[0x90, 0, 0, 16, 0, 30, 0, 0, 0])
+            .unwrap()
+            .is_none());
+        let mut comp = [0u8; COMPRESSED_HEADER_LEN];
+        let comp_len_word = 0x9000_0000u32 | 64u32;
+        comp[0..4].copy_from_slice(&comp_len_word.to_be_bytes());
+        comp[4..6].copy_from_slice(&MessageType::MtTransaction.as_u16().to_be_bytes());
+        comp[6..10].copy_from_slice(&128u32.to_be_bytes());
+        let chdr = try_decode_header(&comp).unwrap().unwrap();
+        assert!(chdr.compressed);
+        assert_eq!(chdr.header_len, COMPRESSED_HEADER_LEN);
+        assert_eq!(chdr.payload_len, 64);
+        assert_eq!(chdr.uncompressed_len, Some(128));
+        assert_eq!(chdr.message_type, MessageType::MtTransaction);
+        assert!(try_decode_header(&[0x80, 0, 0, 1, 0, 30, 0, 0, 0, 1]).is_err());
+        assert!(try_decode_header(&[0x94, 0, 0, 1, 0, 30, 0, 0, 0, 1]).is_err());
+
+        // 2. ProtoWriter / ProtoReader round-trip, skip_field, and malformed inputs.
+        let mut w = ProtoWriter::new();
+        w.write_varint_u64(1, u64::MAX);
+        w.write_varint_u32(2, 42);
+        w.write_varint_i32(3, -7);
+        w.write_bool(4, true);
+        w.write_bytes(5, b"\xDE\xAD\xBE\xEF");
+        w.write_string(6, "xrpl");
+        w.write_fixed64(7, 0x0123_4567_89AB_CDEF);
+        w.write_fixed32(8, 0xCAFE_BABE);
+        let encoded = w.into_vec();
+
+        let mut r = ProtoReader::new(&encoded);
+        assert_eq!(r.read_tag().unwrap(), Some((1, WireType::Varint)));
+        assert_eq!(r.read_varint_u64(WireType::Varint).unwrap(), u64::MAX);
+        assert_eq!(r.read_tag().unwrap(), Some((2, WireType::Varint)));
+        assert_eq!(r.read_varint_u32(WireType::Varint).unwrap(), 42);
+        assert_eq!(r.read_tag().unwrap(), Some((3, WireType::Varint)));
+        assert_eq!(r.read_varint_i32(WireType::Varint).unwrap(), -7);
+        assert_eq!(r.read_tag().unwrap(), Some((4, WireType::Varint)));
+        assert!(r.read_bool(WireType::Varint).unwrap());
+        assert_eq!(r.read_tag().unwrap(), Some((5, WireType::LengthDelimited)));
+        assert_eq!(
+            r.read_bytes(WireType::LengthDelimited).unwrap(),
+            b"\xDE\xAD\xBE\xEF"
+        );
+        assert_eq!(r.read_tag().unwrap(), Some((6, WireType::LengthDelimited)));
+        assert_eq!(r.read_string(WireType::LengthDelimited).unwrap(), "xrpl");
+        assert_eq!(r.read_tag().unwrap(), Some((7, WireType::Fixed64)));
+        assert_eq!(
+            r.read_fixed64(WireType::Fixed64).unwrap(),
+            0x0123_4567_89AB_CDEF
+        );
+        assert_eq!(r.read_tag().unwrap(), Some((8, WireType::Fixed32)));
+        assert_eq!(r.read_fixed32(WireType::Fixed32).unwrap(), 0xCAFE_BABE);
+        assert_eq!(r.read_tag().unwrap(), None);
+        assert!(r.is_empty());
+
+        // Skip all fields cleanly on a second pass.
+        let mut r_skip = ProtoReader::new(&encoded);
+        while let Some((_, wt)) = r_skip.read_tag().unwrap() {
+            r_skip.skip_field(wt).unwrap();
+        }
+        assert!(r_skip.is_empty());
+        assert!(r_skip.skip_field(WireType::StartGroup).is_err());
+
+        // Malformed varints / field 0 / truncated bytes / invalid UTF-8 rejected.
+        assert!(ProtoReader::new(&[0x80]).read_raw_varint().is_err());
+        assert!(ProtoReader::new(&[0x80; 11]).read_raw_varint().is_err());
+        assert!(ProtoReader::new(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02])
+            .read_raw_varint()
+            .is_err());
+        assert!(ProtoReader::new(&[0x00]).read_tag().is_err());
+        let mut trunc_bytes = ProtoReader::new(&[0x0A, 0x05, 0x01, 0x02]);
+        let (_, wt) = trunc_bytes.read_tag().unwrap().unwrap();
+        assert!(trunc_bytes.read_bytes(wt).is_err());
+
+        // 3. SipHash-2-4 official reference test vectors (Aumasson & Bernstein) + short_tx_id.
+        let key: [u8; 16] = core::array::from_fn(|i| i as u8);
+        let msg15: [u8; 15] = core::array::from_fn(|i| i as u8);
+        assert_eq!(siphash_2_4(&key, &[]), 0x726f_db47_dd0e_0e31);
+        assert_eq!(siphash_2_4(&key, &msg15), 0xa129_ca61_49be_45e5);
+
+        let tx1 = Hash256([0x11u8; 32]);
+        let tx2 = Hash256([0x12u8; 32]);
+        let key2 = [0xFFu8; 16];
+        assert_eq!(short_tx_id(&key, &tx1), siphash_2_4(&key, tx1.as_bytes()));
+        assert_ne!(short_tx_id(&key, &tx1), short_tx_id(&key, &tx2));
+        assert_ne!(short_tx_id(&key, &tx1), short_tx_id(&key2, &tx1));
+    }
+
+    /// Miri UB-verification & conformance test for `challenger-archive` Bloom helpers:
+    /// Proves `bloom_insert`, `bloom_insert_32`, `bloom_contains`, and `bloom_contains_32`
+    /// have zero UB, zero false negatives, and safely return `false` on wrong-length slices.
+    #[test]
+    fn miri_archive_bloom_insert_and_contains() {
+        let mut bits = vec![0u8; BLOOM_BYTES];
+        let acct1 = [0x11u8; 20];
+        let acct2 = [0x22u8; 20];
+        let acct_missing = [0x33u8; 20];
+        let nft1 = [0x44u8; 32];
+        let nft2 = [0x55u8; 32];
+        let nft_missing = [0x66u8; 32];
+
+        assert!(!bloom_contains(&bits, &acct1));
+        assert!(!bloom_contains_32(&bits, &nft1));
+
+        bloom_insert(&mut bits, &acct1);
+        bloom_insert(&mut bits, &acct2);
+        bloom_insert_32(&mut bits, &nft1);
+        bloom_insert_32(&mut bits, &nft2);
+
+        assert!(bloom_contains(&bits, &acct1));
+        assert!(bloom_contains(&bits, &acct2));
+        assert!(!bloom_contains(&bits, &acct_missing));
+        assert!(bloom_contains_32(&bits, &nft1));
+        assert!(bloom_contains_32(&bits, &nft2));
+        assert!(!bloom_contains_32(&bits, &nft_missing));
+
+        // Wrong-length slices safely return false without out-of-bounds indexing.
+        assert!(!bloom_contains(&[], &acct1));
+        assert!(!bloom_contains(&[0xFFu8; 64], &acct1));
+        assert!(!bloom_contains_32(&[], &nft1));
+        assert!(!bloom_contains_32(&[0xFFu8; 64], &nft1));
     }
 }

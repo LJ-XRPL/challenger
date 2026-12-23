@@ -46,6 +46,7 @@ pub fn should_close_ledger(
     parms: &ConsensusParms,
 ) -> bool {
     if !(-1_000..=600_000).contains(&prev_round_time_ms) || time_since_prev_close_ms > 600_000 {
+        #[cfg(not(kani))]
         warn!(
             prev_round_time_ms,
             time_since_prev_close_ms, "should_close_ledger: abnormal timing, forcing close"
@@ -58,9 +59,7 @@ pub fn should_close_ledger(
     }
 
     if !any_transactions {
-        let min_open_ms = parms.ledger_min_close_ms.min(idle_interval_ms);
-        return open_time_ms >= min_open_ms
-            && time_since_prev_close_ms >= i64::try_from(idle_interval_ms).unwrap_or(i64::MAX);
+        return time_since_prev_close_ms >= i64::try_from(idle_interval_ms).unwrap_or(i64::MAX);
     }
 
     if open_time_ms < parms.ledger_min_close_ms {
@@ -2153,6 +2152,14 @@ mod tests {
         assert!(should_close_ledger(
             false, 4, 0, 0, 3_000, 15_000, 15_000, 15_000, &p
         ));
+        // rippled Consensus.cpp:61-66 parity: empty ledger closes once
+        // time_since_prev_close_ms >= idle_interval_ms even when open_time_ms < ledger_min_close_ms.
+        assert!(should_close_ledger(
+            false, 10, 0, 0, 4_000, 20_000, 1_000, 20_000, &p
+        ));
+        assert!(!should_close_ledger(
+            false, 10, 0, 0, 4_000, 19_999, 1_000, 20_000, &p
+        ));
         // Non-empty ledger respects min_close and prev_round_time/2
         assert!(!should_close_ledger(
             true, 4, 0, 0, 8_000, 2_000, 1_999, 15_000, &p
@@ -2717,14 +2724,14 @@ mod tests {
     }
 
     #[test]
-    fn empty_ledger_does_not_close_immediately_on_open_tick_zero_after_round_delay() {
-        let (pk, sk) = make_key("no-tick0-empty");
+    fn empty_ledger_closes_at_idle_interval_matching_rippled() {
+        let (pk, sk) = make_key("rippled-idle-empty");
         let genesis = make_genesis(); // close_time = 100
         let mut l2 = genesis.clone();
         l2.ledger_seq = 2;
         l2.parent_hash = genesis.hash;
-        // Simulate seq=2 closing at 104s (rounded down to 100s) and validating 15s later at 119s:
-        // since_close_ms = (119 - 100) * 1000 = 19_000ms >> idle_interval_ms (3_000ms).
+        // Simulate seq=2 closing at 100s and validating 19s later at 119s:
+        // since_close_ms = (119 - 100) * 1000 = 19_000ms >= idle_interval_ms (3_000ms).
         l2.parent_close_time = 90;
         l2.close_time = 100;
         l2.close_flags = 0; // close_agree = true
@@ -2747,21 +2754,9 @@ mod tests {
         let _ = engine.start_round(119, 19_000, l2.hash256(), l2, &[], true);
         assert_eq!(engine.phase(), ConsensusPhase::Open);
 
-        // Even though since_close_ms == 19_000 >= 3_000, empty Open must stay open for
-        // ledger_min_close_ms (2_000ms) so incoming transactions do not miss the round.
-        for delta_ms in [0u64, 250, 1_000, 1_750] {
-            let actions = engine.timer_entry(119 + (delta_ms / 1_000) as u32, 19_000 + delta_ms);
-            assert_eq!(
-                engine.phase(),
-                ConsensusPhase::Open,
-                "must stay Open at open_time={delta_ms}ms"
-            );
-            assert!(actions.is_empty());
-        }
-
-        // Once open_time_ms reaches ledger_min_close_ms (2_000ms) and since_close >= 3_000ms,
-        // the idle empty ledger closes into Establish.
-        let actions = engine.timer_entry(121, 21_000);
+        // Matching rippled Consensus.cpp:61-66: once since_close_ms >= idle_interval_ms,
+        // an empty open ledger closes immediately without waiting for ledger_min_close_ms.
+        let actions = engine.timer_entry(119, 19_000);
         assert_eq!(engine.phase(), ConsensusPhase::Establish);
         assert!(actions
             .iter()
@@ -3470,8 +3465,9 @@ mod tests {
 
     #[test]
     fn phase_open_does_not_close_early_from_prior_ledger_validations() {
-        let keys: Vec<(NodePublicKey, NodePrivateKey)> =
-            (0..5).map(|i| make_key(&format!("open-pace-{i}"))).collect();
+        let keys: Vec<(NodePublicKey, NodePrivateKey)> = (0..5)
+            .map(|i| make_key(&format!("open-pace-{i}")))
+            .collect();
         let unl: Vec<NodePublicKey> = keys.iter().map(|(pk, _)| *pk).collect();
 
         let genesis = make_genesis();

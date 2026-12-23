@@ -50,7 +50,7 @@ mod withdraw;
 
 pub use create::AMMCreate;
 pub use delete_clawback::{AMMClawback, AMMDelete};
-pub use deposit::AMMDeposit;
+pub use deposit::{amm_deposit_zero_holds_reserve_check, AMMDeposit};
 pub use vote_bid::{AMMBid, AMMVote};
 pub use withdraw::AMMWithdraw;
 

@@ -96,6 +96,19 @@ fn u256_plus_one(h: Hash256) -> Option<Hash256> {
 // 1. TransactionFeeCheck
 // ----------------------------------------------------------------------------
 
+/// Pure decision predicate for [`TransactionFeeCheck`]: verifies `fee_amt` is a
+/// non-negative native XRP amount and `paid_fee <= fee_drops && paid_fee < K_MAX_NATIVE_N`.
+#[must_use]
+pub fn check_transaction_fee_predicate(fee_amt: Option<&STAmount>, paid_fee: u64) -> bool {
+    if paid_fee >= K_MAX_NATIVE_N {
+        return false;
+    }
+    match fee_amt {
+        Some(STAmount::Xrp { drops, negative }) => !(*negative || paid_fee > *drops),
+        _ => false,
+    }
+}
+
 /// Verifies `0 <= fee_drops < kInitialXrp` and `fee_drops <= tx.sfFee`.
 #[derive(Default)]
 pub struct TransactionFeeCheck;
@@ -104,16 +117,12 @@ impl InvariantCheck for TransactionFeeCheck {
     fn visit_entry(&mut self, _: bool, _: Option<&STObject>, _: Option<&STObject>) {}
 
     fn finalize(&mut self, tx: &STObject, _: TER, fee_drops: u64, _: &dyn ReadView) -> bool {
-        if fee_drops >= K_MAX_NATIVE_N {
-            error!("Invariant failed: fee_drops {fee_drops} >= K_MAX_NATIVE_N");
-            return false;
-        }
-        let Some(STAmount::Xrp { drops, negative }) = tx.get_amount(&sf::FEE) else {
-            error!("Invariant failed: tx Fee is missing or non-XRP");
-            return false;
-        };
-        if negative || fee_drops > drops {
-            error!("Invariant failed: fee_drops {fee_drops} exceeds tx Fee {drops}");
+        let fee_amt = tx.get_amount(&sf::FEE);
+        if !check_transaction_fee_predicate(fee_amt.as_ref(), fee_drops) {
+            error!(
+                "Invariant failed: fee_drops {fee_drops} invalid for tx Fee {:?}",
+                fee_amt
+            );
             return false;
         }
         true
@@ -124,11 +133,39 @@ impl InvariantCheck for TransactionFeeCheck {
 // 2. XRPNotCreated
 // ----------------------------------------------------------------------------
 
+/// Pure helper returning the signed drop value of a native XRP [`STAmount`],
+/// or `None` for non-XRP amounts.
+#[must_use]
+pub fn xrp_amount_signed_drops(amt: &STAmount) -> Option<i128> {
+    match *amt {
+        STAmount::Xrp { drops, negative } => {
+            Some(i128::from(drops) * if negative { -1 } else { 1 })
+        }
+        _ => None,
+    }
+}
+
+/// Pure decision predicate for [`XRPNotCreated`]: verifies net XRP drop change
+/// `after_drops - before_drops` is non-positive and equals `-i128::from(fee_drops)`.
+#[must_use]
+pub fn check_xrp_not_created_delta(before_drops: i128, after_drops: i128, fee_drops: u64) -> bool {
+    let Some(drops_delta) = after_drops.checked_sub(before_drops) else {
+        return false;
+    };
+    if drops_delta > 0 {
+        return false;
+    }
+    drops_delta
+        .checked_neg()
+        .is_some_and(|neg| neg == i128::from(fee_drops))
+}
+
 /// Verifies net XRP drops across `AccountRoot`, `PayChannel`, `Escrow`, and `Sponsorship`
 /// equals `-fee_drops` (`XRPNotCreated` in `InvariantCheck.cpp`).
 #[derive(Default)]
 pub struct XRPNotCreated {
-    drops_delta: i128,
+    before_drops: i128,
+    after_drops: i128,
 }
 
 impl InvariantCheck for XRPNotCreated {
@@ -141,31 +178,41 @@ impl InvariantCheck for XRPNotCreated {
         if let Some(b) = before {
             match sle_type(b) {
                 Some(LedgerEntryType::AccountRoot) => {
-                    if let Some(STAmount::Xrp { drops, negative }) = b.get_amount(&sf::BALANCE) {
-                        let v = i128::from(drops) * if negative { -1 } else { 1 };
-                        self.drops_delta -= v;
+                    if let Some(v) = b
+                        .get_amount(&sf::BALANCE)
+                        .as_ref()
+                        .and_then(xrp_amount_signed_drops)
+                    {
+                        self.before_drops += v;
                     }
                 }
                 Some(LedgerEntryType::PayChannel) => {
                     if let (Some(amt), Some(bal)) =
                         (b.get_amount(&sf::AMOUNT), b.get_amount(&sf::BALANCE))
                     {
-                        if let Ok(STAmount::Xrp { drops, negative }) = amt.sub(&bal) {
-                            let v = i128::from(drops) * if negative { -1 } else { 1 };
-                            self.drops_delta -= v;
+                        if let Ok(rem) = amt.sub(&bal) {
+                            if let Some(v) = xrp_amount_signed_drops(&rem) {
+                                self.before_drops += v;
+                            }
                         }
                     }
                 }
                 Some(LedgerEntryType::Escrow) => {
-                    if let Some(STAmount::Xrp { drops, negative }) = b.get_amount(&sf::AMOUNT) {
-                        let v = i128::from(drops) * if negative { -1 } else { 1 };
-                        self.drops_delta -= v;
+                    if let Some(v) = b
+                        .get_amount(&sf::AMOUNT)
+                        .as_ref()
+                        .and_then(xrp_amount_signed_drops)
+                    {
+                        self.before_drops += v;
                     }
                 }
                 Some(LedgerEntryType::Sponsorship) => {
-                    if let Some(STAmount::Xrp { drops, negative }) = b.get_amount(&sf::FEE_AMOUNT) {
-                        let v = i128::from(drops) * if negative { -1 } else { 1 };
-                        self.drops_delta -= v;
+                    if let Some(v) = b
+                        .get_amount(&sf::FEE_AMOUNT)
+                        .as_ref()
+                        .and_then(xrp_amount_signed_drops)
+                    {
+                        self.before_drops += v;
                     }
                 }
                 _ => {}
@@ -175,31 +222,41 @@ impl InvariantCheck for XRPNotCreated {
         if let Some(a) = live_after(is_delete, after) {
             match sle_type(a) {
                 Some(LedgerEntryType::AccountRoot) => {
-                    if let Some(STAmount::Xrp { drops, negative }) = a.get_amount(&sf::BALANCE) {
-                        let v = i128::from(drops) * if negative { -1 } else { 1 };
-                        self.drops_delta += v;
+                    if let Some(v) = a
+                        .get_amount(&sf::BALANCE)
+                        .as_ref()
+                        .and_then(xrp_amount_signed_drops)
+                    {
+                        self.after_drops += v;
                     }
                 }
                 Some(LedgerEntryType::PayChannel) => {
                     if let (Some(amt), Some(bal)) =
                         (a.get_amount(&sf::AMOUNT), a.get_amount(&sf::BALANCE))
                     {
-                        if let Ok(STAmount::Xrp { drops, negative }) = amt.sub(&bal) {
-                            let v = i128::from(drops) * if negative { -1 } else { 1 };
-                            self.drops_delta += v;
+                        if let Ok(rem) = amt.sub(&bal) {
+                            if let Some(v) = xrp_amount_signed_drops(&rem) {
+                                self.after_drops += v;
+                            }
                         }
                     }
                 }
                 Some(LedgerEntryType::Escrow) => {
-                    if let Some(STAmount::Xrp { drops, negative }) = a.get_amount(&sf::AMOUNT) {
-                        let v = i128::from(drops) * if negative { -1 } else { 1 };
-                        self.drops_delta += v;
+                    if let Some(v) = a
+                        .get_amount(&sf::AMOUNT)
+                        .as_ref()
+                        .and_then(xrp_amount_signed_drops)
+                    {
+                        self.after_drops += v;
                     }
                 }
                 Some(LedgerEntryType::Sponsorship) => {
-                    if let Some(STAmount::Xrp { drops, negative }) = a.get_amount(&sf::FEE_AMOUNT) {
-                        let v = i128::from(drops) * if negative { -1 } else { 1 };
-                        self.drops_delta += v;
+                    if let Some(v) = a
+                        .get_amount(&sf::FEE_AMOUNT)
+                        .as_ref()
+                        .and_then(xrp_amount_signed_drops)
+                    {
+                        self.after_drops += v;
                     }
                 }
                 _ => {}
@@ -208,17 +265,11 @@ impl InvariantCheck for XRPNotCreated {
     }
 
     fn finalize(&mut self, _: &STObject, _: TER, fee_drops: u64, _: &dyn ReadView) -> bool {
-        if self.drops_delta > 0 {
-            error!(
-                "Invariant failed: XRP net change was positive: {}",
-                self.drops_delta
-            );
-            return false;
-        }
-        if -self.drops_delta != i128::from(fee_drops) {
+        if !check_xrp_not_created_delta(self.before_drops, self.after_drops, fee_drops) {
             error!(
                 "Invariant failed: XRP net change {} doesn't match fee {}",
-                self.drops_delta, fee_drops
+                self.after_drops.saturating_sub(self.before_drops),
+                fee_drops
             );
             return false;
         }
@@ -389,6 +440,19 @@ impl InvariantCheck for NoDeepFreezeTrustLinesWithoutFreeze {
 // 7. NoBadOffers
 // ----------------------------------------------------------------------------
 
+/// Pure decision predicate for [`NoBadOffers`]: returns `true` iff both `taker_pays`
+/// and `taker_gets` are present, non-negative, and not both native XRP.
+#[must_use]
+pub fn check_offer_amounts_valid(
+    taker_pays: Option<&STAmount>,
+    taker_gets: Option<&STAmount>,
+) -> bool {
+    let (Some(pays), Some(gets)) = (taker_pays, taker_gets) else {
+        return false;
+    };
+    !(pays.is_negative() || gets.is_negative() || (pays.is_native() && gets.is_native()))
+}
+
 /// Verifies no `Offer` has negative `TakerPays`/`TakerGets` or both native XRP.
 #[derive(Default)]
 pub struct NoBadOffers {
@@ -397,13 +461,9 @@ pub struct NoBadOffers {
 
 impl NoBadOffers {
     fn is_bad(sle: &STObject) -> bool {
-        let (Some(pays), Some(gets)) = (
-            sle.get_amount(&sf::TAKER_PAYS),
-            sle.get_amount(&sf::TAKER_GETS),
-        ) else {
-            return true;
-        };
-        pays.is_negative() || gets.is_negative() || (pays.is_native() && gets.is_native())
+        let pays = sle.get_amount(&sf::TAKER_PAYS);
+        let gets = sle.get_amount(&sf::TAKER_GETS);
+        !check_offer_amounts_valid(pays.as_ref(), gets.as_ref())
     }
 }
 
@@ -434,6 +494,22 @@ impl InvariantCheck for NoBadOffers {
 // 8. NoZeroEscrow
 // ----------------------------------------------------------------------------
 
+/// Pure decision predicate for [`NoZeroEscrow`]: returns `true` iff `amount` is
+/// strictly positive and within valid bounds (`< K_MAX_NATIVE_N` for XRP,
+/// `!currency.is_bad_currency()` for IOU, `<= K_MAX_MP_TOKEN_AMOUNT` for MPT).
+#[must_use]
+pub fn check_escrow_amount_valid(amount: &STAmount) -> bool {
+    match *amount {
+        STAmount::Xrp { drops, negative } => !negative && drops > 0 && drops < K_MAX_NATIVE_N,
+        STAmount::Iou {
+            value, currency, ..
+        } => !value.is_zero() && !value.negative && !currency.is_bad_currency(),
+        STAmount::Mpt {
+            value, negative, ..
+        } => !negative && value > 0 && value <= K_MAX_MP_TOKEN_AMOUNT,
+    }
+}
+
 /// Verifies every `Escrow` has strictly positive valid `Amount` (`< K_MAX_NATIVE_N` for XRP,
 /// `!is_bad_currency` for IOU, `<= K_MAX_MP_TOKEN_AMOUNT` for MPT).
 #[derive(Default)]
@@ -446,15 +522,7 @@ impl NoZeroEscrow {
         let Some(amt) = sle.get_amount(&sf::AMOUNT) else {
             return true;
         };
-        match amt {
-            STAmount::Xrp { drops, negative } => negative || drops == 0 || drops >= K_MAX_NATIVE_N,
-            STAmount::Iou {
-                value, currency, ..
-            } => value.is_zero() || value.negative || currency.is_bad_currency(),
-            STAmount::Mpt {
-                value, negative, ..
-            } => negative || value == 0 || value > K_MAX_MP_TOKEN_AMOUNT,
-        }
+        !check_escrow_amount_valid(&amt)
     }
 }
 
@@ -485,6 +553,35 @@ impl InvariantCheck for NoZeroEscrow {
 // 9. AccountRootsNotDeleted
 // ----------------------------------------------------------------------------
 
+/// Pure decision predicate for [`AccountRootsNotDeleted`]: returns `true` iff
+/// deleting `accounts_deleted` `AccountRoot` entries is legal for `(tx_type, result)`.
+#[must_use]
+pub fn check_account_roots_not_deleted_rule(
+    tx_type: Option<TransactionType>,
+    result: TER,
+    accounts_deleted: u32,
+) -> bool {
+    let must_delete = matches!(
+        tx_type,
+        Some(TransactionType::AccountDelete)
+            | Some(TransactionType::AMMDelete)
+            | Some(TransactionType::VaultDelete)
+            | Some(TransactionType::LoanBrokerDelete)
+    );
+    let may_delete = matches!(
+        tx_type,
+        Some(TransactionType::AMMWithdraw) | Some(TransactionType::AMMClawback)
+    );
+
+    if must_delete && result.is_tes_success() {
+        return accounts_deleted == 1;
+    }
+    if may_delete && result.is_tes_success() && accounts_deleted == 1 {
+        return true;
+    }
+    accounts_deleted == 0
+}
+
 /// Verifies `AccountRoot`s are not deleted unless an account-deleting tx succeeded.
 #[derive(Default)]
 pub struct AccountRootsNotDeleted {
@@ -499,33 +596,14 @@ impl InvariantCheck for AccountRootsNotDeleted {
     }
 
     fn finalize(&mut self, tx: &STObject, result: TER, _: u64, _: &dyn ReadView) -> bool {
-        let tt = tx_type(tx);
-        let must_delete = matches!(
-            tt,
-            Some(TransactionType::AccountDelete)
-                | Some(TransactionType::AMMDelete)
-                | Some(TransactionType::VaultDelete)
-                | Some(TransactionType::LoanBrokerDelete)
-        );
-        let may_delete = matches!(
-            tt,
-            Some(TransactionType::AMMWithdraw) | Some(TransactionType::AMMClawback)
-        );
-
-        if must_delete && result.is_tes_success() {
-            return self.accounts_deleted == 1;
+        if !check_account_roots_not_deleted_rule(tx_type(tx), result, self.accounts_deleted) {
+            error!(
+                "Invariant failed: {} account root(s) deleted illegally",
+                self.accounts_deleted
+            );
+            return false;
         }
-        if may_delete && result.is_tes_success() && self.accounts_deleted == 1 {
-            return true;
-        }
-        if self.accounts_deleted == 0 {
-            return true;
-        }
-        error!(
-            "Invariant failed: {} account root(s) deleted illegally",
-            self.accounts_deleted
-        );
-        false
+        true
     }
 }
 

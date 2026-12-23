@@ -132,10 +132,14 @@ impl Default for Number {
 
 /// Remainder/guard state used when shrinking a `u128` magnitude into `Number` or `STAmount`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GuardSign {
+pub enum GuardSign {
+    /// Remainder is exactly zero.
     Exact,
+    /// Non-zero remainder strictly below half a ULP.
     BelowHalf,
+    /// Remainder is exactly half a ULP.
     Half,
+    /// Remainder is strictly above half a ULP.
     AboveHalf,
 }
 
@@ -319,8 +323,16 @@ fn cusp330_round(
     Some(up)
 }
 
+/// Production rounding-direction decision used by `Number::from_u128_parts`, `Number::to_int128`,
+/// and `Number::to_stamount`: returns `true` iff magnitude should be incremented away from zero.
 #[inline]
-fn should_round_away(negative: bool, guard: GuardSign, is_odd: bool, mode: RoundingMode) -> bool {
+#[must_use]
+pub const fn should_round_away(
+    negative: bool,
+    guard: GuardSign,
+    is_odd: bool,
+    mode: RoundingMode,
+) -> bool {
     match guard {
         GuardSign::Exact => false,
         GuardSign::BelowHalf => match mode {
@@ -1350,16 +1362,20 @@ pub fn fee_mult_half(tfee: u16) -> Number {
     Number::ONE - get_fee(tfee) / Number::TWO
 }
 
+/// Returns the protocol-favoring LP-token rounding mode (`Downward` on deposit, `Upward` on withdrawal).
 #[inline]
-fn lp_rounding(is_deposit: IsDeposit) -> RoundingMode {
+#[must_use]
+pub const fn lp_rounding(is_deposit: IsDeposit) -> RoundingMode {
     match is_deposit {
         IsDeposit::Yes => RoundingMode::Downward,
         IsDeposit::No => RoundingMode::Upward,
     }
 }
 
+/// Returns the protocol-favoring asset rounding mode (`Upward` on deposit, `Downward` on withdrawal).
 #[inline]
-fn asset_rounding(is_deposit: IsDeposit) -> RoundingMode {
+#[must_use]
+pub const fn asset_rounding(is_deposit: IsDeposit) -> RoundingMode {
     match is_deposit {
         IsDeposit::Yes => RoundingMode::Upward,
         IsDeposit::No => RoundingMode::Downward,

@@ -5,7 +5,7 @@ use core::ops::{Deref, DerefMut};
 use sha2::{Digest, Sha256};
 
 use crate::error::CryptoError;
-use crate::keys::zeroize_bytes;
+use crate::keys::{ct_eq, zeroize_bytes, Zeroizing};
 
 /// Heap byte buffer zeroized on drop (including early error returns) so intermediate
 /// Base58Check buffers never retain secret key or seed material after free.
@@ -84,14 +84,14 @@ impl Drop for ZeroizeSha256 {
     }
 }
 
-fn double_sha256_checksum(data: &[u8]) -> [u8; 4] {
+fn double_sha256_checksum(data: &[u8]) -> Zeroizing<[u8; 4]> {
     let mut hasher = ZeroizeSha256(Sha256::new());
     hasher.0.update(data);
     let mut first = hasher.0.finalize_reset();
     hasher.0.update(first);
     zeroize_bytes(&mut first);
     let mut second = hasher.0.finalize_reset();
-    let mut checksum = [0u8; 4];
+    let mut checksum = Zeroizing::new([0u8; 4]);
     checksum.copy_from_slice(&second[..4]);
     zeroize_bytes(&mut second);
     checksum
@@ -125,7 +125,7 @@ fn encode_base58_unchecked_bounds(token_type: TokenType, payload: &[u8]) -> Stri
     raw.push(token_type.as_u8());
     raw.extend_from_slice(payload);
     let checksum = double_sha256_checksum(&raw);
-    raw.extend_from_slice(&checksum);
+    raw.extend_from_slice(&*checksum);
 
     #[cfg(feature = "rattle-native")]
     if token_type == TokenType::AccountId {
@@ -185,7 +185,7 @@ pub fn decode_base58_token(
     if expected_type == TokenType::AccountId {
         if let Some(raw25) = xrpl_ffi_rattle_bridge::base58_decode_address(encoded.as_bytes()) {
             let expected_checksum = double_sha256_checksum(&raw25[..21]);
-            if raw25[21..25] != expected_checksum {
+            if !ct_eq(&raw25[21..25], &*expected_checksum) {
                 return Err(CryptoError::InvalidBase58Checksum);
             }
             if raw25[0] != expected_type.as_u8() {
@@ -240,7 +240,7 @@ pub fn decode_base58_token(
 
     let (body, checksum) = raw.split_at(raw.len() - 4);
     let expected_checksum = double_sha256_checksum(body);
-    if checksum != expected_checksum {
+    if !ct_eq(checksum, &*expected_checksum) {
         return Err(CryptoError::InvalidBase58Checksum);
     }
 

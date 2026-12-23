@@ -29,3 +29,6 @@ serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 xrpl-ffi-rattle-bridge = { path = "../../experimental/rattle/xrpl-ffi-rattle/rust-bridge", optional = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

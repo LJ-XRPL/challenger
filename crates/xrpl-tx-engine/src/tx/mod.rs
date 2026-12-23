@@ -65,7 +65,8 @@ pub use lending::LoanBrokerSet;
 pub use lending_pay::LoanPay;
 pub use lending_set::LoanSet;
 pub use mptoken::{
-    MPTokenAuthorize, MPTokenIssuanceCreate, MPTokenIssuanceDestroy, MPTokenIssuanceSet,
+    next_mptoken_key_epoch, MPTokenAuthorize, MPTokenIssuanceCreate, MPTokenIssuanceDestroy,
+    MPTokenIssuanceSet,
 };
 pub use nftoken::{
     NFTokenAcceptOffer, NFTokenBurn, NFTokenCancelOffer, NFTokenCreateOffer, NFTokenMint,
@@ -81,7 +82,10 @@ pub use set_regular_key::SetRegularKey;
 pub use signer_list_set::SignerListSet;
 pub use sponsor::{SponsorshipSet, SponsorshipTransfer};
 pub use ticket_create::TicketCreate;
-pub use transaction_proposal::{TransactionProposalCancel, TransactionProposalCreate};
+pub use transaction_proposal::{
+    proposal_owner_count, proposal_owner_count_for_tx_type, TransactionProposalCancel,
+    TransactionProposalCreate,
+};
 pub use trust_set::TrustSet;
 pub use vault::{VaultClawback, VaultCreate, VaultDelete, VaultDeposit, VaultSet, VaultWithdraw};
 

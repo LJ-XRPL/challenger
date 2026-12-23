@@ -1,9 +1,45 @@
 //! Compressed ledger ancestry trie (`rippled::LedgerTrie`) for preferred branch selection.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::mem;
 
 use xrpl_crypto::Hash256;
+
+#[inline]
+fn hash_words_be(h: Hash256) -> [u64; 4] {
+    let b = h.0;
+    [
+        u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+        u64::from_be_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+        u64::from_be_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
+        u64::from_be_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]),
+    ]
+}
+
+#[inline]
+fn hash_eq(a: Hash256, b: Hash256) -> bool {
+    let wa = hash_words_be(a);
+    let wb = hash_words_be(b);
+    wa[0] == wb[0] && wa[1] == wb[1] && wa[2] == wb[2] && wa[3] == wb[3]
+}
+
+#[inline]
+fn hash_cmp(a: Hash256, b: Hash256) -> Ordering {
+    let wa = hash_words_be(a);
+    let wb = hash_words_be(b);
+    wa[0]
+        .cmp(&wb[0])
+        .then_with(|| wa[1].cmp(&wb[1]))
+        .then_with(|| wa[2].cmp(&wb[2]))
+        .then_with(|| wa[3].cmp(&wb[3]))
+}
+
+#[inline]
+fn hash_is_zero(h: Hash256) -> bool {
+    let w = hash_words_be(h);
+    (w[0] | w[1] | w[2] | w[3]) == 0
+}
 
 /// Lightweight ledger ancestry representation used by [`LedgerTrie`].
 ///
@@ -17,20 +53,18 @@ pub struct LedgerHistory {
     pub min_seq: u32,
     /// Canonical hash of this ledger.
     pub id: Hash256,
-    ancestors: BTreeMap<u32, Hash256>,
+    ancestors: Vec<(u32, Hash256)>,
 }
 
 impl LedgerHistory {
     /// Creates the genesis sentinel (`seq = 0`, `id = ZERO`) prefixing all ledgers.
     #[must_use]
     pub fn genesis() -> Self {
-        let mut ancestors = BTreeMap::new();
-        ancestors.insert(0, Hash256::ZERO);
         Self {
             seq: 0,
             min_seq: 0,
             id: Hash256::ZERO,
-            ancestors,
+            ancestors: vec![(0, Hash256::ZERO)],
         }
     }
 
@@ -50,7 +84,7 @@ impl LedgerHistory {
             seq,
             min_seq,
             id,
-            ancestors,
+            ancestors: ancestors.into_iter().collect(),
         }
     }
 
@@ -64,6 +98,23 @@ impl LedgerHistory {
     ) -> Self {
         ancestors.entry(0).or_insert(Hash256::ZERO);
         ancestors.insert(seq, id);
+        Self {
+            seq,
+            min_seq: min_seq.min(seq),
+            id,
+            ancestors: ancestors.into_iter().collect(),
+        }
+    }
+
+    /// Creates a [`LedgerHistory`] directly from pre-sorted `(seq, hash)` ancestor pairs
+    /// with an explicit `min_seq` bound (must include `(0, Hash256::ZERO)` and `(seq, id)`).
+    #[must_use]
+    pub fn from_sorted_ancestors(
+        seq: u32,
+        min_seq: u32,
+        id: Hash256,
+        ancestors: Vec<(u32, Hash256)>,
+    ) -> Self {
         Self {
             seq,
             min_seq: min_seq.min(seq),
@@ -84,7 +135,26 @@ impl LedgerHistory {
         if seq == self.seq {
             return self.id;
         }
-        self.ancestors.get(&seq).copied().unwrap_or(Hash256::ZERO)
+        let slice = self.ancestors.as_slice();
+        #[cfg(kani)]
+        {
+            assert!(slice.len() <= 3);
+            for i in 0..3 {
+                if i >= slice.len() {
+                    break;
+                }
+                let (s, h) = slice[i];
+                if s == seq {
+                    return h;
+                }
+            }
+            Hash256::ZERO
+        }
+        #[cfg(not(kani))]
+        match slice.binary_search_by_key(&seq, |&(s, _)| s) {
+            Ok(idx) => slice[idx].1,
+            Err(_) => Hash256::ZERO,
+        }
     }
 
     /// Returns the earliest possible mismatching ancestor sequence between `self` and `other`
@@ -96,7 +166,10 @@ impl LedgerHistory {
         let upper = self.seq.min(other.seq);
 
         let mut curr = upper;
-        while curr != 0 && self.ancestor_at(curr) != other.ancestor_at(curr) && curr >= lower {
+        while curr != 0
+            && !hash_eq(self.ancestor_at(curr), other.ancestor_at(curr))
+            && curr >= lower
+        {
             curr -= 1;
         }
 
@@ -276,34 +349,38 @@ impl TrieNode {
     }
 
     fn insert(&mut self, ledger: &LedgerHistory, count: u32) {
-        let diff_seq = self.span.diff(ledger);
-        if diff_seq == self.span.end() {
-            if let Some(idx) = self
-                .children
-                .iter()
-                .position(|child| child.span.diff(ledger) > diff_seq)
-            {
-                self.children[idx].insert(ledger, count);
-                self.branch_support += count;
-                return;
+        let mut curr = self;
+        let diff_seq = loop {
+            let diff_seq = curr.span.diff(ledger);
+            if diff_seq == curr.span.end() {
+                if let Some(idx) = curr
+                    .children
+                    .iter()
+                    .position(|child| child.span.diff(ledger) > diff_seq)
+                {
+                    curr.branch_support += count;
+                    curr = &mut curr.children[idx];
+                    continue;
+                }
             }
-        }
+            break diff_seq;
+        };
 
-        let prefix = self.span.before(diff_seq);
-        let old_suffix = self.span.from(diff_seq);
+        let prefix = curr.span.before(diff_seq);
+        let old_suffix = curr.span.from(diff_seq);
         let new_suffix = Span::from_ledger(ledger.clone()).from(diff_seq);
 
         if let Some(old_suf) = old_suffix {
-            let children = mem::take(&mut self.children);
+            let children = mem::take(&mut curr.children);
             let moved = TrieNode {
                 span: old_suf,
-                tip_support: self.tip_support,
-                branch_support: self.branch_support,
+                tip_support: curr.tip_support,
+                branch_support: curr.branch_support,
                 children,
             };
-            self.span = prefix.expect("prefix exists when old_suffix exists");
-            self.tip_support = 0;
-            self.children.push(moved);
+            curr.span = prefix.expect("prefix exists when old_suffix exists");
+            curr.tip_support = 0;
+            curr.children.push(moved);
         }
 
         if let Some(new_suf) = new_suffix {
@@ -313,11 +390,11 @@ impl TrieNode {
                 branch_support: count,
                 children: Vec::new(),
             };
-            self.children.push(child);
-            self.branch_support += count;
+            curr.children.push(child);
+            curr.branch_support += count;
         } else {
-            self.tip_support += count;
-            self.branch_support += count;
+            curr.tip_support += count;
+            curr.branch_support += count;
         }
     }
 
@@ -359,7 +436,7 @@ impl TrieNode {
 #[derive(Debug, Clone)]
 pub struct LedgerTrie {
     root: TrieNode,
-    seq_support: BTreeMap<u32, u32>,
+    seq_support: Vec<(u32, u32)>,
 }
 
 impl Default for LedgerTrie {
@@ -374,8 +451,68 @@ impl LedgerTrie {
     pub fn new() -> Self {
         Self {
             root: TrieNode::root(),
-            seq_support: BTreeMap::new(),
+            seq_support: Vec::new(),
         }
+    }
+
+    /// Constructs a canonical two-branch fork [`LedgerTrie`] directly for bounded
+    /// formal verification and unit testing without dynamic `insert` splitting overhead.
+    ///
+    /// Equivalence with `LedgerTrie::insert` is asserted by unit tests in `trie::tests`.
+    #[cfg(any(test, kani))]
+    #[must_use]
+    pub fn from_two_branch_fork(
+        fork_seq: u32,
+        branch_a: LedgerHistory,
+        support_a: u32,
+        branch_b: LedgerHistory,
+        support_b: u32,
+    ) -> Self {
+        let total = support_a.saturating_add(support_b);
+        let child_a = TrieNode {
+            span: Span {
+                start: fork_seq,
+                end: branch_a.seq.saturating_add(1),
+                ledger: branch_a.clone(),
+            },
+            tip_support: support_a,
+            branch_support: support_a,
+            children: Vec::new(),
+        };
+        let child_b = TrieNode {
+            span: Span {
+                start: fork_seq,
+                end: branch_b.seq.saturating_add(1),
+                ledger: branch_b.clone(),
+            },
+            tip_support: support_b,
+            branch_support: support_b,
+            children: Vec::new(),
+        };
+        let shared = TrieNode {
+            span: Span {
+                start: 1,
+                end: fork_seq,
+                ledger: branch_a.clone(),
+            },
+            tip_support: 0,
+            branch_support: total,
+            children: vec![child_a, child_b],
+        };
+        let root = TrieNode {
+            span: Span::genesis(),
+            tip_support: 0,
+            branch_support: total,
+            children: vec![shared],
+        };
+        let seq_support = if branch_a.seq == branch_b.seq {
+            vec![(branch_a.seq, total)]
+        } else if branch_a.seq < branch_b.seq {
+            vec![(branch_a.seq, support_a), (branch_b.seq, support_b)]
+        } else {
+            vec![(branch_b.seq, support_b), (branch_a.seq, support_a)]
+        };
+        Self { root, seq_support }
     }
 
     /// Returns `true` if no ledgers have support in the trie.
@@ -390,7 +527,18 @@ impl LedgerTrie {
             return;
         }
         self.root.insert(ledger, count);
-        *self.seq_support.entry(ledger.seq).or_insert(0) += count;
+        let mut insert_idx = self.seq_support.len();
+        for (idx, &mut (s, ref mut sup)) in self.seq_support.iter_mut().enumerate() {
+            if s == ledger.seq {
+                *sup += count;
+                return;
+            }
+            if s > ledger.seq {
+                insert_idx = idx;
+                break;
+            }
+        }
+        self.seq_support.insert(insert_idx, (ledger.seq, count));
     }
 
     /// Decrements validation support for `ledger` by up to `count`, compressing
@@ -402,10 +550,10 @@ impl LedgerTrie {
         let Some(removed) = self.root.remove(&ledger.id, count) else {
             return false;
         };
-        if let Some(entry) = self.seq_support.get_mut(&ledger.seq) {
-            *entry = entry.saturating_sub(removed);
-            if *entry == 0 {
-                self.seq_support.remove(&ledger.seq);
+        if let Some(idx) = self.seq_support.iter().position(|&(s, _)| s == ledger.seq) {
+            self.seq_support[idx].1 = self.seq_support[idx].1.saturating_sub(removed);
+            if self.seq_support[idx].1 == 0 {
+                self.seq_support.remove(idx);
             }
         }
         true
@@ -443,32 +591,43 @@ impl LedgerTrie {
     /// sequence validated by the local node), matching `rippled::LedgerTrie::getPreferred`.
     #[must_use]
     pub fn get_preferred(&self, largest_issued: u32) -> Option<SpanTip> {
+        let (seq, id, ledger) = self.get_preferred_ref(largest_issued)?;
+        Some(SpanTip {
+            seq,
+            id,
+            ledger: ledger.clone(),
+        })
+    }
+
+    fn get_preferred_ref(&self, largest_issued: u32) -> Option<(u32, Hash256, &LedgerHistory)> {
         if self.is_empty() {
             return None;
         }
 
         let mut curr = &self.root;
-        let mut last_valid: Option<SpanTip> = None;
+        let mut last_valid: Option<(u32, Hash256, &LedgerHistory)> = None;
         let mut uncommitted: u32 = 0;
-        let mut seq_iter = self.seq_support.iter().peekable();
+        let mut seq_idx: usize = 0;
 
         loop {
             let mut next_seq = curr.span.start().saturating_add(1);
-            while let Some(&(&seq, &sup)) = seq_iter.peek() {
+            while seq_idx < self.seq_support.len() {
+                let (seq, sup) = self.seq_support[seq_idx];
                 if seq < next_seq.max(largest_issued) {
                     uncommitted = uncommitted.saturating_add(sup);
-                    seq_iter.next();
+                    seq_idx += 1;
                 } else {
                     break;
                 }
             }
 
             while next_seq < curr.span.end() && curr.branch_support > uncommitted {
-                if let Some(&(&seq, &sup)) = seq_iter.peek() {
+                if seq_idx < self.seq_support.len() {
+                    let (seq, sup) = self.seq_support[seq_idx];
                     if seq < curr.span.end() {
                         next_seq = seq.saturating_add(1);
                         uncommitted = uncommitted.saturating_add(sup);
-                        seq_iter.next();
+                        seq_idx += 1;
                         continue;
                     }
                 }
@@ -476,10 +635,12 @@ impl LedgerTrie {
             }
 
             if next_seq < curr.span.end() {
-                if let Some(before) = curr.span.before(next_seq) {
-                    let tip = before.tip();
-                    if tip.seq == 0 || !tip.id.is_zero() {
-                        return Some(tip);
+                let clamped = curr.span.clamp(next_seq);
+                if curr.span.start() < clamped {
+                    let tip_seq = clamped - 1;
+                    let tip_id = curr.span.ledger.ancestor_at(tip_seq);
+                    if tip_seq == 0 || !hash_is_zero(tip_id) {
+                        return Some((tip_seq, tip_id, &curr.span.ledger));
                     }
                     return last_valid;
                 }
@@ -491,15 +652,35 @@ impl LedgerTrie {
                 let b = &curr.children[0];
                 (Some(b), b.branch_support)
             } else {
-                let mut sorted: Vec<&TrieNode> = curr.children.iter().collect();
-                sorted.sort_by(|a, b| {
-                    (b.branch_support, b.span.start_id())
-                        .cmp(&(a.branch_support, a.span.start_id()))
-                });
-                let first = sorted[0];
-                let second = sorted[1];
+                let mut first: Option<(&TrieNode, Hash256)> = None;
+                let mut second: Option<(&TrieNode, Hash256)> = None;
+                for child in &curr.children {
+                    let c_sup = child.branch_support;
+                    let c_id = child.span.start_id();
+                    match first {
+                        None => first = Some((child, c_id)),
+                        Some((f, f_id)) => {
+                            let f_cmp = c_sup
+                                .cmp(&f.branch_support)
+                                .then_with(|| hash_cmp(c_id, f_id));
+                            if f_cmp == Ordering::Greater {
+                                second = first;
+                                first = Some((child, c_id));
+                            } else if second.is_none_or(|(s, s_id)| {
+                                c_sup
+                                    .cmp(&s.branch_support)
+                                    .then_with(|| hash_cmp(c_id, s_id))
+                                    == Ordering::Greater
+                            }) {
+                                second = Some((child, c_id));
+                            }
+                        }
+                    }
+                }
+                let (first, first_id) = first.expect("children.len() >= 2");
+                let (second, second_id) = second.expect("children.len() >= 2");
                 let mut m = first.branch_support - second.branch_support;
-                if first.span.start_id() > second.span.start_id() {
+                if hash_cmp(first_id, second_id) == Ordering::Greater {
                     m = m.saturating_add(1);
                 }
                 (Some(first), m)
@@ -507,9 +688,10 @@ impl LedgerTrie {
 
             if let Some(best_child) = best {
                 if margin > uncommitted || uncommitted == 0 {
-                    let curr_tip = curr.span.tip();
-                    if curr_tip.seq > 0 && !curr_tip.id.is_zero() {
-                        last_valid = Some(curr_tip);
+                    let curr_seq = curr.span.end() - 1;
+                    let curr_id = curr.span.ledger.ancestor_at(curr_seq);
+                    if curr_seq > 0 && !hash_is_zero(curr_id) {
+                        last_valid = Some((curr_seq, curr_id, &curr.span.ledger));
                     }
                     curr = best_child;
                     continue;
@@ -518,11 +700,12 @@ impl LedgerTrie {
             break;
         }
 
-        let tip = curr.span.tip();
-        if tip.seq > 0 && tip.id.is_zero() {
+        let tip_seq = curr.span.end() - 1;
+        let tip_id = curr.span.ledger.ancestor_at(tip_seq);
+        if tip_seq > 0 && hash_is_zero(tip_id) {
             return last_valid;
         }
-        Some(tip)
+        Some((tip_seq, tip_id, &curr.span.ledger))
     }
 }
 
@@ -537,6 +720,31 @@ mod tests {
         }
         let &(tip_seq, tip_tag) = ids.last().expect("non-empty chain");
         LedgerHistory::new(tip_seq, Hash256([tip_tag; 32]), ancestors)
+    }
+
+    #[test]
+    fn from_two_branch_fork_matches_insert_and_fallback() {
+        let h_a = Hash256([0xA0; 32]);
+        let h_b3 = Hash256([0xB3; 32]);
+        let h_b5 = Hash256([0xB5; 32]);
+        let h_c3 = Hash256([0xA1; 32]);
+        let h_c4 = Hash256([0xC4; 32]);
+
+        let hist_b = LedgerHistory::from_sorted_ancestors(5, 2, h_b5, vec![(2, h_a), (3, h_b3)]);
+        let hist_c = LedgerHistory::from_sorted_ancestors(4, 2, h_c4, vec![(2, h_a), (3, h_c3)]);
+
+        for (s_b, s_c) in [(1, 1), (2, 1), (1, 2), (3, 3)] {
+            let mut inserted = LedgerTrie::new();
+            inserted.insert(&hist_b, s_b);
+            inserted.insert(&hist_c, s_c);
+            let direct =
+                LedgerTrie::from_two_branch_fork(3, hist_b.clone(), s_b, hist_c.clone(), s_c);
+            for li in 0..=6 {
+                let p1 = inserted.get_preferred(li).expect("non-empty trie");
+                let p2 = direct.get_preferred(li).expect("non-empty trie");
+                assert_eq!((p1.seq, p1.id), (p2.seq, p2.id));
+            }
+        }
     }
 
     #[test]

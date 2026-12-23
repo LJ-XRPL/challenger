@@ -4,6 +4,22 @@ use super::*;
 // 2. AMMDeposit (TransactionType = 36)
 // ---------------------------------------------------------------------------
 
+/// Pure reserve-check predicate for [`AMMDeposit::preclaim`]: when the depositor
+/// currently holds zero LP tokens (`lp_holds_zero`), requires strictly positive
+/// liquid XRP after adding `+1` owner-count reserve (`xrp_liquid_plus_one > 0`),
+/// returning [`TER::TecInsufReserveLine`] otherwise.
+#[must_use]
+pub const fn amm_deposit_zero_holds_reserve_check(
+    lp_holds_zero: bool,
+    xrp_liquid_plus_one: u64,
+) -> TER {
+    if lp_holds_zero && xrp_liquid_plus_one == 0 {
+        TER::TecInsufReserveLine
+    } else {
+        TER::TesSuccess
+    }
+}
+
 /// `AMMDeposit` transactor (`tt = 36`) — supports all 6 XLS-30 deposit modes.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AMMDeposit;
@@ -278,8 +294,9 @@ impl Transactor for AMMDeposit {
             let Ok(xrp_bal) = xrp_liquid(ctx.view, &account, 1) else {
                 return TER::TefInternal;
             };
-            if xrp_bal == 0 {
-                return TER::TecInsufReserveLine;
+            let reserve_ter = amm_deposit_zero_holds_reserve_check(true, xrp_bal);
+            if !reserve_ter.is_tes_success() {
+                return reserve_ter;
             }
         }
 

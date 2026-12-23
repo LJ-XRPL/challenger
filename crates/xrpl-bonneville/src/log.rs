@@ -295,7 +295,7 @@ fn read_exact_from_file(
     Ok(())
 }
 
-fn read_record_from_file(
+pub(crate) fn read_record_from_file(
     seg_id: u32,
     file: &File,
     seg_len: u64,

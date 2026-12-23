@@ -35,4 +35,4 @@ pub use sync::shard::{
     DetachedBranch, DetachedRoot, DetachedSync, ExternalBase, LocalNodes, NodeEncoding, SealError,
     SealedBranch, ShardApply, ShardFrontier, SyncShard,
 };
-pub use sync::SHAMapNodeCache;
+pub use sync::{FatBudget, SHAMapNodeCache};

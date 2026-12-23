@@ -35,6 +35,79 @@ pub enum ValStatus {
     Conflicting,
 }
 
+/// Lightweight metadata of an existing tracked validation at a given sequence,
+/// used by [`check_validation_pre_mutation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackedValidationMeta {
+    /// Tracked ledger sequence number.
+    pub ledger_seq: u32,
+    /// Tracked ledger hash.
+    pub ledger_hash: Hash256,
+    /// Tracked signing timestamp.
+    pub signing_time: u32,
+    /// Tracked validation cookie.
+    pub cookie: u64,
+}
+
+/// Evaluates all pre-mutation admission guards for [`ValidationTracker::add`]:
+/// freshness ([`is_current_validation`]), known-ledger sequence agreement (`BadSeq`),
+/// [`SeqEnforcer`] / `by_seq` conflict detection (`Conflicting` / `Multiple` / `BadSeq`),
+/// and `current` signing-time monotonicity (`Stale`).
+///
+/// Returns `Ok(())` iff the validation may proceed to mutate tracker state; otherwise
+/// returns `Err(status)` with the exact rejection [`ValStatus`].
+#[allow(clippy::too_many_arguments)]
+pub fn check_validation_pre_mutation(
+    parms: &ConsensusParms,
+    now_s: u32,
+    seq: u32,
+    ledger_hash: Hash256,
+    signing_time: u32,
+    seen_time: u32,
+    cookie: u64,
+    known_ledger_seq: Option<u32>,
+    enforcer: Option<&SeqEnforcer>,
+    tracked_at_seq: Option<TrackedValidationMeta>,
+    current_signing_time: Option<u32>,
+) -> Result<(), ValStatus> {
+    if !is_current_validation(parms, now_s, signing_time, seen_time) {
+        return Err(ValStatus::Stale);
+    }
+
+    // Reject validations whose sequence disagrees with the cryptographically
+    // committed sequence of a known ledger before mutating any tracker state.
+    if known_ledger_seq.is_some_and(|committed_seq| committed_seq != seq) {
+        return Err(ValStatus::BadSeq);
+    }
+
+    // Check `by_seq` conflicts before mutating `seq_map`, `seq_enforcers`, or `by_ledger`.
+    let can_advance = enforcer.map_or(seq > 0, |e| {
+        e.can_advance(now_s, seq, parms.validation_set_expires_s)
+    });
+    if !can_advance {
+        if let Some(tracked) = tracked_at_seq {
+            if tracked.ledger_seq == seq {
+                if tracked.ledger_hash != ledger_hash || tracked.signing_time != signing_time {
+                    return Err(ValStatus::Conflicting);
+                }
+                if tracked.cookie != cookie {
+                    return Err(ValStatus::Multiple);
+                }
+            }
+        }
+        return Err(ValStatus::BadSeq);
+    }
+
+    // Validate `signing_time` ordering before mutating `seq_enforcers` / `by_ledger`.
+    if let Some(old_sign) = current_signing_time {
+        if signing_time <= old_sign {
+            return Err(ValStatus::Stale);
+        }
+    }
+
+    Ok(())
+}
+
 /// Checks whether a validation with `(sign_time_s, seen_time_s)` is current at `now_s`
 /// (`rippled::isCurrent`), using signed arithmetic to avoid underflow/overflow.
 #[must_use]
@@ -683,51 +756,38 @@ impl ValidationTracker {
     /// Adds a verified [`SignedValidation`] at local time `now_s`, running freshness
     /// checks, `SeqEnforcer` Byzantine checks, and `LedgerTrie` updates.
     pub fn add(&mut self, now_s: u32, mut val: SignedValidation) -> ValStatus {
-        if !is_current_validation(&self.parms, now_s, val.signing_time, val.seen_time) {
-            return ValStatus::Stale;
-        }
-
         val.trusted = self.trusted_unl.contains_key(&val.node_id);
         let node_id = val.node_id;
         let seq = val.ledger_seq;
         let ledger_hash = val.ledger_hash;
 
-        // Reject validations whose sequence disagrees with the cryptographically
-        // committed sequence of a known ledger before mutating any tracker state.
-        if self
-            .known_ledgers
-            .get(&ledger_hash)
-            .is_some_and(|h| h.ledger_seq != seq)
-        {
-            return ValStatus::BadSeq;
-        }
-
-        // Check `by_seq` conflicts before mutating `seq_map`, `seq_enforcers`, or `by_ledger`.
-        let can_advance = self.seq_enforcers.get(&node_id).map_or(seq > 0, |e| {
-            e.can_advance(now_s, seq, self.parms.validation_set_expires_s)
-        });
-        if !can_advance {
-            if let Some(tracked) = self.by_seq.get(&seq).and_then(|m| m.get(&node_id)) {
-                if tracked.ledger_seq == seq {
-                    if tracked.ledger_hash != ledger_hash
-                        || tracked.signing_time != val.signing_time
-                    {
-                        return ValStatus::Conflicting;
-                    }
-                    if tracked.cookie != val.cookie {
-                        return ValStatus::Multiple;
-                    }
-                }
-            }
-            return ValStatus::BadSeq;
-        }
-
-        // Validate `signing_time` ordering before mutating `seq_enforcers` / `by_ledger`.
+        let known_ledger_seq = self.known_ledgers.get(&ledger_hash).map(|h| h.ledger_seq);
+        let tracked_at_seq = self
+            .by_seq
+            .get(&seq)
+            .and_then(|m| m.get(&node_id))
+            .map(|t| TrackedValidationMeta {
+                ledger_seq: t.ledger_seq,
+                ledger_hash: t.ledger_hash,
+                signing_time: t.signing_time,
+                cookie: t.cookie,
+            });
         let old_current = self.current.get(&node_id).cloned();
-        if let Some(ref old) = old_current {
-            if val.signing_time <= old.signing_time {
-                return ValStatus::Stale;
-            }
+
+        if let Err(status) = check_validation_pre_mutation(
+            &self.parms,
+            now_s,
+            seq,
+            ledger_hash,
+            val.signing_time,
+            val.seen_time,
+            val.cookie,
+            known_ledger_seq,
+            self.seq_enforcers.get(&node_id),
+            tracked_at_seq,
+            old_current.as_ref().map(|o| o.signing_time),
+        ) {
+            return status;
         }
 
         let seq_map = self.by_seq.entry(seq).or_default();

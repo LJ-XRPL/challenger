@@ -257,6 +257,98 @@ pub fn canonical_tx_order(tx_set: &TxSet) -> Result<Vec<OrderedTx>, ConsensusErr
     Ok(ordered)
 }
 
+/// Applies a single peer vote transition (`prev -> next`) to `(yays, nays)` counters.
+///
+/// Returns `true` iff the peer's recorded vote changed.
+pub fn apply_peer_vote_delta(
+    yays: &mut usize,
+    nays: &mut usize,
+    prev: Option<bool>,
+    next: Option<bool>,
+) -> bool {
+    match (prev, next) {
+        (None, Some(true)) => {
+            *yays += 1;
+            true
+        }
+        (None, Some(false)) => {
+            *nays += 1;
+            true
+        }
+        (Some(true), Some(false)) => {
+            *yays -= 1;
+            *nays += 1;
+            true
+        }
+        (Some(false), Some(true)) => {
+            *nays -= 1;
+            *yays += 1;
+            true
+        }
+        (Some(true), None) => {
+            *yays -= 1;
+            true
+        }
+        (Some(false), None) => {
+            *nays -= 1;
+            true
+        }
+        (None, None) | (Some(true), Some(true)) | (Some(false), Some(false)) => false,
+    }
+}
+
+/// Evaluates one round of `rippled::DisputedTx::updateVote` over the dispute's vote
+/// counters and avalanche state.
+///
+/// Returns `true` iff `our_vote` changed.
+#[allow(clippy::too_many_arguments)]
+pub fn update_dispute_vote(
+    our_vote: &mut bool,
+    yays: usize,
+    nays: usize,
+    current_vote_counter: &mut usize,
+    avalanche_state: &mut AvalancheState,
+    avalanche_counter: &mut usize,
+    percent_time: i32,
+    proposing: bool,
+    parms: &ConsensusParms,
+) -> bool {
+    if *our_vote && nays == 0 {
+        return false;
+    }
+    if !*our_vote && yays == 0 {
+        return false;
+    }
+
+    *avalanche_counter += 1;
+    let (required_pct, new_state) = parms.get_needed_weight(
+        *avalanche_state,
+        percent_time,
+        *avalanche_counter,
+        parms.av_min_rounds,
+    );
+    if let Some(next_state) = new_state {
+        *avalanche_state = next_state;
+        *avalanche_counter = 0;
+    }
+
+    let new_position = if proposing {
+        let weight = ((yays * 100) + if *our_vote { 100 } else { 0 }) / (nays + yays + 1);
+        weight > required_pct
+    } else {
+        yays > nays
+    };
+
+    if new_position == *our_vote {
+        *current_vote_counter += 1;
+        false
+    } else {
+        *current_vote_counter = 0;
+        *our_vote = new_position;
+        true
+    }
+}
+
 /// Avalanche voting state for a single disputed transaction (`rippled::DisputedTx`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisputedTx {
@@ -339,40 +431,14 @@ impl DisputedTx {
     ///
     /// Returns `true` iff the peer is newly inserted or flipped its vote.
     pub fn set_vote(&mut self, peer: [u8; 20], votes_yes: bool) -> bool {
-        match self.votes.get_mut(&peer) {
-            None => {
-                self.votes.insert(peer, votes_yes);
-                if votes_yes {
-                    self.yays += 1;
-                } else {
-                    self.nays += 1;
-                }
-                true
-            }
-            Some(existing) if *existing != votes_yes => {
-                if votes_yes {
-                    self.nays -= 1;
-                    self.yays += 1;
-                } else {
-                    self.yays -= 1;
-                    self.nays += 1;
-                }
-                *existing = votes_yes;
-                true
-            }
-            Some(_) => false,
-        }
+        let prev = self.votes.insert(peer, votes_yes);
+        apply_peer_vote_delta(&mut self.yays, &mut self.nays, prev, Some(votes_yes))
     }
 
     /// Removes a peer's vote from this dispute (`rippled::DisputedTx::unVote`).
     pub fn un_vote(&mut self, peer: &[u8; 20]) {
-        if let Some(was_yes) = self.votes.remove(peer) {
-            if was_yes {
-                self.yays -= 1;
-            } else {
-                self.nays -= 1;
-            }
-        }
+        let prev = self.votes.remove(peer);
+        let _ = apply_peer_vote_delta(&mut self.yays, &mut self.nays, prev, None);
     }
 
     /// Updates our vote based on peer votes and round progress (`rippled::DisputedTx::updateVote`).
@@ -384,41 +450,17 @@ impl DisputedTx {
         proposing: bool,
         parms: &ConsensusParms,
     ) -> bool {
-        if self.our_vote && self.nays == 0 {
-            return false;
-        }
-        if !self.our_vote && self.yays == 0 {
-            return false;
-        }
-
-        self.avalanche_counter += 1;
-        let (required_pct, new_state) = parms.get_needed_weight(
-            self.avalanche_state,
+        update_dispute_vote(
+            &mut self.our_vote,
+            self.yays,
+            self.nays,
+            &mut self.current_vote_counter,
+            &mut self.avalanche_state,
+            &mut self.avalanche_counter,
             percent_time,
-            self.avalanche_counter,
-            parms.av_min_rounds,
-        );
-        if let Some(next_state) = new_state {
-            self.avalanche_state = next_state;
-            self.avalanche_counter = 0;
-        }
-
-        let new_position = if proposing {
-            let weight = ((self.yays * 100) + if self.our_vote { 100 } else { 0 })
-                / (self.nays + self.yays + 1);
-            weight > required_pct
-        } else {
-            self.yays > self.nays
-        };
-
-        if new_position == self.our_vote {
-            self.current_vote_counter += 1;
-            false
-        } else {
-            self.current_vote_counter = 0;
-            self.our_vote = new_position;
-            true
-        }
+            proposing,
+            parms,
+        )
     }
 
     /// Returns `true` if voting on this disputed transaction has stalled in the final

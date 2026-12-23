@@ -259,9 +259,7 @@ impl FlatState {
         // If the journal lost the checkpoint's own ledger (it was cut short), the
         // checkpoint still holds that ledger in full: restart the journal from it.
         let mut rewrite = false;
-        if kept
-            .last()
-            .map(|e| (e.seq, e.root, e.header.as_slice()))
+        if kept.last().map(|e| (e.seq, e.root, e.header.as_slice()))
             != Some((ckpt_seq, ckpt_root, ckpt_header.as_slice()))
         {
             let n = self.versions.len();
@@ -330,7 +328,7 @@ impl FlatState {
                 } else {
                     (0..batch.len()).map(|_| None).collect()
                 };
-            for (e, pre) in batch.into_iter().zip(pre_reads) {
+            for (mut e, pre) in batch.into_iter().zip(pre_reads) {
                 if e.kind != KIND_LEDGER
                     || e.prev_seq != self.latest_seq()
                     || e.prev_root != self.root_hash()
@@ -341,7 +339,7 @@ impl FlatState {
                         self.latest_seq()
                     )));
                 }
-                if !self.replay_entry(&e, pre)? {
+                if !self.replay_entry(&mut e, pre, &mut rewrite)? {
                     stopped = true;
                     break;
                 }
@@ -596,12 +594,66 @@ impl FlatState {
         Ok(true)
     }
 
+    /// Verifies that a journal undo location `undo_loc` differing from the tree's
+    /// current `prev` location is a valid relocated copy of the exact same live
+    /// record (for example, written by an interleaved `apply_ledger` after
+    /// `prepare_compaction_commit` repointed leaves, followed by a crash before
+    /// `finalize_compaction_commit` published the new checkpoint).
+    fn verify_relocated_undo_loc(
+        &self,
+        undo_loc: Loc,
+        expected_key: &Key,
+        expected_hash: Hash,
+        extra_segs: &mut std::collections::HashMap<u32, Option<(File, u64)>>,
+    ) -> Result<bool, FlatStateError> {
+        let seg_id = undo_loc.seg();
+        if seg_id == 0 || undo_loc.off() < SEG_HEADER_LEN {
+            return Ok(false);
+        }
+        let rec = if self.log.seg(seg_id).is_some() {
+            match self.log.read(undo_loc) {
+                Ok(r) => r,
+                Err(FlatStateError::Corrupt(_)) => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        } else {
+            if let std::collections::hash_map::Entry::Vacant(slot) = extra_segs.entry(seg_id) {
+                let path = crate::log::segment_path(&self.cfg.dir, seg_id);
+                let opened = match File::open(&path) {
+                    Ok(file) => match read_segment_header(&file) {
+                        Ok((hdr_id, _)) if hdr_id == seg_id => {
+                            let file_len = file.metadata()?.len();
+                            Some((file, file_len))
+                        }
+                        _ => None,
+                    },
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(e.into()),
+                };
+                slot.insert(opened);
+            }
+            let Some((file, file_len)) = extra_segs.get(&seg_id).and_then(Option::as_ref) else {
+                return Ok(false);
+            };
+            match crate::log::read_record_from_file(seg_id, file, *file_len, undo_loc) {
+                Ok(r) => r,
+                Err(FlatStateError::Corrupt(_)) => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        };
+        if rec.is_tombstone() || rec.key != *expected_key {
+            return Ok(false);
+        }
+        Ok(compute_leaf_hash(SHAMapKind::State, &rec.key, rec.blob()) == expected_hash)
+    }
+
     /// Re-applies journal entry `e` from the log. `Ok(false)` means its records
     /// are not fully on disk: the ledger was never durably committed.
     fn replay_entry(
         &mut self,
-        e: &Entry,
+        e: &mut Entry,
         pre_read: Option<Result<Option<Vec<RangeRecord>>, FlatStateError>>,
+        rewrite: &mut bool,
     ) -> Result<bool, FlatStateError> {
         let seg_id = e.start.0;
         // A ledger without records touches no segment at all.
@@ -654,17 +706,41 @@ impl FlatState {
         let keys: Vec<Key> = records.iter().map(|r| r.key).collect();
         let hits = self.resolve_hits(root, &keys)?;
         let mut ops = Vec::with_capacity(records.len());
+        let mut undo_repairs: Vec<(usize, Loc)> = Vec::new();
+        let mut extra_segs: std::collections::HashMap<u32, Option<(File, u64)>> =
+            std::collections::HashMap::new();
         let (mut live_added, mut tomb_added) = (0u64, 0u64);
-        for ((r, hit), (undo_key, undo_loc)) in records.iter().zip(&hits).zip(&e.undo) {
+        for (idx, ((r, hit), (undo_key, undo_loc))) in
+            records.iter().zip(&hits).zip(&e.undo).enumerate()
+        {
             let prev = match hit {
                 Some((_, k, loc)) if *k == r.key => *loc,
                 _ => Loc::NONE,
             };
-            if *undo_key != r.key || *undo_loc != prev || (r.hash.is_none() && prev.is_none()) {
+            if *undo_key != r.key || (r.hash.is_none() && prev.is_none()) {
                 return Err(FlatStateError::corrupt(format!(
                     "ledger {} undo list disagrees with the tree",
                     e.seq
                 )));
+            }
+            if *undo_loc != prev {
+                let relocated_match = match hit {
+                    Some((leaf, _, _)) if !prev.is_none() && !undo_loc.is_none() => self
+                        .verify_relocated_undo_loc(
+                            *undo_loc,
+                            &r.key,
+                            self.arena.leaf_hash(*leaf),
+                            &mut extra_segs,
+                        )?,
+                    _ => false,
+                };
+                if !relocated_match {
+                    return Err(FlatStateError::corrupt(format!(
+                        "ledger {} undo list disagrees with the tree",
+                        e.seq
+                    )));
+                }
+                undo_repairs.push((idx, prev));
             }
             match r.hash {
                 Some(_) => live_added += r.padded as u64,
@@ -696,6 +772,12 @@ impl FlatState {
                 "ledger {} replay produced {objects} objects / {inner_nodes} inner nodes, journal says {} / {}",
                 e.seq, e.objects, e.inner_nodes
             )));
+        }
+        if !undo_repairs.is_empty() {
+            for (idx, prev) in undo_repairs {
+                e.undo[idx].1 = prev;
+            }
+            *rewrite = true;
         }
         if has_records {
             let seg = self.log.seg_mut(seg_id).expect("registered");
@@ -1331,5 +1413,145 @@ mod tests {
             assert_eq!(collect_state(&rebuilt), expected);
             rebuilt.verify_all().unwrap();
         }
+    }
+
+    #[test]
+    fn crash_after_prepare_compaction_commit_and_interleaved_apply_recovers_cleanly() {
+        let dir = TestDir::new("compact-prepare-crash");
+        let mut cfg = test_cfg(dir.0.clone(), HashIndexMode::Full, 8);
+        cfg.segment_bytes = 4096;
+        cfg.sync = SyncMode::PerLedger;
+
+        let mut fs = FlatState::create(cfg.clone()).unwrap();
+        let mut expected = BTreeMap::new();
+        for seq in 1..=5u32 {
+            let mut batch = Vec::new();
+            for j in 0..8u32 {
+                let id = j;
+                let k = key_for(id);
+                let v = vec![seq as u8; 256];
+                expected.insert(k, v.clone());
+                batch.push((k, Some(v)));
+            }
+            fs.apply_ledger(seq, &[], &batch).unwrap();
+        }
+        // Checkpoint exists on disk before compaction starts.
+        fs.checkpoint().unwrap();
+
+        // Phase 0 + 1: begin_compaction -> execute -> prepare_compaction_commit
+        let job = fs
+            .begin_compaction(crate::CompactOptions {
+                force_all: true,
+                min_dead_ratio: 0.0,
+                ..crate::CompactOptions::default()
+            })
+            .unwrap()
+            .expect("compaction job");
+        let output = job.execute().unwrap();
+        let pending = fs.prepare_compaction_commit(output).unwrap();
+        // Phase 2: write_checkpoint_tmp (not yet renamed to checkpoint.bin).
+        pending.write_checkpoint_tmp().unwrap();
+
+        // Interleaved apply_ledger overwrites a relocated key, deletes another relocated key,
+        // and inserts a brand-new key.
+        let k_overwrite = key_for(0);
+        let k_delete = key_for(1);
+        let k_insert = key_for(999);
+        let v_new = vec![0xEE; 256];
+        let v_ins = vec![0xDD; 128];
+        expected.insert(k_overwrite, v_new.clone());
+        expected.remove(&k_delete);
+        expected.insert(k_insert, v_ins.clone());
+
+        let expected_root = fs
+            .apply_ledger(
+                6,
+                &[],
+                &[
+                    (k_overwrite, Some(v_new)),
+                    (k_delete, None),
+                    (k_insert, Some(v_ins)),
+                ],
+            )
+            .unwrap();
+
+        // Simulate crash BEFORE finalize_compaction_commit() publishes checkpoint.bin.
+        drop(pending);
+        drop(fs);
+
+        // Reopen must recover cleanly from the old checkpoint + replayed ledger 6.
+        let reopened = FlatState::open(cfg.clone()).unwrap();
+        assert!(!reopened.recovery_report().rebuilt_from_log);
+        assert_eq!(reopened.recovery_report().checkpoint_seq, Some(5));
+        assert_eq!(reopened.recovery_report().replayed_ledgers, 1);
+        assert_eq!(reopened.latest_seq(), 6);
+        assert_eq!(reopened.root_hash(), expected_root);
+        assert_eq!(collect_state(&reopened), expected);
+        reopened.verify_all().unwrap();
+        drop(reopened);
+
+        // Repaired journal must also survive a subsequent full log rebuild + history restoration.
+        std::fs::remove_file(dir.0.join(CHECKPOINT_FILE)).unwrap();
+        let rebuilt = FlatState::open(cfg).unwrap();
+        assert!(rebuilt.recovery_report().rebuilt_from_log);
+        assert_eq!(rebuilt.latest_seq(), 6);
+        assert_eq!(rebuilt.root_hash(), expected_root);
+        assert_eq!(collect_state(&rebuilt), expected);
+        rebuilt.verify_all().unwrap();
+    }
+
+    #[test]
+    fn finalize_compaction_commit_after_interleaved_apply_reopens_cleanly() {
+        let dir = TestDir::new("compact-finalize-interleaved");
+        let mut cfg = test_cfg(dir.0.clone(), HashIndexMode::Full, 8);
+        cfg.segment_bytes = 4096;
+        cfg.sync = SyncMode::PerLedger;
+
+        let mut fs = FlatState::create(cfg.clone()).unwrap();
+        let mut expected = BTreeMap::new();
+        for seq in 1..=5u32 {
+            let mut batch = Vec::new();
+            for j in 0..8u32 {
+                let k = key_for(j);
+                let v = vec![seq as u8; 256];
+                expected.insert(k, v.clone());
+                batch.push((k, Some(v)));
+            }
+            fs.apply_ledger(seq, &[], &batch).unwrap();
+        }
+        fs.checkpoint().unwrap();
+
+        let job = fs
+            .begin_compaction(crate::CompactOptions {
+                force_all: true,
+                min_dead_ratio: 0.0,
+                ..crate::CompactOptions::default()
+            })
+            .unwrap()
+            .expect("compaction job");
+        let output = job.execute().unwrap();
+        let pending = fs.prepare_compaction_commit(output).unwrap();
+        pending.write_checkpoint_tmp().unwrap();
+
+        let k_overwrite = key_for(0);
+        let k_delete = key_for(1);
+        let v_new = vec![0xAA; 256];
+        expected.insert(k_overwrite, v_new.clone());
+        expected.remove(&k_delete);
+        let expected_root = fs
+            .apply_ledger(6, &[], &[(k_overwrite, Some(v_new)), (k_delete, None)])
+            .unwrap();
+
+        fs.finalize_compaction_commit(pending).unwrap();
+        drop(fs);
+
+        let reopened = FlatState::open(cfg).unwrap();
+        assert!(!reopened.recovery_report().rebuilt_from_log);
+        assert_eq!(reopened.recovery_report().checkpoint_seq, Some(5));
+        assert_eq!(reopened.recovery_report().replayed_ledgers, 1);
+        assert_eq!(reopened.latest_seq(), 6);
+        assert_eq!(reopened.root_hash(), expected_root);
+        assert_eq!(collect_state(&reopened), expected);
+        reopened.verify_all().unwrap();
     }
 }

@@ -323,6 +323,26 @@ impl Transactor for MPTokenIssuanceDestroy {
     }
 }
 
+/// Pure key-epoch transition helper for [`MPTokenIssuanceSet::do_apply`]:
+/// - When `can_rotate && rotating`, increments `current.unwrap_or(0)` via `checked_add(1)`,
+///   returning `Ok(Some(next))` or `Err(TER::TecInternal)` on `u32::MAX` overflow.
+/// - Otherwise leaves `current` unchanged and returns `Ok(current)`.
+pub fn next_mptoken_key_epoch(
+    current: Option<u32>,
+    can_rotate: bool,
+    rotating: bool,
+) -> Result<Option<u32>, TER> {
+    if can_rotate && rotating {
+        current
+            .unwrap_or(0)
+            .checked_add(1)
+            .map(Some)
+            .ok_or(TER::TecInternal)
+    } else {
+        Ok(current)
+    }
+}
+
 /// `MPTokenIssuanceSet` (`ttMPTOKEN_ISSUANCE_SET = 56`) transactor.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MPTokenIssuanceSet;
@@ -692,15 +712,15 @@ impl Transactor for MPTokenIssuanceSet {
             }
             let rotating = sle.contains(&sf::ISSUER_ENCRYPTION_KEY);
             sle.set_vl(sf::ISSUER_ENCRYPTION_KEY, issuer_key.to_vec())?;
-            if can_rotate_key && rotating {
-                let Some(next_epoch) = sle
-                    .get_u32(&sf::ISSUER_KEY_EPOCH)
-                    .unwrap_or(0)
-                    .checked_add(1)
-                else {
-                    return Ok(TER::TecInternal);
-                };
-                sle.set_u32(sf::ISSUER_KEY_EPOCH, next_epoch)?;
+            let cur_epoch = sle.get_u32(&sf::ISSUER_KEY_EPOCH);
+            match next_mptoken_key_epoch(cur_epoch, can_rotate_key, rotating) {
+                Ok(next) if next != cur_epoch => {
+                    if let Some(next_epoch) = next {
+                        sle.set_u32(sf::ISSUER_KEY_EPOCH, next_epoch)?;
+                    }
+                }
+                Ok(_) => {}
+                Err(ter) => return Ok(ter),
             }
         }
 
@@ -710,15 +730,15 @@ impl Transactor for MPTokenIssuanceSet {
             }
             let rotating = sle.contains(&sf::AUDITOR_ENCRYPTION_KEY);
             sle.set_vl(sf::AUDITOR_ENCRYPTION_KEY, auditor_key.to_vec())?;
-            if can_rotate_key && rotating {
-                let Some(next_epoch) = sle
-                    .get_u32(&sf::AUDITOR_KEY_EPOCH)
-                    .unwrap_or(0)
-                    .checked_add(1)
-                else {
-                    return Ok(TER::TecInternal);
-                };
-                sle.set_u32(sf::AUDITOR_KEY_EPOCH, next_epoch)?;
+            let cur_epoch = sle.get_u32(&sf::AUDITOR_KEY_EPOCH);
+            match next_mptoken_key_epoch(cur_epoch, can_rotate_key, rotating) {
+                Ok(next) if next != cur_epoch => {
+                    if let Some(next_epoch) = next {
+                        sle.set_u32(sf::AUDITOR_KEY_EPOCH, next_epoch)?;
+                    }
+                }
+                Ok(_) => {}
+                Err(ter) => return Ok(ter),
             }
         }
 

@@ -40,18 +40,59 @@ pub fn bloom_hashes_32(nft_id: &[u8; 32]) -> [u32; 5] {
     bloom_hashes_bytes(nft_id)
 }
 
+/// Sets the 5 bit positions `indices` in `bits`.
+///
+/// Returns `false` without mutating `bits` if `bits` is empty or if any bit index
+/// maps outside `bits` (`(h >> 3) >= bits.len()`).
 #[inline]
-fn bloom_insert(bits: &mut [u8], acct_bytes: &[u8; 20]) {
-    for h in bloom_hashes(acct_bytes) {
-        bits[(h >> 3) as usize] |= 1u8 << (h & 7);
+pub fn bloom_set_indices(bits: &mut [u8], indices: [usize; 5]) -> bool {
+    if bits.is_empty() || indices.iter().any(|&h| (h >> 3) >= bits.len()) {
+        return false;
     }
+    for h in indices {
+        bits[h >> 3] |= 1u8 << (h & 7);
+    }
+    true
+}
+
+/// Tests whether all 5 bit positions `indices` are set in `bits`.
+///
+/// Fails closed (`false`) if `bits` is empty or if any bit index maps outside `bits`.
+#[inline]
+pub fn bloom_test_indices(bits: &[u8], indices: [usize; 5]) -> bool {
+    if bits.is_empty() || indices.iter().any(|&h| (h >> 3) >= bits.len()) {
+        return false;
+    }
+    indices
+        .into_iter()
+        .all(|h| (bits[h >> 3] & (1u8 << (h & 7))) != 0)
 }
 
 #[inline]
-pub fn bloom_insert_32(bits: &mut [u8], nft_id: &[u8; 32]) {
-    for h in bloom_hashes_32(nft_id) {
-        bits[(h >> 3) as usize] |= 1u8 << (h & 7);
+fn hashes_to_indices(hashes: [u32; 5]) -> [usize; 5] {
+    [
+        hashes[0] as usize,
+        hashes[1] as usize,
+        hashes[2] as usize,
+        hashes[3] as usize,
+        hashes[4] as usize,
+    ]
+}
+
+#[inline]
+pub fn bloom_insert(bits: &mut [u8], acct_bytes: &[u8; 20]) -> bool {
+    if bits.len() != BLOOM_BYTES {
+        return false;
     }
+    bloom_set_indices(bits, hashes_to_indices(bloom_hashes(acct_bytes)))
+}
+
+#[inline]
+pub fn bloom_insert_32(bits: &mut [u8], nft_id: &[u8; 32]) -> bool {
+    if bits.len() != BLOOM_BYTES {
+        return false;
+    }
+    bloom_set_indices(bits, hashes_to_indices(bloom_hashes_32(nft_id)))
 }
 
 #[inline]
@@ -59,9 +100,7 @@ pub fn bloom_contains(bits: &[u8], acct_bytes: &[u8; 20]) -> bool {
     if bits.len() != BLOOM_BYTES {
         return false;
     }
-    bloom_hashes(acct_bytes)
-        .into_iter()
-        .all(|h| (bits[(h >> 3) as usize] & (1u8 << (h & 7))) != 0)
+    bloom_test_indices(bits, hashes_to_indices(bloom_hashes(acct_bytes)))
 }
 
 #[inline]
@@ -69,9 +108,7 @@ pub fn bloom_contains_32(bits: &[u8], nft_id: &[u8; 32]) -> bool {
     if bits.len() != BLOOM_BYTES {
         return false;
     }
-    bloom_hashes_32(nft_id)
-        .into_iter()
-        .all(|h| (bits[(h >> 3) as usize] & (1u8 << (h & 7))) != 0)
+    bloom_test_indices(bits, hashes_to_indices(bloom_hashes_32(nft_id)))
 }
 
 pub async fn run_build_blooms(

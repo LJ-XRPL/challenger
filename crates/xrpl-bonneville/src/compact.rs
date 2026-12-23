@@ -872,6 +872,9 @@ impl CompactionJob {
                 for seg in &new_segments {
                     seg.file.sync_data()?;
                 }
+                if !new_segments.is_empty() {
+                    crate::journal::sync_dir(&self.dir)?;
+                }
             }
             Ok(())
         })();

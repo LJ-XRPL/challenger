@@ -33,14 +33,21 @@ pub const K_PROPOSAL_OWNER_COUNT: u32 = 5;
 /// Owner-reserve increments held by a proposal of a `Batch` (`kBatchProposalOwnerCount`).
 pub const K_BATCH_PROPOSAL_OWNER_COUNT: u32 = 10;
 
+/// Pure owner-reserve helper for [`proposal_owner_count`]: returns `10`
+/// (`K_BATCH_PROPOSAL_OWNER_COUNT`) for `TransactionType::Batch`, and `5`
+/// (`K_PROPOSAL_OWNER_COUNT`) for all other transaction types.
+#[must_use]
+pub const fn proposal_owner_count_for_tx_type(tx_type_u16: Option<u16>) -> u32 {
+    match tx_type_u16 {
+        Some(v) if v == TransactionType::Batch.as_u16() => K_BATCH_PROPOSAL_OWNER_COUNT,
+        _ => K_PROPOSAL_OWNER_COUNT,
+    }
+}
+
 /// Owner-reserve increments held by a proposal of `proposed_tx` (`proposal::proposalOwnerCount`).
 #[must_use]
 pub fn proposal_owner_count(proposed_tx: &STObject) -> u32 {
-    if proposed_tx.get_u16(&sf::TRANSACTION_TYPE) == Some(TransactionType::Batch.as_u16()) {
-        K_BATCH_PROPOSAL_OWNER_COUNT
-    } else {
-        K_PROPOSAL_OWNER_COUNT
-    }
+    proposal_owner_count_for_tx_type(proposed_tx.get_u16(&sf::TRANSACTION_TYPE))
 }
 
 /// Whether a proposal is terminal (`proposal::isTerminal`): its `Expiration` has passed, or the
@@ -496,7 +503,10 @@ mod tests {
 
         let mut sl_tx = STObject::new();
         sl_tx
-            .set_u16(sf::TRANSACTION_TYPE, TransactionType::SignerListSet.as_u16())
+            .set_u16(
+                sf::TRANSACTION_TYPE,
+                TransactionType::SignerListSet.as_u16(),
+            )
             .unwrap();
         sl_tx.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG).unwrap();
         sl_tx.set_account(sf::ACCOUNT, target).unwrap();
@@ -565,9 +575,7 @@ mod tests {
         inner1
             .set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet.as_u16())
             .unwrap();
-        inner1
-            .set_u32(sf::FLAGS, TF_INNER_BATCH_TXN)
-            .unwrap();
+        inner1.set_u32(sf::FLAGS, TF_INNER_BATCH_TXN).unwrap();
         inner1.set_account(sf::ACCOUNT, target).unwrap();
         inner1.set_u32(sf::SEQUENCE, 10).unwrap();
         inner1.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
@@ -651,7 +659,10 @@ mod tests {
             // releasing the full proposal reserve (5 or 10) back to cosigner.
             let mut del_tx = STObject::new();
             del_tx
-                .set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountDelete.as_u16())
+                .set_u16(
+                    sf::TRANSACTION_TYPE,
+                    TransactionType::AccountDelete.as_u16(),
+                )
                 .unwrap();
             del_tx.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG).unwrap();
             del_tx.set_account(sf::ACCOUNT, target.0).unwrap();
@@ -680,7 +691,12 @@ mod tests {
     #[test]
     fn arbitrary_proposal_id_cannot_bypass_ticket_reserved() {
         let (mut view, target, cosigner, _) = cosign_view();
-        create_proposal(&mut view, &cosigner, 1, make_proposed_account_set(target.0, 3));
+        create_proposal(
+            &mut view,
+            &cosigner,
+            1,
+            make_proposed_account_set(target.0, 3),
+        );
         let prop_k = Keylet::tx_proposal(&target.0, 3);
         assert!(view.exists(&prop_k).unwrap());
 
@@ -742,7 +758,12 @@ mod tests {
     #[test]
     fn self_cancelling_proposal_using_reserved_ticket_succeeds() {
         let (mut view, target, cosigner, _) = cosign_view();
-        create_proposal(&mut view, &cosigner, 1, make_proposed_account_set(target.0, 3));
+        create_proposal(
+            &mut view,
+            &cosigner,
+            1,
+            make_proposed_account_set(target.0, 3),
+        );
         let prop_k = Keylet::tx_proposal(&target.0, 3);
 
         let mut cancel_tx = STObject::new();

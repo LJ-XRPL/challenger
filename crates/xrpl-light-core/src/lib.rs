@@ -31,7 +31,6 @@ const REPLAY_FLOOR_WINDOW: u32 = 256;
 /// Maximum allowed clock skew (in seconds) between a validation's `SigningTime` and local wall time.
 pub const MAX_VALIDATION_CLOCK_SKEW_SECS: u32 = 300;
 const RIPPLE_EPOCH_OFFSET: u64 = 946_684_800;
-const QUORUM_NUM: usize = 4;
 const QUORUM_DEN: usize = 5;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -415,6 +414,65 @@ pub struct ProposalResult {
     pub total_verified_proposals: u64,
 }
 
+/// Computes the minimum unique UNL validations required for 80% BFT quorum (`ceil(4n/5)`),
+/// returning `0` when `n == 0`. Overflow-free for all `n: usize` via `n - n / 5`.
+#[must_use]
+pub const fn quorum_required(n: usize) -> usize {
+    n - (n / QUORUM_DEN)
+}
+
+/// Returns `true` iff a UNL window is active at `now` (not revoked, `now != 0` whenever
+/// either endpoint is present, and `now` lies within the half-open `[effective, expiration)` window).
+#[must_use]
+pub fn unl_window_is_active(
+    revoked: bool,
+    effective: Option<u32>,
+    expiration: Option<u32>,
+    now: u32,
+) -> bool {
+    if revoked {
+        return false;
+    }
+    if (expiration.is_some() || effective.is_some()) && now == 0 {
+        return false;
+    }
+    if effective.is_some_and(|eff| now < eff) {
+        return false;
+    }
+    if expiration.is_some_and(|exp| now >= exp) {
+        return false;
+    }
+    true
+}
+
+/// Validates proposal wire field lengths (`node_pub_key` <= `u8::MAX`, `signature` <= `u16::MAX`,
+/// and total wire length `75 + pk_len + sig_len <= MAX_PROPOSAL_BYTES`), returning the exact
+/// total encoded frame length in bytes.
+pub fn validate_proposal_wire_lengths(pk_len: usize, sig_len: usize) -> Result<usize, LightError> {
+    if u8::try_from(pk_len).is_err() {
+        return Err(LightError::Encoding(format!(
+            "proposal node_pub_key length {pk_len} exceeds u8::MAX ({})",
+            u8::MAX
+        )));
+    }
+    if u16::try_from(sig_len).is_err() {
+        return Err(LightError::Encoding(format!(
+            "proposal signature length {sig_len} exceeds u16::MAX ({})",
+            u16::MAX
+        )));
+    }
+    let total_len = 75usize
+        .checked_add(pk_len)
+        .and_then(|n| n.checked_add(sig_len))
+        .ok_or_else(|| LightError::Encoding("proposal wire length overflow".to_owned()))?;
+    if total_len > MAX_PROPOSAL_BYTES {
+        return Err(LightError::Encoding(format!(
+            "proposal wire length {total_len} exceeds {MAX_PROPOSAL_BYTES}-byte limit"
+        )));
+    }
+    Ok(total_len)
+}
+
 /// Packs `TMProposeSet` fields into the compact binary wire format used by frame tag `0x04`,
 /// rejecting oversized public keys, oversized signatures, or frames exceeding `MAX_PROPOSAL_BYTES`.
 pub fn try_pack_proposal_wire(
@@ -425,29 +483,9 @@ pub fn try_pack_proposal_wire(
     node_pub_key: &[u8],
     signature: &[u8],
 ) -> Result<Vec<u8>, LightError> {
-    let pk_len = u8::try_from(node_pub_key.len()).map_err(|_| {
-        LightError::Encoding(format!(
-            "proposal node_pub_key length {} exceeds u8::MAX ({})",
-            node_pub_key.len(),
-            u8::MAX
-        ))
-    })?;
-    let sig_len = u16::try_from(signature.len()).map_err(|_| {
-        LightError::Encoding(format!(
-            "proposal signature length {} exceeds u16::MAX ({})",
-            signature.len(),
-            u16::MAX
-        ))
-    })?;
-    let total_len = 75usize
-        .checked_add(node_pub_key.len())
-        .and_then(|n| n.checked_add(signature.len()))
-        .ok_or_else(|| LightError::Encoding("proposal wire length overflow".to_owned()))?;
-    if total_len > MAX_PROPOSAL_BYTES {
-        return Err(LightError::Encoding(format!(
-            "proposal wire length {total_len} exceeds {MAX_PROPOSAL_BYTES}-byte limit"
-        )));
-    }
+    let total_len = validate_proposal_wire_lengths(node_pub_key.len(), signature.len())?;
+    let pk_len = node_pub_key.len() as u8;
+    let sig_len = signature.len() as u16;
     let mut out = Vec::with_capacity(total_len);
     out.extend_from_slice(&propose_seq.to_be_bytes());
     out.extend_from_slice(&close_time.to_be_bytes());
@@ -555,17 +593,12 @@ impl LightVerifier {
     /// Returns `true` if the publisher is revoked or the loaded UNL is not active/expired at `now_ripple_epoch`.
     #[must_use]
     pub fn is_unl_expired(&self, now_ripple_epoch: u32) -> bool {
-        if self.publisher_revoked {
-            return true;
-        }
-        if (self.unl_expiration.is_some() || self.unl_effective.is_some()) && now_ripple_epoch == 0
-        {
-            return true;
-        }
-        self.unl_effective.is_some_and(|eff| now_ripple_epoch < eff)
-            || self
-                .unl_expiration
-                .is_some_and(|exp| now_ripple_epoch >= exp)
+        !unl_window_is_active(
+            self.publisher_revoked,
+            self.unl_effective,
+            self.unl_expiration,
+            now_ripple_epoch,
+        )
     }
 
     /// Cryptographically verifies a signed UNL JSON document against the pinned publisher key.
@@ -674,12 +707,14 @@ impl LightVerifier {
             let Ok(list) = serde_json::from_slice::<UnlList>(&raw_blob) else {
                 continue;
             };
-            if list.effective < list.expiration
-                && list.effective <= now_ripple_epoch
-                && now_ripple_epoch < list.expiration
-                && best
-                    .as_ref()
-                    .is_none_or(|(cur, _)| cur.sequence < list.sequence)
+            if unl_window_is_active(
+                false,
+                Some(list.effective),
+                Some(list.expiration),
+                now_ripple_epoch,
+            ) && best
+                .as_ref()
+                .is_none_or(|(cur, _)| cur.sequence < list.sequence)
             {
                 best = Some((list, manifest));
             }
@@ -1647,12 +1682,7 @@ impl LightVerifier {
     /// Returns the minimum unique UNL validations required for 80% quorum.
     #[must_use]
     pub fn quorum_required(&self) -> usize {
-        let n = self.unl_validators.len();
-        if n == 0 {
-            0
-        } else {
-            (n * QUORUM_NUM).div_ceil(QUORUM_DEN)
-        }
+        quorum_required(self.unl_validators.len())
     }
 
     /// Returns total cryptographically verified `STValidation` signatures seen in this session.
@@ -3974,13 +4004,25 @@ mod tests {
         // Feed 1 validation for a distinct hash (ledger 129) from validator 4.
         let mut l129 = [0u8; 32];
         l129[..4].copy_from_slice(&129u32.to_be_bytes());
-        let v_bogus =
-            make_validation_bytes(&vals[4].1 .0, &vals[4].1 .1, l129, 129, VF_FULL_VALIDATION, 202);
+        let v_bogus = make_validation_bytes(
+            &vals[4].1 .0,
+            &vals[4].1 .1,
+            l129,
+            129,
+            VF_FULL_VALIDATION,
+            202,
+        );
         verifier.verify_validation_bytes_at(&v_bogus, 202).unwrap();
 
         // Feed 4th honest validation for ledger 128; it must NOT have been evicted.
-        let v4 =
-            make_validation_bytes(&vals[3].1 .0, &vals[3].1 .1, l128, 128, VF_FULL_VALIDATION, 203);
+        let v4 = make_validation_bytes(
+            &vals[3].1 .0,
+            &vals[3].1 .1,
+            l128,
+            128,
+            VF_FULL_VALIDATION,
+            203,
+        );
         let res = verifier.verify_validation_bytes_at(&v4, 203).unwrap();
         assert!(res.quorum_met);
         assert_eq!(res.quorum_count, 4);
@@ -4043,10 +4085,7 @@ mod tests {
             verifier.latest_proposal_round().unwrap().previous_ledger,
             hex::encode(honest_prev).to_uppercase()
         );
-        assert_eq!(
-            verifier.latest_proposal_round().unwrap().total_proposers,
-            3
-        );
+        assert_eq!(verifier.latest_proposal_round().unwrap().total_proposers, 3);
 
         // Compromised validator 4 spams 16 distinct bogus previous_ledger hashes.
         let (_, bad_e) = &vals[4];
@@ -4071,13 +4110,17 @@ mod tests {
             verifier.latest_proposal_round().unwrap().previous_ledger,
             hex::encode(honest_prev).to_uppercase()
         );
-        assert_eq!(
-            verifier.latest_proposal_round().unwrap().total_proposers,
-            3
-        );
+        assert_eq!(verifier.latest_proposal_round().unwrap().total_proposers, 3);
 
         // 4th honest validator arrives and converges the honest round.
-        let wire4 = sign_proposal(&vals[3].1 .0, &vals[3].1 .1, 1, 202, honest_prev, honest_tx_set);
+        let wire4 = sign_proposal(
+            &vals[3].1 .0,
+            &vals[3].1 .1,
+            1,
+            202,
+            honest_prev,
+            honest_tx_set,
+        );
         let res4 = verifier
             .verify_proposal_bytes_at(&wire4, Some(202))
             .unwrap();
@@ -4146,8 +4189,8 @@ mod tests {
 
         // Oversized signature (> u16::MAX and > MAX_PROPOSAL_BYTES) rejected.
         let big_sig = vec![0xAAu8; usize::from(u16::MAX) + 1];
-        let err = try_pack_proposal_wire(1, 200, &prev, &tx_set, val.1.as_bytes(), &big_sig)
-            .unwrap_err();
+        let err =
+            try_pack_proposal_wire(1, 200, &prev, &tx_set, val.1.as_bytes(), &big_sig).unwrap_err();
         assert!(matches!(err, LightError::Encoding(_)));
 
         // Valid lengths succeed.
