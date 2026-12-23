@@ -218,6 +218,10 @@ impl PitwallReplayer {
             parsed_metas.push((meta_obj, touched, extra_pre_seeds));
         }
 
+        if xrpl_tx_engine::is_flag_ledger(seq) {
+            initial_pre_keys.insert(Keylet::negative_unl().key);
+        }
+
         // Batch-prefetch only uncached parent pre-state keys + optional post-state keys concurrently!
         const BATCH_CONCURRENCY: usize = 6;
         let pre_keys_vec: Vec<Hash256> = initial_pre_keys
@@ -238,6 +242,26 @@ impl PitwallReplayer {
         rpc_entry_fetches += prefetched_pre.len() + prefetched_post.len();
 
         ledger_state.extend(prefetched_pre);
+        // On flag ledgers, apply `update_negative_unl` ONCE before any transaction executes
+        // (matching `rippled`'s `Ledger::updateNegativeUNL` at open-ledger creation), so
+        // multiple `UNLModify` transactions in the same flag ledger never re-run it against
+        // an earlier same-ledger `UNLModify`'s `ValidatorToDisable`/`ValidatorToReEnable`.
+        if xrpl_tx_engine::is_flag_ledger(seq) {
+            let nunl_key = Keylet::negative_unl().key;
+            if let Some(Some(nunl_bytes)) = ledger_state.get(&nunl_key) {
+                let mut pre = BTreeMap::new();
+                pre.insert(nunl_key, nunl_bytes.clone());
+                let (mut nunl_view, _) =
+                    build_tx_view(&parent, seq, 0, &pre, rules.clone(), fees)?;
+                xrpl_tx_engine::update_negative_unl(&mut nunl_view)?;
+                let updated = nunl_view
+                    .state_map()
+                    .try_get(nunl_key.as_bytes())
+                    .map_err(|e| PitwallError::TxEngine(e.into()))?
+                    .map(ToOwned::to_owned);
+                ledger_state.insert(nunl_key, updated);
+            }
+        }
         let post_state_map: HashMap<Hash256, Option<Vec<u8>>> =
             prefetched_post.into_iter().collect();
 
@@ -889,9 +913,6 @@ fn build_tx_view(
         accepted: true,
     };
     let mut view = OpenView::new_closing(&parent_header, &state_map, rules, fees);
-    if xrpl_tx_engine::is_flag_ledger(parent.ledger_seq.saturating_add(1)) {
-        let _ = xrpl_tx_engine::update_negative_unl(&mut view);
-    }
     view.set_tx_count(tx_index);
     let tracker = Arc::new(Mutex::new(BTreeSet::new()));
     view.set_read_tracker(Some(Arc::clone(&tracker)));
