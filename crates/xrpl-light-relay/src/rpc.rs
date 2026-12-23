@@ -751,7 +751,7 @@ fn is_allowed_public_rpc_method(cmd: &str) -> bool {
     )
 }
 
-const MAX_UPSTREAM_RPC_BODY_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_UPSTREAM_RPC_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// Sanitizes client-supplied JSON-RPC parameters before forwarding to `--rpc-fallback`,
 /// stripping admin/OOM/secret fields and clamping `limit` to `<= 400`.
@@ -816,7 +816,7 @@ async fn read_bounded_rpc_bytes(mut resp: reqwest::Response, max_bytes: usize) -
 }
 
 /// Reads an upstream JSON-RPC HTTP response with a hard byte ceiling to prevent OOM amplification.
-async fn read_bounded_rpc_json(
+pub(super) async fn read_bounded_rpc_json(
     resp: reqwest::Response,
     max_bytes: usize,
 ) -> Option<serde_json::Value> {
@@ -858,6 +858,8 @@ fn is_cacheable_hub_result(cmd: &str, result: &serde_json::Value) -> bool {
 fn is_heavy_hub_rpc(cmd: &str, ws_req: &serde_json::Value) -> bool {
     cmd == "ledger_data"
         || cmd == "ripple_path_find"
+        || ((cmd == "gateway_balances" || cmd == "account_currencies")
+            && parse_numeric_ledger_index(ws_req).is_some())
         || (cmd == "ledger"
             && (ws_req.get("transactions").and_then(|v| v.as_bool()) == Some(true)
                 || ws_req.get("expand").and_then(|v| v.as_bool()) == Some(true)))
@@ -2643,6 +2645,32 @@ async fn proxy_rippled_rpc_inner(
         "params": [serde_json::Value::Object(param_obj)],
     });
 
+    // Acquire heavy_hub_sem with non-blocking try_acquire BEFORE both the Lakehouse fast-path
+    // and hub_rpc_sem so heavy RPC bursts fail fast with slowDown without starving Lakehouse
+    // or parking while holding hub_rpc_sem.
+    // When `already_holds_hub_permit` is true (HTTP RPC), http_rpc_handler already acquired
+    // both heavy_hub_sem (if heavy) and hub_rpc_sem in the same non-blocking order.
+    let is_heavy_state_dump = is_heavy_hub_rpc(cmd, ws_req);
+    let _heavy_permit = if is_heavy_state_dump && !already_holds_hub_permit {
+        match state.heavy_hub_sem.try_acquire() {
+            Ok(p) => Some(p),
+            Err(_) => {
+                state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
+                return (
+                    serde_json::json!({
+                        "id": id,
+                        "status": "error",
+                        "error": "slowDown",
+                        "error_message": "heavy RPC concurrency limit reached; try again shortly",
+                    }),
+                    RpcBackend::Relay,
+                );
+            }
+        }
+    } else {
+        None
+    };
+
     // 0) Fast-path Lakehouse RAM cache & clearly-historical ledgers BEFORE touching the live hub.
     // Avoids a wasted ~90ms hub `txnNotFound` / `lgrNotFound` round-trip on cached or old history.
     if let Some(lh) = &state.lakehouse {
@@ -3198,34 +3226,11 @@ async fn proxy_rippled_rpc_inner(
         }
     }
 
-    let is_heavy_state_dump = is_heavy_hub_rpc(cmd, ws_req);
     let mut last_err = "all upstream RPC fallbacks failed".to_owned();
     let mut saw_503 = false;
     let mut hub_error_resp: Option<serde_json::Value> = None;
+    let mut retained_empty_acct_tx: Option<serde_json::Value> = None;
     for url in &state.config.rpc_fallbacks {
-        // Acquire heavy_hub_sem with non-blocking try_acquire BEFORE hub_rpc_sem so heavy
-        // RPC bursts fail fast with slowDown instead of parking while holding hub_rpc_sem.
-        // When `already_holds_hub_permit` is true (HTTP RPC), http_rpc_handler already acquired
-        // both heavy_hub_sem (if heavy) and hub_rpc_sem in the same non-blocking order.
-        let _heavy_permit = if is_heavy_state_dump && !already_holds_hub_permit {
-            match state.heavy_hub_sem.try_acquire() {
-                Ok(p) => Some(p),
-                Err(_) => {
-                    state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
-                    return (
-                        serde_json::json!({
-                            "id": id,
-                            "status": "error",
-                            "error": "slowDown",
-                            "error_message": "heavy RPC concurrency limit reached; try again shortly",
-                        }),
-                        RpcBackend::Relay,
-                    );
-                }
-            }
-        } else {
-            None
-        };
         let _hub_permit = if already_holds_hub_permit {
             None
         } else {
@@ -3267,11 +3272,11 @@ async fn proxy_rippled_rpc_inner(
         }
         match send_res {
             Ok(resp) if resp.status().is_success() => {
-                // Keep _hub_permit and _heavy_permit alive while reading and DOM-parsing
-                // the up-to-8 MiB upstream response body.
+                // Keep _hub_permit alive while reading and DOM-parsing
+                // the up-to-8 MiB upstream response body (_heavy_permit stays held
+                // until proxy_rippled_rpc_inner finishes).
                 let parsed_body = read_bounded_rpc_json(resp, MAX_UPSTREAM_RPC_BODY_BYTES).await;
                 drop(_hub_permit);
-                drop(_heavy_permit);
                 if let Some(v) = parsed_body {
                     if let Some(result) = v.get("result") {
                         let status = result
@@ -3488,13 +3493,23 @@ async fn proxy_rippled_rpc_inner(
                                 }
                             }
                         }
-                        // If hub returned empty `account_tx`, fall through to Lakehouse R2 below.
+                        // If hub returned empty `account_tx` and the requested range overlaps
+                        // archived packs (< open_pack_base), retain the valid hub result and
+                        // try Lakehouse R2 below; if Lakehouse returns None/Err we return this
+                        // authoritative empty hub result instead of turning it into an internal error.
                         let empty_acct_tx = cmd == "account_tx"
                             && result
                                 .get("transactions")
                                 .and_then(|t| t.as_array())
                                 .is_some_and(|a| a.is_empty());
-                        if !empty_acct_tx || state.lakehouse.is_none() {
+                        let open_pack_base = (tip_seq / 1_000) * 1_000;
+                        let overlaps_archived_packs = empty_acct_tx
+                            && parse_account_tx_params(ws_req).ok().is_some_and(|p| {
+                                let lo = p.ledger_min.unwrap_or(32_570);
+                                let hi = p.ledger_max.unwrap_or(tip_seq).min(tip_seq);
+                                lo < open_pack_base && lo <= hi
+                            });
+                        if !empty_acct_tx || state.lakehouse.is_none() || !overlaps_archived_packs {
                             if is_singleflight_leader {
                                 if let Some(ref key) = hub_cache_key {
                                     if is_cacheable_hub_result(cmd, result) {
@@ -3519,6 +3534,7 @@ async fn proxy_rippled_rpc_inner(
                                 RpcBackend::Hub,
                             );
                         }
+                        retained_empty_acct_tx = Some(result.clone());
                         break;
                     }
                 }
@@ -3715,6 +3731,25 @@ async fn proxy_rippled_rpc_inner(
                 }
             }
         }
+    }
+
+    if let Some(empty_res) = retained_empty_acct_tx {
+        if is_singleflight_leader {
+            if let Some(ref key) = hub_cache_key {
+                if is_cacheable_hub_result(cmd, &empty_res) {
+                    store_hub_read_cache(state, key, tip_seq, RpcBackend::Hub, &empty_res).await;
+                }
+            }
+        }
+        return (
+            serde_json::json!({
+                "id": id,
+                "status": "success",
+                "type": "response",
+                "result": empty_res,
+            }),
+            RpcBackend::Hub,
+        );
     }
 
     drop(_hub_inflight_guard);
@@ -4969,6 +5004,78 @@ mod tests {
             1,
             "20 concurrent WS fee calls must coalesce into 1 upstream hub POST"
         );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn empty_hub_account_tx_returns_success_not_internal_error_with_lakehouse() {
+        let (url, hits, handle) = spawn_mock_hub(
+            "200 OK",
+            r#"{"result":{"status":"success","account":"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh","ledger_index_min":100000100,"ledger_index_max":100000500,"transactions":[],"validated":true}}"#,
+        )
+        .await;
+        let lh = lakehouse::LakehouseReader::new_for_test(90_000_000);
+        let state = make_test_rpc_state(vec![url], Some(lh), None).await;
+        state
+            .latest_ledger_seq
+            .store(100_000_500, Ordering::Relaxed);
+
+        // 1) Open-pack range [100_000_100, 100_000_500] returns hub's authoritative empty list.
+        let req_open = serde_json::json!({
+            "id": 1,
+            "command": "account_tx",
+            "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+            "ledger_index_min": 100_000_100,
+            "ledger_index_max": 100_000_500,
+        });
+        let (resp_open, backend_open) =
+            proxy_rippled_rpc(&state, "account_tx", &req_open, &serde_json::json!(1)).await;
+        assert_eq!(backend_open, RpcBackend::Hub);
+        assert_eq!(resp_open["status"], "success");
+        assert_eq!(resp_open["result"]["transactions"], serde_json::json!([]));
+
+        // 2) Default reverse range (no ledger_index_min/max) with Lakehouse enabled also returns
+        // hub's authoritative empty list instead of error:"internal".
+        let req_default = serde_json::json!({
+            "id": 2,
+            "command": "account_tx",
+            "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+            "forward": false,
+        });
+        let (resp_def, backend_def) =
+            proxy_rippled_rpc(&state, "account_tx", &req_default, &serde_json::json!(2)).await;
+        assert_eq!(backend_def, RpcBackend::Hub);
+        assert_eq!(resp_def["status"], "success");
+        assert_eq!(resp_def["result"]["transactions"], serde_json::json!([]));
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+        // 3) Historical gateway_balances / account_currencies are classified as heavy RPCs
+        // and fail fast with slowDown when heavy_hub_sem is saturated.
+        assert!(is_heavy_hub_rpc(
+            "gateway_balances",
+            &serde_json::json!({"ledger_index": 90_000_000})
+        ));
+        assert!(is_heavy_hub_rpc(
+            "account_currencies",
+            &serde_json::json!({"ledger_index": 90_000_000})
+        ));
+        let avail = state.heavy_hub_sem.available_permits();
+        let _held = state.heavy_hub_sem.acquire_many(avail as u32).await.unwrap();
+        let (heavy_resp, heavy_backend) = proxy_rippled_rpc(
+            &state,
+            "gateway_balances",
+            &serde_json::json!({
+                "id": 3,
+                "command": "gateway_balances",
+                "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+                "ledger_index": 90_000_000,
+            }),
+            &serde_json::json!(3),
+        )
+        .await;
+        assert_eq!(heavy_backend, RpcBackend::Relay);
+        assert_eq!(heavy_resp["error"], "slowDown");
 
         handle.abort();
     }

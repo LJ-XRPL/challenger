@@ -214,7 +214,16 @@ pub(super) fn cmp_iou_magnitude(a: &STAmount, b: &STAmount) -> std::cmp::Orderin
 }
 
 pub(super) fn account_currencies(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
+    account_currencies_with_limit(view, params, MAX_AGGREGATE_SCAN_ENTRIES)
+}
+
+pub(super) fn account_currencies_with_limit(
+    view: &OpenView,
+    params: &Value,
+    max_scan_entries: usize,
+) -> Result<Value, RpcError> {
     let account = parse_account_field(params, "account")?;
+    let _permit = acquire_gateway_scan_permit()?;
     if view
         .read(&Keylet::account(&account))
         .ok()
@@ -229,7 +238,7 @@ pub(super) fn account_currencies(view: &OpenView, params: &Value) -> Result<Valu
     let mut scanned = 0usize;
     dir_for_each(view, &Keylet::owner_dir(&account), |_key, sle| {
         scanned += 1;
-        if scanned > MAX_AGGREGATE_SCAN_ENTRIES {
+        if scanned > max_scan_entries {
             return Ok(false);
         }
         if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::RippleState as u16) {
@@ -270,6 +279,12 @@ pub(super) fn account_currencies(view: &OpenView, params: &Value) -> Result<Valu
         Ok(true)
     })
     .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?;
+
+    if scanned > max_scan_entries {
+        return Err(RpcError::internal(
+            "account_currencies exceeded maximum owner directory entry limit.",
+        ));
+    }
 
     let mut out = serde_json::Map::new();
     out.insert(

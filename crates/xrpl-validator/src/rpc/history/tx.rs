@@ -537,6 +537,7 @@ pub(crate) fn nft_history_from_store(
 
     let needle = nft_id.as_bytes();
     let mut txs = Vec::new();
+    let mut scan_permit: Option<TxStoreScanPermit> = None;
     let mut matching_seqs: Vec<u32> = seq_to_hash
         .keys()
         .copied()
@@ -553,27 +554,48 @@ pub(crate) fn nft_history_from_store(
         let Some(&ledger_hash) = seq_to_hash.get(&seq) else {
             continue;
         };
+        let needs_nft_index = match cache.ledger_may_touch_nft(&ledger_hash, &nft_id) {
+            Some(false) => continue,
+            Some(true) => false,
+            None => true,
+        };
         let cached = cache.get_ledger(&ledger_hash);
         let loaded;
         let (header, tx_map) = if let Some(entry) = &cached {
             (&entry.header, &entry.tx_map)
         } else {
+            if scan_permit.is_none() {
+                scan_permit = Some(acquire_tx_store_scan_permit()?);
+            }
             let Some(data) =
                 load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
             else {
                 continue;
             };
             loaded = data;
+            if !cache.is_tx_indexed(&ledger_hash) {
+                let hashes: Vec<[u8; 32]> = loaded.1.iter().map(|(k, _)| *k).collect();
+                cache.insert_tx_index(ledger_hash, hashes);
+            }
             (&loaded.0, &loaded.1)
         };
+        if needs_nft_index {
+            let nft_ids = extract_ledger_nft_ids(tx_map);
+            let touches_target = nft_ids.contains(&nft_id);
+            cache.insert_nft_index(ledger_hash, nft_ids);
+            if !touches_target {
+                continue;
+            }
+        }
 
         // Borrow the wire slices until this ledger has been emitted. Keep the fast
-        // 32-byte window pre-filter, then verify the decoded tx/meta structurally
-        // references `nft_id` (avoiding false positives on zero-filled fields or
-        // untouched neighbor NFTs on the same NFTokenPage).
+        // 32-byte window pre-filter for non-zero IDs (all-zero needles match unrelated
+        // zero-filled fields in almost every tx), then verify the decoded tx/meta
+        // structurally references `nft_id`.
+        let use_window_prefilter = nft_id != Hash256::ZERO;
         let mut matching = Vec::new();
         for (tx_key, payload) in tx_map.iter() {
-            if !payload.windows(32).any(|w| w == needle) {
+            if use_window_prefilter && !payload.windows(32).any(|w| w == needle) {
                 continue;
             }
             let mut cursor = payload;
@@ -1528,28 +1550,166 @@ pub(crate) fn try_ledger_header_from_tip(
 
 const RECENT_TX_CACHE_CAP: usize = 128;
 const RECENT_ACCOUNT_INDEX_CAP: usize = 1024;
+const RECENT_TX_INDEX_CAP: usize = 1024;
+const RECENT_NFT_INDEX_CAP: usize = 1024;
+const MAX_CONCURRENT_UNINDEXED_TX_SCANS: usize = 8;
+
+struct TxStoreScanGate {
+    in_flight: std::sync::atomic::AtomicUsize,
+}
+
+impl TxStoreScanGate {
+    const fn new() -> Self {
+        Self {
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn try_acquire(&'static self, max_concurrent: usize) -> Result<TxStoreScanPermit, RpcError> {
+        use std::sync::atomic::Ordering;
+        let mut current = self.in_flight.load(Ordering::Acquire);
+        loop {
+            if current >= max_concurrent {
+                return Err(RpcError::too_busy(
+                    "Transaction history scan concurrency limit reached; try again shortly.",
+                ));
+            }
+            match self.in_flight.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(TxStoreScanPermit(self)),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+struct TxStoreScanPermit(&'static TxStoreScanGate);
+
+impl Drop for TxStoreScanPermit {
+    fn drop(&mut self) {
+        self.0
+            .in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn acquire_tx_store_scan_permit() -> Result<TxStoreScanPermit, RpcError> {
+    static GATE: TxStoreScanGate = TxStoreScanGate::new();
+    GATE.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)
+}
+
+fn collect_nft_ids_from_page_fields(fields: &STObject, out: &mut HashSet<Hash256>) {
+    if let Some(arr) = fields.get_array(&sf::NFTOKENS) {
+        for (_f, tok) in arr.iter() {
+            if let Some(id) = tok.get_h256(&sf::NFTOKEN_ID) {
+                out.insert(id);
+            }
+        }
+    }
+}
+
+/// Extracts a sound superset of all `NFTokenID`s structurally referenced by any transaction
+/// or its metadata in `tx_map`, for the 1,024-ledger [`RecentTxCache`] NFT inverted index.
+fn extract_ledger_nft_ids(tx_map: &SHAMap) -> Vec<Hash256> {
+    let page_type = LedgerEntryType::NFTokenPage.as_u16();
+    let offer_type = LedgerEntryType::NFTokenOffer.as_u16();
+    let mut ids = HashSet::new();
+    for (_tx_key, payload) in tx_map.iter() {
+        let mut cursor = payload;
+        let Ok(tx_bytes) = read_vl(&mut cursor) else {
+            continue;
+        };
+        let Ok(meta_bytes) = read_vl(&mut cursor) else {
+            continue;
+        };
+        if let Ok(tx_obj) = deserialize(tx_bytes) {
+            if let Some(id) = tx_obj.get_h256(&sf::NFTOKEN_ID) {
+                ids.insert(id);
+            }
+        }
+        if let Ok(meta_obj) = deserialize(meta_bytes) {
+            if let Some(nodes) = meta_obj.get_array(&sf::AFFECTED_NODES) {
+                for (kind, node) in nodes.iter() {
+                    let Some(let_type) = node.get_u16(&sf::LEDGER_ENTRY_TYPE) else {
+                        continue;
+                    };
+                    if let_type == offer_type {
+                        for field in [&sf::NEW_FIELDS, &sf::FINAL_FIELDS, &sf::PREVIOUS_FIELDS] {
+                            if let Some(id) = node
+                                .get_object(field)
+                                .and_then(|f| f.get_h256(&sf::NFTOKEN_ID))
+                            {
+                                ids.insert(id);
+                            }
+                        }
+                    } else if let_type == page_type {
+                        if *kind == sf::CREATED_NODE {
+                            if let Some(f) = node.get_object(&sf::NEW_FIELDS) {
+                                collect_nft_ids_from_page_fields(f, &mut ids);
+                            }
+                        } else if *kind == sf::DELETED_NODE {
+                            let del_fields = node
+                                .get_object(&sf::PREVIOUS_FIELDS)
+                                .filter(|f| f.get_array(&sf::NFTOKENS).is_some())
+                                .or_else(|| node.get_object(&sf::FINAL_FIELDS));
+                            if let Some(f) = del_fields {
+                                collect_nft_ids_from_page_fields(f, &mut ids);
+                            }
+                        } else if *kind == sf::MODIFIED_NODE {
+                            let prev_fields = node.get_object(&sf::PREVIOUS_FIELDS);
+                            if prev_fields
+                                .and_then(|f| f.get_array(&sf::NFTOKENS))
+                                .is_some()
+                            {
+                                if let Some(f) = prev_fields {
+                                    collect_nft_ids_from_page_fields(f, &mut ids);
+                                }
+                                if let Some(f) = node.get_object(&sf::FINAL_FIELDS) {
+                                    collect_nft_ids_from_page_fields(f, &mut ids);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ids.into_iter().collect()
+}
 
 pub(super) struct CachedTxLedger {
     header: LedgerHeader,
     tx_map: SHAMap,
-    tx_hashes: Vec<[u8; 32]>,
 }
 
 struct RecentTxCacheInner {
     ledgers: HashMap<Hash256, Arc<CachedTxLedger>>,
     order: VecDeque<Hash256>,
+    /// Lightweight 1,024-ledger `tx_hash -> ledger_hash` index so `tx` lookups
+    /// skip misses in O(1) RAM and load at most one ledger on hits beyond the 128-ledger SHAMap cache.
+    tx_indexed_ledgers: HashSet<Hash256>,
+    tx_indexed_order: VecDeque<(Hash256, Vec<[u8; 32]>)>,
     tx_index: HashMap<[u8; 32], Hash256>,
     /// Lightweight 1,024-ledger inverted index (`AccountId -> set of ledger_hashes`)
     /// so `account_tx_from_store` skips untouched ledgers in O(1) RAM without disk I/O.
     indexed_ledgers: HashSet<Hash256>,
     indexed_order: VecDeque<(Hash256, Vec<AccountId>)>,
     account_ledgers: HashMap<AccountId, HashSet<Hash256>>,
+    /// Lightweight 1,024-ledger inverted index (`nft_id -> set of ledger_hashes`)
+    /// so `nft_history_from_store` skips untouched ledgers in O(1) RAM without disk I/O.
+    nft_indexed_ledgers: HashSet<Hash256>,
+    nft_indexed_order: VecDeque<(Hash256, Vec<Hash256>)>,
+    nft_ledgers: HashMap<Hash256, HashSet<Hash256>>,
 }
 
 /// Bounded read-through cache of recent validated `(LedgerHeader, tx_map)` pairs, an
-/// O(1) `tx_hash -> ledger_hash` index, and a 1,024-ledger `AccountId -> ledger_hashes`
-/// inverted index so `tx`, `account_tx`, and `ledger(transactions: true)` serve
-/// concurrently in RAM without scanning `txs.log` on hits.
+/// O(1) 1,024-ledger `tx_hash -> ledger_hash` index, a 1,024-ledger `AccountId -> ledger_hashes`
+/// inverted index, and a 1,024-ledger `nft_id -> ledger_hashes` inverted index so `tx`,
+/// `account_tx`, `nft_history`, and `ledger(transactions: true)` avoid repeated disk scans.
 pub(crate) struct RecentTxCache {
     inner: RwLock<RecentTxCacheInner>,
 }
@@ -1566,10 +1726,15 @@ impl Default for RecentTxCache {
             inner: RwLock::new(RecentTxCacheInner {
                 ledgers: HashMap::new(),
                 order: VecDeque::new(),
+                tx_indexed_ledgers: HashSet::new(),
+                tx_indexed_order: VecDeque::new(),
                 tx_index: HashMap::new(),
                 indexed_ledgers: HashSet::new(),
                 indexed_order: VecDeque::new(),
                 account_ledgers: HashMap::new(),
+                nft_indexed_ledgers: HashSet::new(),
+                nft_indexed_order: VecDeque::new(),
+                nft_ledgers: HashMap::new(),
             }),
         }
     }
@@ -1584,6 +1749,98 @@ impl RecentTxCache {
         let guard = self.inner.read().ok()?;
         let lgr_hash = guard.tx_index.get(tx_hash)?;
         guard.ledgers.get(lgr_hash).cloned()
+    }
+
+    fn get_ledger_hash_for_tx(&self, tx_hash: &[u8; 32]) -> Option<Hash256> {
+        self.inner.read().ok()?.tx_index.get(tx_hash).copied()
+    }
+
+    fn is_tx_indexed(&self, ledger_hash: &Hash256) -> bool {
+        self.inner
+            .read()
+            .ok()
+            .is_some_and(|g| g.tx_indexed_ledgers.contains(ledger_hash))
+    }
+
+    /// Returns `Some(true)` if `ledger_hash` is tx-indexed and contains `tx_hash`,
+    /// `Some(false)` if tx-indexed and definitely does NOT contain `tx_hash`, or `None` if unindexed.
+    fn ledger_has_tx(&self, ledger_hash: &Hash256, tx_hash: &[u8; 32]) -> Option<bool> {
+        let guard = self.inner.read().ok()?;
+        if !guard.tx_indexed_ledgers.contains(ledger_hash) {
+            return None;
+        }
+        Some(guard.tx_index.get(tx_hash) == Some(ledger_hash))
+    }
+
+    fn insert_tx_index_locked(
+        guard: &mut RecentTxCacheInner,
+        ledger_hash: Hash256,
+        tx_hashes: Vec<[u8; 32]>,
+    ) {
+        if !guard.tx_indexed_ledgers.insert(ledger_hash) {
+            return;
+        }
+        while guard.tx_indexed_order.len() >= RECENT_TX_INDEX_CAP {
+            if let Some((old_hash, old_txs)) = guard.tx_indexed_order.pop_front() {
+                guard.tx_indexed_ledgers.remove(&old_hash);
+                for h in old_txs {
+                    if guard.tx_index.get(&h) == Some(&old_hash) {
+                        guard.tx_index.remove(&h);
+                    }
+                }
+            }
+        }
+        for &h in &tx_hashes {
+            guard.tx_index.insert(h, ledger_hash);
+        }
+        guard.tx_indexed_order.push_back((ledger_hash, tx_hashes));
+    }
+
+    fn insert_tx_index(&self, ledger_hash: Hash256, tx_hashes: Vec<[u8; 32]>) {
+        if let Ok(mut guard) = self.inner.write() {
+            Self::insert_tx_index_locked(&mut guard, ledger_hash, tx_hashes);
+        }
+    }
+
+    /// Returns `Some(true)` if `ledger_hash` is NFT-indexed and may touch `nft_id`,
+    /// `Some(false)` if NFT-indexed and definitely did NOT touch `nft_id`, or `None` if unindexed.
+    fn ledger_may_touch_nft(&self, ledger_hash: &Hash256, nft_id: &Hash256) -> Option<bool> {
+        let guard = self.inner.read().ok()?;
+        if !guard.nft_indexed_ledgers.contains(ledger_hash) {
+            return None;
+        }
+        Some(
+            guard
+                .nft_ledgers
+                .get(nft_id)
+                .is_some_and(|set| set.contains(ledger_hash)),
+        )
+    }
+
+    fn insert_nft_index(&self, ledger_hash: Hash256, nft_ids: Vec<Hash256>) {
+        let Ok(mut guard) = self.inner.write() else {
+            return;
+        };
+        if !guard.nft_indexed_ledgers.insert(ledger_hash) {
+            return;
+        }
+        while guard.nft_indexed_order.len() >= RECENT_NFT_INDEX_CAP {
+            if let Some((old_hash, old_nfts)) = guard.nft_indexed_order.pop_front() {
+                guard.nft_indexed_ledgers.remove(&old_hash);
+                for id in old_nfts {
+                    if let Some(set) = guard.nft_ledgers.get_mut(&id) {
+                        set.remove(&old_hash);
+                        if set.is_empty() {
+                            guard.nft_ledgers.remove(&id);
+                        }
+                    }
+                }
+            }
+        }
+        for &id in &nft_ids {
+            guard.nft_ledgers.entry(id).or_default().insert(ledger_hash);
+        }
+        guard.nft_indexed_order.push_back((ledger_hash, nft_ids));
     }
 
     /// Returns `Some(true)` if `ledger_hash` is indexed and touched `account`,
@@ -1653,29 +1910,17 @@ impl RecentTxCache {
         tx_map: SHAMap,
     ) -> Arc<CachedTxLedger> {
         let tx_hashes: Vec<[u8; 32]> = tx_map.iter().map(|(k, _)| *k).collect();
-        let entry = Arc::new(CachedTxLedger {
-            header,
-            tx_map,
-            tx_hashes,
-        });
+        let entry = Arc::new(CachedTxLedger { header, tx_map });
         if let Ok(mut guard) = self.inner.write() {
             if let Some(existing) = guard.ledgers.get(&ledger_hash) {
                 return Arc::clone(existing);
             }
             if guard.order.len() >= RECENT_TX_CACHE_CAP {
                 if let Some(old_hash) = guard.order.pop_front() {
-                    if let Some(old_entry) = guard.ledgers.remove(&old_hash) {
-                        for h in &old_entry.tx_hashes {
-                            if guard.tx_index.get(h) == Some(&old_hash) {
-                                guard.tx_index.remove(h);
-                            }
-                        }
-                    }
+                    guard.ledgers.remove(&old_hash);
                 }
             }
-            for &h in &entry.tx_hashes {
-                guard.tx_index.insert(h, ledger_hash);
-            }
+            Self::insert_tx_index_locked(&mut guard, ledger_hash, tx_hashes);
             guard.order.push_back(ledger_hash);
             guard.ledgers.insert(ledger_hash, Arc::clone(&entry));
         }
@@ -1774,11 +2019,43 @@ pub(crate) fn tx_lookup_from_store(
             if let Some((min_l, max_l)) = parsed.ledger_range {
                 let seq_to_hash: HashMap<u32, Hash256> = recent_validated.iter().copied().collect();
                 let mut searched_all = true;
+                let mut scan_permit: Option<TxStoreScanPermit> = None;
                 for seq in (min_l..=max_l).rev() {
                     let Some(&ledger_hash) = seq_to_hash.get(&seq) else {
                         searched_all = false;
                         continue;
                     };
+                    match cache.ledger_has_tx(&ledger_hash, &tx_hash.0) {
+                        Some(false) => continue,
+                        Some(true) => {
+                            if let Some(entry) = cache.get_ledger(&ledger_hash) {
+                                if let Some(val) = format_tx_from_cached(
+                                    &entry,
+                                    &tx_hash,
+                                    parsed.binary,
+                                    api_version,
+                                )? {
+                                    return Ok(val);
+                                }
+                                continue;
+                            }
+                            let Some((header, tx_map)) =
+                                load_ledger_header_and_tx_map(store, &ledger_hash.0)
+                                    .map_err(syntax)?
+                            else {
+                                searched_all = false;
+                                continue;
+                            };
+                            let tmp = CachedTxLedger { header, tx_map };
+                            if let Some(val) =
+                                format_tx_from_cached(&tmp, &tx_hash, parsed.binary, api_version)?
+                            {
+                                return Ok(val);
+                            }
+                            continue;
+                        }
+                        None => {}
+                    }
                     if let Some(entry) = cache.get_ledger(&ledger_hash) {
                         if let Some(val) =
                             format_tx_from_cached(&entry, &tx_hash, parsed.binary, api_version)?
@@ -1787,17 +2064,18 @@ pub(crate) fn tx_lookup_from_store(
                         }
                         continue;
                     }
+                    if scan_permit.is_none() {
+                        scan_permit = Some(acquire_tx_store_scan_permit()?);
+                    }
                     let Some((header, tx_map)) =
                         load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
                     else {
                         searched_all = false;
                         continue;
                     };
-                    let tmp = CachedTxLedger {
-                        header,
-                        tx_map,
-                        tx_hashes: Vec::new(),
-                    };
+                    let hashes: Vec<[u8; 32]> = tx_map.iter().map(|(k, _)| *k).collect();
+                    cache.insert_tx_index(ledger_hash, hashes);
+                    let tmp = CachedTxLedger { header, tx_map };
                     if let Some(val) =
                         format_tx_from_cached(&tmp, &tx_hash, parsed.binary, api_version)?
                     {
@@ -1813,7 +2091,26 @@ pub(crate) fn tx_lookup_from_store(
                     return Ok(val);
                 }
             }
+            // O(1) hit in the 1,024-ledger tx index when the ledger was evicted from the 128-ledger SHAMap cache.
+            if let Some(lgr_hash) = cache.get_ledger_hash_for_tx(&tx_hash.0) {
+                if recent_validated.iter().any(|&(_, h)| h == lgr_hash) {
+                    if let Some((header, tx_map)) =
+                        load_ledger_header_and_tx_map(store, &lgr_hash.0).map_err(syntax)?
+                    {
+                        let tmp = CachedTxLedger { header, tx_map };
+                        if let Some(val) =
+                            format_tx_from_cached(&tmp, &tx_hash, parsed.binary, api_version)?
+                        {
+                            return Ok(val);
+                        }
+                    }
+                }
+            }
+            let mut scan_permit: Option<TxStoreScanPermit> = None;
             for (offset, &(_seq, ledger_hash)) in recent_validated.iter().rev().enumerate() {
+                if cache.is_tx_indexed(&ledger_hash) {
+                    continue;
+                }
                 if let Some(entry) = cache.get_ledger(&ledger_hash) {
                     if let Some(val) =
                         format_tx_from_cached(&entry, &tx_hash, parsed.binary, api_version)?
@@ -1821,6 +2118,9 @@ pub(crate) fn tx_lookup_from_store(
                         return Ok(val);
                     }
                     continue;
+                }
+                if scan_permit.is_none() {
+                    scan_permit = Some(acquire_tx_store_scan_permit()?);
                 }
                 let Some((header, tx_map)) =
                     load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
@@ -1835,11 +2135,9 @@ pub(crate) fn tx_lookup_from_store(
                         return Ok(val);
                     }
                 } else {
-                    let tmp = CachedTxLedger {
-                        header,
-                        tx_map,
-                        tx_hashes: Vec::new(),
-                    };
+                    let hashes: Vec<[u8; 32]> = tx_map.iter().map(|(k, _)| *k).collect();
+                    cache.insert_tx_index(ledger_hash, hashes);
+                    let tmp = CachedTxLedger { header, tx_map };
                     if let Some(val) =
                         format_tx_from_cached(&tmp, &tx_hash, parsed.binary, api_version)?
                     {

@@ -1365,13 +1365,19 @@ impl TMLedgerData {
                 "use from_ledger_base for LiBase".to_owned(),
             ));
         }
-        const MAX_LEDGER_DATA_REPLY_BYTES: usize = 8 * 1024 * 1024;
+        const MAX_LEDGER_DATA_REPLY_BYTES: usize = max_payload_len(MessageType::MtLedgerData);
+        // Conservative upper bound on outer TMLedgerData header fields (ledger_hash,
+        // ledger_seq, info_type, optional request_cookie, optional error <= 50 B).
+        const OUTER_HEADER_OVERHEAD_BYTES: usize = 64;
+        // Conservative upper bound on per-node Protobuf framing (outer field-4 tag/len,
+        // inner nodedata tag/len, and nodeid/id/depth tag/len <= 14 B beyond 33-B nodeid).
+        const PER_NODE_PROTO_OVERHEAD_BYTES: usize = 16;
         let fat_leaves = info_type != TMLedgerInfoType::LiTsCandidate;
         let depth = query_depth.min(MAX_QUERY_DEPTH);
         let mut nodes = Vec::new();
         let mut seen = HashSet::new();
         let mut seen_wanted = HashSet::new();
-        let mut total_bytes: usize = 0;
+        let mut total_bytes: usize = OUTER_HEADER_OVERHEAD_BYTES;
 
         'outer: for wanted in node_ids {
             if !seen_wanted.insert(wanted.to_bytes()) {
@@ -1383,7 +1389,9 @@ impl TMLedgerData {
             let fat = map.get_node_fat(wanted, depth, fat_leaves)?;
             for (id, wire_bytes) in fat {
                 if seen.insert(id.to_bytes()) {
-                    let node_len = wire_bytes.len().saturating_add(33);
+                    let node_len = wire_bytes
+                        .len()
+                        .saturating_add(33 + PER_NODE_PROTO_OVERHEAD_BYTES);
                     if !nodes.is_empty()
                         && total_bytes.saturating_add(node_len) > MAX_LEDGER_DATA_REPLY_BYTES
                     {
@@ -2938,5 +2946,48 @@ mod repeated_cap_tests {
             TMTransactions::decode_proto(&batch.to_proto_bytes()),
             Err(OverlayError::PayloadTooLarge { size, max: m }) if size == max + 1 && m == max
         ));
+    }
+
+    #[test]
+    fn from_shamap_nodes_near_8mib_cap_encodes_within_wire_limit() {
+        let mut map = SHAMap::new(xrpl_shamap::SHAMapKind::State);
+        for i in 0u32..2_050 {
+            // Assign each leaf a unique 3-nibble prefix in bytes 0..2 so zero leaves
+            // collide at depth 3 and the depth-3 traversal saturates the 8 MiB cap.
+            let mut key = [0u8; 32];
+            key[0] = ((i >> 4) & 0xFF) as u8;
+            key[1] = ((i & 0x0F) << 4) as u8;
+            map.insert(key, vec![(i & 0xFF) as u8; 4_160]).unwrap();
+        }
+        let root_hash = Hash256(map.root_hash());
+
+        let reply = TMLedgerData::from_shamap_nodes(
+            root_hash,
+            90_000_000,
+            TMLedgerInfoType::LiAsNode,
+            &map,
+            &[SHAMapNodeID::root()],
+            3,
+            false,
+        )
+        .expect("from_shamap_nodes should succeed")
+        .with_request_cookie(Some(u32::MAX));
+
+        let encoded_payload = reply.to_proto_bytes();
+        assert!(
+            encoded_payload.len() > 7 * 1024 * 1024,
+            "expected reply to saturate near 8 MiB cap, got {} bytes ({} nodes)",
+            encoded_payload.len(),
+            reply.nodes.len()
+        );
+        assert!(
+            encoded_payload.len() <= max_payload_len(MessageType::MtLedgerData),
+            "encoded TMLedgerData payload {} exceeds 8 MiB wire cap",
+            encoded_payload.len()
+        );
+        let mut frame = BytesMut::new();
+        PeerMessage::LedgerData(reply)
+            .encode_frame(&mut frame)
+            .expect("from_shamap_nodes reply must always encode within MtLedgerData 8 MiB limit");
     }
 }

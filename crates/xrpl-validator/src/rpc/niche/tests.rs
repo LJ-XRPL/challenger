@@ -903,6 +903,125 @@ fn vault_info_missing_returns_entry_not_found_98() {
 }
 
 #[test]
+fn vault_info_rejects_non_vault_ledger_entry_by_raw_vault_id() {
+    let acct = AccountId::from_bytes([0x42; 20]);
+    let sle = create_account_root(acct, 100_000_000, 1).unwrap();
+    let acct_keylet = Keylet::account(&acct);
+
+    let mut state_map = SHAMap::new(SHAMapKind::State);
+    state_map
+        .put(*acct_keylet.key.as_bytes(), serialize(&sle).unwrap())
+        .unwrap();
+    let header = LedgerHeader {
+        ledger_seq: 11,
+        ..LedgerHeader::default()
+    };
+    let view = OpenView::from_maps(
+        header.clone(),
+        state_map,
+        SHAMap::new(SHAMapKind::TransactionWithMeta),
+        Rules::default(),
+        FeeSettings::default(),
+        true,
+    );
+
+    let err = run_niche_on_view(
+        "vault_info",
+        &view,
+        &header,
+        false,
+        true,
+        &json!({ "vault_id": acct_keylet.key.to_string() }),
+    )
+    .unwrap_err();
+    assert_eq!(err.error, "entryNotFound");
+    assert_eq!(err.code, Some(98));
+}
+
+#[test]
+fn open_view_gateway_balances_and_account_currencies_fail_closed_on_scan_limit() {
+    let gw = AccountId::from_bytes([0x51; 20]);
+    let peer1 = AccountId::from_bytes([0x52; 20]);
+    let peer2 = AccountId::from_bytes([0x53; 20]);
+    let usd = Currency::from_iso("USD").unwrap();
+
+    let mut state_map = SHAMap::new(SHAMapKind::State);
+    for acct in [gw, peer1, peer2] {
+        let sle = create_account_root(acct, 100_000_000, 1).unwrap();
+        state_map
+            .put(*Keylet::account(&acct).key.as_bytes(), serialize(&sle).unwrap())
+            .unwrap();
+    }
+
+    let mut line_keys = Vec::new();
+    for peer in [peer1, peer2] {
+        let kl = Keylet::ripple_state(&gw, &peer, &usd);
+        let (low, high) = if gw.0 < peer.0 { (gw, peer) } else { (peer, gw) };
+        let mut rs = STObject::new();
+        rs.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+            .unwrap();
+        rs.set_amount(
+            sf::BALANCE,
+            STAmount::parse_iou_str(if low == gw { "-10" } else { "10" }, usd, gw).unwrap(),
+        )
+        .unwrap();
+        rs.set_amount(
+            sf::LOW_LIMIT,
+            STAmount::parse_iou_str("1000", usd, low).unwrap(),
+        )
+        .unwrap();
+        rs.set_amount(
+            sf::HIGH_LIMIT,
+            STAmount::parse_iou_str("1000", usd, high).unwrap(),
+        )
+        .unwrap();
+        state_map
+            .put(*kl.key.as_bytes(), serialize(&rs).unwrap())
+            .unwrap();
+        line_keys.push(kl.key);
+    }
+
+    let mut dir = STObject::new();
+    dir.set_u16(
+        sf::LEDGER_ENTRY_TYPE,
+        LedgerEntryType::DirectoryNode.as_u16(),
+    )
+    .unwrap();
+    dir.set_account(sf::OWNER, gw).unwrap();
+    dir.set_vector256(sf::INDEXES, line_keys).unwrap();
+    state_map
+        .put(*Keylet::owner_dir(&gw).key.as_bytes(), serialize(&dir).unwrap())
+        .unwrap();
+
+    let header = LedgerHeader {
+        ledger_seq: 12,
+        ..LedgerHeader::default()
+    };
+    let view = OpenView::from_maps(
+        header,
+        state_map,
+        SHAMap::new(SHAMapKind::TransactionWithMeta),
+        Rules::default(),
+        FeeSettings::default(),
+        true,
+    );
+    let params = json!({ "account": gw.to_base58() });
+
+    // Within limit (2 entries) succeeds.
+    let gb_ok = super::gateway_balances::gateway_balances_with_limit(&view, &params, 2).unwrap();
+    assert_eq!(gb_ok["obligations"]["USD"], "20");
+    let ac_ok = super::account::account_currencies_with_limit(&view, &params, 2).unwrap();
+    assert_eq!(ac_ok["receive_currencies"], json!(["USD"]));
+
+    // Exceeding limit (1 entry) fails closed with an error instead of silently truncating.
+    let gb_err =
+        super::gateway_balances::gateway_balances_with_limit(&view, &params, 1).unwrap_err();
+    assert_eq!(gb_err.error, "internal");
+    let ac_err = super::account::account_currencies_with_limit(&view, &params, 1).unwrap_err();
+    assert_eq!(ac_err.error, "internal");
+}
+
+#[test]
 fn channel_verify_invalid_hex_signature_returns_false_and_non_hex_errors() {
     let (pk, _) = Seed::from_bytes([0x77; 16])
         .derive_account_keypair(KeyType::Secp256k1)

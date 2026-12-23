@@ -1787,7 +1787,17 @@ pub(super) fn gateway_balances_from_snapshot(
 }
 
 pub(super) fn gateway_balances(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
+    gateway_balances_with_limit(view, params, MAX_AGGREGATE_SCAN_ENTRIES)
+}
+
+pub(super) fn gateway_balances_with_limit(
+    view: &OpenView,
+    params: &Value,
+    max_scan_entries: usize,
+) -> Result<Value, RpcError> {
     let account = parse_account_field(params, "account")?;
+    let hotwallets = parse_hotwallets(params)?;
+    let _permit = acquire_gateway_scan_permit()?;
     if view
         .read(&Keylet::account(&account))
         .ok()
@@ -1797,19 +1807,24 @@ pub(super) fn gateway_balances(view: &OpenView, params: &Value) -> Result<Value,
         return Err(RpcError::act_not_found("Account not found."));
     }
 
-    let hotwallets = parse_hotwallets(params)?;
     let mut acc = GatewayBalancesAcc::default();
     let mut scanned = 0usize;
 
     dir_for_each(view, &Keylet::owner_dir(&account), |_key, sle| {
         scanned += 1;
-        if scanned > MAX_AGGREGATE_SCAN_ENTRIES {
+        if scanned > max_scan_entries {
             return Ok(false);
         }
         accumulate_gateway_ripple_state(sle, account, &hotwallets, &mut acc);
         Ok(true)
     })
     .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?;
+
+    if scanned > max_scan_entries {
+        return Err(RpcError::internal(
+            "gateway_balances exceeded maximum owner directory entry limit.",
+        ));
+    }
 
     Ok(finish_gateway_balances(account, acc))
 }

@@ -181,6 +181,9 @@ pub(super) fn vault_info(view: &OpenView, params: &Value) -> Result<Value, RpcEr
         .ok()
         .flatten()
         .ok_or_else(|| RpcError::entry_not_found("Entry not found."))?;
+    if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::Vault as u16) {
+        return Err(RpcError::entry_not_found("Entry not found."));
+    }
     let vault_json = stobject_to_json(&sle).map_err(|e| RpcError::bad_syntax(e.to_string()))?;
     Ok(json!({ "vault": vault_json }))
 }

@@ -1203,9 +1203,9 @@ async fn fetch_closed_ledger_txs(
             if !resp.status().is_success() {
                 continue;
             }
-            let Ok(Ok(val)) = tokio::time::timeout(
+            let Ok(Some(val)) = tokio::time::timeout(
                 Duration::from_millis(1200),
-                resp.json::<serde_json::Value>(),
+                rpc::read_bounded_rpc_json(resp, rpc::MAX_UPSTREAM_RPC_BODY_BYTES),
             )
             .await
             else {
@@ -1217,9 +1217,22 @@ async fn fetch_closed_ledger_txs(
             if result.get("status").and_then(|s| s.as_str()) == Some("error") {
                 continue;
             }
+            if result.get("validated").and_then(|v| v.as_bool()) != Some(true) {
+                continue;
+            }
             let Some(ledger) = result.get("ledger") else {
                 continue;
             };
+            let result_hash = result.get("ledger_hash").and_then(|h| h.as_str());
+            let inner_hash = ledger.get("ledger_hash").and_then(|h| h.as_str());
+            if result_hash.is_none() && inner_hash.is_none() {
+                continue;
+            }
+            if result_hash.is_some_and(|h| !h.eq_ignore_ascii_case(ledger_hash))
+                || inner_hash.is_some_and(|h| !h.eq_ignore_ascii_case(ledger_hash))
+            {
+                continue;
+            }
             let raw_txs = ledger
                 .get("transactions")
                 .and_then(|t| t.as_array())
@@ -1808,13 +1821,21 @@ struct CheapRpcSnapshot {
     server_state: Arc<String>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct CookieProofEntry {
+    pub(crate) proof_key: ProofKey,
+    pub(crate) queried_peers: HashMap<PeerId, Instant>,
+    pub(crate) fallback_pending: bool,
+    pub(crate) last_error_resp: Option<TMProofPathResponse>,
+}
+
 struct AppState {
     config: CliConfig,
     overlay: OverlayHandle,
     broadcast_tx: broadcast::Sender<BroadcastItem>,
     pending_proofs:
         std::sync::Mutex<HashMap<ProofKey, (u64, Vec<oneshot::Sender<TMProofPathResponse>>)>>,
-    cookie_to_proof: std::sync::Mutex<HashMap<u32, (ProofKey, bool, Instant)>>,
+    cookie_to_proof: std::sync::Mutex<HashMap<u32, CookieProofEntry>>,
     peer_model: std::sync::Mutex<PeerDecisionModel>,
     next_cookie: AtomicU64,
     cookie_secret: u32,
@@ -5687,6 +5708,200 @@ mod tests {
         let mut blank_hdrs = HeaderMap::new();
         blank_hdrs.insert(header::ORIGIN, HeaderValue::from_static("   "));
         assert!(!is_origin_allowed(&blank_hdrs, &allowed));
+    }
+
+    async fn build_test_app_state(rpc_fallbacks: Vec<String>) -> Arc<AppState> {
+        let mut cfg = parse_args_from(std::iter::empty::<&str>()).unwrap();
+        cfg.rpc_fallbacks = rpc_fallbacks;
+        let node_sk = NodePrivateKey::from_secret_key(SecretKey::random());
+        let node_pk = node_sk.derive_public_key(KeyType::Secp256k1).unwrap();
+        let overlay_cfg = OverlayConfig::new(node_pk, node_sk, "127.0.0.1:0".parse().unwrap());
+        let (overlay, _rx) = OverlayManager::start(overlay_cfg).await.unwrap();
+        let (broadcast_tx, _) = broadcast::channel::<BroadcastItem>(16);
+        let edge_verifier = LightVerifier::new(&cfg.publisher_key).unwrap();
+        Arc::new(AppState {
+            config: cfg.clone(),
+            overlay,
+            broadcast_tx,
+            pending_proofs: std::sync::Mutex::new(HashMap::new()),
+            cookie_to_proof: std::sync::Mutex::new(HashMap::new()),
+            peer_model: std::sync::Mutex::new(PeerDecisionModel::new()),
+            next_cookie: AtomicU64::new(1),
+            cookie_secret: 0x1234_5678,
+            proof_cache: RwLock::new(HashMap::new()),
+            proof_neg_cache: RwLock::new(HashMap::new()),
+            hot_state_keys: std::sync::Mutex::new(HashMap::new()),
+            hot_hub_rpcs: std::sync::Mutex::new(HashMap::new()),
+            recent_tx_hashes: Mutex::new(HashMap::new()),
+            banned_ips: Mutex::new(HashMap::new()),
+            proof_rr: AtomicUsize::new(0),
+            discovered_peers: Mutex::new(VecDeque::new()),
+            cached_unl: RwLock::new(None),
+            edge_verifier: RwLock::new(edge_verifier),
+            verified_fee_cache: std::sync::Mutex::new(None),
+            live_fee_cache: RwLock::new(None),
+            live_fee_refresh_lock: Mutex::new(()),
+            recent_headers: RwLock::new(VecDeque::new()),
+            recent_validations: RwLock::new(VecDeque::new()),
+            latest_ledger_seq: AtomicU64::new(0),
+            active_clients: AtomicUsize::new(0),
+            compact_clients: AtomicUsize::new(0),
+            mesh_clients: AtomicUsize::new(0),
+            rpc_stream_subscribers: AtomicUsize::new(0),
+            mesh_connections_total: AtomicU64::new(0),
+            rpc_telemetry: RpcTelemetry::new(),
+            active_per_ip: std::sync::Mutex::new(HashMap::new()),
+            validations_relayed: AtomicU64::new(0),
+            proposals_relayed: AtomicU64::new(0),
+            non_unl_filtered: AtomicU64::new(0),
+            proofs_served: AtomicU64::new(0),
+            bytes_served_total: AtomicU64::new(0),
+            bandwidth_bucket: std::sync::Mutex::new((0.0, Instant::now())),
+            proof_cache_hits: AtomicU64::new(0),
+            proof_coalesced: AtomicU64::new(0),
+            rejected_connections: AtomicU64::new(0),
+            reject_counters: RejectCounters::default(),
+            rate_limited_requests: AtomicU64::new(0),
+            rate_limits: Mutex::new(RateLimitMap::new()),
+            rpc_rate_limits: Mutex::new(RateLimitMap::new()),
+            submit_rate_limits: Mutex::new(RateLimitMap::new()),
+            connect_rate_limits: Mutex::new(RateLimitMap::new()),
+            global_proof_window: Mutex::new(VecDeque::new()),
+            inflight_upstream: Arc::new(Semaphore::new(cfg.max_inflight_proofs.max(1))),
+            hub_rpc_sem: Arc::new(Semaphore::new(192)),
+            heavy_hub_sem: Arc::new(Semaphore::new(8)),
+            hub_read_cache: RwLock::new(rpc::HubReadCache::new()),
+            hub_read_inflight: std::sync::Mutex::new(HashMap::new()),
+            hub_inflight_gen: AtomicU64::new(1),
+            cheap_rpc_cache: std::sync::RwLock::new(None),
+            inflight_per_ip: std::sync::Mutex::new(HashMap::new()),
+            rpc_http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(8))
+                .build()
+                .unwrap(),
+            lakehouse: None,
+            vpn_exit: vpn::VpnExitState::new(vpn::VpnExitConfig::default()),
+            started_at: Instant::now(),
+        })
+    }
+
+    #[tokio::test]
+    async fn fetch_closed_ledger_txs_rejects_unvalidated_mismatched_hash_and_oversized_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let quorum_hash = "AA".repeat(32);
+        let wrong_hash = "BB".repeat(32);
+
+        // 1) Attempt 1 returns validated:false; attempt 2 returns validated:true + matching hash.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let qh_srv = quorum_hash.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = hits_srv.fetch_add(1, Ordering::Relaxed);
+                let qh = qh_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = if n == 0 {
+                        format!(
+                            r#"{{"result":{{"status":"success","validated":false,"ledger_hash":"{qh}","ledger":{{"ledger_hash":"{qh}","transactions":[]}}}}}}"#
+                        )
+                    } else {
+                        format!(
+                            r#"{{"result":{{"status":"success","validated":true,"ledger_hash":"{}","ledger":{{"ledger_hash":"{qh}","transactions":[]}}}}}}"#,
+                            qh.to_ascii_lowercase()
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state = build_test_app_state(vec![format!("http://{addr}")]).await;
+        let got = fetch_closed_ledger_txs(&state, 95_000_000, &quorum_hash, 850_000_000).await;
+        assert!(
+            got.is_some(),
+            "attempt 2 with validated:true and matching hash must succeed"
+        );
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            2,
+            "attempt 1 with validated:false must be rejected and retried"
+        );
+        srv.abort();
+
+        // 2) Mismatched ledger_hash on all attempts must return None.
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let wh_srv = wrong_hash.clone();
+        let srv2 = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener2.accept().await else {
+                    break;
+                };
+                let wh = wh_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = format!(
+                        r#"{{"result":{{"status":"success","validated":true,"ledger_hash":"{wh}","ledger":{{"ledger_hash":"{wh}","transactions":[]}}}}}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let state2 = build_test_app_state(vec![format!("http://{addr2}")]).await;
+        assert!(
+            fetch_closed_ledger_txs(&state2, 95_000_000, &quorum_hash, 850_000_000)
+                .await
+                .is_none(),
+            "mismatched ledger_hash must be rejected"
+        );
+        srv2.abort();
+
+        // 3) Oversized response exceeding MAX_UPSTREAM_RPC_BODY_BYTES must return None.
+        let listener3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let srv3 = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener3.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        rpc::MAX_UPSTREAM_RPC_BODY_BYTES + 1
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let state3 = build_test_app_state(vec![format!("http://{addr3}")]).await;
+        assert!(
+            fetch_closed_ledger_txs(&state3, 95_000_000, &quorum_hash, 850_000_000)
+                .await
+                .is_none(),
+            "oversized body must be rejected"
+        );
+        srv3.abort();
     }
 
     #[test]

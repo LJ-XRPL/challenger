@@ -1795,3 +1795,164 @@ fn account_tx_non_matching_marker_respects_limit_and_resumes_cleanly() {
     assert_eq!(txs[0]["meta"]["TransactionIndex"], 3);
     assert_eq!(fwd_high["marker"], json!({ "ledger": 12, "seq": 2 }));
 }
+
+#[test]
+fn tx_and_nft_history_cache_1024_ledger_indexes_without_repeated_disk_scans() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use xrpl_nodestore::{NodeObject, NodeStoreError};
+
+    struct CountingStore {
+        inner: MemoryNodeStore,
+        fetches: AtomicUsize,
+    }
+
+    impl NodeStore for CountingStore {
+        fn store(&self, object: NodeObject) -> Result<(), NodeStoreError> {
+            self.inner.store(object)
+        }
+
+        fn store_batch(&self, objects: &[NodeObject]) -> Result<(), NodeStoreError> {
+            self.inner.store_batch(objects)
+        }
+
+        fn fetch(&self, hash: &[u8; 32]) -> Result<Option<NodeObject>, NodeStoreError> {
+            self.fetches.fetch_add(1, Ordering::Relaxed);
+            self.inner.fetch(hash)
+        }
+    }
+
+    let store = CountingStore {
+        inner: MemoryNodeStore::new(),
+        fetches: AtomicUsize::new(0),
+    };
+    let cache = RecentTxCache::default();
+    let acct = AccountId([0x77; 20]);
+    let real_nft_id = Hash256([0x33; 32]);
+    let mut recent = Vec::new();
+    let mut oldest_tx_hash = Hash256::ZERO;
+
+    // Populate 160 validated ledgers (exceeding RECENT_TX_CACHE_CAP = 128).
+    for seq in 1..=160u32 {
+        let mut tx_map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        if seq == 5 {
+            // Insert an NFTokenBurn referencing real_nft_id in ledger 5 (outside 128-ledger SHAMap cache).
+            let mut tx = STObject::new();
+            tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::NFTokenBurn as u16)
+                .unwrap();
+            tx.set_account(sf::ACCOUNT, acct).unwrap();
+            tx.set_u32(sf::SEQUENCE, seq).unwrap();
+            tx.set_amount(sf::FEE, STAmount::xrp(12).unwrap()).unwrap();
+            tx.set_h256(sf::NFTOKEN_ID, real_nft_id).unwrap();
+            let tx_id = xrpl_codec::transaction_id(&tx).unwrap();
+            let mut meta = STObject::new();
+            meta.set_u32(sf::TRANSACTION_INDEX, 0).unwrap();
+            meta.set_u8(sf::TRANSACTION_RESULT, 0).unwrap();
+            let mut payload = Vec::new();
+            write_vl(&serialize(&tx).unwrap(), &mut payload).unwrap();
+            write_vl(&serialize(&meta).unwrap(), &mut payload).unwrap();
+            tx_map.put(tx_id.0, payload).unwrap();
+        } else {
+            let (tx_key, payload) = make_tx_with_meta(acct, 0, seq);
+            if seq == 1 {
+                oldest_tx_hash = Hash256(tx_key);
+            }
+            tx_map.put(tx_key, payload).unwrap();
+        }
+        let mut header = LedgerHeader {
+            ledger_seq: seq,
+            tx_hash: tx_map.root_hash(),
+            validated: true,
+            ..Default::default()
+        };
+        header.hash = compute_ledger_header_hash(&header);
+        save_ledger_header_and_tx_map(&store, &header, &tx_map).unwrap();
+        recent.push((seq, Hash256(header.hash)));
+    }
+
+    // Cold `tx` miss populates the 1,024-ledger tx index across all 160 ledgers.
+    let miss_tx = Hash256([0xEE; 32]).to_string();
+    let err = tx_lookup_from_store(&store, &recent, &cache, &json!({ "transaction": miss_tx }))
+        .unwrap_err();
+    assert_eq!(err.error, "txnNotFound");
+    assert!(store.fetches.load(Ordering::Relaxed) > 0);
+
+    // Subsequent `tx` misses (both full-window and min_ledger..=max_ledger) must do ZERO disk fetches.
+    store.fetches.store(0, Ordering::Relaxed);
+    let miss_tx2 = Hash256([0xEF; 32]).to_string();
+    let err2 = tx_lookup_from_store(&store, &recent, &cache, &json!({ "transaction": miss_tx2 }))
+        .unwrap_err();
+    assert_eq!(err2.error, "txnNotFound");
+    assert_eq!(
+        store.fetches.load(Ordering::Relaxed),
+        0,
+        "indexed tx miss must perform 0 disk fetches"
+    );
+
+    let ranged_miss = tx_lookup_from_store(
+        &store,
+        &recent,
+        &cache,
+        &json!({ "transaction": miss_tx2, "min_ledger": 1, "max_ledger": 160 }),
+    )
+    .unwrap();
+    assert_eq!(ranged_miss["error"], "txnNotFound");
+    assert_eq!(ranged_miss["searched_all"], true);
+    assert_eq!(
+        store.fetches.load(Ordering::Relaxed),
+        0,
+        "indexed ranged tx miss must perform 0 disk fetches"
+    );
+
+    // Hit in ledger 1 (evicted from 128-ledger SHAMap cache, present in 1,024-ledger tx_index)
+    // must load only that single ledger (a few nodes, not 160 ledgers).
+    let found = tx_lookup_from_store(
+        &store,
+        &recent,
+        &cache,
+        &json!({ "transaction": oldest_tx_hash.to_string() }),
+    )
+    .unwrap();
+    assert_eq!(found["ledger_index"], 1);
+    assert!(
+        store.fetches.load(Ordering::Relaxed) <= 10,
+        "indexed tx hit in oldest ledger must load only 1 ledger, got {} fetches",
+        store.fetches.load(Ordering::Relaxed)
+    );
+
+    // Cold `nft_history` miss populates the 1,024-ledger NFT inverted index.
+    let miss_nft = Hash256([0xDD; 32]).to_string();
+    let zero_nft = Hash256::ZERO.to_string();
+    let r1 = nft_history_from_store(&store, &cache, &recent, &json!({ "nft_id": miss_nft }))
+        .unwrap();
+    assert_eq!(r1["transactions"].as_array().unwrap().len(), 0);
+
+    // Subsequent `nft_history` misses (including all-zero nft_id) must do ZERO disk fetches.
+    store.fetches.store(0, Ordering::Relaxed);
+    let r2 = nft_history_from_store(&store, &cache, &recent, &json!({ "nft_id": miss_nft }))
+        .unwrap();
+    assert_eq!(r2["transactions"].as_array().unwrap().len(), 0);
+    let r_zero = nft_history_from_store(&store, &cache, &recent, &json!({ "nft_id": zero_nft }))
+        .unwrap();
+    assert_eq!(r_zero["transactions"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        store.fetches.load(Ordering::Relaxed),
+        0,
+        "indexed nft_history misses (including all-zero nft_id) must perform 0 disk fetches"
+    );
+
+    // Real NFT in ledger 5 must be found with only 1 ledger load.
+    let r_hit = nft_history_from_store(
+        &store,
+        &cache,
+        &recent,
+        &json!({ "nft_id": real_nft_id.to_string() }),
+    )
+    .unwrap();
+    let nft_txs = r_hit["transactions"].as_array().unwrap();
+    assert_eq!(nft_txs.len(), 1);
+    assert_eq!(nft_txs[0]["tx"]["ledger_index"], 5);
+    assert!(
+        store.fetches.load(Ordering::Relaxed) <= 10,
+        "indexed nft_history hit must load only matching ledger"
+    );
+}

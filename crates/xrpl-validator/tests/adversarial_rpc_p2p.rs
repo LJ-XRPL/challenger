@@ -1047,3 +1047,200 @@ async fn probe_5_p2p_overlay_malformed_framing_resilience() {
     running.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bonneville_open_ledger_current_state_rpcs_and_historical_fail_fast() {
+    let (running, _rpc_addr, _peer_addr, dir) =
+        start_public_local_node("bonneville_current_state").await;
+    let handle = running.handle();
+
+    // 1. State-backed RPCs targeting ledger_index: "current" on a Bonneville-backed open ledger
+    //    must read live open-ledger state rather than an empty SHAMap.
+    let le = handle
+        .call_rpc(
+            "ledger_entry",
+            json!({
+                "account_root": GENESIS_ACCOUNT,
+                "ledger_index": "current"
+            }),
+        )
+        .await
+        .expect("ledger_entry(current) must find genesis account on Bonneville open ledger");
+    assert_eq!(le["node"]["Account"], GENESIS_ACCOUNT);
+    assert!(le.get("ledger_current_index").is_some());
+    assert!(le.get("ledger_hash").is_none());
+    assert!(le.get("ledger_index").is_none());
+    assert_eq!(le["validated"], false);
+
+    let ao = handle
+        .call_rpc(
+            "account_objects",
+            json!({
+                "account": GENESIS_ACCOUNT,
+                "ledger_index": "current"
+            }),
+        )
+        .await
+        .expect("account_objects(current) must succeed on Bonneville open ledger");
+    assert_eq!(ao["status"], "success");
+    assert!(ao.get("ledger_current_index").is_some());
+    assert!(ao.get("ledger_hash").is_none());
+    assert!(ao.get("ledger_index").is_none());
+    assert_eq!(ao["validated"], false);
+
+    let al = handle
+        .call_rpc(
+            "account_lines",
+            json!({
+                "account": GENESIS_ACCOUNT,
+                "ledger_index": "current"
+            }),
+        )
+        .await
+        .expect("account_lines(current) must succeed on Bonneville open ledger");
+    assert_eq!(al["status"], "success");
+    assert!(al.get("ledger_current_index").is_some());
+    assert!(al.get("ledger_hash").is_none());
+    assert!(al.get("ledger_index").is_none());
+    assert_eq!(al["validated"], false);
+
+    let bo = handle
+        .call_rpc(
+            "book_offers",
+            json!({
+                "taker_gets": { "currency": "XRP" },
+                "taker_pays": { "currency": "USD", "issuer": GENESIS_ACCOUNT },
+                "ledger_index": "current"
+            }),
+        )
+        .await
+        .expect("book_offers(current) must succeed on Bonneville open ledger");
+    assert_eq!(bo["status"], "success");
+    assert!(bo.get("ledger_current_index").is_some());
+    assert!(bo.get("ledger_hash").is_none());
+    assert!(bo.get("ledger_index").is_none());
+    assert_eq!(bo["validated"], false);
+
+    let sim = handle
+        .call_rpc(
+            "simulate",
+            json!({
+                "ledger_index": "current",
+                "tx_json": {
+                    "TransactionType": "Payment",
+                    "Account": GENESIS_ACCOUNT,
+                    "Destination": DEST_ACCOUNT,
+                    "Amount": "20000000"
+                }
+            }),
+        )
+        .await
+        .expect("simulate(current) must succeed on Bonneville open ledger");
+    assert_eq!(sim["engine_result"], "tesSUCCESS");
+
+    let pf = handle
+        .call_rpc(
+            "ripple_path_find",
+            json!({
+                "ledger_index": "current",
+                "source_account": GENESIS_ACCOUNT,
+                "destination_account": DEST_ACCOUNT,
+                "destination_amount": "1000000"
+            }),
+        )
+        .await
+        .expect("ripple_path_find(current) must succeed on Bonneville open ledger");
+    assert_eq!(pf["status"], "success");
+    assert!(
+        !pf["alternatives"].as_array().unwrap().is_empty(),
+        "expected XRP path alternative on current open ledger: {pf}"
+    );
+
+    let gb = handle
+        .call_rpc(
+            "gateway_balances",
+            json!({
+                "account": GENESIS_ACCOUNT,
+                "ledger_index": "current"
+            }),
+        )
+        .await
+        .expect("gateway_balances(current) must succeed on Bonneville open ledger");
+    assert_eq!(gb["status"], "success");
+
+    let lgr_cur = handle
+        .call_rpc(
+            "ledger",
+            json!({
+                "ledger_index": "current",
+                "accounts": true
+            }),
+        )
+        .await
+        .expect("ledger(current, accounts: true) must succeed on Bonneville open ledger");
+    assert!(
+        !lgr_cur["ledger"]["accountState"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "ledger(current, accounts: true) must include live open-ledger state entries"
+    );
+
+    let lgr_val = handle
+        .call_rpc(
+            "ledger",
+            json!({
+                "ledger_index": "validated",
+                "accounts": true
+            }),
+        )
+        .await
+        .expect("ledger(validated, accounts: true) must succeed off-loop via bounded snapshot");
+    assert!(
+        !lgr_val["ledger"]["accountState"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "ledger(validated, accounts: true) must include validated state entries"
+    );
+
+    // 2. Historical/missing closed ledgers outside Bonneville retention must fail fast with lgrNotFound.
+    for (method, params) in [
+        (
+            "account_info",
+            json!({ "account": GENESIS_ACCOUNT, "ledger_index": 999_999 }),
+        ),
+        (
+            "ledger_entry",
+            json!({ "account_root": GENESIS_ACCOUNT, "ledger_index": 999_999 }),
+        ),
+        (
+            "account_objects",
+            json!({ "account": GENESIS_ACCOUNT, "ledger_index": 999_999 }),
+        ),
+        (
+            "simulate",
+            json!({
+                "ledger_index": 999_999,
+                "tx_json": {
+                    "TransactionType": "Payment",
+                    "Account": GENESIS_ACCOUNT,
+                    "Destination": DEST_ACCOUNT,
+                    "Amount": "20000000"
+                }
+            }),
+        ),
+    ] {
+        let err = handle
+            .call_rpc(method, params)
+            .await
+            .expect_err(&format!("{method} on missing historical seq must fail"));
+        assert_eq!(
+            err.error, "lgrNotFound",
+            "{method} expected lgrNotFound, got {err:?}"
+        );
+    }
+
+    running.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}

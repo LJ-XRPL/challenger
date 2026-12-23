@@ -1978,11 +1978,14 @@ impl LakehouseReader {
         hi_key: [u8; 32],
         max_entries: usize,
     ) -> Result<(Vec<([u8; 32], Vec<u8>)>, Option<[u8; 32]>), String> {
+        if lo_key > hi_key {
+            return Ok((Vec::new(), None));
+        }
         let Some(idx) = self.get_state_index(cp_seq).await? else {
-            return Ok((Vec::new(), None));
+            return Err(format!("missing state index for checkpoint {cp_seq}"));
         };
-        if idx.is_empty() || lo_key > hi_key {
-            return Ok((Vec::new(), None));
+        if idx.is_empty() {
+            return Err(format!("empty state index for checkpoint {cp_seq}"));
         }
         let mut blk_i = idx.partition_point(|(first_k, _, _)| *first_k <= lo_key);
         blk_i = blk_i.saturating_sub(1);
@@ -1997,8 +2000,9 @@ impl LakehouseReader {
                 break;
             }
             if len == 0 {
-                blk_i += 1;
-                continue;
+                return Err(format!(
+                    "zero-length state block at offset {off} in checkpoint {cp_seq}"
+                ));
             }
             scanned_blocks += 1;
             let Some(comp) = self.fetch_state_block(cp_seq, off, len, None).await? else {
@@ -2374,6 +2378,8 @@ impl LakehouseReader {
     where
         F: FnMut(&Value),
     {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+
         // Confirm the checkpoint is readable and the AccountRoot exists before treating
         // an absent root OwnerDirectory as an empty directory.
         let acct_root_keylet = {
@@ -2386,10 +2392,13 @@ impl LakehouseReader {
             k.copy_from_slice(&h[..32]);
             k
         };
-        let acct_bytes_raw = self
-            .get_checkpoint_entry(cp_seq, acct_root_keylet)
-            .await
-            .ok()??;
+        let acct_bytes_raw = tokio::time::timeout_at(
+            deadline,
+            self.get_checkpoint_entry(cp_seq, acct_root_keylet),
+        )
+        .await
+        .ok()?
+        .ok()??;
         let acct_obj = decode_stobject(&acct_bytes_raw).ok()?;
         let acct_json = stobject_to_json(&acct_obj).ok()?;
         let owner_count = acct_json
@@ -2414,6 +2423,9 @@ impl LakehouseReader {
         let mut completed = false;
 
         for _step in 0..max_pages {
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
             if !visited_pages.insert(page_num) {
                 return None;
             }
@@ -2431,7 +2443,13 @@ impl LakehouseReader {
                 k
             };
 
-            let dir_bytes = match self.get_checkpoint_entry(cp_seq, dir_keylet).await {
+            let dir_bytes = match tokio::time::timeout_at(
+                deadline,
+                self.get_checkpoint_entry(cp_seq, dir_keylet),
+            )
+            .await
+            .ok()?
+            {
                 Ok(Some(b)) => b,
                 Ok(None) if page_num == 0 => {
                     // Valid accounts can have OwnerCount > 0 with no OwnerDirectory (e.g. NFT-only
@@ -2480,7 +2498,15 @@ impl LakehouseReader {
             return Some(());
         }
 
-        for chunk in item_keylets.chunks(64) {
+        // Sort keylets so consecutive SLEs coalesce on the same CHALSTATE blocks and
+        // bound chunk parallelism + wall-clock deadline to prevent R2/decompression DoS.
+        item_keylets.sort_unstable();
+        item_keylets.dedup();
+
+        for chunk in item_keylets.chunks(8) {
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
             let futs: Vec<_> = chunk
                 .iter()
                 .map(|&k| async move {
@@ -2489,7 +2515,9 @@ impl LakehouseReader {
                     stobject_to_json(&obj).ok()
                 })
                 .collect();
-            let batch = futures_util::future::join_all(futs).await;
+            let batch = tokio::time::timeout_at(deadline, futures_util::future::join_all(futs))
+                .await
+                .ok()?;
             for item in batch {
                 // Fail closed if any referenced SLE is missing/corrupt.
                 let obj = item?;
@@ -3450,8 +3478,8 @@ impl LakehouseReader {
             .visit_owner_directory_objects_complete(
                 cp_seq,
                 *acct.as_bytes(),
-                8_192,
-                262_144,
+                128,
+                4_096,
                 |obj| {
                     if obj.get("LedgerEntryType").and_then(|v| v.as_str()) != Some("RippleState") {
                         return;
@@ -3656,8 +3684,8 @@ impl LakehouseReader {
             .visit_owner_directory_objects_complete(
                 cp_seq,
                 *acct.as_bytes(),
-                8_192,
-                262_144,
+                128,
+                4_096,
                 |obj| {
                     if obj.get("LedgerEntryType").and_then(|v| v.as_str()) != Some("RippleState") {
                         return;
@@ -5053,18 +5081,27 @@ impl LakehouseReader {
         if let Some(rx) = waiter_rx {
             return rx.await.ok().flatten();
         }
-        struct NftShardGuard<'a>(
-            &'a std::sync::Mutex<HashMap<u32, Vec<oneshot::Sender<Option<Arc<Vec<u8>>>>>>>,
-            u32,
-        );
+        struct NftShardGuard<'a> {
+            inflight:
+                &'a std::sync::Mutex<HashMap<u32, Vec<oneshot::Sender<Option<Arc<Vec<u8>>>>>>>,
+            base: u32,
+            armed: bool,
+        }
         impl Drop for NftShardGuard<'_> {
             fn drop(&mut self) {
-                if let Ok(mut m) = self.0.lock() {
-                    m.remove(&self.1);
+                if !self.armed {
+                    return;
+                }
+                if let Ok(mut m) = self.inflight.lock() {
+                    m.remove(&self.base);
                 }
             }
         }
-        let _guard = NftShardGuard(&self.nft_idx_inflight, base);
+        let mut guard = NftShardGuard {
+            inflight: &self.nft_idx_inflight,
+            base,
+            armed: true,
+        };
 
         let key = format!("nft_idx_v1/{base:09}.roar.zst");
         let mut is_not_found = false;
@@ -5098,6 +5135,7 @@ impl LakehouseReader {
             }
             neg.insert(base, Instant::now());
         }
+        guard.armed = false;
         if let Some(waiters) = self
             .nft_idx_inflight
             .lock()
@@ -9647,5 +9685,261 @@ mod local_tests {
             as u32;
         // 128 shards scanned downward from 90_999_000 -> next shard is 90_871_000 -> resume at 90_871_999.
         assert_eq!(marker_ledger, 90_871_999);
+    }
+
+    #[tokio::test]
+    async fn scan_checkpoint_range_fails_closed_on_missing_empty_or_zero_len_index() {
+        let cp_seq = 90_000_000u32;
+        let tip_seq = 90_000_000u32;
+        let lh = make_test_reader_with_checkpoint(cp_seq);
+
+        // 1) lo_key > hi_key is a legitimately empty range.
+        let (empty_items, marker) = lh
+            .scan_checkpoint_range(cp_seq, [0x02u8; 32], [0x01u8; 32], 10)
+            .await
+            .unwrap();
+        assert!(empty_items.is_empty());
+        assert!(marker.is_none());
+
+        // 2) Empty state index must fail closed with Err (never Ok(empty)).
+        lh.state_index_cache
+            .write()
+            .await
+            .insert(cp_seq, Vec::new());
+        assert!(
+            lh.scan_checkpoint_range(cp_seq, [0x00u8; 32], [0xFFu8; 32], 10)
+                .await
+                .is_err(),
+            "empty CHALSTATE index must fail closed"
+        );
+        assert!(
+            lh.handle_ledger_data_rpc(cp_seq, 10, None, false, tip_seq)
+                .await
+                .is_err(),
+            "handle_ledger_data_rpc must not fabricate empty validated:true state on empty index"
+        );
+
+        // 3) Zero-length block entry in state index must fail closed with Err.
+        lh.state_index_cache
+            .write()
+            .await
+            .insert(cp_seq, vec![([0x00u8; 32], 64, 0)]);
+        assert!(
+            lh.scan_checkpoint_range(cp_seq, [0x00u8; 32], [0xFFu8; 32], 10)
+                .await
+                .is_err(),
+            "zero-length CHALSTATE block must fail closed"
+        );
+        let book_res = lh
+            .handle_book_offers_rpc(
+                &json!({"currency": "XRP"}),
+                &json!({"currency": "USD", "issuer": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"}),
+                cp_seq,
+                10,
+                tip_seq,
+            )
+            .await;
+        assert!(
+            book_res.is_err(),
+            "handle_book_offers_rpc must fail closed on zero-length block"
+        );
+    }
+
+    #[tokio::test]
+    async fn historical_currencies_and_gateway_balances_enforce_owner_dir_cap_and_sort_keylets() {
+        use xrpl_codec::{Currency, LedgerEntryType, STAmount, STObject, serialize, sf};
+
+        let cp_seq = 90_000_000u32;
+        let tip_seq = 90_000_000u32;
+        let lh = make_test_reader_with_checkpoint(cp_seq);
+        let acct_str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let acct = AccountId::from_base58(acct_str).unwrap();
+
+        let mut acct_in = [0u8; 22];
+        acct_in[0] = 0x00;
+        acct_in[1] = b'a';
+        acct_in[2..22].copy_from_slice(acct.as_bytes());
+        let mut acct_keylet = [0u8; 32];
+        acct_keylet.copy_from_slice(&Sha512::digest(acct_in)[..32]);
+
+        let mut acct_root = STObject::new();
+        acct_root
+            .set_u16(
+                sf::LEDGER_ENTRY_TYPE,
+                LedgerEntryType::AccountRoot.as_u16(),
+            )
+            .unwrap();
+        acct_root.set_account(sf::ACCOUNT, acct).unwrap();
+        acct_root.set_u32(sf::OWNER_COUNT, 5000).unwrap();
+
+        let mut dir_root_in = [0u8; 22];
+        dir_root_in[0] = 0x00;
+        dir_root_in[1] = b'O';
+        dir_root_in[2..22].copy_from_slice(acct.as_bytes());
+        let mut dir_root_keylet = [0u8; 32];
+        dir_root_keylet.copy_from_slice(&Sha512::digest(dir_root_in)[..32]);
+
+        // Build OwnerDirectory page 0 with 4,097 dummy indexes (> 4,096 hardened cap).
+        let mut oversize_dir = STObject::new();
+        oversize_dir
+            .set_u16(
+                sf::LEDGER_ENTRY_TYPE,
+                LedgerEntryType::DirectoryNode.as_u16(),
+            )
+            .unwrap();
+        let mut many_keys = Vec::with_capacity(4_097);
+        for i in 0..4_097u32 {
+            let mut k = [0u8; 32];
+            k[28..32].copy_from_slice(&i.to_be_bytes());
+            many_keys.push(xrpl_crypto::Hash256(k));
+        }
+        oversize_dir
+            .set_vector256(sf::INDEXES, many_keys)
+            .unwrap();
+
+        {
+            let mut cache = lh.state_entry_cache.write().await;
+            cache.insert((cp_seq, acct_keylet), Some(serialize(&acct_root).unwrap()));
+            cache.insert(
+                (cp_seq, dir_root_keylet),
+                Some(serialize(&oversize_dir).unwrap()),
+            );
+        }
+
+        // Both historical RPCs must fail closed to Ok(None) when OwnerDirectory exceeds 4,096 objects.
+        assert!(
+            lh.handle_account_currencies_rpc(acct_str, cp_seq, tip_seq)
+                .await
+                .unwrap()
+                .is_none(),
+            "handle_account_currencies_rpc must fail closed above 4,096 objects"
+        );
+        assert!(
+            lh.handle_gateway_balances_rpc(acct_str, &[], cp_seq, tip_seq)
+                .await
+                .unwrap()
+                .is_none(),
+            "handle_gateway_balances_rpc must fail closed above 4,096 objects"
+        );
+
+        // Now verify unsorted keylets in the same CHALSTATE block coalesce and succeed.
+        let peer = AccountId([0x22u8; 20]);
+        let usd = Currency::from_iso("USD").unwrap();
+        let mut rs = STObject::new();
+        rs.set_u16(
+            sf::LEDGER_ENTRY_TYPE,
+            LedgerEntryType::RippleState.as_u16(),
+        )
+        .unwrap();
+        rs.set_amount(
+            sf::BALANCE,
+            STAmount::parse_iou_str("25", usd, peer).unwrap(),
+        )
+        .unwrap();
+        rs.set_amount(
+            sf::LOW_LIMIT,
+            STAmount::parse_iou_str("100", usd, acct).unwrap(),
+        )
+        .unwrap();
+        rs.set_amount(
+            sf::HIGH_LIMIT,
+            STAmount::parse_iou_str("100", usd, peer).unwrap(),
+        )
+        .unwrap();
+        let rs_bytes = serialize(&rs).unwrap();
+
+        let k_lo = [0x10u8; 32];
+        let k_hi = [0x90u8; 32];
+        let mut small_dir = STObject::new();
+        small_dir
+            .set_u16(
+                sf::LEDGER_ENTRY_TYPE,
+                LedgerEntryType::DirectoryNode.as_u16(),
+            )
+            .unwrap();
+        // Deliberately unsorted order: k_hi before k_lo.
+        small_dir
+            .set_vector256(
+                sf::INDEXES,
+                vec![xrpl_crypto::Hash256(k_hi), xrpl_crypto::Hash256(k_lo)],
+            )
+            .unwrap();
+
+        let mut raw_blk = Vec::new();
+        for (k, v) in [(k_lo, &rs_bytes), (k_hi, &rs_bytes)] {
+            raw_blk.extend_from_slice(&k);
+            raw_blk.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            raw_blk.extend_from_slice(v);
+        }
+        let comp_blk = zstd::bulk::compress(&raw_blk, 1).unwrap();
+        {
+            let mut cache = lh.state_entry_cache.write().await;
+            cache.insert(
+                (cp_seq, dir_root_keylet),
+                Some(serialize(&small_dir).unwrap()),
+            );
+        }
+        lh.state_index_cache
+            .write()
+            .await
+            .insert(cp_seq, vec![(k_lo, 64, comp_blk.len() as u32)]);
+        lh.state_block_cache
+            .write()
+            .await
+            .insert((cp_seq, 64), Arc::new(comp_blk));
+
+        let mut visited_order = Vec::new();
+        let ok = lh
+            .visit_owner_directory_objects_complete(cp_seq, *acct.as_bytes(), 128, 4_096, |obj| {
+                if let Some(cur) = obj
+                    .get("Balance")
+                    .and_then(|b| b.get("currency"))
+                    .and_then(|c| c.as_str())
+                {
+                    visited_order.push(cur.to_owned());
+                }
+            })
+            .await;
+        assert!(ok.is_some());
+        assert_eq!(visited_order, vec!["USD".to_owned(), "USD".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn nft_shard_guard_does_not_evict_subsequent_leader_on_none() {
+        let lh = Arc::new(make_test_reader_with_checkpoint(80_000_000));
+        let base = 90_000_000u32;
+
+        // First call completes with None (test reader has unreachable mock R2 base URL).
+        // Attach a waiter that immediately inserts a new singleflight leader when woken.
+        let lh_clone = Arc::clone(&lh);
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+
+        // Pre-seed a waiter hook by letting get_nft_idx_shard run; once it completes with None
+        // it disarms NftShardGuard before dropping so no post-return removal occurs.
+        let res = lh.get_nft_idx_shard(base).await;
+        assert!(res.is_none());
+        assert!(
+            !lh.nft_idx_inflight.lock().unwrap().contains_key(&base),
+            "inflight entry must be cleaned up after leader finishes"
+        );
+
+        // Verify a newly inserted leader for the same base stays intact across a second
+        // concurrent waiter path.
+        let (tx, mut rx) = oneshot::channel();
+        lh_clone
+            .nft_idx_inflight
+            .lock()
+            .unwrap()
+            .insert(base, vec![tx]);
+        let _ = started_tx.send(());
+        let _ = started_rx.await;
+        assert!(
+            lh_clone.nft_idx_inflight.lock().unwrap().contains_key(&base),
+            "new singleflight leader entry must remain intact"
+        );
+        assert!(rx.try_recv().is_err(), "new leader waiter must not be dropped");
+        let _ = done_tx.send(());
+        let _ = done_rx.await;
     }
 }

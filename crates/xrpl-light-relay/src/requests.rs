@@ -309,7 +309,6 @@ pub(super) async fn handle_proof_request(
             node_ids.push(nid.to_bytes());
         }
     }
-    let sent_at = Instant::now();
     let cookie = {
         let mut guard = state
             .cookie_to_proof
@@ -319,7 +318,15 @@ pub(super) async fn handle_proof_request(
         while guard.contains_key(&c) {
             c = state.next_unpredictable_cookie();
         }
-        guard.insert(c, (proof_key, peers.len() > 1, sent_at));
+        guard.insert(
+            c,
+            CookieProofEntry {
+                proof_key,
+                queried_peers: HashMap::new(),
+                fallback_pending: peers.len() > 1,
+                last_error_resp: None,
+            },
+        );
         c
     };
     inflight_guard.cookie = Some(cookie);
@@ -387,11 +394,43 @@ pub(super) async fn handle_proof_request(
         };
     let primary = peers[idx].id;
 
+    let register_queried = |peer_id: PeerId| {
+        if let Some(entry) = state
+            .cookie_to_proof
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&cookie)
+        {
+            entry.queried_peers.insert(peer_id, Instant::now());
+        }
+    };
+    let unregister_queried = |peer_id: PeerId| {
+        if let Some(entry) = state
+            .cookie_to_proof
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&cookie)
+        {
+            entry.queried_peers.remove(&peer_id);
+        }
+        peers::maybe_complete_failed_cookie(state, cookie);
+    };
+
     let outcome: Result<TMProofPathResponse, String> = async {
+        register_queried(primary);
         let primary_ok = state.overlay.send_to(primary, &msg).await.is_ok();
+        if !primary_ok {
+            unregister_queried(primary);
+        }
         if dual_cast_now {
             let sec_ok = if let Some(sec_i) = secondary_idx {
-                state.overlay.send_to(peers[sec_i].id, &msg).await.is_ok()
+                let sec_id = peers[sec_i].id;
+                register_queried(sec_id);
+                let ok = state.overlay.send_to(sec_id, &msg).await.is_ok();
+                if !ok {
+                    unregister_queried(sec_id);
+                }
+                ok
             } else {
                 false
             };
@@ -400,12 +439,17 @@ pub(super) async fn handle_proof_request(
             }
         } else if !primary_ok {
             if let Some(sec_i) = secondary_idx {
-                if state.overlay.send_to(peers[sec_i].id, &msg).await.is_err() {
+                let sec_id = peers[sec_i].id;
+                register_queried(sec_id);
+                if state.overlay.send_to(sec_id, &msg).await.is_err() {
+                    unregister_queried(sec_id);
                     return Err("failed to send proof request to peers".to_owned());
                 }
             } else if peers.len() > 1 {
                 let fallback = peers[(idx + 1) % peers.len()].id;
+                register_queried(fallback);
                 if state.overlay.send_to(fallback, &msg).await.is_err() {
+                    unregister_queried(fallback);
                     return Err("failed to send proof request to peers".to_owned());
                 }
             } else {
@@ -422,7 +466,11 @@ pub(super) async fn handle_proof_request(
                 Err(_) => {
                     waited_ms = PROOF_HEDGE_DELAY.as_millis() as u64;
                     if let Some(sec_i) = secondary_idx {
-                        let _ = state.overlay.send_to(peers[sec_i].id, &msg).await;
+                        let sec_id = peers[sec_i].id;
+                        register_queried(sec_id);
+                        if state.overlay.send_to(sec_id, &msg).await.is_err() {
+                            unregister_queried(sec_id);
+                        }
                     }
                 }
             }
@@ -441,19 +489,30 @@ pub(super) async fn handle_proof_request(
                 if let Ok(mut pm) = state.peer_model.lock() {
                     pm.record_timeout(primary, adaptive_first_ms);
                 }
+                let fallback_targets: Vec<PeerId> = peers
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != idx && Some(*i) != secondary_idx)
+                    .map(|(_, p)| p.id)
+                    .collect();
                 if let Some(entry) = state
                     .cookie_to_proof
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get_mut(&cookie)
                 {
-                    entry.1 = false;
+                    let now = Instant::now();
+                    for &pid in &fallback_targets {
+                        entry.queried_peers.insert(pid, now);
+                    }
+                    entry.fallback_pending = false;
                 }
-                for (i, p) in peers.iter().enumerate() {
-                    if i != idx && Some(i) != secondary_idx {
-                        let _ = state.overlay.send_to(p.id, &msg).await;
+                for pid in fallback_targets {
+                    if state.overlay.send_to(pid, &msg).await.is_err() {
+                        unregister_queried(pid);
                     }
                 }
+                peers::maybe_complete_failed_cookie(state, cookie);
             }
             Err(_) => return Err("timed out waiting for peer proof response".to_owned()),
         }

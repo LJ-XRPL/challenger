@@ -359,7 +359,25 @@ async fn run_peer_connector_cycle(
     connector.prune_backoffs(Instant::now());
     let current = state.overlay.peers().await;
     // Prune disconnected PeerIds from seed_peer_ids so seed tracking never goes stale.
-    let connected_seed_count = connector.prune_seed_ids(&current);
+    let mut connected_seed_count = connector.prune_seed_ids(&current);
+
+    // Promote any already-connected peer whose SocketAddr matches a configured seed hub
+    // into seed_peer_ids BEFORE checking whether to evict a non-seed peer.
+    if !state.config.peers.is_empty() && connector.seed_peer_ids.len() < state.config.peers.len() {
+        let connected_by_addr: HashMap<SocketAddr, PeerId> =
+            current.iter().map(|p| (p.addr, p.id)).collect();
+        for target in &state.config.peers {
+            if let Ok(addrs) = lookup_host(target).await {
+                for addr in addrs {
+                    if let Some(&peer_id) = connected_by_addr.get(&addr) {
+                        connector.seed_peer_ids.insert(peer_id);
+                        break;
+                    }
+                }
+            }
+        }
+        connected_seed_count = connector.prune_seed_ids(&current);
+    }
 
     // If peer table is full but all configured seed hubs disconnected, free one non-seed slot.
     if current.len() >= state.config.max_peers
@@ -385,18 +403,19 @@ async fn run_peer_connector_cycle(
             || (!state.config.peers.is_empty() && connected_seed_count == 0)
         {
             for target in &state.config.peers {
-                let connected_addrs: HashSet<SocketAddr> = state
+                let connected_by_addr: HashMap<SocketAddr, PeerId> = state
                     .overlay
                     .peers()
                     .await
                     .into_iter()
-                    .map(|p| p.addr)
+                    .map(|p| (p.addr, p.id))
                     .collect();
                 match lookup_host(target).await {
                     Ok(addrs) => {
                         for addr in addrs {
-                            if connected_addrs.contains(&addr) {
-                                continue;
+                            if let Some(&peer_id) = connected_by_addr.get(&addr) {
+                                connector.seed_peer_ids.insert(peer_id);
+                                break;
                             }
                             info!(target = %target, addr = %addr, "dialing XRPL hub");
                             let dial_t0 = Instant::now();
@@ -912,109 +931,7 @@ pub(super) async fn run_overlay_loop(
                         data.info_type,
                         TMLedgerInfoType::LiAsNode | TMLedgerInfoType::LiTxNode
                     ) {
-                        if data.nodes.len() > MAX_LEDGER_DATA_NODES {
-                            continue;
-                        }
-                        let raw_bytes: usize = data.nodes.iter().map(|n| n.nodedata.len()).sum();
-                        if raw_bytes > MAX_LEDGER_DATA_BYTES {
-                            continue;
-                        }
-                        if let Some(cookie64) = data.request_cookie {
-                            let cookie = cookie64;
-                            if u64::from(cookie) != u64::from(cookie64) {
-                                continue;
-                            }
-                            let entry = state
-                                .cookie_to_proof
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .get(&cookie)
-                                .copied();
-                            if let Some((proof_key, has_fallback, sent_at)) = entry {
-                                let expected_info_type = match proof_key.2 {
-                                    TMLedgerMapType::LmAccountState => TMLedgerInfoType::LiAsNode,
-                                    TMLedgerMapType::LmTransaction => TMLedgerInfoType::LiTxNode,
-                                };
-                                if data.info_type != expected_info_type
-                                    || data.ledger_hash != proof_key.0
-                                {
-                                    continue;
-                                }
-                                if !state
-                                    .pending_proofs
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .contains_key(&proof_key)
-                                {
-                                    state
-                                        .cookie_to_proof
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .remove(&cookie);
-                                    continue;
-                                }
-                                let mut resp = ledger_data_to_proof_response(proof_key, data);
-                                if resp.ledger_header.is_none() {
-                                    resp.ledger_header =
-                                        state.get_cached_header_raw(&proof_key.0).await;
-                                }
-                                if !check_proof_response_bounds(&resp) {
-                                    continue;
-                                }
-                                let has_proof_payload =
-                                    resp.error.is_none() && !resp.path.is_empty();
-                                let cache_verdict = if has_proof_payload {
-                                    verify_proof_for_cache(&state, &resp).await
-                                } else {
-                                    None
-                                };
-                                let is_corrupt = has_proof_payload && cache_verdict == Some(false);
-                                // Always penalize genuinely corrupt proof payloads BEFORE the
-                                // fallback continue, while preserving the shared cookie so
-                                // hedged/fallback peers can still fulfill the request.
-                                if is_corrupt {
-                                    if let Ok(mut pm) = state.peer_model.lock() {
-                                        pm.record_reply(
-                                            peer_id,
-                                            sent_at.elapsed().as_millis() as u64,
-                                            false,
-                                            true,
-                                        );
-                                    }
-                                    continue;
-                                }
-                                let is_usable = has_proof_payload;
-                                if !is_usable && has_fallback {
-                                    continue;
-                                }
-                                state
-                                    .cookie_to_proof
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .remove(&cookie);
-                                if let Ok(mut pm) = state.peer_model.lock() {
-                                    pm.record_reply(
-                                        peer_id,
-                                        sent_at.elapsed().as_millis() as u64,
-                                        is_usable,
-                                        false,
-                                    );
-                                }
-                                if is_usable && cache_verdict == Some(true) {
-                                    state.put_cached_proof(proof_key, resp.clone()).await;
-                                }
-                                if let Some((_, waiters)) = state
-                                    .pending_proofs
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .remove(&proof_key)
-                                {
-                                    for tx in waiters {
-                                        let _ = tx.send(resp.clone());
-                                    }
-                                }
-                            }
-                        }
+                        handle_proof_ledger_data(&state, peer_id, data).await;
                     }
                 }
                 PeerMessage::StatusChange(st) => {
@@ -1058,6 +975,168 @@ pub(super) async fn run_overlay_loop(
                 }
                 _ => {}
             },
+        }
+    }
+}
+
+/// Centralized cookie completion: when `fallback_pending` is false and all queried peers
+/// have failed or been removed, immediately remove the cookie and resolve waiting clients
+/// with the last error response (or a synthetic `ReNoLedger` error if none was received).
+pub(crate) fn maybe_complete_failed_cookie(state: &AppState, cookie: u32) {
+    let completed = {
+        let mut guard = state
+            .cookie_to_proof
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let should_complete = guard
+            .get(&cookie)
+            .is_some_and(|e| !e.fallback_pending && e.queried_peers.is_empty());
+        if should_complete {
+            guard.remove(&cookie)
+        } else {
+            None
+        }
+    };
+    if let Some(entry) = completed {
+        let (ledger_hash, key, map_type) = entry.proof_key;
+        let resp = entry.last_error_resp.unwrap_or(TMProofPathResponse {
+            key,
+            ledger_hash,
+            map_type,
+            ledger_header: None,
+            path: Vec::new(),
+            error: Some(xrpl_overlay::messages::TMReplyError::ReNoLedger),
+        });
+        if let Some((_, waiters)) = state
+            .pending_proofs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&entry.proof_key)
+        {
+            for tx in waiters {
+                let _ = tx.send(resp.clone());
+            }
+        }
+    }
+}
+
+async fn handle_proof_ledger_data(
+    state: &Arc<AppState>,
+    peer_id: PeerId,
+    data: xrpl_overlay::messages::TMLedgerData,
+) {
+    if data.nodes.len() > MAX_LEDGER_DATA_NODES {
+        return;
+    }
+    let raw_bytes: usize = data.nodes.iter().map(|n| n.nodedata.len()).sum();
+    if raw_bytes > MAX_LEDGER_DATA_BYTES {
+        return;
+    }
+    let Some(cookie) = data.request_cookie else {
+        return;
+    };
+    let entry = {
+        let guard = state
+            .cookie_to_proof
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(&cookie).and_then(|e| {
+            e.queried_peers
+                .get(&peer_id)
+                .copied()
+                .map(|sent_at| (e.proof_key, sent_at))
+        })
+    };
+    let Some((proof_key, sent_at)) = entry else {
+        return;
+    };
+    let expected_info_type = match proof_key.2 {
+        TMLedgerMapType::LmAccountState => TMLedgerInfoType::LiAsNode,
+        TMLedgerMapType::LmTransaction => TMLedgerInfoType::LiTxNode,
+    };
+    if data.info_type != expected_info_type || data.ledger_hash != proof_key.0 {
+        return;
+    }
+    if !state
+        .pending_proofs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&proof_key)
+    {
+        state
+            .cookie_to_proof
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&cookie);
+        return;
+    }
+    let mut resp = ledger_data_to_proof_response(proof_key, data);
+    if resp.ledger_header.is_none() {
+        resp.ledger_header = state.get_cached_header_raw(&proof_key.0).await;
+    }
+    if !check_proof_response_bounds(&resp) {
+        return;
+    }
+    let has_proof_payload = resp.error.is_none() && !resp.path.is_empty();
+    let cache_verdict = if has_proof_payload {
+        verify_proof_for_cache(state, &resp).await
+    } else {
+        None
+    };
+    let is_corrupt = has_proof_payload && cache_verdict == Some(false);
+    // Always penalize genuinely corrupt proof payloads BEFORE checking remaining peers,
+    // removing only this peer from the pending set so other queried peers can still fulfill.
+    if is_corrupt {
+        if let Some(e) = state
+            .cookie_to_proof
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&cookie)
+        {
+            e.queried_peers.remove(&peer_id);
+        }
+        if let Ok(mut pm) = state.peer_model.lock() {
+            pm.record_reply(peer_id, sent_at.elapsed().as_millis() as u64, false, true);
+        }
+        maybe_complete_failed_cookie(state, cookie);
+        return;
+    }
+    let is_usable = has_proof_payload;
+    if !is_usable {
+        if let Ok(mut pm) = state.peer_model.lock() {
+            pm.record_reply(peer_id, sent_at.elapsed().as_millis() as u64, false, false);
+        }
+        if let Some(e) = state
+            .cookie_to_proof
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&cookie)
+        {
+            e.queried_peers.remove(&peer_id);
+            e.last_error_resp = Some(resp);
+        }
+        maybe_complete_failed_cookie(state, cookie);
+        return;
+    }
+    state
+        .cookie_to_proof
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&cookie);
+    if let Ok(mut pm) = state.peer_model.lock() {
+        pm.record_reply(peer_id, sent_at.elapsed().as_millis() as u64, true, false);
+    }
+    if cache_verdict == Some(true) {
+        state.put_cached_proof(proof_key, resp.clone()).await;
+    }
+    if let Some((_, waiters)) = state
+        .pending_proofs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&proof_key)
+    {
+        for tx in waiters {
+            let _ = tx.send(resp.clone());
         }
     }
 }
@@ -1613,5 +1692,172 @@ mod tests {
         assert_eq!(connector.failed_ips[&ip].failures, 1);
         assert!(connector.is_backed_off(ip, subnet, t3 + Duration::from_secs(59), &policy));
         assert!(!connector.is_backed_off(ip, subnet, t3 + Duration::from_secs(60), &policy));
+    }
+
+    #[tokio::test]
+    async fn fallback_proof_fanout_ignores_single_no_ledger_and_does_not_reward_rtt() {
+        use xrpl_overlay::messages::{TMLedgerNode, TMReplyError};
+
+        // 1) PeerDecisionModel must NOT improve RTT or decay timeout_ewma on negative replies.
+        let mut pm = PeerDecisionModel::new();
+        let peer2 = PeerId(2);
+        pm.observe_connect_rtt(peer2, 200); // initial rtt_ewma_ms = 100.0
+        let rtt_before = pm.peer_rtt_ms(peer2).unwrap();
+        pm.record_timeout(peer2, 500);
+        // Simulate 1ms ReNoLedger reply (useful=false, bad_peer=false)
+        pm.record_reply(peer2, 1, false, false);
+        let rtt_after = pm.peer_rtt_ms(peer2).unwrap();
+        assert_eq!(
+            rtt_after, rtt_before,
+            "negative ReNoLedger reply must not lower peer rtt_ewma_ms"
+        );
+
+        // 2) Full fallback fanout with 3 peers: peer 2 sends ReNoLedger immediately while
+        // peer 3 responds later with a valid proof for the same cookie.
+        let (state, _rx) = make_test_relay_state(vec![], 4).await;
+        let ledger_hash = Hash256([0xAB; 32]);
+        let key = Hash256([0xCD; 32]);
+        let proof_key: ProofKey = (ledger_hash, key, TMLedgerMapType::LmAccountState);
+        let cookie = 4242u32;
+
+        let (tx, mut rx_waiter) = oneshot::channel();
+        state
+            .pending_proofs
+            .lock()
+            .unwrap()
+            .insert(proof_key, (1, vec![tx]));
+        let now = Instant::now();
+        state.cookie_to_proof.lock().unwrap().insert(
+            cookie,
+            CookieProofEntry {
+                proof_key,
+                queried_peers: HashMap::from([
+                    (PeerId(1), now),
+                    (PeerId(2), now),
+                    (PeerId(3), now),
+                ]),
+                fallback_pending: false,
+                last_error_resp: None,
+            },
+        );
+        state.peer_model.lock().unwrap().observe_connect_rtt(PeerId(2), 200);
+        let p2_rtt_before = state.peer_model.lock().unwrap().peer_rtt_ms(PeerId(2)).unwrap();
+
+        // Unqueried peer 99 sends ReNoLedger -> must be ignored completely.
+        handle_proof_ledger_data(
+            &state,
+            PeerId(99),
+            xrpl_overlay::messages::TMLedgerData {
+                ledger_hash,
+                ledger_seq: 95_000_000,
+                info_type: TMLedgerInfoType::LiAsNode,
+                nodes: vec![],
+                request_cookie: Some(cookie),
+                error: Some(TMReplyError::ReNoLedger),
+            },
+        )
+        .await;
+
+        // Queried peer 2 responds immediately with ReNoLedger -> must NOT abort proof or lower RTT.
+        handle_proof_ledger_data(
+            &state,
+            PeerId(2),
+            xrpl_overlay::messages::TMLedgerData {
+                ledger_hash,
+                ledger_seq: 95_000_000,
+                info_type: TMLedgerInfoType::LiAsNode,
+                nodes: vec![],
+                request_cookie: Some(cookie),
+                error: Some(TMReplyError::ReNoLedger),
+            },
+        )
+        .await;
+
+        assert!(
+            rx_waiter.try_recv().is_err(),
+            "single ReNoLedger during fallback fanout must not abort waiting client"
+        );
+        assert!(
+            state.cookie_to_proof.lock().unwrap().contains_key(&cookie),
+            "cookie must be preserved while other queried peers remain"
+        );
+        let p2_rtt_after = state.peer_model.lock().unwrap().peer_rtt_ms(PeerId(2)).unwrap();
+        assert_eq!(
+            p2_rtt_after, p2_rtt_before,
+            "peer 2 RTT must not be rewarded on ReNoLedger"
+        );
+
+        // Queried peer 3 responds later with a valid proof payload -> waiter receives it.
+        let mut leaf_wire = vec![0xAA; 16];
+        leaf_wire.extend_from_slice(key.as_bytes());
+        leaf_wire.push(1u8); // SHAMap state leaf wire type
+        let root_nid = xrpl_shamap::SHAMapNodeID::new(0, *key.as_bytes())
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+        handle_proof_ledger_data(
+            &state,
+            PeerId(3),
+            xrpl_overlay::messages::TMLedgerData {
+                ledger_hash,
+                ledger_seq: 95_000_000,
+                info_type: TMLedgerInfoType::LiAsNode,
+                nodes: vec![TMLedgerNode {
+                    nodedata: leaf_wire.clone(),
+                    nodeid: Some(root_nid),
+                    id: None,
+                    depth: None,
+                }],
+                request_cookie: Some(cookie),
+                error: None,
+            },
+        )
+        .await;
+
+        let got = rx_waiter
+            .try_recv()
+            .expect("client should receive peer 3 proof");
+        assert!(got.error.is_none());
+        assert_eq!(got.path.len(), 1);
+        assert_eq!(got.path[0], leaf_wire);
+    }
+
+    #[tokio::test]
+    async fn connector_promotes_already_connected_seed_peer_without_eviction() {
+        // Start a real mock XRPL overlay peer acting as our configured seed hub.
+        let seed_sk = NodePrivateKey::from_secret_key(SecretKey::random());
+        let seed_pk = seed_sk.derive_public_key(KeyType::Secp256k1).unwrap();
+        let mut seed_cfg = OverlayConfig::new(seed_pk, seed_sk, "127.0.0.1:0".parse().unwrap());
+        seed_cfg.transport_mode = TransportMode::Tls;
+        let (seed_overlay, _seed_rx) = OverlayManager::start(seed_cfg).await.unwrap();
+        let seed_addr = seed_overlay.local_addr();
+
+        // Relay has max_peers=1 and seed_addr configured in `peers`, but seed_addr was
+        // connected outside the seed dial loop (simulating discovery dial), so
+        // connector.seed_peer_ids is initially empty while the peer table is full.
+        let (state, _rx) = make_test_relay_state(vec![seed_addr.to_string()], 1).await;
+        let connected_id = state
+            .overlay
+            .connect_with_mode(seed_addr, TransportMode::Tls)
+            .await
+            .unwrap();
+
+        let mut connector = PeerConnectorState::default();
+        assert!(connector.seed_peer_ids.is_empty());
+
+        let policy = PeerConnectorPolicy::default();
+        let _stats = run_peer_connector_cycle(&state, &mut connector, &policy).await;
+
+        assert!(
+            connector.seed_peer_ids.contains(&connected_id),
+            "already-connected seed peer must be promoted into seed_peer_ids"
+        );
+        let live_peers = state.overlay.peers().await;
+        assert_eq!(
+            live_peers.len(),
+            1,
+            "must not evict any peer when seed hub is already connected"
+        );
+        assert_eq!(connector.prune_seed_ids(&live_peers), 1);
     }
 }

@@ -91,6 +91,9 @@ type LeafPage<'a> = (Vec<([u8; 32], RawBytes<'a>)>, bool);
 trait StateRead {
     fn header(&self) -> &LedgerHeader;
     fn validated(&self) -> bool;
+    fn is_open(&self) -> bool {
+        false
+    }
     fn get_raw(&self, key: &[u8; 32]) -> Result<Option<RawBytes<'_>>, ReadErr>;
     fn succ(&self, key: &[u8; 32], limit: Option<&[u8; 32]>) -> Result<Option<[u8; 32]>, ReadErr>;
     fn iter_leaves_after(
@@ -139,6 +142,92 @@ impl StateRead for LedgerSnapshot {
             .collect();
         let has_more = iter.next().is_some();
         Ok((items, has_more))
+    }
+}
+
+struct OpenViewStateRead<'a>(&'a xrpl_tx_engine::OpenView);
+
+impl StateRead for OpenViewStateRead<'_> {
+    fn header(&self) -> &LedgerHeader {
+        self.0.header()
+    }
+
+    fn validated(&self) -> bool {
+        false
+    }
+
+    fn is_open(&self) -> bool {
+        true
+    }
+
+    fn get_raw(&self, key: &[u8; 32]) -> Result<Option<RawBytes<'_>>, ReadErr> {
+        use xrpl_tx_engine::ReadView;
+        match self.0.read(&Keylet::unchecked(Hash256(*key))) {
+            Ok(Some(sle)) => {
+                let bytes = xrpl_codec::serialize(&sle).map_err(|e| ReadErr::Rpc(syntax(e)))?;
+                Ok(Some(RawBytes::Owned(bytes)))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(ReadErr::Rpc(syntax(e))),
+        }
+    }
+
+    fn get_sle(&self, key: &[u8; 32]) -> Result<Option<STObject>, ReadErr> {
+        use xrpl_tx_engine::ReadView;
+        self.0
+            .read(&Keylet::unchecked(Hash256(*key)))
+            .map_err(|e| ReadErr::Rpc(syntax(e)))
+    }
+
+    fn succ(&self, key: &[u8; 32], limit: Option<&[u8; 32]>) -> Result<Option<[u8; 32]>, ReadErr> {
+        use xrpl_tx_engine::ReadView;
+        let last = limit.copied().map(Hash256);
+        Ok(self.0.succ(&Hash256(*key), last.as_ref()).map(|h| h.0))
+    }
+
+    fn iter_leaves_after(
+        &self,
+        after: Option<&[u8; 32]>,
+        limit: usize,
+    ) -> Result<(Vec<([u8; 32], RawBytes<'_>)>, bool), ReadErr> {
+        use xrpl_tx_engine::ReadView;
+        let mut items = Vec::with_capacity(limit.min(2048));
+        let mut cursor = after.copied();
+        loop {
+            let next_key = match cursor {
+                None => {
+                    if let Some(sle) = self
+                        .0
+                        .read(&Keylet::unchecked(Hash256::ZERO))
+                        .map_err(|e| ReadErr::Rpc(syntax(e)))?
+                    {
+                        let bytes =
+                            xrpl_codec::serialize(&sle).map_err(|e| ReadErr::Rpc(syntax(e)))?;
+                        if items.len() == limit {
+                            return Ok((items, true));
+                        }
+                        items.push(([0u8; 32], RawBytes::Owned(bytes)));
+                    }
+                    self.0.succ(&Hash256::ZERO, None).map(|h| h.0)
+                }
+                Some(k) => self.0.succ(&Hash256(k), None).map(|h| h.0),
+            };
+            let Some(k) = next_key else {
+                return Ok((items, false));
+            };
+            if items.len() == limit {
+                return Ok((items, true));
+            }
+            if let Some(sle) = self
+                .0
+                .read(&Keylet::unchecked(Hash256(k)))
+                .map_err(|e| ReadErr::Rpc(syntax(e)))?
+            {
+                let bytes = xrpl_codec::serialize(&sle).map_err(|e| ReadErr::Rpc(syntax(e)))?;
+                items.push((k, RawBytes::Owned(bytes)));
+            }
+            cursor = Some(k);
+        }
     }
 }
 
@@ -1672,14 +1761,11 @@ fn ledger_entry_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, R
         }
     }
     let index_hex = hex::encode_upper(key.as_bytes());
-    let header = state.header();
     let mut result = json!({
         "status": "success",
         "index": index_hex,
-        "ledger_hash": header.hash256().to_string(),
-        "ledger_index": header.ledger_seq,
-        "validated": state.validated(),
     });
+    insert_ledger_id_fields(&mut result, state);
     if binary {
         result["node_binary"] = json!(hex::encode_upper(&raw));
     } else {
@@ -1819,16 +1905,13 @@ fn account_objects_read<S: StateRead>(state: &S, params: &Value) -> Result<Value
     } else {
         None
     };
-    let header = state.header();
     let mut res = json!({
         "status": "success",
         "account": account.to_base58(),
         "account_objects": objects,
-        "ledger_hash": header.hash256().to_string(),
-        "ledger_index": header.ledger_seq,
         "limit": lim,
-        "validated": state.validated(),
     });
+    insert_ledger_id_fields(&mut res, state);
     if let Some((dir_key, obj_key)) = next_cursor {
         res["marker"] = json!(format!(
             "{},{}",
@@ -1878,16 +1961,13 @@ fn account_lines_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, 
         max_scan,
         |_key, sle| Ok(format_ripple_state(&sle, account, peer_filter)),
     )?;
-    let header = state.header();
     let mut res = json!({
         "status": "success",
         "account": account.to_base58(),
         "lines": lines,
-        "ledger_hash": header.hash256().to_string(),
-        "ledger_index": header.ledger_seq,
         "limit": lim,
-        "validated": state.validated(),
     });
+    insert_ledger_id_fields(&mut res, state);
     if let Some(cursor) = next_cursor {
         res["marker"] = json!(format!(
             "{},{}",
@@ -2194,14 +2274,28 @@ fn book_offers_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, Re
         }
         next_key = state.succ(&root_dir_key, Some(&book_end.key.0))?;
     }
-    let header = state.header();
-    Ok(json!({
+    let mut res = json!({
         "status": "success",
-        "ledger_hash": header.hash256().to_string(),
-        "ledger_index": header.ledger_seq,
         "offers": offers,
-        "validated": state.validated(),
-    }))
+    });
+    insert_ledger_id_fields(&mut res, state);
+    Ok(res)
+}
+
+fn insert_ledger_id_fields<S: StateRead>(res: &mut Value, state: &S) {
+    let header = state.header();
+    if let Some(obj) = res.as_object_mut() {
+        if state.is_open() {
+            obj.insert("ledger_current_index".to_owned(), json!(header.ledger_seq));
+        } else {
+            obj.insert(
+                "ledger_hash".to_owned(),
+                Value::String(header.hash256().to_string()),
+            );
+            obj.insert("ledger_index".to_owned(), json!(header.ledger_seq));
+        }
+        obj.insert("validated".to_owned(), Value::Bool(state.validated()));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2233,6 +2327,52 @@ pub(crate) fn account_lines(snapshot: &LedgerSnapshot, params: &Value) -> Result
 /// Implements `book_offers` by scanning `BookDirectory` pages in quality order.
 pub(crate) fn book_offers(snapshot: &LedgerSnapshot, params: &Value) -> Result<Value, RpcError> {
     unwrap_no_miss(book_offers_read(snapshot, params))
+}
+
+/// Implements `ledger_entry` directly against a cloned open-ledger [`OpenView`].
+pub(crate) fn ledger_entry_from_view(
+    view: &xrpl_tx_engine::OpenView,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    unwrap_no_miss(ledger_entry_read(&OpenViewStateRead(view), params))
+}
+
+/// Implements `account_objects` directly against a cloned open-ledger [`OpenView`].
+pub(crate) fn account_objects_from_view(
+    view: &xrpl_tx_engine::OpenView,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    unwrap_no_miss(account_objects_read(&OpenViewStateRead(view), params))
+}
+
+/// Implements `account_lines` directly against a cloned open-ledger [`OpenView`].
+pub(crate) fn account_lines_from_view(
+    view: &xrpl_tx_engine::OpenView,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    unwrap_no_miss(account_lines_read(&OpenViewStateRead(view), params))
+}
+
+/// Implements `book_offers` directly against a cloned open-ledger [`OpenView`].
+pub(crate) fn book_offers_from_view(
+    view: &xrpl_tx_engine::OpenView,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    unwrap_no_miss(book_offers_read(&OpenViewStateRead(view), params))
+}
+
+/// Collects up to `limit` state leaves from an [`OpenView`] without hydrating a `SHAMap`.
+/// Returns `(entries, has_more)`.
+pub(crate) fn collect_open_view_leaves(
+    view: &xrpl_tx_engine::OpenView,
+    limit: usize,
+) -> Result<(Vec<([u8; 32], Vec<u8>)>, bool), RpcError> {
+    let reader = OpenViewStateRead(view);
+    let (items, has_more) = unwrap_no_miss(reader.iter_leaves_after(None, limit))?;
+    Ok((
+        items.into_iter().map(|(k, v)| (k, v.to_vec())).collect(),
+        has_more,
+    ))
 }
 
 /// Lock-free `account_info` served directly from an immutable Bonneville [`StateSnapshot`].

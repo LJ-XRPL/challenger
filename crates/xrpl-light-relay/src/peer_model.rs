@@ -134,16 +134,12 @@ impl PeerDecisionModel {
         useful: bool,
         bad_peer: bool,
     ) {
-        let useful_ratio = if bad_peer {
-            0.0
-        } else if useful {
-            1.0
-        } else {
-            0.25
-        };
+        let useful_ratio = if bad_peer || !useful { 0.0 } else { 1.0 };
         let lat = (latency_ms as f64).clamp(1.0, 10_000.0);
         let reward = if bad_peer {
             -1.0
+        } else if !useful {
+            0.0
         } else {
             useful_ratio / (1.0 + lat / 250.0)
         };
@@ -167,6 +163,10 @@ impl PeerDecisionModel {
         st.obs = st.obs.saturating_add(1);
         if bad_peer {
             st.bad_replies = st.bad_replies.saturating_add(1);
+            st.useful_ewma *= 1.0 - EWMA_ALPHA;
+        } else if !useful {
+            // Negative/empty reply (e.g. ReNoLedger/ReNoNode): decay usefulness without
+            // lowering rtt_ewma_ms, incrementing replies, or clearing timeout_ewma.
             st.useful_ewma *= 1.0 - EWMA_ALPHA;
         } else {
             st.replies = st.replies.saturating_add(1);

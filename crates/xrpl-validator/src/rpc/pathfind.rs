@@ -43,6 +43,60 @@ const MAX_OWNER_DIR_SCAN: usize = 4096;
 const MAX_PATHS_PER_ALTERNATIVE: usize = 4;
 /// Maximum intermediate IOU bridge candidates tested per source currency.
 const MAX_MID_BRIDGES: usize = 6;
+/// Maximum same-currency rippling counterparty candidates tested per source currency.
+const MAX_RIPPLING_CANDIDATES: usize = 8;
+/// Maximum total `flow()` pricing evaluations allowed in a single `ripple_path_find` request.
+const MAX_FLOW_EVALUATIONS_PER_REQUEST: usize = 128;
+/// Maximum concurrent `ripple_path_find` executions before returning `tooBusy`.
+const MAX_CONCURRENT_PATHFINDS: usize = 16;
+
+struct PathFindGate {
+    in_flight: std::sync::atomic::AtomicUsize,
+}
+
+impl PathFindGate {
+    const fn new() -> Self {
+        Self {
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn try_acquire(&'static self, max_concurrent: usize) -> Result<PathFindPermit, RpcError> {
+        use std::sync::atomic::Ordering;
+        let mut current = self.in_flight.load(Ordering::Acquire);
+        loop {
+            if current >= max_concurrent {
+                return Err(RpcError::too_busy(
+                    "Pathfinding concurrency limit reached; try again shortly.",
+                ));
+            }
+            match self.in_flight.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(PathFindPermit(self)),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+struct PathFindPermit(&'static PathFindGate);
+
+impl Drop for PathFindPermit {
+    fn drop(&mut self) {
+        self.0
+            .in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn acquire_pathfind_permit() -> Result<PathFindPermit, RpcError> {
+    static GATE: PathFindGate = PathFindGate::new();
+    GATE.try_acquire(MAX_CONCURRENT_PATHFINDS)
+}
 
 /// Cached summary of one trustline (`RippleState`) relative to a given account.
 #[derive(Debug, Clone)]
@@ -163,6 +217,26 @@ pub(crate) fn ripple_path_find_on_view(
     validated: bool,
     params: &Value,
 ) -> Result<Value, RpcError> {
+    let _permit = acquire_pathfind_permit()?;
+    let mut eval_budget = MAX_FLOW_EVALUATIONS_PER_REQUEST;
+    ripple_path_find_on_view_with_budget(
+        view,
+        header,
+        is_open,
+        validated,
+        params,
+        &mut eval_budget,
+    )
+}
+
+fn ripple_path_find_on_view_with_budget(
+    view: &OpenView,
+    header: &LedgerHeader,
+    is_open: bool,
+    validated: bool,
+    params: &Value,
+    eval_budget: &mut usize,
+) -> Result<Value, RpcError> {
     let src_str = params
         .get("source_account")
         .and_then(Value::as_str)
@@ -245,6 +319,10 @@ pub(crate) fn ripple_path_find_on_view(
         if src == dst && src_issue == deliver.issue() {
             continue;
         }
+        let is_direct_xrp = matches!(src_issue, Issue::Xrp) && matches!(deliver.issue(), Issue::Xrp);
+        if !is_direct_xrp && *eval_budget == 0 {
+            break;
+        }
 
         // Compute sender's spendable budget for this source issue.
         let send_max = match explicit_send_max {
@@ -277,6 +355,7 @@ pub(crate) fn ripple_path_find_on_view(
             &src_lines,
             &dst_lines,
             &mid_bridges,
+            eval_budget,
         ) {
             alternatives.push((best_in, best_out, best_paths));
         }
@@ -360,6 +439,7 @@ fn evaluate_source_issue(
     src_lines: &[CachedLine],
     dst_lines: &[CachedLine],
     mid_bridges: &[Issue],
+    eval_budget: &mut usize,
 ) -> Option<(STAmount, STAmount, Vec<Path>)> {
     let dst_issue = deliver.issue();
     let mut best: Option<(STAmount, STAmount, Vec<Path>)> = None;
@@ -393,6 +473,7 @@ fn evaluate_source_issue(
         None,
         true,
         domain,
+        eval_budget,
     ) {
         if deliver_all || out_amt >= deliver {
             update_best(&mut best, in_amt, out_amt, Vec::new(), deliver_all);
@@ -425,9 +506,14 @@ fn evaluate_source_issue(
                 .filter(|l| l.currency == dc)
                 .map(|l| l.peer)
                 .collect();
+            let mut rippling_added = 0usize;
             for sl in src_lines.iter().filter(|l| l.currency == sc) {
                 if dst_peers.contains(&sl.peer) {
                     candidates.push(vec![PathStep::account(sl.peer)]);
+                    rippling_added += 1;
+                    if rippling_added >= MAX_RIPPLING_CANDIDATES {
+                        break;
+                    }
                 }
             }
         }
@@ -446,6 +532,9 @@ fn evaluate_source_issue(
     // Deduplicate candidate paths while preserving order.
     let mut seen_paths: Vec<Path> = Vec::new();
     for path in candidates {
+        if *eval_budget == 0 {
+            break;
+        }
         if seen_paths.contains(&path) {
             continue;
         }
@@ -462,6 +551,7 @@ fn evaluate_source_issue(
             Some(&ps),
             false,
             domain,
+            eval_budget,
         ) {
             if deliver_all {
                 update_best(&mut best, in_amt, out_amt, vec![path.clone()], deliver_all);
@@ -486,7 +576,7 @@ fn evaluate_source_issue(
     //    - for fixed delivery, when no single path filled 100%;
     //    - for deliver_all, whenever positive-output candidate paths exist so independent
     //      routes combine liquidity and compete against single paths via `update_best`.
-    if (deliver_all || best.is_none()) && !partial_paths.is_empty() {
+    if (deliver_all || best.is_none()) && !partial_paths.is_empty() && *eval_budget > 0 {
         let ps = PathSet(partial_paths.clone());
         if let Some((in_amt, out_amt)) = price_candidate(
             view,
@@ -498,6 +588,7 @@ fn evaluate_source_issue(
             Some(&ps),
             true,
             domain,
+            eval_budget,
         ) {
             if deliver_all || out_amt >= deliver {
                 update_best(&mut best, in_amt, out_amt, partial_paths, deliver_all);
@@ -520,7 +611,12 @@ fn price_candidate(
     paths: Option<&PathSet>,
     default_paths: bool,
     domain: Option<Hash256>,
+    eval_budget: &mut usize,
 ) -> Option<(STAmount, STAmount)> {
+    if *eval_budget == 0 {
+        return None;
+    }
+    *eval_budget -= 1;
     let base_sb = Sandbox::new(view, ApplyFlags::DRY_RUN);
     let mut sb = PaymentSandbox::new(&base_sb);
     let out = flow(
@@ -648,6 +744,7 @@ fn resolve_source_issues(
             ));
         }
         let mut out = Vec::with_capacity(arr.len());
+        let mut seen = HashSet::with_capacity(arr.len());
         for entry in arr {
             let cur_str = entry
                 .get("currency")
@@ -657,7 +754,9 @@ fn resolve_source_issues(
                 })?;
             let currency = parse_currency_str(cur_str)?;
             if currency.is_xrp() {
-                out.push(Issue::Xrp);
+                if seen.insert(Issue::Xrp) {
+                    out.push(Issue::Xrp);
+                }
             } else {
                 let issuer = match entry.get("issuer").and_then(Value::as_str) {
                     Some(iss_str) => AccountId::from_base58(iss_str).map_err(|_| {
@@ -666,7 +765,9 @@ fn resolve_source_issues(
                     None => src,
                 };
                 if let Ok(issue) = Issue::iou(currency, issuer) {
-                    out.push(issue);
+                    if seen.insert(issue) {
+                        out.push(issue);
+                    }
                 }
             }
         }
@@ -1180,5 +1281,141 @@ mod tests {
             !paths.is_empty(),
             "expected combined paths_computed including XRP bridge: {res}"
         );
+    }
+
+    #[test]
+    fn pathfind_caps_flow_evaluations_deduplicates_source_currencies_and_gates_concurrency() {
+        use xrpl_crypto::{KeyType, Seed};
+
+        let (mut view, header, alice, bob, gw, _mm) = setup_dex_view();
+
+        // 1) Duplicate explicit source_currencies must produce at most one alternative per issue.
+        let dup_params = json!({
+            "source_account": alice.to_base58(),
+            "destination_account": bob.to_base58(),
+            "destination_amount": {
+                "currency": "EUR",
+                "issuer": gw.to_base58(),
+                "value": "5"
+            },
+            "source_currencies": [
+                { "currency": "USD", "issuer": gw.to_base58() },
+                { "currency": "USD", "issuer": gw.to_base58() },
+                { "currency": "USD", "issuer": gw.to_base58() },
+                { "currency": "XRP" },
+                { "currency": "XRP" }
+            ]
+        });
+        let dup_res = ripple_path_find_on_view(&view, &header, false, true, &dup_params).unwrap();
+        let dup_alts = dup_res["alternatives"].as_array().unwrap();
+        assert_eq!(
+            dup_alts.len(),
+            2,
+            "duplicate explicit source_currencies must be deduplicated to 2 alternatives (XRP + USD): {dup_res}"
+        );
+
+        // 2) Construct 20 distinct USD issuers and shared trustlines on alice so auto-discovery
+        //    has many source issues and many same-currency rippling candidates, and verify the
+        //    per-request flow() evaluation budget is strictly respected.
+        let alice_pk = Seed::from_bytes([0x11; 16])
+            .derive_node_keypair(KeyType::Ed25519)
+            .unwrap()
+            .0
+             .0
+            .as_bytes()
+            .to_vec();
+        let mut alice_seq = 2u32;
+        let mut target_issuer = gw;
+        for i in 0..20u8 {
+            let (iss, iss_pk) = Seed::from_bytes([0x80 + i; 16])
+                .derive_node_keypair(KeyType::Ed25519)
+                .unwrap();
+            let iss_id = AccountId::from_public_key(iss.0.as_bytes());
+            if i == 0 {
+                target_issuer = iss_id;
+            }
+            // Fund issuer account
+            let mut fund = STObject::new();
+            fund.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+                .unwrap();
+            fund.set_account(sf::ACCOUNT, alice).unwrap();
+            fund.set_account(sf::DESTINATION, iss_id).unwrap();
+            fund.set_u32(sf::SEQUENCE, alice_seq).unwrap();
+            alice_seq += 1;
+            fund.set_amount(sf::FEE, STAmount::xrp(12).unwrap())
+                .unwrap();
+            fund.set_vl(sf::SIGNING_PUB_KEY, alice_pk.clone()).unwrap();
+            fund.set_amount(sf::AMOUNT, STAmount::xrp(20_000_000).unwrap())
+                .unwrap();
+            let _ = apply_transaction(&mut view, fund, ApplyFlags::PREVERIFIED_SIG).unwrap();
+
+            // Trustline alice -> USD/iss_id
+            let mut ts = STObject::new();
+            ts.set_u16(sf::TRANSACTION_TYPE, TransactionType::TrustSet as u16)
+                .unwrap();
+            ts.set_account(sf::ACCOUNT, alice).unwrap();
+            ts.set_u32(sf::SEQUENCE, alice_seq).unwrap();
+            alice_seq += 1;
+            ts.set_amount(sf::FEE, STAmount::xrp(12).unwrap()).unwrap();
+            ts.set_vl(sf::SIGNING_PUB_KEY, alice_pk.clone()).unwrap();
+            ts.set_amount(sf::LIMIT_AMOUNT, iou(usd(), iss_id, "1000"))
+                .unwrap();
+            let _ = apply_transaction(&mut view, ts, ApplyFlags::PREVERIFIED_SIG).unwrap();
+
+            // Fund alice with 10 USD from iss_id so auto-discovery includes iss_id.
+            let mut pay = STObject::new();
+            pay.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+                .unwrap();
+            pay.set_account(sf::ACCOUNT, iss_id).unwrap();
+            pay.set_account(sf::DESTINATION, alice).unwrap();
+            pay.set_u32(sf::SEQUENCE, 1).unwrap();
+            pay.set_amount(sf::FEE, STAmount::xrp(12).unwrap()).unwrap();
+            pay.set_vl(sf::SIGNING_PUB_KEY, iss.0.as_bytes().to_vec())
+                .unwrap();
+            pay.set_amount(sf::AMOUNT, iou(usd(), iss_id, "10"))
+                .unwrap();
+            let _ = apply_transaction(&mut view, pay, ApplyFlags::PREVERIFIED_SIG).unwrap();
+            let _ = iss_pk;
+        }
+
+        let mut budget = MAX_FLOW_EVALUATIONS_PER_REQUEST;
+        let heavy_params = json!({
+            "source_account": alice.to_base58(),
+            "destination_account": alice.to_base58(),
+            "destination_amount": {
+                "currency": "USD",
+                "issuer": target_issuer.to_base58(),
+                "value": "1"
+            }
+        });
+        let heavy_res = ripple_path_find_on_view_with_budget(
+            &view,
+            &header,
+            false,
+            true,
+            &heavy_params,
+            &mut budget,
+        )
+        .unwrap();
+        assert_eq!(heavy_res["status"], "success");
+        let used = MAX_FLOW_EVALUATIONS_PER_REQUEST - budget;
+        assert!(
+            used > 0 && used <= MAX_FLOW_EVALUATIONS_PER_REQUEST,
+            "expected bounded flow evaluations in (0, {MAX_FLOW_EVALUATIONS_PER_REQUEST}], got {used}"
+        );
+
+        // 3) PathFindGate enforces concurrency cap and returns tooBusy when saturated.
+        static TEST_PF_GATE: PathFindGate = PathFindGate::new();
+        let mut permits = Vec::new();
+        for _ in 0..MAX_CONCURRENT_PATHFINDS {
+            permits.push(TEST_PF_GATE.try_acquire(MAX_CONCURRENT_PATHFINDS).unwrap());
+        }
+        let err = TEST_PF_GATE
+            .try_acquire(MAX_CONCURRENT_PATHFINDS)
+            .err()
+            .expect("saturated PathFindGate must reject");
+        assert_eq!(err.error, "tooBusy");
+        permits.pop();
+        assert!(TEST_PF_GATE.try_acquire(MAX_CONCURRENT_PATHFINDS).is_ok());
     }
 }

@@ -362,11 +362,16 @@ fn load_seed_nodes(path: Option<&PathBuf>) -> Result<Vec<MeshNode>, String> {
     Ok(nodes)
 }
 
+struct RegisterRateLimitTable {
+    entries: HashMap<IpAddr, (u64, u32, u64)>,
+    seq: u64,
+}
+
 struct AppState {
     network: Network,
     nodes: RwLock<HashMap<String, MeshNode>>,
     probe_cycles_total: AtomicU64,
-    register_rate_limits: Mutex<HashMap<IpAddr, (u64, u32)>>,
+    register_rate_limits: Mutex<RegisterRateLimitTable>,
     probe_tie_hasher: RandomState,
 }
 
@@ -380,7 +385,10 @@ impl AppState {
             network,
             nodes: RwLock::new(map),
             probe_cycles_total: AtomicU64::new(0),
-            register_rate_limits: Mutex::new(HashMap::new()),
+            register_rate_limits: Mutex::new(RegisterRateLimitTable {
+                entries: HashMap::new(),
+                seq: 0,
+            }),
             probe_tie_hasher: RandomState::new(),
         }
     }
@@ -393,25 +401,45 @@ impl AppState {
     }
 
     async fn check_register_rate_limit(&self, ip: IpAddr, now: u64) -> bool {
-        let mut limits = self.register_rate_limits.lock().await;
-        if !limits.contains_key(&ip) && limits.len() >= REGISTER_RATE_LIMIT_MAX_IPS {
-            limits.retain(|_, (window_start, _)| {
+        let mut table = self.register_rate_limits.lock().await;
+        table.seq = table.seq.wrapping_add(1);
+        let seq = table.seq;
+
+        if !table.entries.contains_key(&ip) && table.entries.len() >= REGISTER_RATE_LIMIT_MAX_IPS {
+            table.entries.retain(|_, (window_start, _, _)| {
                 now.saturating_sub(*window_start) < REGISTER_RATE_LIMIT_WINDOW_SECS
             });
-            if limits.len() >= REGISTER_RATE_LIMIT_MAX_IPS {
-                // Fail-closed when the table is saturated with active entries so an
-                // IP-rotation flood cannot clear existing rate-limit counters.
-                return false;
+            if table.entries.len() >= REGISTER_RATE_LIMIT_MAX_IPS {
+                // Bounded LRU eviction: evict the oldest non-saturated bucket first so
+                // an IP-rotation flood cannot lock out legitimate IPs or evict active
+                // rate-limited attackers; fall back to oldest overall if all are saturated.
+                let victim = table
+                    .entries
+                    .iter()
+                    .filter(|(_, (_, count, _))| *count < REGISTER_RATE_LIMIT_MAX_REQS)
+                    .min_by_key(|(_, (_, _, last_seq))| *last_seq)
+                    .or_else(|| {
+                        table
+                            .entries
+                            .iter()
+                            .min_by_key(|(_, (_, _, last_seq))| *last_seq)
+                    })
+                    .map(|(k, _)| *k);
+                if let Some(k) = victim {
+                    table.entries.remove(&k);
+                }
             }
         }
-        let entry = limits.entry(ip).or_insert((now, 0));
+        let entry = table.entries.entry(ip).or_insert((now, 0, seq));
         if now.saturating_sub(entry.0) >= REGISTER_RATE_LIMIT_WINDOW_SECS {
-            *entry = (now, 1);
+            *entry = (now, 1, seq);
             true
         } else if entry.1 >= REGISTER_RATE_LIMIT_MAX_REQS {
+            entry.2 = seq;
             false
         } else {
             entry.1 += 1;
+            entry.2 = seq;
             true
         }
     }
@@ -882,11 +910,22 @@ fn extract_register_client_ip(
     conn_info: Option<&ConnectInfo<SocketAddr>>,
     headers: &HeaderMap,
 ) -> IpAddr {
+    let trust_cf = std::env::var("CHALLENGER_MESH_TRUST_CF").as_deref() == Ok("1");
+    let trust_xff = std::env::var("CHALLENGER_MESH_TRUST_XFF").as_deref() == Ok("1");
+    extract_register_client_ip_with_flags(conn_info, headers, trust_cf, trust_xff)
+}
+
+fn extract_register_client_ip_with_flags(
+    conn_info: Option<&ConnectInfo<SocketAddr>>,
+    headers: &HeaderMap,
+    trust_cf: bool,
+    trust_xff: bool,
+) -> IpAddr {
     let peer_ip = conn_info
         .map(|ci| ci.0.ip())
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
     if is_private_or_loopback_ip(peer_ip) {
-        if std::env::var("CHALLENGER_MESH_TRUST_CF").as_deref() == Ok("1") {
+        if trust_cf {
             let mut cf_vals = headers.get_all("cf-connecting-ip").iter();
             if let (Some(first), None) = (cf_vals.next(), cf_vals.next()) {
                 if let Some(ip) = first
@@ -897,17 +936,21 @@ fn extract_register_client_ip(
                     return normalize_rate_limit_ip(ip);
                 }
             }
+            // Never fall back to X-Forwarded-For when CHALLENGER_MESH_TRUST_CF=1.
+            return normalize_rate_limit_ip(peer_ip);
         }
-        let xff_vals: Vec<&str> = headers
-            .get_all("x-forwarded-for")
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .collect();
-        for hdr in xff_vals.iter().rev() {
-            for part in hdr.rsplit(',').map(str::trim) {
-                if let Ok(ip) = part.parse::<IpAddr>() {
-                    if !is_private_or_loopback_ip(ip) {
-                        return normalize_rate_limit_ip(ip);
+        if trust_xff {
+            let xff_vals: Vec<&str> = headers
+                .get_all("x-forwarded-for")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .collect();
+            for hdr in xff_vals.iter().rev() {
+                for part in hdr.rsplit(',').map(str::trim) {
+                    if let Ok(ip) = part.parse::<IpAddr>() {
+                        if !is_private_or_loopback_ip(ip) {
+                            return normalize_rate_limit_ip(ip);
+                        }
                     }
                 }
             }
@@ -3678,15 +3721,99 @@ mod tests {
             ));
             let _ = state.check_register_rate_limit(ip, now).await;
         }
-        // New IP beyond table capacity must be rejected (fail-closed), and attacker MUST remain limited.
+        // New legitimate IP beyond table capacity must NOT be locked out (bounded LRU evicts
+        // an oldest non-saturated bucket), while existing rate-limited attacker MUST remain limited.
         let overflow_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 250));
         assert!(
-            !state.check_register_rate_limit(overflow_ip, now).await,
-            "overflow IP must fail closed when active rate-limit table is full"
+            state.check_register_rate_limit(overflow_ip, now).await,
+            "legitimate IP must not be locked out when rate-limit table is full"
         );
         assert!(
             !state.check_register_rate_limit(attacker, now).await,
             "existing rate-limited attacker must not be wiped by IP-rotation flood"
+        );
+    }
+
+    #[tokio::test]
+    async fn xff_ignored_by_default_no_cf_fallback_and_bounded_lru_no_lockout() {
+        let docker_peer = ConnectInfo(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(172, 17, 0, 1)),
+            12345,
+        ));
+        let state = test_state();
+        let now = 1_700_000_000u64;
+
+        // 1) Default flags (trust_cf=false, trust_xff=false): rotating X-Forwarded-For from
+        // Docker bridge peer MUST be ignored, collapsing all requests to 172.17.0.1 and
+        // throttling after REGISTER_RATE_LIMIT_MAX_REQS (20).
+        for i in 0..REGISTER_RATE_LIMIT_MAX_REQS {
+            let mut h = HeaderMap::new();
+            h.insert(
+                "x-forwarded-for",
+                HeaderValue::from_str(&format!("198.51.100.{}", (i % 200) + 1)).unwrap(),
+            );
+            let client_ip =
+                extract_register_client_ip_with_flags(Some(&docker_peer), &h, false, false);
+            assert_eq!(client_ip, IpAddr::V4(Ipv4Addr::new(172, 17, 0, 1)));
+            assert!(state.check_register_rate_limit(client_ip, now).await);
+        }
+        let mut h_over = HeaderMap::new();
+        h_over.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.99"));
+        let over_ip =
+            extract_register_client_ip_with_flags(Some(&docker_peer), &h_over, false, false);
+        assert_eq!(over_ip, IpAddr::V4(Ipv4Addr::new(172, 17, 0, 1)));
+        assert!(
+            !state.check_register_rate_limit(over_ip, now).await,
+            "21st request with spoofed XFF must be throttled when XFF trust is off"
+        );
+
+        // 2) trust_cf=true: MUST NOT fall back to X-Forwarded-For when CF-Connecting-IP is
+        // missing or duplicated, even if trust_xff is also set.
+        let mut h_missing_cf = HeaderMap::new();
+        h_missing_cf.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.55"));
+        assert_eq!(
+            extract_register_client_ip_with_flags(Some(&docker_peer), &h_missing_cf, true, true),
+            IpAddr::V4(Ipv4Addr::new(172, 17, 0, 1))
+        );
+
+        let mut h_dup_cf = HeaderMap::new();
+        h_dup_cf.append("cf-connecting-ip", HeaderValue::from_static("198.51.100.10"));
+        h_dup_cf.append("cf-connecting-ip", HeaderValue::from_static("198.51.100.11"));
+        h_dup_cf.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.55"));
+        assert_eq!(
+            extract_register_client_ip_with_flags(Some(&docker_peer), &h_dup_cf, true, true),
+            IpAddr::V4(Ipv4Addr::new(172, 17, 0, 1))
+        );
+
+        // 3) Explicit opt-in trust_xff=true (with trust_cf=false) reads rightmost public XFF IP.
+        let mut h_xff = HeaderMap::new();
+        h_xff.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.77, 10.0.0.5"),
+        );
+        assert_eq!(
+            extract_register_client_ip_with_flags(Some(&docker_peer), &h_xff, false, true),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))
+        );
+
+        // 4) Flooding 4,096 distinct keys must NOT lock out a legitimate IP, and table stays bounded.
+        let state2 = test_state();
+        for i in 0..REGISTER_RATE_LIMIT_MAX_IPS {
+            let ip = IpAddr::V4(Ipv4Addr::new(
+                203,
+                0,
+                ((i >> 8) & 0xff) as u8,
+                (i & 0xff) as u8,
+            ));
+            assert!(state2.check_register_rate_limit(ip, now).await);
+        }
+        let legit_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42));
+        assert!(
+            state2.check_register_rate_limit(legit_ip, now).await,
+            "legitimate IP must not be locked out after 4096-key flood"
+        );
+        assert!(
+            state2.register_rate_limits.lock().await.entries.len() <= REGISTER_RATE_LIMIT_MAX_IPS
         );
     }
 }

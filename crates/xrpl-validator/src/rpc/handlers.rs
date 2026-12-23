@@ -12,6 +12,29 @@ use crate::error::{RpcError, ValidatorError};
 use crate::handle::NodeCommand;
 use crate::node::{tx_account_seq, NodeRuntime, MAX_OPEN_TXS};
 
+enum ResolvedStateTarget {
+    /// Lock-free Bonneville `StateSnapshot` (closed/historical ledger).
+    Bonneville {
+        header: xrpl_shamap::LedgerHeader,
+        snap: std::sync::Arc<xrpl_bonneville::StateSnapshot>,
+        validated: bool,
+    },
+    /// Shallow-cloned open ledger `OpenView` (Bonneville backing + dirty overlay).
+    OpenView {
+        view: OpenView,
+        header: xrpl_shamap::LedgerHeader,
+    },
+    /// Legacy in-memory `LedgerSnapshot` (only used when `!uses_bonneville_only_state()`).
+    LegacySnapshot {
+        snap: LedgerSnapshot,
+        is_open: bool,
+        validated: bool,
+    },
+}
+
+const MAX_LEDGER_INLINE_TXS: usize = 4096;
+const MAX_LEDGER_INLINE_ACCOUNTS: usize = 2048;
+
 impl NodeRuntime {
     pub(crate) async fn handle_command(&mut self, cmd: NodeCommand) {
         match cmd {
@@ -41,53 +64,70 @@ impl NodeRuntime {
                 })));
             }
             NodeCommand::LedgerData { params, reply } => {
-                if let Some((header, snap, validated)) =
-                    self.try_resolve_bonneville_snapshot(&params, "validated")
-                {
-                    tokio::task::spawn_blocking(move || {
-                        let _ = reply.send(crate::rpc::history::ledger_data_from_snapshot(
-                            &header, &snap, validated, &params,
-                        ));
-                    });
-                } else {
-                    match self.resolve_target_ledger(&params, "validated") {
-                        Ok((_, true, _)) => {
+                match self.resolve_state_target(&params, "validated") {
+                    Ok(ResolvedStateTarget::Bonneville {
+                        header,
+                        snap,
+                        validated,
+                    }) => {
+                        tokio::task::spawn_blocking(move || {
+                            let _ = reply.send(crate::rpc::history::ledger_data_from_snapshot(
+                                &header, &snap, validated, &params,
+                            ));
+                        });
+                    }
+                    Ok(ResolvedStateTarget::OpenView { .. }) => {
+                        let _ = reply.send(Err(RpcError::lgr_not_found(
+                            "ledger_data requires a closed ledger",
+                        )));
+                    }
+                    Ok(ResolvedStateTarget::LegacySnapshot {
+                        snap,
+                        is_open,
+                        validated: _,
+                    }) => {
+                        if is_open {
                             let _ = reply.send(Err(RpcError::lgr_not_found(
                                 "ledger_data requires a closed ledger",
                             )));
-                        }
-                        Ok((snap, false, _)) => {
+                        } else {
                             tokio::task::spawn_blocking(move || {
                                 let _ =
                                     reply.send(crate::rpc::history::ledger_data(&snap, &params));
                             });
                         }
-                        Err(e) => {
-                            let _ = reply.send(Err(e));
-                        }
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
                     }
                 }
             }
             NodeCommand::LedgerEntry { params, reply } => {
-                if let Some((header, snap, validated)) =
-                    self.try_resolve_bonneville_snapshot(&params, "validated")
-                {
-                    tokio::task::spawn_blocking(move || {
-                        let _ = reply.send(crate::rpc::history::ledger_entry_from_snapshot(
-                            &header, &snap, validated, &params,
-                        ));
-                    });
-                } else {
-                    match self.resolve_target_ledger(&params, "validated") {
-                        Ok((snap, _, _)) => {
-                            tokio::task::spawn_blocking(move || {
-                                let _ =
-                                    reply.send(crate::rpc::history::ledger_entry(&snap, &params));
-                            });
-                        }
-                        Err(e) => {
-                            let _ = reply.send(Err(e));
-                        }
+                match self.resolve_state_target(&params, "validated") {
+                    Ok(ResolvedStateTarget::Bonneville {
+                        header,
+                        snap,
+                        validated,
+                    }) => {
+                        tokio::task::spawn_blocking(move || {
+                            let _ = reply.send(crate::rpc::history::ledger_entry_from_snapshot(
+                                &header, &snap, validated, &params,
+                            ));
+                        });
+                    }
+                    Ok(ResolvedStateTarget::OpenView { view, .. }) => {
+                        tokio::task::spawn_blocking(move || {
+                            let _ = reply
+                                .send(crate::rpc::history::ledger_entry_from_view(&view, &params));
+                        });
+                    }
+                    Ok(ResolvedStateTarget::LegacySnapshot { snap, .. }) => {
+                        tokio::task::spawn_blocking(move || {
+                            let _ = reply.send(crate::rpc::history::ledger_entry(&snap, &params));
+                        });
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
                     }
                 }
             }
@@ -147,146 +187,195 @@ impl NodeRuntime {
                 let _ = reply.send(self.handle_account_info_rpc(&params));
             }
             NodeCommand::AccountObjects { params, reply } => {
-                if let Some((header, snap, validated)) =
-                    self.try_resolve_bonneville_snapshot(&params, "validated")
-                {
-                    tokio::task::spawn_blocking(move || {
-                        let _ = reply.send(crate::rpc::history::account_objects_from_snapshot(
-                            &header, &snap, validated, &params,
-                        ));
-                    });
-                } else {
-                    match self.resolve_target_ledger(&params, "validated") {
-                        Ok((snap, _, _)) => {
-                            tokio::task::spawn_blocking(move || {
-                                let _ = reply
-                                    .send(crate::rpc::history::account_objects(&snap, &params));
-                            });
-                        }
-                        Err(e) => {
-                            let _ = reply.send(Err(e));
-                        }
+                match self.resolve_state_target(&params, "validated") {
+                    Ok(ResolvedStateTarget::Bonneville {
+                        header,
+                        snap,
+                        validated,
+                    }) => {
+                        tokio::task::spawn_blocking(move || {
+                            let _ =
+                                reply.send(crate::rpc::history::account_objects_from_snapshot(
+                                    &header, &snap, validated, &params,
+                                ));
+                        });
+                    }
+                    Ok(ResolvedStateTarget::OpenView { view, .. }) => {
+                        tokio::task::spawn_blocking(move || {
+                            let _ = reply.send(crate::rpc::history::account_objects_from_view(
+                                &view, &params,
+                            ));
+                        });
+                    }
+                    Ok(ResolvedStateTarget::LegacySnapshot { snap, .. }) => {
+                        tokio::task::spawn_blocking(move || {
+                            let _ =
+                                reply.send(crate::rpc::history::account_objects(&snap, &params));
+                        });
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
                     }
                 }
             }
             NodeCommand::AccountLines { params, reply } => {
-                if let Some((header, snap, validated)) =
-                    self.try_resolve_bonneville_snapshot(&params, "validated")
-                {
-                    tokio::task::spawn_blocking(move || {
-                        let _ = reply.send(crate::rpc::history::account_lines_from_snapshot(
-                            &header, &snap, validated, &params,
-                        ));
-                    });
-                } else {
-                    match self.resolve_target_ledger(&params, "validated") {
-                        Ok((snap, _, _)) => {
-                            tokio::task::spawn_blocking(move || {
-                                let _ =
-                                    reply.send(crate::rpc::history::account_lines(&snap, &params));
-                            });
-                        }
-                        Err(e) => {
-                            let _ = reply.send(Err(e));
-                        }
+                match self.resolve_state_target(&params, "validated") {
+                    Ok(ResolvedStateTarget::Bonneville {
+                        header,
+                        snap,
+                        validated,
+                    }) => {
+                        tokio::task::spawn_blocking(move || {
+                            let _ = reply.send(crate::rpc::history::account_lines_from_snapshot(
+                                &header, &snap, validated, &params,
+                            ));
+                        });
+                    }
+                    Ok(ResolvedStateTarget::OpenView { view, .. }) => {
+                        tokio::task::spawn_blocking(move || {
+                            let _ = reply.send(crate::rpc::history::account_lines_from_view(
+                                &view, &params,
+                            ));
+                        });
+                    }
+                    Ok(ResolvedStateTarget::LegacySnapshot { snap, .. }) => {
+                        tokio::task::spawn_blocking(move || {
+                            let _ = reply.send(crate::rpc::history::account_lines(&snap, &params));
+                        });
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
                     }
                 }
             }
             NodeCommand::BookOffers { params, reply } => {
-                if let Some((header, snap, validated)) =
-                    self.try_resolve_bonneville_snapshot(&params, "validated")
-                {
-                    tokio::task::spawn_blocking(move || {
-                        let _ = reply.send(crate::rpc::history::book_offers_from_snapshot(
-                            &header, &snap, validated, &params,
-                        ));
-                    });
-                } else {
-                    match self.resolve_target_ledger(&params, "validated") {
-                        Ok((snap, _, _)) => {
-                            tokio::task::spawn_blocking(move || {
-                                let _ =
-                                    reply.send(crate::rpc::history::book_offers(&snap, &params));
-                            });
-                        }
-                        Err(e) => {
-                            let _ = reply.send(Err(e));
-                        }
+                match self.resolve_state_target(&params, "validated") {
+                    Ok(ResolvedStateTarget::Bonneville {
+                        header,
+                        snap,
+                        validated,
+                    }) => {
+                        tokio::task::spawn_blocking(move || {
+                            let _ = reply.send(crate::rpc::history::book_offers_from_snapshot(
+                                &header, &snap, validated, &params,
+                            ));
+                        });
+                    }
+                    Ok(ResolvedStateTarget::OpenView { view, .. }) => {
+                        tokio::task::spawn_blocking(move || {
+                            let _ = reply
+                                .send(crate::rpc::history::book_offers_from_view(&view, &params));
+                        });
+                    }
+                    Ok(ResolvedStateTarget::LegacySnapshot { snap, .. }) => {
+                        tokio::task::spawn_blocking(move || {
+                            let _ = reply.send(crate::rpc::history::book_offers(&snap, &params));
+                        });
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
                     }
                 }
             }
             NodeCommand::Simulate { params, reply } => {
-                if let Some((header, snap, validated)) =
-                    self.try_resolve_bonneville_snapshot(&params, "validated")
-                {
-                    let fallback_rules = self.ledger_mgr.rules();
-                    let fees = self.ledger_mgr.fees();
-                    let network_id = self.cfg.network_id;
-                    tokio::task::spawn_blocking(move || {
-                        let rules =
-                            crate::ledger_store::LedgerManager::rules_for_state_snapshot(&snap)
-                                .unwrap_or(fallback_rules);
-                        let result = crate::rpc::simulate::simulate_from_snapshot(
-                            &header, snap, rules, fees, network_id, validated, &params,
-                        );
-                        let _ = reply.send(result);
-                    });
-                } else {
-                    match self.resolve_target_ledger(&params, "validated") {
-                        Ok((snap, is_open, validated)) => {
-                            let rules = self
-                                .ledger_mgr
-                                .rules_for_snapshot(&snap)
-                                .unwrap_or_else(|_| self.ledger_mgr.rules());
-                            let fees = self.ledger_mgr.fees();
-                            let network_id = self.cfg.network_id;
-                            tokio::task::spawn_blocking(move || {
-                                let result = crate::rpc::simulate::simulate_from_ledger_snapshot(
-                                    &snap, is_open, validated, rules, fees, network_id, &params,
-                                );
-                                let _ = reply.send(result);
-                            });
-                        }
-                        Err(e) => {
-                            let _ = reply.send(Err(e));
-                        }
+                match self.resolve_state_target(&params, "validated") {
+                    Ok(ResolvedStateTarget::Bonneville {
+                        header,
+                        snap,
+                        validated,
+                    }) => {
+                        let fallback_rules = self.ledger_mgr.rules();
+                        let fees = self.ledger_mgr.fees();
+                        let network_id = self.cfg.network_id;
+                        tokio::task::spawn_blocking(move || {
+                            let rules =
+                                crate::ledger_store::LedgerManager::rules_for_state_snapshot(&snap)
+                                    .unwrap_or(fallback_rules);
+                            let result = crate::rpc::simulate::simulate_from_snapshot(
+                                &header, snap, rules, fees, network_id, validated, &params,
+                            );
+                            let _ = reply.send(result);
+                        });
+                    }
+                    Ok(ResolvedStateTarget::OpenView { mut view, header }) => {
+                        let network_id = self.cfg.network_id;
+                        tokio::task::spawn_blocking(move || {
+                            let result = crate::rpc::simulate::simulate_on_view(
+                                &mut view, &header, true, false, network_id, &params,
+                            );
+                            let _ = reply.send(result);
+                        });
+                    }
+                    Ok(ResolvedStateTarget::LegacySnapshot {
+                        snap,
+                        is_open,
+                        validated,
+                    }) => {
+                        let rules = self
+                            .ledger_mgr
+                            .rules_for_snapshot(&snap)
+                            .unwrap_or_else(|_| self.ledger_mgr.rules());
+                        let fees = self.ledger_mgr.fees();
+                        let network_id = self.cfg.network_id;
+                        tokio::task::spawn_blocking(move || {
+                            let result = crate::rpc::simulate::simulate_from_ledger_snapshot(
+                                &snap, is_open, validated, rules, fees, network_id, &params,
+                            );
+                            let _ = reply.send(result);
+                        });
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
                     }
                 }
             }
             NodeCommand::RipplePathFind { params, reply } => {
-                if let Some((header, snap, validated)) =
-                    self.try_resolve_bonneville_snapshot(&params, "validated")
-                {
-                    let fallback_rules = self.ledger_mgr.rules();
-                    let fees = self.ledger_mgr.fees();
-                    tokio::task::spawn_blocking(move || {
-                        let rules =
-                            crate::ledger_store::LedgerManager::rules_for_state_snapshot(&snap)
-                                .unwrap_or(fallback_rules);
-                        let result = crate::rpc::pathfind::ripple_path_find_from_snapshot(
-                            &header, snap, rules, fees, validated, &params,
-                        );
-                        let _ = reply.send(result);
-                    });
-                } else {
-                    match self.resolve_target_ledger(&params, "validated") {
-                        Ok((snap, is_open, validated)) => {
-                            let rules = self
-                                .ledger_mgr
-                                .rules_for_snapshot(&snap)
-                                .unwrap_or_else(|_| self.ledger_mgr.rules());
-                            let fees = self.ledger_mgr.fees();
-                            tokio::task::spawn_blocking(move || {
-                                let result =
-                                    crate::rpc::pathfind::ripple_path_find_from_ledger_snapshot(
-                                        &snap, is_open, validated, rules, fees, &params,
-                                    );
-                                let _ = reply.send(result);
-                            });
-                        }
-                        Err(e) => {
-                            let _ = reply.send(Err(e));
-                        }
+                match self.resolve_state_target(&params, "validated") {
+                    Ok(ResolvedStateTarget::Bonneville {
+                        header,
+                        snap,
+                        validated,
+                    }) => {
+                        let fallback_rules = self.ledger_mgr.rules();
+                        let fees = self.ledger_mgr.fees();
+                        tokio::task::spawn_blocking(move || {
+                            let rules =
+                                crate::ledger_store::LedgerManager::rules_for_state_snapshot(&snap)
+                                    .unwrap_or(fallback_rules);
+                            let result = crate::rpc::pathfind::ripple_path_find_from_snapshot(
+                                &header, snap, rules, fees, validated, &params,
+                            );
+                            let _ = reply.send(result);
+                        });
+                    }
+                    Ok(ResolvedStateTarget::OpenView { view, header }) => {
+                        tokio::task::spawn_blocking(move || {
+                            let result = crate::rpc::pathfind::ripple_path_find_on_view(
+                                &view, &header, true, false, &params,
+                            );
+                            let _ = reply.send(result);
+                        });
+                    }
+                    Ok(ResolvedStateTarget::LegacySnapshot {
+                        snap,
+                        is_open,
+                        validated,
+                    }) => {
+                        let rules = self
+                            .ledger_mgr
+                            .rules_for_snapshot(&snap)
+                            .unwrap_or_else(|_| self.ledger_mgr.rules());
+                        let fees = self.ledger_mgr.fees();
+                        tokio::task::spawn_blocking(move || {
+                            let result =
+                                crate::rpc::pathfind::ripple_path_find_from_ledger_snapshot(
+                                    &snap, is_open, validated, rules, fees, &params,
+                                );
+                            let _ = reply.send(result);
+                        });
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
                     }
                 }
             }
@@ -294,10 +383,12 @@ impl NodeRuntime {
                 method,
                 params,
                 reply,
-            } => {
-                if let Some((header, snap, validated)) =
-                    self.try_resolve_bonneville_snapshot(&params, "validated")
-                {
+            } => match self.resolve_state_target(&params, "validated") {
+                Ok(ResolvedStateTarget::Bonneville {
+                    header,
+                    snap,
+                    validated,
+                }) => {
                     let fallback_rules = self.ledger_mgr.rules();
                     let fees = self.ledger_mgr.fees();
                     tokio::task::spawn_blocking(move || {
@@ -309,40 +400,49 @@ impl NodeRuntime {
                         );
                         let _ = reply.send(result);
                     });
-                } else {
-                    match self.resolve_target_ledger(&params, "validated") {
-                        Ok((snap, is_open, validated)) => {
-                            let rules = self
-                                .ledger_mgr
-                                .rules_for_snapshot(&snap)
-                                .unwrap_or_else(|_| self.ledger_mgr.rules());
-                            let fees = self.ledger_mgr.fees();
-                            tokio::task::spawn_blocking(move || {
-                                let view = OpenView::from_maps(
-                                    snap.header.clone(),
-                                    snap.state_map.clone(),
-                                    snap.tx_map.clone(),
-                                    rules,
-                                    fees,
-                                    true,
-                                );
-                                let result = crate::rpc::niche::run_niche_on_view(
-                                    &method,
-                                    &view,
-                                    &snap.header,
-                                    is_open,
-                                    validated,
-                                    &params,
-                                );
-                                let _ = reply.send(result);
-                            });
-                        }
-                        Err(e) => {
-                            let _ = reply.send(Err(e));
-                        }
-                    }
                 }
-            }
+                Ok(ResolvedStateTarget::OpenView { view, header }) => {
+                    tokio::task::spawn_blocking(move || {
+                        let result = crate::rpc::niche::run_niche_on_view(
+                            &method, &view, &header, true, false, &params,
+                        );
+                        let _ = reply.send(result);
+                    });
+                }
+                Ok(ResolvedStateTarget::LegacySnapshot {
+                    snap,
+                    is_open,
+                    validated,
+                }) => {
+                    let rules = self
+                        .ledger_mgr
+                        .rules_for_snapshot(&snap)
+                        .unwrap_or_else(|_| self.ledger_mgr.rules());
+                    let fees = self.ledger_mgr.fees();
+                    tokio::task::spawn_blocking(move || {
+                        let view = OpenView::from_maps(
+                            snap.header.clone(),
+                            snap.state_map.clone(),
+                            snap.tx_map.clone(),
+                            rules,
+                            fees,
+                            true,
+                        );
+                        let result = crate::rpc::niche::run_niche_on_view(
+                            &method,
+                            &view,
+                            &snap.header,
+                            is_open,
+                            validated,
+                            &params,
+                        );
+                        let _ = reply.send(result);
+                    });
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                }
+            },
             NodeCommand::SubmitMultisigned { params, reply } => {
                 let res = if self.bootstrap.is_some() {
                     Err(RpcError::lgr_not_found("Waiting for the bootstrap ledger"))
@@ -743,6 +843,99 @@ impl NodeRuntime {
         Some((header, snap, validated))
     }
 
+    /// Resolves a state-backed RPC target without synchronous consensus-loop disk I/O or
+    /// full-state `SHAMap` hydration on Bonneville-backed nodes:
+    /// - `"current"` returns a shallow clone of `self.open_view` (preserving the live
+    ///   Bonneville backing + dirty open-ledger overlay).
+    /// - Closed/historical ledgers return a lock-free Bonneville `StateSnapshot` when
+    ///   retained, or fail fast with `lgrNotFound` under `uses_bonneville_only_state()`.
+    fn resolve_state_target(
+        &mut self,
+        params: &Value,
+        default_label: &str,
+    ) -> Result<ResolvedStateTarget, RpcError> {
+        let has_hash = params.get("ledger_hash").is_some();
+        let has_index = params.get("ledger_index").is_some();
+        if has_hash && has_index {
+            return Err(RpcError::invalid_params(
+                "cannot specify both ledger_hash and ledger_index",
+            ));
+        }
+
+        let is_current = if let Some(hash_val) = params.get("ledger_hash") {
+            let hash_str = hash_val
+                .as_str()
+                .ok_or_else(|| RpcError::invalid_params("ledger_hash must be a string"))?;
+            let _: Hash256 = hash_str
+                .parse()
+                .map_err(|_| RpcError::invalid_params("malformed ledger_hash"))?;
+            false
+        } else {
+            match params.get("ledger_index") {
+                None => default_label == "current",
+                Some(Value::String(s)) => {
+                    if let Ok(seq) = s.parse::<u32>() {
+                        if seq == 0 {
+                            return Err(RpcError::lgr_idx_malformed("ledger_index 0 is invalid"));
+                        }
+                        false
+                    } else {
+                        match s.as_str() {
+                            "current" => true,
+                            "validated" | "closed" => false,
+                            other => {
+                                return Err(RpcError::lgr_idx_malformed(format!(
+                                    "unknown ledger_index `{other}`"
+                                )));
+                            }
+                        }
+                    }
+                }
+                Some(Value::Number(num)) => {
+                    let seq_u64 = num
+                        .as_u64()
+                        .ok_or_else(|| RpcError::lgr_idx_malformed("ledger_index must be >= 0"))?;
+                    let seq = u32::try_from(seq_u64).map_err(|_| {
+                        RpcError::lgr_idx_malformed("ledger_index out of u32 range")
+                    })?;
+                    if seq == 0 {
+                        return Err(RpcError::lgr_idx_malformed("ledger_index 0 is invalid"));
+                    }
+                    false
+                }
+                Some(_) => return Err(RpcError::lgr_idx_malformed("invalid ledger_index type")),
+            }
+        };
+
+        if is_current {
+            return Ok(ResolvedStateTarget::OpenView {
+                view: self.open_view.clone(),
+                header: self.open_view.header().clone(),
+            });
+        }
+
+        if let Some((header, snap, validated)) =
+            self.try_resolve_bonneville_snapshot(params, default_label)
+        {
+            return Ok(ResolvedStateTarget::Bonneville {
+                header,
+                snap,
+                validated,
+            });
+        }
+
+        if self.ledger_mgr.uses_bonneville_only_state() {
+            return Err(RpcError::lgr_not_found("ledgerNotFound"));
+        }
+
+        let (snap, is_open, validated) = self.resolve_target_ledger(params, default_label)?;
+        Ok(ResolvedStateTarget::LegacySnapshot {
+            snap,
+            is_open,
+            validated,
+        })
+    }
+
     fn resolve_target_ledger(
         &mut self,
         params: &Value,
@@ -951,7 +1144,157 @@ impl NodeRuntime {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
         if accounts {
-            let _ = reply.send(self.handle_ledger_rpc(&params));
+            let api_version = match crate::rpc::history::parse_api_version(&params) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+            };
+            let net_id = self.cfg.network_id.unwrap_or(0);
+            let transactions = full
+                || params
+                    .get("transactions")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            let expand = full
+                || params
+                    .get("expand")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            let binary = params
+                .get("binary")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match self.resolve_state_target(&params, "current") {
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                }
+                Ok(ResolvedStateTarget::Bonneville {
+                    header,
+                    snap,
+                    validated,
+                }) => {
+                    let cached_tx_map = if transactions {
+                        self.ledger_mgr
+                            .get_cached_header_and_tx_map(&Hash256(header.hash))
+                            .map(|(_, m)| m)
+                    } else {
+                        None
+                    };
+                    let store = self.ledger_mgr.tx_store();
+                    tokio::task::spawn_blocking(move || {
+                        let res = (|| -> Result<Value, RpcError> {
+                            let (leaves, has_more) = snap
+                                .iter_leaves_after(None, MAX_LEDGER_INLINE_ACCOUNTS)
+                                .map_err(|e| RpcError::internal(format!("state read failed: {e}")))?;
+                            if has_more {
+                                return Err(RpcError::invalid_params(
+                                    "ledger has too many state entries for inline accounts/full; use paginated ledger_data",
+                                ));
+                            }
+                            let tx_map = if transactions {
+                                if let Some(m) = cached_tx_map {
+                                    Some(m)
+                                } else {
+                                    match xrpl_nodestore::load_ledger_header_and_tx_map(
+                                        store.as_ref(),
+                                        &header.hash,
+                                    )
+                                    .map_err(|e| RpcError::bad_syntax(e.to_string()))?
+                                    {
+                                        Some((_, m)) => Some(m),
+                                        None if header.tx_hash == [0u8; 32] => None,
+                                        None => {
+                                            return Err(RpcError::lgr_not_found(
+                                                "ledger transactions not found",
+                                            ));
+                                        }
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            format_ledger_accounts_response(
+                                &header,
+                                tx_map.as_ref(),
+                                &leaves,
+                                false,
+                                validated,
+                                full,
+                                transactions,
+                                expand,
+                                binary,
+                                api_version,
+                                net_id,
+                            )
+                        })();
+                        let _ = reply.send(res);
+                    });
+                }
+                Ok(ResolvedStateTarget::OpenView { view, header }) => {
+                    tokio::task::spawn_blocking(move || {
+                        let res = (|| -> Result<Value, RpcError> {
+                            let (leaves, has_more) = crate::rpc::history::collect_open_view_leaves(
+                                &view,
+                                MAX_LEDGER_INLINE_ACCOUNTS,
+                            )?;
+                            if has_more {
+                                return Err(RpcError::invalid_params(
+                                    "ledger has too many state entries for inline accounts/full; use paginated ledger_data",
+                                ));
+                            }
+                            format_ledger_accounts_response(
+                                &header,
+                                transactions.then(|| view.tx_map()),
+                                &leaves,
+                                true,
+                                false,
+                                full,
+                                transactions,
+                                expand,
+                                binary,
+                                api_version,
+                                net_id,
+                            )
+                        })();
+                        let _ = reply.send(res);
+                    });
+                }
+                Ok(ResolvedStateTarget::LegacySnapshot {
+                    snap,
+                    is_open,
+                    validated,
+                }) => {
+                    tokio::task::spawn_blocking(move || {
+                        let res = (|| -> Result<Value, RpcError> {
+                            let mut leaves = Vec::new();
+                            for (k, v) in snap.state_map.iter() {
+                                if leaves.len() >= MAX_LEDGER_INLINE_ACCOUNTS {
+                                    return Err(RpcError::invalid_params(
+                                        "ledger has too many state entries for inline accounts/full; use paginated ledger_data",
+                                    ));
+                                }
+                                leaves.push((*k, v.to_vec()));
+                            }
+                            format_ledger_accounts_response(
+                                &snap.header,
+                                transactions.then_some(&snap.tx_map),
+                                &leaves,
+                                is_open,
+                                validated,
+                                full,
+                                transactions,
+                                expand,
+                                binary,
+                                api_version,
+                                net_id,
+                            )
+                        })();
+                        let _ = reply.send(res);
+                    });
+                }
+            }
             return;
         }
 
@@ -1292,30 +1635,77 @@ impl NodeRuntime {
             };
             (self.open_view.header().clone(), true, false, sle, sl_sle)
         } else {
-            let (snap, is_open, validated) = self.resolve_target_ledger(params, "validated")?;
-            let rules = self
-                .ledger_mgr
-                .rules_for_snapshot(&snap)
-                .map_err(|e| RpcError::bad_syntax(e.to_string()))?;
-            let view = OpenView::from_maps(
-                snap.header.clone(),
-                snap.state_map,
-                snap.tx_map,
-                rules,
-                self.ledger_mgr.fees(),
-                is_open,
-            );
-            let sle = view
-                .read(&keylet)
-                .map_err(|e| RpcError::act_not_found(e.to_string()))?
-                .ok_or_else(|| RpcError::act_not_found("Account not found."))?;
-            let sl_sle = if include_signer_lists {
-                view.read(&Keylet::signers(&account_id))
-                    .map_err(|e| RpcError::internal(format!("signer list read failed: {e}")))?
-            } else {
-                None
-            };
-            (snap.header, is_open, validated, sle, sl_sle)
+            match self.resolve_state_target(params, "validated")? {
+                ResolvedStateTarget::Bonneville {
+                    header,
+                    snap,
+                    validated,
+                } => {
+                    let sle = snap
+                        .get(&keylet.key.0)
+                        .map_err(|e| RpcError::act_not_found(e.to_string()))?
+                        .map(|raw| deserialize(&raw).map_err(|e| RpcError::bad_syntax(e.to_string())))
+                        .transpose()?
+                        .ok_or_else(|| RpcError::act_not_found("Account not found."))?;
+                    let sl_sle = if include_signer_lists {
+                        snap.get(&Keylet::signers(&account_id).key.0)
+                            .map_err(|e| {
+                                RpcError::internal(format!("signer list read failed: {e}"))
+                            })?
+                            .map(|raw| {
+                                deserialize(&raw).map_err(|e| RpcError::bad_syntax(e.to_string()))
+                            })
+                            .transpose()?
+                    } else {
+                        None
+                    };
+                    (header, false, validated, sle, sl_sle)
+                }
+                ResolvedStateTarget::OpenView { view, header } => {
+                    let sle = view
+                        .read(&keylet)
+                        .map_err(|e| RpcError::act_not_found(e.to_string()))?
+                        .ok_or_else(|| RpcError::act_not_found("Account not found."))?;
+                    let sl_sle = if include_signer_lists {
+                        view.read(&Keylet::signers(&account_id)).map_err(|e| {
+                            RpcError::internal(format!("signer list read failed: {e}"))
+                        })?
+                    } else {
+                        None
+                    };
+                    (header, true, false, sle, sl_sle)
+                }
+                ResolvedStateTarget::LegacySnapshot {
+                    snap,
+                    is_open,
+                    validated,
+                } => {
+                    let rules = self
+                        .ledger_mgr
+                        .rules_for_snapshot(&snap)
+                        .map_err(|e| RpcError::bad_syntax(e.to_string()))?;
+                    let view = OpenView::from_maps(
+                        snap.header.clone(),
+                        snap.state_map,
+                        snap.tx_map,
+                        rules,
+                        self.ledger_mgr.fees(),
+                        is_open,
+                    );
+                    let sle = view
+                        .read(&keylet)
+                        .map_err(|e| RpcError::act_not_found(e.to_string()))?
+                        .ok_or_else(|| RpcError::act_not_found("Account not found."))?;
+                    let sl_sle = if include_signer_lists {
+                        view.read(&Keylet::signers(&account_id)).map_err(|e| {
+                            RpcError::internal(format!("signer list read failed: {e}"))
+                        })?
+                    } else {
+                        None
+                    };
+                    (snap.header, is_open, validated, sle, sl_sle)
+                }
+            }
         };
 
         let flags = sle.get_u32(&sf::FLAGS).unwrap_or(0);
@@ -1610,6 +2000,146 @@ impl NodeRuntime {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn format_ledger_accounts_response(
+    header: &xrpl_shamap::LedgerHeader,
+    tx_map: Option<&xrpl_shamap::SHAMap>,
+    leaves: &[([u8; 32], Vec<u8>)],
+    is_open: bool,
+    validated: bool,
+    full: bool,
+    transactions: bool,
+    expand: bool,
+    binary: bool,
+    api_version: u32,
+    net_id: u32,
+) -> Result<Value, RpcError> {
+    let seq = header.ledger_seq;
+    let hash_hex = hex::encode_upper(header.hash);
+
+    let mut ledger_map = serde_json::Map::new();
+    if binary {
+        ledger_map.insert("closed".to_owned(), Value::Bool(!is_open));
+        if !is_open {
+            ledger_map.insert(
+                "ledger_data".to_owned(),
+                Value::String(hex::encode_upper(header.encode_raw(false))),
+            );
+        }
+    } else {
+        ledger_map.insert("closed".to_owned(), Value::Bool(!is_open));
+        ledger_map.insert(
+            "ledger_index".to_owned(),
+            if api_version >= 2 {
+                json!(seq)
+            } else {
+                Value::String(seq.to_string())
+            },
+        );
+        ledger_map.insert(
+            "parent_hash".to_owned(),
+            Value::String(hex::encode_upper(header.parent_hash)),
+        );
+        if !is_open || full {
+            ledger_map.insert(
+                "account_hash".to_owned(),
+                Value::String(hex::encode_upper(header.account_hash)),
+            );
+            ledger_map.insert("close_flags".to_owned(), json!(header.close_flags));
+            ledger_map.insert("close_time".to_owned(), json!(header.close_time));
+            ledger_map.insert(
+                "close_time_human".to_owned(),
+                Value::String(crate::rpc::history::ripple_epoch_to_human(
+                    header.close_time,
+                )),
+            );
+            ledger_map.insert(
+                "close_time_iso".to_owned(),
+                Value::String(crate::rpc::history::ripple_epoch_to_iso(header.close_time)),
+            );
+            ledger_map.insert(
+                "close_time_resolution".to_owned(),
+                json!(header.close_time_resolution),
+            );
+            ledger_map.insert("ledger_hash".to_owned(), Value::String(hash_hex.clone()));
+            ledger_map.insert(
+                "parent_close_time".to_owned(),
+                json!(header.parent_close_time),
+            );
+            ledger_map.insert(
+                "total_coins".to_owned(),
+                Value::String(header.drops.to_string()),
+            );
+            ledger_map.insert(
+                "transaction_hash".to_owned(),
+                Value::String(hex::encode_upper(header.tx_hash)),
+            );
+        }
+    }
+
+    if transactions {
+        let mut txs_json = Vec::new();
+        if let Some(tx_map) = tx_map {
+            for (key, payload) in tx_map.iter() {
+                if txs_json.len() >= MAX_LEDGER_INLINE_TXS {
+                    return Err(RpcError::invalid_params(
+                        "ledger has too many transactions for inline expansion; query by tx hash or ledger_data",
+                    ));
+                }
+                txs_json.push(crate::rpc::history::format_ledger_tx_entry_versioned(
+                    key,
+                    payload,
+                    tx_map.kind(),
+                    seq,
+                    header.close_time,
+                    validated,
+                    expand,
+                    binary,
+                    api_version,
+                    net_id,
+                )?);
+            }
+        } else if !is_open && header.tx_hash != [0u8; 32] {
+            return Err(RpcError::lgr_not_found("ledger transactions not found"));
+        }
+        ledger_map.insert("transactions".to_owned(), Value::Array(txs_json));
+    }
+
+    let mut accts_json = Vec::with_capacity(leaves.len());
+    for (key, payload) in leaves {
+        let key_hex = hex::encode_upper(key);
+        if !expand {
+            accts_json.push(Value::String(key_hex));
+        } else if binary {
+            accts_json.push(json!({
+                "index": key_hex,
+                "data": hex::encode_upper(payload),
+            }));
+        } else {
+            let sle = deserialize(payload).map_err(|e| RpcError::bad_syntax(e.to_string()))?;
+            let mut sle_json =
+                stobject_to_json(&sle).map_err(|e| RpcError::bad_syntax(e.to_string()))?;
+            if let Some(m) = sle_json.as_object_mut() {
+                m.insert("index".to_owned(), Value::String(key_hex));
+            }
+            accts_json.push(sle_json);
+        }
+    }
+    ledger_map.insert("accountState".to_owned(), Value::Array(accts_json));
+
+    let mut res = serde_json::Map::new();
+    res.insert("status".to_owned(), Value::String("success".to_owned()));
+    res.insert("validated".to_owned(), Value::Bool(validated));
+    if is_open {
+        res.insert("ledger_current_index".to_owned(), json!(seq));
+    } else {
+        res.insert("ledger_index".to_owned(), json!(seq));
+        res.insert("ledger_hash".to_owned(), Value::String(hash_hex));
+    }
+    res.insert("ledger".to_owned(), Value::Object(ledger_map));
+    Ok(Value::Object(res))
+}
+
 /// Validates `tx_json` for `submit_multisigned` matching `rippled`:
 /// requires `"SigningPubKey": ""` and a non-empty `"Signers"` array where every entry is
 /// `{"Signer": {"Account": ..., "SigningPubKey": ..., "TxnSignature": ...}}` with non-empty strings.
@@ -1713,5 +2243,48 @@ mod submit_multisigned_tests {
             "Signers": [valid_signer]
         }))
         .is_ok());
+    }
+
+    #[test]
+    fn format_ledger_accounts_rejects_missing_tx_map_for_nonzero_tx_hash() {
+        let mut header = xrpl_shamap::LedgerHeader {
+            ledger_seq: 42,
+            tx_hash: [0xAB; 32],
+            validated: true,
+            ..Default::default()
+        };
+        let err = format_ledger_accounts_response(
+            &header,
+            None,
+            &[],
+            false,
+            true,
+            false,
+            true,
+            false,
+            false,
+            1,
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(err.error, "lgrNotFound");
+
+        // Empty ledger (all-zero tx_hash) is allowed to return an empty transactions array.
+        header.tx_hash = [0u8; 32];
+        let ok = format_ledger_accounts_response(
+            &header,
+            None,
+            &[],
+            false,
+            true,
+            false,
+            true,
+            false,
+            false,
+            1,
+            0,
+        )
+        .unwrap();
+        assert_eq!(ok["ledger"]["transactions"], json!([]));
     }
 }
