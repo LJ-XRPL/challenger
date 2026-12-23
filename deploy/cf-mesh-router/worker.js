@@ -610,6 +610,95 @@ function finalizeSafeResponse(request, resp) {
   });
 }
 
+function parseSingleByteRange(rangeHeader) {
+  if (typeof rangeHeader !== "string") return null;
+  const m = /^\s*bytes\s*=\s*(\d*)-(\d*)\s*$/i.exec(rangeHeader);
+  if (!m) return null;
+  const [, startStr, endStr] = m;
+  if (!startStr && !endStr) return null;
+  if (!startStr) {
+    const suffix = Number(endStr);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return null;
+    return { suffix };
+  }
+  const offset = Number(startStr);
+  if (!Number.isSafeInteger(offset) || offset < 0) return null;
+  if (!endStr) {
+    return { offset };
+  }
+  const end = Number(endStr);
+  if (!Number.isSafeInteger(end) || end < offset) return null;
+  const length = end - offset + 1;
+  if (!Number.isSafeInteger(length) || length <= 0) return null;
+  return { offset, length };
+}
+
+function resolveR2ByteRange(obj, parsedRange) {
+  const size = obj?.size;
+  if (typeof size !== "number" || !Number.isSafeInteger(size) || size <= 0) {
+    return null;
+  }
+  const r = obj.range || parsedRange;
+  if (!r || typeof r !== "object") return null;
+  if (typeof r.suffix === "number") {
+    if (!Number.isSafeInteger(r.suffix) || r.suffix <= 0) return null;
+    const length = Math.min(r.suffix, size);
+    const start = size - length;
+    const end = size - 1;
+    return { start, end, length };
+  }
+  if (typeof r.offset === "number" && typeof r.length === "number") {
+    if (!Number.isSafeInteger(r.offset) || !Number.isSafeInteger(r.length)) return null;
+    if (r.offset < 0 || r.offset >= size || r.length <= 0) return null;
+    const start = r.offset;
+    const end = Math.min(start + r.length - 1, size - 1);
+    const length = end - start + 1;
+    return length > 0 ? { start, end, length } : null;
+  }
+  if (typeof r.offset === "number") {
+    if (!Number.isSafeInteger(r.offset) || r.offset < 0 || r.offset >= size) return null;
+    const start = r.offset;
+    const end = size - 1;
+    const length = end - start + 1;
+    return length > 0 ? { start, end, length } : null;
+  }
+  return null;
+}
+
+function makeRangeNotSatisfiableResponse(size) {
+  const contentRange =
+    typeof size === "number" && Number.isSafeInteger(size) && size >= 0
+      ? `bytes */${size}`
+      : "bytes */*";
+  return new Response(null, {
+    status: 416,
+    headers: {
+      "Access-Control-Allow-Origin": "*",
+      "Content-Range": contentRange,
+    },
+  });
+}
+
+function isR2RangeError(err) {
+  const msg = String(err?.message || err || "");
+  return (
+    err?.status === 416 ||
+    err?.code === 10039 ||
+    /\b416\b|range not satisfiable|invalid range|unsatisfiable/i.test(msg)
+  );
+}
+
+function makeUpstreamStorageErrorResponse() {
+  return new Response(JSON.stringify({ error: "upstream_storage_error" }), {
+    status: 502,
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+      "Access-Control-Allow-Origin": "*",
+    },
+  });
+}
+
 export default {
   async fetch(request, env, ctx) {
     if (request.method === "OPTIONS") {
@@ -798,9 +887,21 @@ export default {
       }
       const key = `ledgers_v3/${name}`;
       const rangeHeader = request.headers.get("Range");
-      const obj = rangeHeader
-        ? await env.ARCHIVE.get(key, { range: request.headers })
-        : await env.ARCHIVE.get(key);
+      const parsedRange = rangeHeader ? parseSingleByteRange(rangeHeader) : null;
+      if (rangeHeader && !parsedRange) {
+        return finalizeSafeResponse(request, makeRangeNotSatisfiableResponse());
+      }
+      let obj;
+      try {
+        obj = parsedRange
+          ? await env.ARCHIVE.get(key, { range: parsedRange })
+          : await env.ARCHIVE.get(key);
+      } catch (err) {
+        if (parsedRange && isR2RangeError(err)) {
+          return finalizeSafeResponse(request, makeRangeNotSatisfiableResponse());
+        }
+        return finalizeSafeResponse(request, makeUpstreamStorageErrorResponse());
+      }
       if (!obj) {
         return finalizeSafeResponse(
           request,
@@ -816,10 +917,14 @@ export default {
         "Cache-Control": "public, max-age=31536000, immutable",
         "Access-Control-Allow-Origin": "*",
       });
-      if (obj.range && typeof obj.range.offset === "number" && typeof obj.range.length === "number") {
-        const end = obj.range.offset + obj.range.length - 1;
-        headers.set("Content-Range", `bytes ${obj.range.offset}-${end}/${obj.size}`);
-        headers.set("Content-Length", String(obj.range.length));
+      if (parsedRange) {
+        const resolved = resolveR2ByteRange(obj, parsedRange);
+        if (!resolved) {
+          obj.body?.cancel?.().catch(() => {});
+          return finalizeSafeResponse(request, makeRangeNotSatisfiableResponse(obj.size));
+        }
+        headers.set("Content-Range", `bytes ${resolved.start}-${resolved.end}/${obj.size}`);
+        headers.set("Content-Length", String(resolved.length));
         return finalizeSafeResponse(request, new Response(obj.body, { status: 206, headers }));
       }
       headers.set("Content-Length", String(obj.size));
@@ -861,6 +966,10 @@ export default {
       }
       const key = `state_v3/${name}`;
       const rangeHeader = request.headers.get("Range");
+      const parsedRange = rangeHeader ? parseSingleByteRange(rangeHeader) : null;
+      if (rangeHeader && !parsedRange) {
+        return finalizeSafeResponse(request, makeRangeNotSatisfiableResponse());
+      }
       const cache = caches.default;
       const isWholeBloom = !rangeHeader && name.endsWith(".bloom.zst");
       const bloomCacheKey = isWholeBloom
@@ -874,9 +983,17 @@ export default {
           return finalizeSafeResponse(request, out);
         }
       }
-      const obj = rangeHeader
-        ? await env.ARCHIVE.get(key, { range: request.headers })
-        : await env.ARCHIVE.get(key);
+      let obj;
+      try {
+        obj = parsedRange
+          ? await env.ARCHIVE.get(key, { range: parsedRange })
+          : await env.ARCHIVE.get(key);
+      } catch (err) {
+        if (parsedRange && isR2RangeError(err)) {
+          return finalizeSafeResponse(request, makeRangeNotSatisfiableResponse());
+        }
+        return finalizeSafeResponse(request, makeUpstreamStorageErrorResponse());
+      }
       if (!obj) {
         return finalizeSafeResponse(
           request,
@@ -895,10 +1012,14 @@ export default {
         "X-Content-Type-Options": "nosniff",
         "Content-Security-Policy": "default-src 'none'",
       });
-      if (obj.range && typeof obj.range.offset === "number" && typeof obj.range.length === "number") {
-        const end = obj.range.offset + obj.range.length - 1;
-        headers.set("Content-Range", `bytes ${obj.range.offset}-${end}/${obj.size}`);
-        headers.set("Content-Length", String(obj.range.length));
+      if (parsedRange) {
+        const resolved = resolveR2ByteRange(obj, parsedRange);
+        if (!resolved) {
+          obj.body?.cancel?.().catch(() => {});
+          return finalizeSafeResponse(request, makeRangeNotSatisfiableResponse(obj.size));
+        }
+        headers.set("Content-Range", `bytes ${resolved.start}-${resolved.end}/${obj.size}`);
+        headers.set("Content-Length", String(resolved.length));
         return finalizeSafeResponse(request, new Response(obj.body, { status: 206, headers }));
       }
       headers.set("Content-Length", String(obj.size));

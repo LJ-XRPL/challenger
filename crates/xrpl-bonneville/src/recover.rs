@@ -127,6 +127,7 @@ impl FlatState {
         let lock = lock_dir(&dir)?;
         let _ = std::fs::remove_file(dir.join(CHECKPOINT_TMP));
         let _ = std::fs::remove_file(dir.join("journal.tmp"));
+        checkpoint::remove_state_checkpoint_tmps(&dir);
         let seg_files = crate::log::list_segment_files(&dir)?;
         let loaded =
             checkpoint::load(&dir)?.filter(|ck| checkpoint_segments_present(ck, &seg_files));
@@ -173,7 +174,9 @@ impl FlatState {
         };
         self.log.next_id = self.log.next_id.max(ck.next_id);
         let ckpt_seq = self.latest_seq();
+        self.commit_epoch = self.versions.len() as u64;
         self.checkpoint_seq = Some(ckpt_seq);
+        self.checkpoint_epoch = Some(self.commit_epoch);
         self.recovery.checkpoint_seq = Some(ckpt_seq);
         for v in &self.versions {
             let node_hash = if v.root == NIL {
@@ -431,6 +434,7 @@ impl FlatState {
             created_inner,
             created_leaf,
         });
+        self.commit_epoch = self.commit_epoch.wrapping_add(1);
         while self.versions.len() > self.cfg.retention as usize {
             self.drop_oldest_unindexed();
         }

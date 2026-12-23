@@ -1275,9 +1275,15 @@ impl LakehouseReader {
         // flushes a pack after `base + PACK_SIZE - 1` closes, so querying `open_pack_base` early
         // both wastes an R2 RTT and can poison public CDN 404 caches for community relays.
         let open_pack_base = (q.tip_seq / PACK_SIZE) * PACK_SIZE;
+        if !q.forward && hi >= open_pack_base {
+            return Ok(None);
+        }
         let max_archived_base = open_pack_base.saturating_sub(PACK_SIZE);
         let hi_base = ((hi / PACK_SIZE) * PACK_SIZE).min(max_archived_base);
         let lo_base = (lo / PACK_SIZE) * PACK_SIZE;
+        if hi_base < lo_base {
+            return Ok(None);
+        }
 
         let mut txs_out: Vec<Value> = Vec::new();
         let mut next_marker: Option<(u32, u32)> = None;
@@ -1906,21 +1912,34 @@ impl LakehouseReader {
                     let raw = zstd::bulk::decompress(&comp, 32 * 1024 * 1024)
                         .map_err(|e| format!("zstd state block: {e}"))?;
                     let mut p = 0usize;
-                    while p + 36 <= raw.len() {
+                    let mut broke_early = false;
+                    while p < raw.len() {
+                        let Some(hdr_end) = p.checked_add(36) else {
+                            return Err("CHALSTATE entry header offset overflow".into());
+                        };
+                        if hdr_end > raw.len() {
+                            return Err("truncated CHALSTATE entry header".into());
+                        }
                         let k = &raw[p..p + 32];
                         let vlen =
                             u32::from_le_bytes(raw[p + 32..p + 36].try_into().unwrap()) as usize;
-                        p += 36;
-                        if p + vlen > raw.len() {
-                            break;
+                        let Some(val_end) = hdr_end.checked_add(vlen) else {
+                            return Err("CHALSTATE entry value length overflow".into());
+                        };
+                        if val_end > raw.len() {
+                            return Err("truncated CHALSTATE entry payload".into());
                         }
                         if k == keylet.as_slice() {
-                            return Ok(Some(raw[p..p + vlen].to_vec()));
+                            return Ok(Some(raw[hdr_end..val_end].to_vec()));
                         }
                         if k > keylet.as_slice() {
+                            broke_early = true;
                             break;
                         }
-                        p += vlen;
+                        p = val_end;
+                    }
+                    if !broke_early && p != raw.len() {
+                        return Err("trailing bytes in CHALSTATE block".into());
                     }
                     Ok(None)
                 })
@@ -1994,14 +2013,22 @@ impl LakehouseReader {
                         .map_err(|e| format!("zstd state block: {e}"))?;
                     let mut items = Vec::new();
                     let mut p = 0usize;
-                    while p + 36 <= raw.len() {
+                    while p < raw.len() {
+                        let Some(hdr_end) = p.checked_add(36) else {
+                            return Err("CHALSTATE entry header offset overflow".into());
+                        };
+                        if hdr_end > raw.len() {
+                            return Err("truncated CHALSTATE entry header".into());
+                        }
                         let mut k = [0u8; 32];
                         k.copy_from_slice(&raw[p..p + 32]);
                         let vlen =
                             u32::from_le_bytes(raw[p + 32..p + 36].try_into().unwrap()) as usize;
-                        p += 36;
-                        if p + vlen > raw.len() {
-                            break;
+                        let Some(val_end) = hdr_end.checked_add(vlen) else {
+                            return Err("CHALSTATE entry value length overflow".into());
+                        };
+                        if val_end > raw.len() {
+                            return Err("truncated CHALSTATE entry payload".into());
                         }
                         if k > hi_key {
                             return Ok((items, true, None));
@@ -2010,9 +2037,9 @@ impl LakehouseReader {
                             if items.len() >= need {
                                 return Ok((items, true, Some(k)));
                             }
-                            items.push((k, raw[p..p + vlen].to_vec()));
+                            items.push((k, raw[hdr_end..val_end].to_vec()));
                         }
-                        p += vlen;
+                        p = val_end;
                     }
                     Ok((items, false, None))
                 },
@@ -3228,13 +3255,15 @@ impl LakehouseReader {
             let idx = hex::encode_upper(k);
             if binary {
                 state_out.push(json!({ "index": idx, "data": hex::encode_upper(&raw) }));
-            } else if let Ok(obj) = decode_stobject(&raw) {
-                if let Ok(mut j) = stobject_to_json(&obj) {
-                    if let Some(m) = j.as_object_mut() {
-                        m.insert("index".to_owned(), json!(idx));
-                    }
-                    state_out.push(j);
+            } else {
+                let obj = decode_stobject(&raw)
+                    .map_err(|e| format!("corrupt SLE {idx} in checkpoint {cp_seq}: {e}"))?;
+                let mut j = stobject_to_json(&obj)
+                    .map_err(|e| format!("failed to format SLE {idx} in checkpoint {cp_seq}: {e}"))?;
+                if let Some(m) = j.as_object_mut() {
+                    m.insert("index".to_owned(), json!(idx));
                 }
+                state_out.push(j);
             }
         }
         let mut resp = json!({
@@ -3941,7 +3970,11 @@ impl LakehouseReader {
                             Ok(None) | Err(_) => return Ok(None),
                         };
                         scanned_ledgers += 1;
-                        collect_ripple_states_from_ledger(&bl, account_str, &mut lines_map);
+                        if collect_ripple_states_from_ledger(&bl, account_str, &mut lines_map)
+                            .is_err()
+                        {
+                            return Ok(None);
+                        }
                     }
                     if hit_ledger_cap {
                         break;
@@ -5131,6 +5164,9 @@ impl LakehouseReader {
         }
 
         let open_pack_base = (q.tip_seq / PACK_SIZE) * PACK_SIZE;
+        if !q.forward && hi >= open_pack_base {
+            return Ok(None);
+        }
         let max_archived_base = open_pack_base.saturating_sub(PACK_SIZE);
         let hi_base = ((hi / PACK_SIZE) * PACK_SIZE).min(max_archived_base);
         let lo_base = (lo / PACK_SIZE) * PACK_SIZE;
@@ -5145,15 +5181,13 @@ impl LakehouseReader {
         let mut bloom_skips = 0usize;
         let mut any_index_present = false;
         let mut exhausted_range = false;
-        const BATCH: usize = 16;
-        const EMPTY_SCAN_BATCH: usize = 32;
+        const BATCH: usize = 8;
+        const EMPTY_SCAN_BATCH: usize = 8;
         const BLOOM_WINDOW: u32 = 1_000_000;
         const MAX_BLOOM_SKIPS: usize = 160;
-        // `nft_idx_v1` shards are small (~10 KB compressed). Allow scanning up to 2,048 shards
-        // while `txs_out` is still empty so a reverse scan can traverse both the un-bloomed top
-        // 1M open window (<=1,000 shards) and a full bloom-matched 1M window (<=1,000 shards) to
-        // return page-1 hits even for NFTs at the bottom of a 1M window.
-        const MAX_NFT_EMPTY_SHARD_SCAN: usize = 2048;
+        // Bound empty-shard scans within `nft_idx_cache` capacity (256 entries) and return a
+        // continuation marker so callers paginate incrementally without thrashing R2/cache.
+        const MAX_NFT_EMPTY_SHARD_SCAN: usize = 128;
         let budget_remaining = |sc: usize, txs_empty: bool| -> bool {
             if txs_empty {
                 sc < MAX_NFT_EMPTY_SHARD_SCAN
@@ -5320,7 +5354,8 @@ impl LakehouseReader {
             return Ok(None);
         }
 
-        if next_marker.is_none() && !exhausted_range && scanned >= MAX_SHARD_SCAN {
+        let hit_scan_budget = !budget_remaining(scanned, txs_out.is_empty());
+        if next_marker.is_none() && !exhausted_range && hit_scan_budget {
             if q.forward {
                 if base <= hi_base && base <= hi {
                     next_marker = Some((base, 0));
@@ -6619,15 +6654,13 @@ fn collect_ripple_states_from_ledger(
     bl: &BinaryLedger,
     account_str: &str,
     lines_map: &mut HashMap<(String, String), Option<Value>>,
-) {
+) -> Result<(), String> {
     let mut decoded_metas: Vec<(u64, Value)> = Vec::new();
     for (idx, (_tx_b, meta_b)) in bl.txs.iter().enumerate() {
-        let Ok(meta_obj) = decode_stobject(meta_b) else {
-            continue;
-        };
-        let Ok(meta_val) = stobject_to_json(&meta_obj) else {
-            continue;
-        };
+        let meta_obj = decode_stobject(meta_b)
+            .map_err(|e| format!("failed to decode tx metadata in ledger {}: {e}", bl.seq))?;
+        let meta_val = stobject_to_json(&meta_obj)
+            .map_err(|e| format!("failed to convert tx metadata in ledger {}: {e}", bl.seq))?;
         let tx_idx = meta_val
             .get("TransactionIndex")
             .and_then(|v| v.as_u64())
@@ -6659,75 +6692,20 @@ fn collect_ripple_states_from_ledger(
                 inner.get("FinalFields")
             };
             let Some(f) = fields else { continue };
-            let (Some(low), Some(high), Some(bal)) =
-                (f.get("LowLimit"), f.get("HighLimit"), f.get("Balance"))
-            else {
+            let Some((key, line)) = format_ripple_state_line(f, account_str) else {
                 continue;
             };
-            let (Some(low_iss), Some(high_iss)) = (
-                low.get("issuer").and_then(|v| v.as_str()),
-                high.get("issuer").and_then(|v| v.as_str()),
-            ) else {
-                continue;
-            };
-            let currency = bal
-                .get("currency")
-                .or_else(|| low.get("currency"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_owned();
-            let bal_val = bal.get("value").and_then(|v| v.as_str()).unwrap_or("0");
-
-            let (peer, balance, limit, limit_peer) = if low_iss == account_str {
-                (
-                    high_iss.to_owned(),
-                    bal_val.to_owned(),
-                    low.get("value")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("0")
-                        .to_owned(),
-                    high.get("value")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("0")
-                        .to_owned(),
-                )
-            } else if high_iss == account_str {
-                (
-                    low_iss.to_owned(),
-                    negate_decimal_str(bal_val),
-                    high.get("value")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("0")
-                        .to_owned(),
-                    low.get("value")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("0")
-                        .to_owned(),
-                )
-            } else {
-                continue;
-            };
-
-            let key = (currency.clone(), peer.clone());
             if lines_map.contains_key(&key) {
                 continue;
             }
             if kind == "del" {
                 lines_map.insert(key, None);
             } else {
-                lines_map.insert(
-                    key,
-                    Some(json!({
-                        "account": peer,
-                        "balance": balance,
-                        "currency": currency,
-                        "limit": limit,
-                        "limit_peer": limit_peer,
-                    })),
-                );
+                lines_map.insert(key, Some(line));
             }
         }
     }
+    Ok(())
 }
 
 fn sha512_half_prefixed(prefix: &[u8; 4], body: &[u8]) -> [u8; 32] {
@@ -7428,25 +7406,36 @@ fn find_account_bitmap_in_raw(
     }
     let count = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
     let mut pos = 12usize;
+    let mut broke_early = false;
     for _ in 0..count {
-        if pos + 24 > raw.len() {
-            break;
+        let Some(key_end) = pos.checked_add(24) else {
+            return Err("CHALROAR entry header offset overflow".into());
+        };
+        if key_end > raw.len() {
+            return Err("truncated CHALROAR entry header".into());
         }
         let key = &raw[pos..pos + 20];
         let blen = u32::from_le_bytes(raw[pos + 20..pos + 24].try_into().unwrap()) as usize;
-        pos += 24;
-        if pos + blen > raw.len() {
-            break;
+        pos = key_end;
+        let Some(bm_end) = pos.checked_add(blen) else {
+            return Err("CHALROAR bitmap length overflow".into());
+        };
+        if bm_end > raw.len() {
+            return Err("truncated CHALROAR bitmap".into());
         }
         if key == acct_bytes {
-            let bm = RoaringBitmap::deserialize_from(&raw[pos..pos + blen])
-                .map_err(|e| e.to_string())?;
+            let bm =
+                RoaringBitmap::deserialize_from(&raw[pos..bm_end]).map_err(|e| e.to_string())?;
             return Ok(Some(bm));
         }
         if key > acct_bytes.as_slice() {
+            broke_early = true;
             break;
         }
-        pos += blen;
+        pos = bm_end;
+    }
+    if !broke_early && pos != raw.len() {
+        return Err("trailing bytes in CHALROAR shard".into());
     }
     Ok(None)
 }
@@ -9383,5 +9372,280 @@ mod local_tests {
             .handle_get_aggregate_price_rpc(&agg_req, cp_seq, tip_seq)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn reverse_open_pack_account_tx_and_nft_history_fail_closed() {
+        let tip_seq = 100_000_950u32;
+        let lh = make_test_reader_with_checkpoint(99_000_000);
+        let acct_str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let nft_hex = "000800006203F49C21D5D6E022CB16DE3538F248662FC73C29ABA6A90000000D";
+
+        // Reverse account_tx with marker or ledger_max inside open pack [100_000_000, 100_000_950] -> Ok(None)
+        assert_eq!(
+            lh.handle_account_tx_rpc(AccountTxQuery {
+                account: acct_str,
+                ledger_min: Some(32_570),
+                ledger_max: None,
+                limit: 20,
+                tip_seq,
+                binary: false,
+                forward: false,
+                api_version: 2,
+                marker: Some((100_000_500, 0)),
+            })
+            .await
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            lh.handle_account_tx_rpc(AccountTxQuery {
+                account: acct_str,
+                ledger_min: Some(32_570),
+                ledger_max: Some(100_000_500),
+                limit: 20,
+                tip_seq,
+                binary: false,
+                forward: false,
+                api_version: 2,
+                marker: None,
+            })
+            .await
+            .unwrap(),
+            None
+        );
+
+        // Reverse nft_history with marker or ledger_max inside open pack -> Ok(None)
+        assert_eq!(
+            lh.handle_nft_history_rpc(NftHistoryQuery {
+                nft_id: nft_hex,
+                ledger_min: Some(XLS20_ACTIVATION_LEDGER),
+                ledger_max: None,
+                limit: 20,
+                tip_seq,
+                binary: false,
+                forward: false,
+                api_version: 2,
+                marker: Some((100_000_500, 0)),
+            })
+            .await
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            lh.handle_nft_history_rpc(NftHistoryQuery {
+                nft_id: nft_hex,
+                ledger_min: Some(XLS20_ACTIVATION_LEDGER),
+                ledger_max: Some(100_000_500),
+                limit: 20,
+                tip_seq,
+                binary: false,
+                forward: false,
+                api_version: 2,
+                marker: None,
+            })
+            .await
+            .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn truncated_chalroar_and_chalstate_fail_closed() {
+        // 1) CHALROAR with count=2 and truncated second entry must return Err (not Ok(None)).
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"CHALROAR");
+        raw.extend_from_slice(&2u32.to_le_bytes());
+        let mut bm = RoaringBitmap::new();
+        bm.insert(50_000_001);
+        let mut bm_bytes = Vec::new();
+        bm.serialize_into(&mut bm_bytes).unwrap();
+        raw.extend_from_slice(&[0x11u8; 20]);
+        raw.extend_from_slice(&(bm_bytes.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&bm_bytes);
+        // Truncated second entry header (only 10 bytes instead of 24)
+        raw.extend_from_slice(&[0x22u8; 10]);
+
+        assert!(find_account_bitmap_in_raw(&raw, [0x33u8; 20]).is_err());
+
+        // Also test truncated bitmap payload on entry 2
+        let mut raw_trunc_bm = Vec::new();
+        raw_trunc_bm.extend_from_slice(b"CHALROAR");
+        raw_trunc_bm.extend_from_slice(&2u32.to_le_bytes());
+        raw_trunc_bm.extend_from_slice(&[0x11u8; 20]);
+        raw_trunc_bm.extend_from_slice(&(bm_bytes.len() as u32).to_le_bytes());
+        raw_trunc_bm.extend_from_slice(&bm_bytes);
+        raw_trunc_bm.extend_from_slice(&[0x22u8; 20]);
+        raw_trunc_bm.extend_from_slice(&100u32.to_le_bytes());
+        raw_trunc_bm.extend_from_slice(&[0xaa; 5]);
+        assert!(find_account_bitmap_in_raw(&raw_trunc_bm, [0x33u8; 20]).is_err());
+
+        // 2) Truncated CHALSTATE block must return Err from get_checkpoint_entry and
+        //    scan_checkpoint_range without poisoning state_entry_cache with None.
+        let cp_seq = 90_000_000u32;
+        let lh = make_test_reader_with_checkpoint(cp_seq);
+        let k1 = [0x10u8; 32];
+        let target_k = [0x20u8; 32];
+        let mut block_raw = Vec::new();
+        block_raw.extend_from_slice(&k1);
+        block_raw.extend_from_slice(&50u32.to_le_bytes()); // declares 50-byte payload
+        block_raw.extend_from_slice(&[0x01; 10]); // only 10 bytes present (truncated!)
+        let comp = zstd::bulk::compress(&block_raw, 1).unwrap();
+        let comp_len = comp.len() as u32;
+
+        lh.state_index_cache
+            .write()
+            .await
+            .insert(cp_seq, vec![(k1, 0u64, comp_len)]);
+        lh.state_block_cache
+            .write()
+            .await
+            .insert((cp_seq, 0u64), Arc::new(comp));
+
+        assert!(lh.get_checkpoint_entry(cp_seq, target_k).await.is_err());
+        assert!(
+            !lh.state_entry_cache
+                .read()
+                .await
+                .map
+                .contains_key(&(cp_seq, target_k)),
+            "truncated CHALSTATE block must not cache negative None in state_entry_cache"
+        );
+
+        // Re-populate index & block cache (self-heal cleared them on attempt 0) and test scan_checkpoint_range.
+        let comp2 = zstd::bulk::compress(&block_raw, 1).unwrap();
+        lh.state_index_cache
+            .write()
+            .await
+            .insert(cp_seq, vec![(k1, 0u64, comp2.len() as u32)]);
+        lh.state_block_cache
+            .write()
+            .await
+            .insert((cp_seq, 0u64), Arc::new(comp2));
+        assert!(lh
+            .scan_checkpoint_range(cp_seq, [0x00u8; 32], [0xffu8; 32], 10)
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn account_lines_delta_overlay_preserves_flags_and_qualities() {
+        use xrpl_codec::{serialize, sf, Currency, LedgerEntryType, STAmount, STArray};
+
+        let low_acct = AccountId::from_base58("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh").unwrap();
+        let high_acct = AccountId::from_base58("rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe").unwrap();
+        let usd = Currency::from_iso("USD").unwrap();
+
+        let mut final_fields = STObject::new();
+        final_fields
+            .set_amount(
+                sf::BALANCE,
+                STAmount::iou(500_000_000_000_0000, -13, usd, AccountId([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])).unwrap(),
+            )
+            .unwrap();
+        final_fields
+            .set_amount(
+                sf::LOW_LIMIT,
+                STAmount::iou(1_000_000_000_000_0000, -12, usd, low_acct).unwrap(),
+            )
+            .unwrap();
+        final_fields
+            .set_amount(
+                sf::HIGH_LIMIT,
+                STAmount::iou(2_000_000_000_000_0000, -12, usd, high_acct).unwrap(),
+            )
+            .unwrap();
+        // LSF_LOW_NO_RIPPLE (0x0010_0000) | LSF_LOW_FREEZE (0x0040_0000)
+        final_fields
+            .set_u32(sf::FLAGS, 0x0010_0000 | 0x0040_0000)
+            .unwrap();
+        final_fields.set_u32(sf::LOW_QUALITY_IN, 1_005_000_000).unwrap();
+        final_fields.set_u32(sf::LOW_QUALITY_OUT, 995_000_000).unwrap();
+
+        let mut mod_node = STObject::new();
+        mod_node
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+            .unwrap();
+        mod_node.set_object(sf::FINAL_FIELDS, final_fields).unwrap();
+
+        let mut affected = STArray::new();
+        affected.push(sf::MODIFIED_NODE, mod_node).unwrap();
+        let mut meta = STObject::new();
+        meta.set_u8(sf::TRANSACTION_RESULT, 0).unwrap();
+        meta.set_u32(sf::TRANSACTION_INDEX, 1).unwrap();
+        meta.set_array(sf::AFFECTED_NODES, affected).unwrap();
+
+        let bl = BinaryLedger {
+            seq: 90_000_005,
+            header: vec![0u8; 118],
+            txs: vec![(Vec::new(), serialize(&meta).unwrap())],
+        };
+
+        let mut lines_map = HashMap::new();
+        collect_ripple_states_from_ledger(&bl, &low_acct.to_base58(), &mut lines_map).unwrap();
+        let line = lines_map
+            .get(&("USD".to_owned(), high_acct.to_base58()))
+            .and_then(|v| v.as_ref())
+            .expect("delta RippleState line must be present");
+        assert_eq!(line["freeze"], true);
+        assert_eq!(line["no_ripple"], true);
+        assert_eq!(line["quality_in"], 1_005_000_000);
+        assert_eq!(line["quality_out"], 995_000_000);
+
+        // Corrupt metadata must fail closed with Err.
+        let bad_bl = BinaryLedger {
+            seq: 90_000_006,
+            header: vec![0u8; 118],
+            txs: vec![(Vec::new(), vec![0xff, 0xff, 0xff])],
+        };
+        assert!(
+            collect_ripple_states_from_ledger(&bad_bl, &low_acct.to_base58(), &mut lines_map)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn nft_history_empty_scan_is_bounded_and_returns_marker() {
+        let nft_hex = "000800006203F49C21D5D6E022CB16DE3538F248662FC73C29ABA6A90000000D";
+        let tip_seq = 91_000_500u32;
+        let lh = make_test_reader_with_checkpoint(80_000_000);
+
+        let mut raw_empty = Vec::new();
+        raw_empty.extend_from_slice(b"CHALNFT1");
+        raw_empty.extend_from_slice(&0u32.to_le_bytes());
+        let empty_arc = Arc::new(raw_empty);
+
+        // Populate 200 consecutive empty shards in [90_800_000, 90_999_000] (no bloom filters).
+        {
+            let mut cache = lh.nft_idx_cache.write().await;
+            *cache = BoundedLru::new(256);
+            for i in 0..200u32 {
+                cache.insert(90_800_000 + i * PACK_SIZE, Arc::clone(&empty_arc));
+            }
+        }
+
+        let res = lh
+            .handle_nft_history_rpc(NftHistoryQuery {
+                nft_id: nft_hex,
+                ledger_min: Some(90_800_000),
+                ledger_max: Some(90_999_999),
+                limit: 20,
+                tip_seq,
+                binary: false,
+                forward: false,
+                api_version: 2,
+                marker: None,
+            })
+            .await
+            .unwrap()
+            .expect("bounded empty scan should return paginated response with marker");
+
+        assert_eq!(res["transactions"].as_array().unwrap().len(), 0);
+        let marker_ledger = res["marker"]["ledger"]
+            .as_u64()
+            .expect("must emit continuation marker when scan budget is reached")
+            as u32;
+        // 128 shards scanned downward from 90_999_000 -> next shard is 90_871_000 -> resume at 90_871_999.
+        assert_eq!(marker_ledger, 90_871_999);
     }
 }

@@ -33,9 +33,9 @@ use tracing::{debug, info, warn};
 use xrpl_codec::{sf, stobject_to_json};
 use xrpl_crypto::{Hash256, KeyType, NodePrivateKey, SecretKey};
 use xrpl_light_core::{
-    account_keylet_bytes, pack_proposal_wire, LightVerifier, DEVNET_PEERS, DEVNET_PUBLISHER_KEY,
-    DEVNET_UNL_URL, MAINNET_PEERS, MAINNET_PUBLISHER_KEY, MAINNET_UNL_URL, TESTNET_PEERS,
-    TESTNET_PUBLISHER_KEY, TESTNET_UNL_URL,
+    account_keylet_bytes, try_pack_proposal_wire, LightVerifier, DEVNET_PEERS,
+    DEVNET_PUBLISHER_KEY, DEVNET_UNL_URL, MAINNET_PEERS, MAINNET_PUBLISHER_KEY, MAINNET_UNL_URL,
+    TESTNET_PEERS, TESTNET_PUBLISHER_KEY, TESTNET_UNL_URL,
 };
 use xrpl_overlay::{
     OverlayConfig, OverlayEvent, OverlayHandle, OverlayManager, PeerId, PeerMessage, TMGetLedger,
@@ -52,6 +52,8 @@ const PROOF_TIMEOUT: Duration = Duration::from_secs(10);
 const PROOF_FIRST_TRY: Duration = Duration::from_secs(3);
 const UNL_REFRESH_INTERVAL: Duration = Duration::from_secs(3600);
 const UNL_REFRESH_JITTER_MAX_SECS: u64 = 300;
+const UNL_RETRY_BASE_SECS: u64 = 5;
+const UNL_RETRY_MAX_SECS: u64 = 60;
 const DEFAULT_MAX_PEERS: usize = 2;
 const DEFAULT_MESH_MAX_PEERS: usize = 6;
 const MAX_UNL_BYTES: usize = 2 * 1024 * 1024;
@@ -859,24 +861,50 @@ async fn main() {
     {
         let st = Arc::clone(&state);
         tokio::spawn(async move {
+            let mut consecutive_failures: u32 = 0;
             loop {
-                match xrpl_overlay::http::fetch_https_body(&st.config.unl_url, MAX_UNL_BYTES).await
+                let succeeded = match xrpl_overlay::http::fetch_https_body(
+                    &st.config.unl_url,
+                    MAX_UNL_BYTES,
+                )
+                .await
                 {
                     Ok(body) => {
                         let now = ripple_epoch_now();
                         match st.verifier.write().await.ingest_unl(&body, now) {
-                            Ok(summary) => info!(
-                                seq = summary.sequence,
-                                validators = summary.validator_count,
-                                quorum = summary.quorum_required,
-                                "verified signed UNL locally"
-                            ),
-                            Err(e) => warn!(error = %e, "UNL cryptographic verification failed"),
+                            Ok(summary) => {
+                                info!(
+                                    seq = summary.sequence,
+                                    validators = summary.validator_count,
+                                    quorum = summary.quorum_required,
+                                    "verified signed UNL locally"
+                                );
+                                true
+                            }
+                            Err(e) => {
+                                warn!(error = %e, "UNL cryptographic verification failed");
+                                false
+                            }
                         }
                     }
-                    Err(e) => warn!(error = %e, "failed to fetch UNL"),
+                    Err(e) => {
+                        warn!(error = %e, "failed to fetch UNL");
+                        false
+                    }
+                };
+                let unl_count = st.verifier.read().await.unl_count();
+                if succeeded && unl_count > 0 {
+                    consecutive_failures = 0;
+                } else {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
                 }
-                tokio::time::sleep(UNL_REFRESH_INTERVAL + unl_refresh_jitter()).await;
+                let delay = unl_fetch_sleep_duration(
+                    succeeded,
+                    unl_count,
+                    consecutive_failures,
+                    unl_refresh_jitter(),
+                );
+                tokio::time::sleep(delay).await;
             }
         });
     }
@@ -991,6 +1019,22 @@ async fn main() {
     axum::serve(listener, app)
         .await
         .expect("local JSON-RPC server failed");
+}
+
+fn unl_fetch_sleep_duration(
+    succeeded: bool,
+    unl_count: usize,
+    consecutive_failures: u32,
+    refresh_jitter: Duration,
+) -> Duration {
+    if succeeded && unl_count > 0 {
+        return UNL_REFRESH_INTERVAL + refresh_jitter;
+    }
+    let shift = consecutive_failures.saturating_sub(1).min(4);
+    let secs = UNL_RETRY_BASE_SECS
+        .saturating_mul(1u64 << shift)
+        .min(UNL_RETRY_MAX_SECS);
+    Duration::from_secs(secs)
 }
 
 fn unl_refresh_jitter() -> Duration {
@@ -1118,15 +1162,16 @@ async fn run_overlay_loop(
                     }
                 }
                 PeerMessage::ProposeSet(prop) => {
-                    let wire = pack_proposal_wire(
+                    if let Ok(wire) = try_pack_proposal_wire(
                         prop.propose_seq,
                         prop.close_time,
                         prop.previous_ledger.as_bytes(),
                         prop.current_tx_hash.as_bytes(),
                         &prop.node_pub_key,
                         &prop.signature,
-                    );
-                    let _ = state.verifier.write().await.verify_proposal_bytes(&wire);
+                    ) {
+                        let _ = state.verifier.write().await.verify_proposal_bytes(&wire);
+                    }
                 }
                 PeerMessage::Validation(val) => {
                     let res = state
@@ -3400,6 +3445,47 @@ mod tests {
             let jitter = unl_refresh_jitter();
             assert!(jitter < Duration::from_secs(300));
         }
+    }
+
+    #[test]
+    fn unl_fetch_sleep_duration_uses_short_backoff_on_failure_and_full_interval_on_success() {
+        let jitter = Duration::from_secs(42);
+        // Initial bootstrap failures (unl_count == 0) use bounded exponential backoff <= 60s.
+        assert_eq!(
+            unl_fetch_sleep_duration(false, 0, 1, jitter),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            unl_fetch_sleep_duration(false, 0, 2, jitter),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            unl_fetch_sleep_duration(false, 0, 3, jitter),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            unl_fetch_sleep_duration(false, 0, 4, jitter),
+            Duration::from_secs(40)
+        );
+        assert_eq!(
+            unl_fetch_sleep_duration(false, 0, 5, jitter),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            unl_fetch_sleep_duration(false, 0, 20, jitter),
+            Duration::from_secs(60)
+        );
+
+        // Refresh failures with an existing UNL also retry quickly (<= 60s).
+        assert!(unl_fetch_sleep_duration(false, 35, 1, jitter) <= Duration::from_secs(60));
+        // Even if succeeded=true, unl_count == 0 must NOT sleep 60 minutes.
+        assert!(unl_fetch_sleep_duration(true, 0, 1, jitter) <= Duration::from_secs(60));
+
+        // Only a successful load with unl_count > 0 sleeps UNL_REFRESH_INTERVAL + jitter.
+        assert_eq!(
+            unl_fetch_sleep_duration(true, 35, 0, jitter),
+            UNL_REFRESH_INTERVAL + jitter
+        );
     }
 
     #[test]

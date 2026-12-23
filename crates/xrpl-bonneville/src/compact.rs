@@ -487,6 +487,44 @@ impl FlatState {
             ));
         }
 
+        // Perform all fallible I/O before mutating `self.log` or `self.arena` so a
+        // failure leaves the live store completely untouched and cleans up output files.
+        let source_set: HashSet<u32> = output.source_ids.iter().copied().collect();
+        let oldest = self.versions.front().map(|v| v.seq).unwrap_or(0);
+        let durable = self.durable();
+        let journal_entries = match self.journal.read_all() {
+            Ok(entries) => entries,
+            Err(err) => {
+                for seg in output.new_segments {
+                    let _ = crate::util::remove_if_exists(&seg.path);
+                }
+                return Err(err);
+            }
+        };
+        if durable {
+            // The checkpoint must never describe data that is not on disk yet.
+            if let Err(err) = self.sync() {
+                for seg in output.new_segments {
+                    let _ = crate::util::remove_if_exists(&seg.path);
+                }
+                return Err(err);
+            }
+        }
+
+        // Build undo_remap from the current journal (including ledgers committed while
+        // compaction ran off-lock). Any subsequent `apply_ledger` during Phase 2 will
+        // see the relocated leaf locations and never emit undo pointers into `sources`.
+        let checkpoint_journal_len = journal_entries.len();
+        let wanted_undo = collect_wanted_undo(&journal_entries, oldest, &source_set);
+        let mut undo_remap: HashMap<Loc, Loc> = HashMap::with_capacity(wanted_undo.len());
+        if !wanted_undo.is_empty() {
+            for &(_, old_loc, new_loc, _) in &output.leaf_relocations {
+                if wanted_undo.contains(&old_loc) {
+                    undo_remap.insert(old_loc, new_loc);
+                }
+            }
+        }
+
         let before = self.log.total_bytes();
         for seg in output.new_segments {
             self.log.attach_segment(Segment::new_prepared(
@@ -514,30 +552,8 @@ impl FlatState {
             }
         }
 
-        // Build undo_remap from the current journal (including ledgers committed while
-        // compaction ran off-lock). Any subsequent `apply_ledger` during Phase 2 will
-        // see the relocated leaf locations and never emit undo pointers into `sources`.
-        let source_set: HashSet<u32> = output.source_ids.iter().copied().collect();
-        let oldest = self.versions.front().map(|v| v.seq).unwrap_or(0);
-        let journal_entries = self.journal.read_all()?;
-        let checkpoint_journal_len = journal_entries.len();
-        let wanted_undo = collect_wanted_undo(&journal_entries, oldest, &source_set);
-        let mut undo_remap: HashMap<Loc, Loc> = HashMap::with_capacity(wanted_undo.len());
-        if !wanted_undo.is_empty() {
-            for &(_, old_loc, new_loc, _) in &output.leaf_relocations {
-                if wanted_undo.contains(&old_loc) {
-                    undo_remap.insert(old_loc, new_loc);
-                }
-            }
-        }
-
-        let durable = self.durable();
-        if durable {
-            // The checkpoint must never describe data that is not on disk yet.
-            self.sync()?;
-        }
-
         let checkpoint_seq = self.latest_seq();
+        let checkpoint_epoch = self.commit_epoch;
         let checkpoint_root = self.root_hash();
         self.arena.materialize_free_lists();
         let meta = checkpoint::encode_meta(self, Some(&source_set));
@@ -551,6 +567,7 @@ impl FlatState {
             dir: self.cfg.dir.clone(),
             durable,
             checkpoint_seq,
+            checkpoint_epoch,
             checkpoint_root,
             checkpoint_journal_len,
             checkpoint_bytes,
@@ -589,8 +606,12 @@ impl FlatState {
             crate::journal::sync_dir(&dir)?;
         }
         self.checkpoint_seq = Some(pending.checkpoint_seq);
+        self.checkpoint_epoch = Some(pending.checkpoint_epoch);
         self.checkpoint_bytes = pending.checkpoint_bytes;
-        self.since_checkpoint = self.latest_seq().saturating_sub(pending.checkpoint_seq);
+        self.since_checkpoint = self
+            .commit_epoch
+            .saturating_sub(pending.checkpoint_epoch)
+            .min(u64::from(u32::MAX)) as u32;
 
         self.prune_journal(
             Some(&pending.undo_remap),
@@ -650,6 +671,7 @@ pub struct PendingCompactionCommit {
     dir: PathBuf,
     durable: bool,
     checkpoint_seq: u32,
+    checkpoint_epoch: u64,
     checkpoint_root: crate::Hash,
     checkpoint_journal_len: usize,
     checkpoint_bytes: u64,

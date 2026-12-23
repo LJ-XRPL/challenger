@@ -9,7 +9,8 @@ use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use xrpl_codec::{
     deserialize as codec_deserialize, deserialize_with_options, proposal_signing_bytes,
-    proposal_signing_digest, verify_validation_signature, write_vl, STObject,
+    proposal_signing_digest, serialize_for_signing, verify_validation_signature, write_vl,
+    STObject,
 };
 use xrpl_crypto::{
     keys::normalize_ecdsa_der, sha512_half, sha512_half_prefixed, Hash256, HashPrefix, KeyType,
@@ -29,6 +30,9 @@ pub const HARD_MAX_REPLY_NODES: usize = 12_288;
 
 /// Maximum `queryDepth` allowed in `TMGetLedger` (`kMaxQueryDepth` in `rippled`).
 pub const MAX_QUERY_DEPTH: u32 = 3;
+
+/// Maximum serialized `STValidation` wire payload size in bytes (matching `xrpl-consensus`).
+pub const MAX_VALIDATION_WIRE_BYTES: usize = 4_096;
 
 /// Trait implemented by all typed XRPL Protobuf overlay messages.
 pub trait ProtoMessage: Sized {
@@ -548,7 +552,7 @@ pub struct TMValidation {
 }
 
 impl TMValidation {
-    /// Returns the deduplication key `sha512_half(validation)`.
+    /// Returns the raw wire deduplication key `sha512_half(validation)`.
     #[must_use]
     pub fn key(&self) -> Hash256 {
         Hash256(sha512_half(&self.validation))
@@ -559,21 +563,63 @@ impl TMValidation {
         Ok(codec_deserialize(&self.validation)?)
     }
 
-    /// Deserializes and verifies the `STValidation` `Signature` (`VAL\0`).
-    pub fn verify_signature(&self) -> Result<bool, OverlayError> {
+    /// Enforces [`MAX_VALIDATION_WIRE_BYTES`], decodes the inner `STValidation` binary blob,
+    /// and rejects any unexpected non-signing `STObject` field other than `sf::SIGNATURE`
+    /// (matching `xrpl-consensus` and `xrpl-light-core`).
+    pub fn decode_strict_stobject(&self) -> Result<STObject, OverlayError> {
+        if self.validation.len() > MAX_VALIDATION_WIRE_BYTES {
+            return Err(OverlayError::PayloadTooLarge {
+                size: self.validation.len(),
+                max: MAX_VALIDATION_WIRE_BYTES,
+            });
+        }
         let obj = self.decode_stobject()?;
+        for (field, _) in obj.iter() {
+            if !field.is_signing && *field != xrpl_codec::sf::SIGNATURE {
+                return Err(OverlayError::InvalidRequest(format!(
+                    "unexpected non-signing field {} in TMValidation",
+                    field.name
+                )));
+            }
+        }
+        Ok(obj)
+    }
+
+    /// Computes the canonical signing-field deduplication key `sha512_half(serialize_for_signing(obj))`.
+    ///
+    /// Hashing only the canonical signing fields ensures mutating non-signing `STObject` fields
+    /// or `sf::SIGNATURE` cannot bypass peer-edge consensus deduplication.
+    pub fn signing_key_from_stobject(obj: &STObject) -> Result<Hash256, OverlayError> {
+        let signing_bytes = serialize_for_signing(obj)?;
+        Ok(Hash256(sha512_half(&signing_bytes)))
+    }
+
+    /// Enforces [`MAX_VALIDATION_WIRE_BYTES`] and returns the canonical signing-field
+    /// deduplication key `sha512_half(serialize_for_signing(obj))`.
+    pub fn signing_key(&self) -> Result<Hash256, OverlayError> {
+        if self.validation.len() > MAX_VALIDATION_WIRE_BYTES {
+            return Err(OverlayError::PayloadTooLarge {
+                size: self.validation.len(),
+                max: MAX_VALIDATION_WIRE_BYTES,
+            });
+        }
+        let obj = self.decode_stobject()?;
+        Self::signing_key_from_stobject(&obj)
+    }
+
+    /// Deserializes, enforces [`MAX_VALIDATION_WIRE_BYTES`] and strict signing-field rules,
+    /// and verifies the `STValidation` `Signature` (`VAL\0`).
+    pub fn verify_signature(&self) -> Result<bool, OverlayError> {
+        let obj = self.decode_strict_stobject()?;
         Ok(verify_validation_signature(&obj)?)
     }
 
-    /// Decodes the `STValidation` once, checks `SigningPubKey` against `trusted` (when
-    /// `Some`), and only runs cryptographic signature verification for trusted signers.
-    ///
-    /// Returns `Ok(None)` when `trusted` is `Some` and the signer is not in the set.
-    pub fn verify_signature_if_trusted(
-        &self,
+    /// Checks `SigningPubKey` against `trusted` (when `Some`) and verifies the `VAL\0`
+    /// cryptographic signature on an already-validated [`STObject`].
+    pub(crate) fn verify_stobject_if_trusted(
+        obj: &STObject,
         trusted: Option<&std::collections::HashSet<Vec<u8>>>,
     ) -> Result<Option<bool>, OverlayError> {
-        let obj = self.decode_stobject()?;
         if let Some(set) = trusted {
             let Some(pk) = obj.get_vl(&xrpl_codec::sf::SIGNING_PUB_KEY) else {
                 return Ok(None);
@@ -582,7 +628,20 @@ impl TMValidation {
                 return Ok(None);
             }
         }
-        Ok(Some(verify_validation_signature(&obj)?))
+        Ok(Some(verify_validation_signature(obj)?))
+    }
+
+    /// Decodes the `STValidation` once, enforces [`MAX_VALIDATION_WIRE_BYTES`] and rejects
+    /// unexpected non-signing fields, checks `SigningPubKey` against `trusted` (when `Some`),
+    /// and only runs cryptographic signature verification for trusted signers.
+    ///
+    /// Returns `Ok(None)` when `trusted` is `Some` and the signer is not in the set.
+    pub fn verify_signature_if_trusted(
+        &self,
+        trusted: Option<&std::collections::HashSet<Vec<u8>>>,
+    ) -> Result<Option<bool>, OverlayError> {
+        let obj = self.decode_strict_stobject()?;
+        Self::verify_stobject_if_trusted(&obj, trusted)
     }
 }
 

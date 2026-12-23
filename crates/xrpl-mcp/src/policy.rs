@@ -112,6 +112,11 @@ pub struct AgentPolicy {
     /// Always enforced, even if also present in `allowed_iou_issuers`.
     #[serde(default)]
     pub blocked_iou_issuers: Vec<String>,
+    /// When `false` (default, fail-closed), denies value-moving transaction types without a
+    /// verifiable `Destination` field (`PaymentChannelFund`, `OfferCreate`) whenever
+    /// `allowed_destinations` is non-empty. Set to `true` to explicitly opt in.
+    #[serde(default)]
+    pub allow_untargeted_value_txs: bool,
 }
 
 impl Default for AgentPolicy {
@@ -127,6 +132,7 @@ impl Default for AgentPolicy {
             max_iou_taker_gets_value: None,
             allowed_iou_issuers: Vec::new(),
             blocked_iou_issuers: Vec::new(),
+            allow_untargeted_value_txs: false,
         }
     }
 }
@@ -229,6 +235,16 @@ impl AgentPolicy {
             tx_type,
             Some("Payment" | "PaymentChannelCreate" | "EscrowCreate")
         );
+        let untargeted_value_tx = matches!(tx_type, Some("PaymentChannelFund" | "OfferCreate"));
+        if !self.allowed_destinations.is_empty()
+            && untargeted_value_tx
+            && !self.allow_untargeted_value_txs
+        {
+            reasons.push(format!(
+                "{} has no verifiable `Destination` and is rejected when `allowed_destinations` is set (set `allow_untargeted_value_txs: true` to opt in)",
+                tx_type.unwrap_or("transaction")
+            ));
+        }
         match obj.get("Destination") {
             Some(Value::String(dest)) => {
                 if AccountId::from_base58(dest).is_err() {
@@ -1548,5 +1564,70 @@ mod tests {
             .reasons
             .iter()
             .any(|r| r.contains("max_iou_taker_gets_value")));
+    }
+
+    #[test]
+    fn policy_denies_payment_channel_fund_and_offer_create_when_allowed_destinations_set() {
+        let policy = AgentPolicy {
+            allowed_destinations: vec![BOB.to_owned()],
+            ..AgentPolicy::default()
+        };
+
+        let fund_tx = json!({
+            "TransactionType": "PaymentChannelFund",
+            "Account": ALICE,
+            "Channel": VALID_CHAN_ID,
+            "Amount": "50000000",
+            "Fee": "12"
+        });
+        let v_fund = policy.evaluate(&fund_tx, Some(&ok_sim()));
+        assert!(
+            !v_fund.allowed,
+            "PaymentChannelFund must be denied when allowed_destinations is non-empty"
+        );
+        assert!(v_fund
+            .reasons
+            .iter()
+            .any(|r| r.contains("PaymentChannelFund") && r.contains("allowed_destinations")));
+
+        // Injecting a spoofed Destination field must not bypass the restriction.
+        let spoofed_fund_tx = json!({
+            "TransactionType": "PaymentChannelFund",
+            "Account": ALICE,
+            "Destination": BOB,
+            "Channel": VALID_CHAN_ID,
+            "Amount": "50000000",
+            "Fee": "12"
+        });
+        assert!(!policy.evaluate(&spoofed_fund_tx, Some(&ok_sim())).allowed);
+
+        let offer_tx = json!({
+            "TransactionType": "OfferCreate",
+            "Account": ALICE,
+            "TakerGets": "50000000",
+            "TakerPays": {
+                "currency": "USD",
+                "issuer": BOB,
+                "value": "10"
+            },
+            "Fee": "12"
+        });
+        let v_offer = policy.evaluate(&offer_tx, Some(&ok_sim()));
+        assert!(
+            !v_offer.allowed,
+            "OfferCreate must be denied when allowed_destinations is non-empty"
+        );
+        assert!(v_offer
+            .reasons
+            .iter()
+            .any(|r| r.contains("OfferCreate") && r.contains("allowed_destinations")));
+
+        // Explicitly opting in via allow_untargeted_value_txs permits both.
+        let opt_in = AgentPolicy {
+            allow_untargeted_value_txs: true,
+            ..policy
+        };
+        assert!(opt_in.evaluate(&fund_tx, Some(&ok_sim())).allowed);
+        assert!(opt_in.evaluate(&offer_tx, Some(&ok_sim())).allowed);
     }
 }

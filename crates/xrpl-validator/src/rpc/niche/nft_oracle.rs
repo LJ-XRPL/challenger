@@ -9,7 +9,7 @@ pub(super) fn nft_offers(view: &OpenView, params: &Value, is_buy: bool) -> Resul
         .and_then(Value::as_u64)
         .unwrap_or(250)
         .clamp(50, 500) as usize;
-    let marker_key: Option<Hash256> = match params.get("marker") {
+    let marker_resume: Option<(Hash256, u64)> = match params.get("marker") {
         None | Some(Value::Null) => None,
         Some(v) => {
             let s = v
@@ -23,13 +23,16 @@ pub(super) fn nft_offers(view: &OpenView, params: &Value, is_buy: bool) -> Resul
                 .ok()
                 .flatten()
                 .ok_or_else(|| RpcError::invalid_params("Marker offer not found."))?;
+            let is_sell = (offer_sle.get_u32(&sf::FLAGS).unwrap_or(0) & LSF_SELL_NFTOKEN) != 0;
             if offer_sle.get_u16(&sf::LEDGER_ENTRY_TYPE)
                 != Some(LedgerEntryType::NFTokenOffer as u16)
                 || offer_sle.get_h256(&sf::NFTOKEN_ID) != Some(nft_id)
+                || is_sell == is_buy
             {
                 return Err(RpcError::invalid_params("Invalid 'marker' for nft_id."));
             }
-            Some(h)
+            let offer_node = offer_sle.get_u64(&sf::NFTOKEN_OFFER_NODE).unwrap_or(0);
+            Some((h, offer_node))
         }
     };
 
@@ -44,43 +47,105 @@ pub(super) fn nft_offers(view: &OpenView, params: &Value, is_buy: bool) -> Resul
         ));
     }
 
+    let root_key = dir_keylet.key;
+    let (mut page_idx, mut resume_obj) = match marker_resume {
+        Some((obj_key, pg)) => (pg, Some(obj_key)),
+        None => (0u64, None),
+    };
+    let max_scan = limit.clamp(250, 500);
+    let mut visited = HashSet::new();
     let mut offers = Vec::new();
-    let mut past_marker = marker_key.is_none();
+    let mut scanned = 0usize;
     let mut next_marker: Option<Hash256> = None;
-    dir_for_each(view, &dir_keylet, |key, sle| {
-        if !past_marker {
-            if Some(key) == marker_key.as_ref() {
-                past_marker = true;
-            } else {
-                return Ok(true);
+    let mut first_page = true;
+
+    for _ in 0..256 {
+        if !visited.insert(page_idx) {
+            break;
+        }
+        let page_kl = if page_idx == 0 {
+            Keylet::unchecked(root_key)
+        } else {
+            Keylet::page(root_key, page_idx)
+        };
+        let Some(dir) = view
+            .read(&page_kl)
+            .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?
+        else {
+            if first_page && resume_obj.is_some() {
+                return Err(RpcError::invalid_params("Invalid 'marker' for nft_id."));
             }
+            break;
+        };
+        if dir.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::DirectoryNode.as_u16()) {
+            if first_page && resume_obj.is_some() {
+                return Err(RpcError::invalid_params("Invalid 'marker' for nft_id."));
+            }
+            break;
         }
-        if offers.len() >= limit {
-            next_marker = Some(*key);
-            return Ok(false);
+        first_page = false;
+        if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
+            let start_idx = match resume_obj.take() {
+                Some(target) => indexes
+                    .iter()
+                    .position(|k| *k == target)
+                    .ok_or_else(|| RpcError::invalid_params("Invalid 'marker' for nft_id."))?,
+                None => 0,
+            };
+            let mut stopped = false;
+            for &key in &indexes[start_idx..] {
+                if offers.len() >= limit || scanned >= max_scan {
+                    next_marker = Some(key);
+                    stopped = true;
+                    break;
+                }
+                scanned += 1;
+                if let Some(sle) = view
+                    .read(&Keylet::unchecked(key))
+                    .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?
+                {
+                    let mut o = serde_json::Map::new();
+                    if let Some(amt) = sle.get_amount(&sf::AMOUNT) {
+                        o.insert("amount".to_owned(), amount_to_json(&amt));
+                    }
+                    o.insert(
+                        "flags".to_owned(),
+                        json!(sle.get_u32(&sf::FLAGS).unwrap_or(0)),
+                    );
+                    o.insert("nft_offer_index".to_owned(), Value::String(key.to_string()));
+                    if let Some(owner) = sle.get_account(&sf::OWNER) {
+                        o.insert("owner".to_owned(), Value::String(owner.to_base58()));
+                    }
+                    if let Some(dst) = sle.get_account(&sf::DESTINATION) {
+                        o.insert("destination".to_owned(), Value::String(dst.to_base58()));
+                    }
+                    if let Some(exp) = sle.get_u32(&sf::EXPIRATION) {
+                        o.insert("expiration".to_owned(), json!(exp));
+                    }
+                    offers.push(Value::Object(o));
+                }
+            }
+            if stopped {
+                break;
+            }
+        } else if resume_obj.is_some() {
+            return Err(RpcError::invalid_params("Invalid 'marker' for nft_id."));
         }
-        let mut o = serde_json::Map::new();
-        if let Some(amt) = sle.get_amount(&sf::AMOUNT) {
-            o.insert("amount".to_owned(), amount_to_json(&amt));
+        match dir.get_u64(&sf::INDEX_NEXT) {
+            Some(next) if next != 0 => {
+                if offers.len() >= limit || scanned >= max_scan {
+                    if let Some((next_key, _)) =
+                        peek_next_view_dir_entry(view, root_key, next, &mut visited)?
+                    {
+                        next_marker = Some(next_key);
+                    }
+                    break;
+                }
+                page_idx = next;
+            }
+            _ => break,
         }
-        o.insert(
-            "flags".to_owned(),
-            json!(sle.get_u32(&sf::FLAGS).unwrap_or(0)),
-        );
-        o.insert("nft_offer_index".to_owned(), Value::String(key.to_string()));
-        if let Some(owner) = sle.get_account(&sf::OWNER) {
-            o.insert("owner".to_owned(), Value::String(owner.to_base58()));
-        }
-        if let Some(dst) = sle.get_account(&sf::DESTINATION) {
-            o.insert("destination".to_owned(), Value::String(dst.to_base58()));
-        }
-        if let Some(exp) = sle.get_u32(&sf::EXPIRATION) {
-            o.insert("expiration".to_owned(), json!(exp));
-        }
-        offers.push(Value::Object(o));
-        Ok(true)
-    })
-    .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?;
+    }
 
     let mut res = json!({
         "nft_id": nft_id.to_string(),

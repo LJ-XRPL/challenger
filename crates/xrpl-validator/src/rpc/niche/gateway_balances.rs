@@ -1464,7 +1464,7 @@ impl GatewayScanGate {
     }
 }
 
-struct GatewayScanPermit(&'static GatewayScanGate);
+pub(super) struct GatewayScanPermit(&'static GatewayScanGate);
 
 impl Drop for GatewayScanPermit {
     fn drop(&mut self) {
@@ -1478,7 +1478,7 @@ impl Drop for GatewayScanPermit {
     }
 }
 
-fn acquire_gateway_scan_permit() -> Result<GatewayScanPermit, RpcError> {
+pub(super) fn acquire_gateway_scan_permit() -> Result<GatewayScanPermit, RpcError> {
     static GATE: GatewayScanGate = GatewayScanGate::new();
     GATE.acquire(
         MAX_CONCURRENT_GATEWAY_SCANS,

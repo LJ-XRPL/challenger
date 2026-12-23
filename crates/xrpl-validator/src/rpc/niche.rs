@@ -19,7 +19,7 @@ use xrpl_codec::{
 use xrpl_crypto::{sha512_half, AccountId, AccountPublicKey, Hash256, HashPrefix, PublicKey};
 use xrpl_shamap::LedgerHeader;
 use xrpl_tx_engine::flags::{
-    LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH, LSF_HIGH_NO_RIPPLE, LSF_LOW_NO_RIPPLE,
+    LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH, LSF_HIGH_NO_RIPPLE, LSF_LOW_NO_RIPPLE, LSF_SELL_NFTOKEN,
 };
 use xrpl_tx_engine::{dir_for_each, FeeSettings, Keylet, OpenView, ReadView, Rules};
 
@@ -157,12 +157,12 @@ pub(crate) use gateway_balances::{
 
 use account::{
     account_channels, account_currencies, account_nfts, account_offers, deposit_authorized,
-    noripple_check,
+    noripple_check, peek_next_view_dir_entry,
 };
 use amm::amm_info;
 use gateway_balances::{
-    account_currencies_from_snapshot, gateway_balances, gateway_balances_from_snapshot,
-    LSF_HIGH_FREEZE, LSF_LOW_FREEZE,
+    account_currencies_from_snapshot, acquire_gateway_scan_permit, gateway_balances,
+    gateway_balances_from_snapshot, LSF_HIGH_FREEZE, LSF_LOW_FREEZE,
 };
 use nft_oracle::{get_aggregate_price, nft_info, nft_offers, oracle_get, vault_info};
 

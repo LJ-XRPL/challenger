@@ -458,7 +458,9 @@ pub struct FlatState {
     pub(crate) lookup: Arc<RwLock<NodeLookupInner>>,
     pub(crate) since_sync: u32,
     pub(crate) since_checkpoint: u32,
+    pub(crate) commit_epoch: u64,
     pub(crate) checkpoint_seq: Option<u32>,
+    pub(crate) checkpoint_epoch: Option<u64>,
     pub(crate) checkpoint_bytes: u64,
     pub(crate) compaction_gen: u64,
     pub(crate) compaction_commit_in_flight: Arc<AtomicBool>,
@@ -553,7 +555,9 @@ impl FlatState {
             lookup,
             since_sync: 0,
             since_checkpoint: 0,
+            commit_epoch: 0,
             checkpoint_seq: None,
+            checkpoint_epoch: None,
             checkpoint_bytes: 0,
             compaction_gen: 0,
             compaction_commit_in_flight: Arc::new(AtomicBool::new(false)),
@@ -660,11 +664,8 @@ impl FlatState {
     }
 
     fn snapshot_components(&self) -> (Arc<ArenaSnapshot>, Arc<SegmentTable>) {
-        if self.cfg.hash_index != HashIndexMode::Off {
-            let guard = self.lookup.read().unwrap_or_else(|e| e.into_inner());
-            return (Arc::clone(&guard.arena), Arc::clone(&guard.segments));
-        }
-        (Arc::new(self.arena.snapshot()), self.log.snapshot())
+        let guard = self.lookup.read().unwrap_or_else(|e| e.into_inner());
+        (Arc::clone(&guard.arena), Arc::clone(&guard.segments))
     }
 
     /// Captures an immutable, lock-free [`StateSnapshot`] of the latest committed ledger.
@@ -743,9 +744,6 @@ impl FlatState {
     }
 
     pub(crate) fn refresh_lookup_snapshot(&self) {
-        if self.cfg.hash_index == HashIndexMode::Off {
-            return;
-        }
         let mut guard = self.lookup.write().unwrap_or_else(|e| e.into_inner());
         guard.arena = Arc::new(self.arena.snapshot());
         guard.segments = self.log.snapshot();
@@ -830,6 +828,9 @@ impl FlatState {
 
     fn leaf_wire(&self, leaf: u32) -> Result<Vec<u8>, FlatStateError> {
         let rec = self.log.read(self.arena.leaf_loc(leaf))?;
+        if rec.is_tombstone() {
+            return Err(FlatStateError::corrupt("tree leaf points at a tombstone"));
+        }
         let key = rec.key;
         let mut out = rec.into_blob();
         out.reserve_exact(33);
@@ -1253,6 +1254,7 @@ impl FlatState {
             versions,
             log,
             lookup,
+            commit_epoch,
             ..
         } = self;
         let mut guard = lookup.write().unwrap_or_else(|e| e.into_inner());
@@ -1269,22 +1271,19 @@ impl FlatState {
             }
         }
         versions.push_back(version);
+        *commit_epoch = commit_epoch.wrapping_add(1);
         if versions.len() > cfg.retention as usize {
             // Release the old snapshot's Arc refs before freeing retired nodes so chunks
             // not pinned by an external StateSnapshot mutate in place without CoW copies.
-            if cfg.hash_index != HashIndexMode::Off {
-                guard.latest_snapshot = None;
-                guard.arena = Arc::new(Arena::new().snapshot());
-            }
+            guard.latest_snapshot = None;
+            guard.arena = Arc::new(Arena::new().snapshot());
             while versions.len() > cfg.retention as usize {
                 Self::drop_oldest_inner(cfg.hash_index, versions, arena, log, &mut guard.index);
             }
         }
-        if cfg.hash_index != HashIndexMode::Off {
-            guard.arena = Arc::new(arena.snapshot());
-            guard.segments = log.snapshot();
-            Self::update_latest_snapshot(&mut guard, versions);
-        }
+        guard.arena = Arc::new(arena.snapshot());
+        guard.segments = log.snapshot();
+        Self::update_latest_snapshot(&mut guard, versions);
     }
 
     /// Publishes an incremental tree update produced by [`Arena::apply`].
@@ -1341,6 +1340,7 @@ impl FlatState {
             versions,
             log,
             lookup,
+            commit_epoch,
             ..
         } = self;
         let mut guard = lookup.write().unwrap_or_else(|e| e.into_inner());
@@ -1356,22 +1356,19 @@ impl FlatState {
             _ => {}
         }
         versions.push_back(version);
+        *commit_epoch = commit_epoch.wrapping_add(1);
         if versions.len() > cfg.retention as usize {
             // Release the old snapshot's Arc refs before freeing retired nodes so chunks
             // not pinned by an external StateSnapshot mutate in place without CoW copies.
-            if cfg.hash_index != HashIndexMode::Off {
-                guard.latest_snapshot = None;
-                guard.arena = Arc::new(Arena::new().snapshot());
-            }
+            guard.latest_snapshot = None;
+            guard.arena = Arc::new(Arena::new().snapshot());
             while versions.len() > cfg.retention as usize {
                 Self::drop_oldest_inner(cfg.hash_index, versions, arena, log, &mut guard.index);
             }
         }
-        if cfg.hash_index != HashIndexMode::Off {
-            guard.arena = Arc::new(arena.snapshot());
-            guard.segments = log.snapshot();
-            Self::update_latest_snapshot(&mut guard, versions);
-        }
+        guard.arena = Arc::new(arena.snapshot());
+        guard.segments = log.snapshot();
+        Self::update_latest_snapshot(&mut guard, versions);
     }
 
     fn rollback_apply(&mut self, out: &UpdateOut, rolled_seg: Option<(u32, u32)>) {
@@ -1452,16 +1449,12 @@ impl FlatState {
             ..
         } = self;
         let mut guard = lookup.write().unwrap_or_else(|e| e.into_inner());
-        if cfg.hash_index != HashIndexMode::Off {
-            guard.latest_snapshot = None;
-            guard.arena = Arc::new(Arena::new().snapshot());
-        }
+        guard.latest_snapshot = None;
+        guard.arena = Arc::new(Arena::new().snapshot());
         Self::drop_oldest_inner(cfg.hash_index, versions, arena, log, &mut guard.index);
-        if cfg.hash_index != HashIndexMode::Off {
-            guard.arena = Arc::new(arena.snapshot());
-            guard.segments = log.snapshot();
-            Self::update_latest_snapshot(&mut guard, versions);
-        }
+        guard.arena = Arc::new(arena.snapshot());
+        guard.segments = log.snapshot();
+        Self::update_latest_snapshot(&mut guard, versions);
     }
 
     /// Resolves, for each key, the leaf its walk ends on in the tree at `root`
@@ -2058,14 +2051,7 @@ impl FlatState {
             guard.arena = Arc::new(self.arena.snapshot());
         }
         remove_if_exists(&self.cfg.dir.join(CHECKPOINT_FILE))?;
-        let _ = remove_if_exists(
-            &self
-                .cfg
-                .dir
-                .join(crate::checkpoint::state_checkpoint_tmp_name(
-                    self.compaction_gen,
-                )),
-        );
+        crate::checkpoint::remove_state_checkpoint_tmps(&self.cfg.dir);
         for id in self.log.ids() {
             self.log.remove_segment(id)?;
         }
@@ -2075,6 +2061,7 @@ impl FlatState {
             sync_dir(&self.cfg.dir)?;
         }
         self.checkpoint_seq = None;
+        self.checkpoint_epoch = None;
         self.checkpoint_bytes = 0;
         self.journal.rewrite(&[], durable)?;
         self.since_checkpoint = 0;
@@ -3093,6 +3080,408 @@ mod tests {
         assert_eq!(reopened.header_at(5), Some(hdr_b.as_slice()));
         assert_eq!(reopened.recovery_report().replayed_ledgers, 1);
         reopened.verify_all().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_compaction_commit_failure_is_atomic() {
+        let dir = std::env::temp_dir().join(format!(
+            "bonneville-compact-prepare-atomic-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = FlatStateConfig::new(&dir);
+        cfg.sync = SyncMode::PerLedger;
+        cfg.segment_bytes = 2048;
+        cfg.retention = 2;
+        cfg.checkpoint_every = 0;
+
+        let mut st = FlatState::create(cfg.clone()).unwrap();
+        let mut keys = Vec::new();
+        for i in 0u8..8 {
+            let mut k = [0u8; 32];
+            k[0] = i;
+            keys.push(k);
+        }
+        for seq in 1u32..=6 {
+            let changes: Vec<(Key, Option<Vec<u8>>)> = keys
+                .iter()
+                .map(|&k| (k, Some(vec![seq as u8; 512])))
+                .collect();
+            st.apply_ledger(seq, &[], &changes).unwrap();
+        }
+        st.checkpoint().unwrap();
+
+        let job = st
+            .begin_compaction(crate::CompactOptions {
+                force_all: true,
+                ..crate::CompactOptions::default()
+            })
+            .unwrap()
+            .expect("compaction job");
+        let output = job.execute().unwrap();
+
+        // Snapshot live leaf locations, segment IDs, and live_bytes before failure.
+        let mut locs_before = Vec::new();
+        st.arena
+            .for_each_leaf(|l| locs_before.push((l, st.arena.leaf_loc(l))));
+        let segs_before: Vec<(u32, u64)> = st
+            .log
+            .iter()
+            .map(|s| (s.id, s.live_bytes))
+            .collect();
+
+        // Temporarily corrupt journal.log so journal.read_all() fails in prepare_compaction_commit.
+        let jpath = dir.join(JOURNAL_FILE);
+        let orig_journal = std::fs::read(&jpath).unwrap();
+        let mut corrupt_journal = orig_journal.clone();
+        let last = corrupt_journal.len() - 1;
+        corrupt_journal[last] ^= 0xFF;
+        std::fs::write(&jpath, &corrupt_journal).unwrap();
+
+        let err = st.prepare_compaction_commit(output);
+        assert!(err.is_err(), "expected prepare_compaction_commit to fail");
+
+        // Restore journal.log and verify in-memory log + arena state is completely untouched.
+        std::fs::write(&jpath, &orig_journal).unwrap();
+        let mut locs_after = Vec::new();
+        st.arena
+            .for_each_leaf(|l| locs_after.push((l, st.arena.leaf_loc(l))));
+        let segs_after: Vec<(u32, u64)> = st
+            .log
+            .iter()
+            .map(|s| (s.id, s.live_bytes))
+            .collect();
+        assert_eq!(locs_before, locs_after);
+        assert_eq!(segs_before, segs_after);
+
+        // Subsequent commit and reopen from checkpoint + journal replay must succeed cleanly.
+        let r7 = st
+            .apply_ledger(7, &[], &[(keys[0], Some(vec![7u8; 512]))])
+            .unwrap();
+        drop(st);
+
+        let reopened = FlatState::open(cfg).unwrap();
+        assert_eq!(reopened.latest_seq(), 7);
+        assert_eq!(reopened.root_hash(), r7);
+        reopened.verify_all().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoint_rejects_inner_cycle_and_duplicate_garbage_and_falls_back_to_log() {
+        let dir = std::env::temp_dir().join(format!(
+            "bonneville-ckpt-validate-tree-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = FlatStateConfig::new(&dir);
+        cfg.sync = SyncMode::PerLedger;
+        cfg.retention = 4;
+        cfg.checkpoint_every = 0;
+
+        // Two keys sharing nibble 0 (0x10.. and 0x11..) force a depth-1 inner node under root.
+        let mut k1 = [0u8; 32];
+        k1[0] = 0x10;
+        let mut k2 = [0u8; 32];
+        k2[0] = 0x11;
+
+        let mut st = FlatState::create(cfg.clone()).unwrap();
+        st.apply_ledger(
+            1,
+            &[],
+            &[(k1, Some(vec![0xA1; 32])), (k2, Some(vec![0xA2; 32]))],
+        )
+        .unwrap();
+        let r2 = st
+            .apply_ledger(2, &[], &[(k1, Some(vec![0xB1; 32]))])
+            .unwrap();
+
+        // Case 1: duplicate index in garbage_leaf -> checkpoint must be rejected and rebuilt from log.
+        {
+            let mut bad_garbage = st.versions.back().unwrap().garbage_leaf.clone();
+            assert!(!bad_garbage.is_empty());
+            bad_garbage.push(bad_garbage[0]);
+            let saved = std::mem::replace(
+                &mut st.versions.back_mut().unwrap().garbage_leaf,
+                bad_garbage,
+            );
+            st.arena.materialize_free_lists();
+            let meta = crate::checkpoint::encode_meta(&st, None);
+            let snap = st.arena.snapshot();
+            crate::checkpoint::write_tmp_from_snapshot(&dir, &meta, &snap, true).unwrap();
+            std::fs::rename(
+                dir.join(crate::checkpoint::CHECKPOINT_TMP),
+                dir.join(CHECKPOINT_FILE),
+            )
+            .unwrap();
+            st.versions.back_mut().unwrap().garbage_leaf = saved;
+        }
+        drop(st);
+
+        let mut reopened = FlatState::open(cfg.clone()).unwrap();
+        assert!(
+            reopened.recovery_report().rebuilt_from_log,
+            "duplicate garbage_leaf checkpoint should fall back to log rebuild"
+        );
+        assert_eq!(reopened.latest_seq(), 2);
+        assert_eq!(reopened.root_hash(), r2);
+        reopened.verify_all().unwrap();
+
+        // Case 2: depth-1 inner node pointing to itself beneath a valid root hash.
+        {
+            let root = reopened.versions.back().unwrap().root;
+            let child = match reopened.arena.inner(root).branch(1) {
+                Slot::Inner(n) => n,
+                other => panic!("expected depth-1 inner node at nibble 1, got {other:?}"),
+            };
+            // Mutate `child` in-place to have child slot 0 be an inner pointer back to `child`
+            // (preserving `root`'s own stored hash so 1-level root check alone would not catch it).
+            let class = (child >> 28) as usize;
+            let idx = child & ((1u32 << 28) - 1);
+            let slot = reopened.arena.inner[class].slot_mut(idx);
+            // Layout: hash[0..32], mask[32..34], leaf_mask[34..36], children[36..]
+            let mask = u16::from_le_bytes(slot[32..34].try_into().unwrap());
+            let first_bit = 1u16 << mask.trailing_zeros();
+            let leaf_mask = u16::from_le_bytes(slot[34..36].try_into().unwrap()) & !first_bit;
+            slot[34..36].copy_from_slice(&leaf_mask.to_le_bytes());
+            slot[36..40].copy_from_slice(&child.to_le_bytes());
+
+            reopened.arena.materialize_free_lists();
+            let meta = crate::checkpoint::encode_meta(&reopened, None);
+            let snap = reopened.arena.snapshot();
+            crate::checkpoint::write_tmp_from_snapshot(&dir, &meta, &snap, true).unwrap();
+            std::fs::rename(
+                dir.join(crate::checkpoint::CHECKPOINT_TMP),
+                dir.join(CHECKPOINT_FILE),
+            )
+            .unwrap();
+        }
+        drop(reopened);
+
+        let reopened2 = FlatState::open(cfg).unwrap();
+        assert!(
+            reopened2.recovery_report().rebuilt_from_log,
+            "cyclic inner-node checkpoint should fall back to log rebuild"
+        );
+        assert_eq!(reopened2.latest_seq(), 2);
+        assert_eq!(reopened2.root_hash(), r2);
+        reopened2.verify_all().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_and_compaction_preserve_same_seq_replace_latest_ledger() {
+        let dir = std::env::temp_dir().join(format!(
+            "bonneville-close-replace-same-seq-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = FlatStateConfig::new(&dir);
+        cfg.sync = SyncMode::PerLedger;
+        cfg.segment_bytes = 2048;
+        cfg.retention = 8;
+        cfg.checkpoint_every = 0;
+
+        let make_header = |seq: u32, account_hash: Hash, close_time: u32| -> Vec<u8> {
+            let mut h = vec![0u8; 118];
+            h[0..4].copy_from_slice(&seq.to_be_bytes());
+            h[76..108].copy_from_slice(&account_hash);
+            h[112..116].copy_from_slice(&close_time.to_be_bytes());
+            h
+        };
+
+        let k1 = [0x21u8; 32];
+        let mut st = FlatState::create(cfg.clone()).unwrap();
+        let r5a = st
+            .apply_ledger_with_header(5, &[(k1, Some(vec![0x51; 64]))], |root| {
+                make_header(5, root, 1_000)
+            })
+            .unwrap();
+        st.checkpoint().unwrap();
+
+        // Replace seq 5 after checkpoint at seq 5, then close() must write a fresh checkpoint.
+        let r5b = st
+            .replace_latest_ledger(5, &[], &[(k1, Some(vec![0x52; 64]))])
+            .unwrap();
+        assert_ne!(r5a, r5b);
+        let hdr_b = make_header(5, r5b, 2_000);
+        assert_eq!(st.replace_latest_ledger(5, &hdr_b, &[]).unwrap(), r5b);
+        st.close().unwrap();
+
+        let mut reopened = FlatState::open(cfg.clone()).unwrap();
+        assert_eq!(reopened.recovery_report().replayed_ledgers, 0);
+        assert_eq!(reopened.latest_seq(), 5);
+        assert_eq!(reopened.root_hash(), r5b);
+        assert_eq!(reopened.header_at(5), Some(hdr_b.as_slice()));
+        reopened.verify_all().unwrap();
+
+        // Also test same-seq replacement during Phase 2 of background compaction:
+        // finalize_compaction_commit must preserve since_checkpoint >= 1 and close() must checkpoint.
+        for i in 0u8..8 {
+            let mut k = [0u8; 32];
+            k[0] = i + 10;
+            reopened
+                .apply_ledger(6 + u32::from(i), &[], &[(k, Some(vec![i; 512]))])
+                .unwrap();
+        }
+        let tip_seq = reopened.latest_seq();
+        let job = reopened
+            .begin_compaction(crate::CompactOptions {
+                force_all: true,
+                ..crate::CompactOptions::default()
+            })
+            .unwrap()
+            .expect("compaction job");
+        let output = job.execute().unwrap();
+        let pending = reopened.prepare_compaction_commit(output).unwrap();
+        pending.write_checkpoint_tmp().unwrap();
+
+        let r_rep = reopened
+            .replace_latest_ledger(tip_seq, &[], &[(k1, Some(vec![0x77; 64]))])
+            .unwrap();
+        reopened.finalize_compaction_commit(pending).unwrap();
+        assert!(
+            reopened.since_checkpoint >= 1,
+            "same-seq replacement during Phase 2 must keep since_checkpoint >= 1"
+        );
+        reopened.close().unwrap();
+
+        let reopened2 = FlatState::open(cfg).unwrap();
+        assert_eq!(reopened2.recovery_report().replayed_ledgers, 0);
+        assert_eq!(reopened2.latest_seq(), tip_seq);
+        assert_eq!(reopened2.root_hash(), r_rep);
+        reopened2.verify_all().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_and_reset_empty_remove_orphaned_state_checkpoint_tmps() {
+        let dir = std::env::temp_dir().join(format!(
+            "bonneville-orphan-state-ckpt-tmp-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = FlatStateConfig::new(&dir);
+        cfg.sync = SyncMode::PerLedger;
+
+        let k1 = [0x33u8; 32];
+        let mut st = FlatState::create(cfg.clone()).unwrap();
+        st.apply_ledger(1, &[], &[(k1, Some(vec![0x11; 32]))])
+            .unwrap();
+        st.close().unwrap();
+
+        let tmp0 = dir.join(crate::checkpoint::state_checkpoint_tmp_name(0));
+        let tmp7 = dir.join(crate::checkpoint::state_checkpoint_tmp_name(7));
+        std::fs::write(&tmp0, b"orphan-0").unwrap();
+        std::fs::write(&tmp7, b"orphan-7").unwrap();
+        assert!(tmp0.exists() && tmp7.exists());
+
+        let mut reopened = FlatState::open(cfg).unwrap();
+        assert!(!tmp0.exists(), "open() must remove checkpoint.state.0.tmp");
+        assert!(!tmp7.exists(), "open() must remove checkpoint.state.7.tmp");
+
+        let tmp9 = dir.join(crate::checkpoint::state_checkpoint_tmp_name(9));
+        std::fs::write(&tmp0, b"orphan-0b").unwrap();
+        std::fs::write(&tmp9, b"orphan-9").unwrap();
+        reopened
+            .reseed_bulk_load(2, &[], std::iter::once((k1, vec![0x22; 32])))
+            .unwrap();
+        assert!(
+            !tmp0.exists(),
+            "reset_empty() must remove checkpoint.state.0.tmp"
+        );
+        assert!(
+            !tmp9.exists(),
+            "reset_empty() must remove checkpoint.state.9.tmp"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn node_lookup_handle_latest_snapshot_populated_under_hash_index_off() {
+        let dir = std::env::temp_dir().join(format!(
+            "bonneville-lookup-snap-hash-off-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = FlatStateConfig::new(&dir);
+        cfg.sync = SyncMode::PerLedger;
+        cfg.hash_index = HashIndexMode::Off;
+
+        let k1 = [0x44u8; 32];
+        let v1 = vec![0xAB; 48];
+        let mut st = FlatState::create(cfg.clone()).unwrap();
+        let handle = st.node_lookup_handle();
+        assert!(handle.latest_snapshot().is_none());
+
+        let r1 = st
+            .apply_ledger(1, &[], &[(k1, Some(v1.clone()))])
+            .unwrap();
+        let snap = handle
+            .latest_snapshot()
+            .expect("latest_snapshot must be Some under HashIndexMode::Off");
+        assert_eq!(snap.seq(), 1);
+        assert_eq!(snap.root_hash(), r1);
+        assert_eq!(snap.get(&k1).unwrap(), Some(v1.clone()));
+        assert_eq!(handle.node_by_hash(&r1).unwrap(), None);
+        st.close().unwrap();
+
+        let reopened = FlatState::open(cfg).unwrap();
+        let snap2 = reopened
+            .node_lookup_handle()
+            .latest_snapshot()
+            .expect("latest_snapshot must be populated after open() under HashIndexMode::Off");
+        assert_eq!(snap2.seq(), 1);
+        assert_eq!(snap2.get(&k1).unwrap(), Some(v1));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn node_by_id_rejects_leaf_pointing_at_tombstone() {
+        let dir = std::env::temp_dir().join(format!(
+            "bonneville-node-by-id-tombstone-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = FlatStateConfig::new(&dir);
+        cfg.sync = SyncMode::PerLedger;
+
+        let mut k1 = [0u8; 32];
+        k1[0] = 0x10;
+        let mut k2 = [0u8; 32];
+        k2[0] = 0x20;
+
+        let mut st = FlatState::create(cfg).unwrap();
+        st.apply_ledger(
+            1,
+            &[],
+            &[(k1, Some(vec![0x11; 32])), (k2, Some(vec![0x22; 32]))],
+        )
+        .unwrap();
+        let pos_before_delete = st.log_position();
+        st.apply_ledger(2, &[], &[(k2, None)]).unwrap();
+
+        // The tombstone for k2 was written right at pos_before_delete.
+        let tomb_loc = Loc::new(pos_before_delete.0, pos_before_delete.1, padded_len(0));
+        assert!(st.log.read(tomb_loc).unwrap().is_tombstone());
+
+        let root = st.current_root();
+        let leaf = st.arena.find_leaf(root, &k1).expect("k1 leaf");
+        st.arena.set_leaf_loc(leaf, tomb_loc);
+
+        let id = NodeId::new(1, &k1);
+        let res = st.node_by_id(2, &id);
+        assert!(
+            matches!(res, Err(FlatStateError::Corrupt(_))),
+            "expected Corrupt when leaf points at tombstone, got {res:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

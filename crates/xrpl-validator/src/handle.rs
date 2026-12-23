@@ -179,6 +179,14 @@ pub(crate) fn build_published_tip(ledger_mgr: &LedgerManager) -> Arc<PublishedTi
     })
 }
 
+fn parse_numeric_ledger_index(val: &Value) -> Option<u32> {
+    match val {
+        Value::Number(n) => n.as_u64().and_then(|v| u32::try_from(v).ok()),
+        Value::String(s) => s.parse::<u32>().ok(),
+        _ => None,
+    }
+}
+
 fn resolve_published_snapshot(
     params: &Value,
     tip: &PublishedTip,
@@ -203,11 +211,9 @@ fn resolve_published_snapshot(
             .find(|(h, _)| h.hash256() == hash)
             .cloned();
     }
-    let seq = match params.get("ledger_index") {
-        Some(Value::Number(n)) => n.as_u64().and_then(|v| u32::try_from(v).ok()),
-        Some(Value::String(s)) => s.parse::<u32>().ok(),
-        _ => None,
-    }?;
+    let seq = params
+        .get("ledger_index")
+        .and_then(parse_numeric_ledger_index)?;
     tip.recent_snapshots
         .iter()
         .find(|(h, _)| h.ledger_seq == seq)
@@ -228,6 +234,7 @@ fn targets_published_validated_tip(params: &Value, tip: &PublishedTip) -> bool {
                 || (s == "closed"
                     && tip.lcl_seq == tip.validated_seq
                     && tip.lcl_hash == tip.validated_hash)
+                || s.parse::<u32>().ok() == Some(tip.validated_seq)
         }
         Some(Value::Number(n)) => n.as_u64() == Some(u64::from(tip.validated_seq)),
         Some(_) => false,
@@ -347,6 +354,7 @@ impl ValidatorHandle {
         proposed_tx_tx: tokio::sync::broadcast::Sender<Arc<String>>,
         validated_tip_rx: watch::Receiver<Arc<PublishedTip>>,
         rpc_metrics: Arc<RpcRuntimeMetrics>,
+        recent_tx_cache: Arc<RecentTxCache>,
         local_peer_addr: SocketAddr,
         node_public_key: NodePublicKey,
         validator_public_key: Option<NodePublicKey>,
@@ -362,7 +370,7 @@ impl ValidatorHandle {
             rpc_read_sem: Arc::new(Semaphore::new(MAX_INFLIGHT_RPC_READS)),
             rpc_write_sem: Arc::new(Semaphore::new(MAX_INFLIGHT_RPC_WRITES)),
             account_json_cache: Arc::new(AccountJsonCache::default()),
-            recent_tx_cache: Arc::new(RecentTxCache::default()),
+            recent_tx_cache,
             local_peer_addr,
             rpc_addr: None,
             node_public_key,
@@ -844,8 +852,7 @@ impl ValidatorHandle {
                         .filter(|h| tip.recent_validated.iter().any(|(_, rh)| rh == h))
                 } else if let Some(seq) = params
                     .get("ledger_index")
-                    .and_then(Value::as_u64)
-                    .and_then(|n| u32::try_from(n).ok())
+                    .and_then(parse_numeric_ledger_index)
                 {
                     tip.recent_validated
                         .iter()
@@ -1290,6 +1297,90 @@ mod tests {
         assert_eq!(bo_err.error, "tooBusy");
 
         drop(_held_reads);
+        running.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn numeric_string_ledger_index_targets_validated_tip_and_account_tx_offloads() {
+        let dir = temp_handle_dir("str_ledger_index");
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.rpc_addr = None;
+        cfg.peer_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.start_fresh = true;
+        let running = ValidatorNode::start(cfg).await.unwrap();
+        let handle = running.handle();
+
+        // 1. targets_published_validated_tip must recognize numeric-string ledger_index.
+        let tip = handle.validated_tip_rx.borrow().clone();
+        let tip_seq_str = tip.validated_seq.to_string();
+        assert!(targets_published_validated_tip(
+            &json!({ "ledger_index": tip_seq_str }),
+            &tip
+        ));
+        assert!(!targets_published_validated_tip(
+            &json!({ "ledger_index": (tip.validated_seq + 1).to_string() }),
+            &tip
+        ));
+
+        // 2. Public `ledger` with numeric-string ledger_index + transactions + expand succeeds.
+        let ledger_res = handle
+            .call_rpc(
+                "ledger",
+                json!({
+                    "ledger_index": tip.validated_seq.to_string(),
+                    "transactions": true,
+                    "expand": true
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ledger_res["status"], "success");
+        assert_eq!(ledger_res["validated"], true);
+        assert_eq!(ledger_res["ledger_index"], tip.validated_seq);
+
+        // 3. Direct NodeCommand::Ledger (non-open) and NodeCommand::AccountTx succeed off-loop.
+        let (tx, rx) = oneshot::channel();
+        handle
+            .cmd_tx
+            .send(QueuedCommand {
+                enqueued_at: Instant::now(),
+                cmd: NodeCommand::Ledger {
+                    params: json!({
+                        "ledger_index": tip.validated_seq.to_string(),
+                        "transactions": true,
+                        "expand": true
+                    }),
+                    reply: tx,
+                },
+            })
+            .await
+            .unwrap();
+        let cmd_ledger = rx.await.unwrap().unwrap();
+        assert_eq!(cmd_ledger["status"], "success");
+        assert_eq!(cmd_ledger["ledger_index"], tip.validated_seq);
+
+        let (tx, rx) = oneshot::channel();
+        handle
+            .cmd_tx
+            .send(QueuedCommand {
+                enqueued_at: Instant::now(),
+                cmd: NodeCommand::AccountTx {
+                    params: json!({
+                        "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+                        "ledger_index_min": -1,
+                        "ledger_index_max": -1
+                    }),
+                    reply: tx,
+                },
+            })
+            .await
+            .unwrap();
+        let cmd_acct_tx = rx.await.unwrap().unwrap();
+        assert_eq!(cmd_acct_tx["status"], "success");
+        assert!(cmd_acct_tx["transactions"].is_array());
+
         running.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }

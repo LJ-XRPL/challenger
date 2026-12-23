@@ -32,7 +32,7 @@ impl NodeRuntime {
                 let _ = reply.send(snap);
             }
             NodeCommand::Ledger { params, reply } => {
-                let _ = reply.send(self.handle_ledger_rpc(&params));
+                self.dispatch_ledger_rpc(params, reply);
             }
             NodeCommand::LedgerCurrent(reply) => {
                 let _ = reply.send(Ok(json!({
@@ -98,10 +98,34 @@ impl NodeRuntime {
                 ));
             }
             NodeCommand::AccountTx { params, reply } => {
-                let _ = reply.send(crate::rpc::history::account_tx(
-                    &mut self.ledger_mgr,
-                    &params,
-                ));
+                let bounds = self.ledger_mgr.validated_seq_bounds();
+                let (start, end) = match crate::rpc::history::parse_account_tx_range(bounds, &params)
+                {
+                    Ok(range) => range,
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                        return;
+                    }
+                };
+                let network_id = self.ledger_mgr.network_id().unwrap_or(0);
+                let store = self.ledger_mgr.tx_store();
+                let cache = std::sync::Arc::clone(&self.recent_tx_cache);
+                let validated_in_range = self.ledger_mgr.validated_hashes_in_range(start, end);
+                for (hash, hdr, tx_map) in self.ledger_mgr.pending_persist_validated_pairs() {
+                    if (start..=end).contains(&hdr.ledger_seq) {
+                        cache.insert_if_absent(hash, hdr, tx_map);
+                    }
+                }
+                tokio::task::spawn_blocking(move || {
+                    let _ = reply.send(crate::rpc::history::account_tx_from_store_with_bounds(
+                        network_id,
+                        store.as_ref(),
+                        cache.as_ref(),
+                        bounds,
+                        &validated_in_range,
+                        &params,
+                    ));
+                });
             }
             NodeCommand::AccountInfo { params, reply } => {
                 let defaults_current_for_queue = params.get("queue").and_then(Value::as_bool)
@@ -912,6 +936,125 @@ impl NodeRuntime {
                 }
             }
             Some(_) => Err(RpcError::lgr_idx_malformed("invalid ledger_index type")),
+        }
+    }
+
+    fn dispatch_ledger_rpc(
+        &mut self,
+        params: Value,
+        reply: tokio::sync::oneshot::Sender<Result<Value, RpcError>>,
+    ) {
+        let full = params.get("full").and_then(Value::as_bool).unwrap_or(false);
+        let accounts = full
+            || params
+                .get("accounts")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        if accounts {
+            let _ = reply.send(self.handle_ledger_rpc(&params));
+            return;
+        }
+
+        let has_hash = params.get("ledger_hash").is_some();
+        let has_index = params.get("ledger_index").is_some();
+        if has_hash && has_index {
+            let _ = reply.send(Err(RpcError::invalid_params(
+                "cannot specify both ledger_hash and ledger_index",
+            )));
+            return;
+        }
+
+        let target: Result<Option<(Hash256, bool)>, RpcError> =
+            if let Some(hash_val) = params.get("ledger_hash") {
+                match hash_val.as_str() {
+                    Some(hash_str) => match hash_str.parse::<Hash256>() {
+                        Ok(hash) => Ok(Some((hash, self.ledger_mgr.is_known_validated_hash(&hash)))),
+                        Err(_) => Err(RpcError::invalid_params("malformed ledger_hash")),
+                    },
+                    None => Err(RpcError::invalid_params("ledger_hash must be a string")),
+                }
+            } else {
+                let resolve_seq = |seq: u32| -> Result<Option<(Hash256, bool)>, RpcError> {
+                    if seq == 0 {
+                        return Err(RpcError::lgr_idx_malformed("ledger_index 0 is invalid"));
+                    }
+                    let hash = self
+                        .ledger_mgr
+                        .hash_for_seq(seq)
+                        .ok_or_else(|| RpcError::lgr_not_found("ledgerNotFound"))?;
+                    Ok(Some((hash, self.ledger_mgr.is_seq_validated(seq))))
+                };
+                match params.get("ledger_index") {
+                    None => Ok(None), // default "current" (open ledger)
+                    Some(Value::String(s)) => {
+                        if let Ok(seq) = s.parse::<u32>() {
+                            resolve_seq(seq)
+                        } else {
+                            match s.as_str() {
+                                "current" => Ok(None),
+                                "validated" => Ok(Some((self.ledger_mgr.validated().1, true))),
+                                "closed" => {
+                                    let (seq, hash) = self.ledger_mgr.lcl();
+                                    Ok(Some((hash, self.ledger_mgr.is_seq_validated(seq))))
+                                }
+                                other => Err(RpcError::lgr_idx_malformed(format!(
+                                    "unknown ledger_index `{other}`"
+                                ))),
+                            }
+                        }
+                    }
+                    Some(Value::Number(num)) => {
+                        if let Some(seq_u64) = num.as_u64() {
+                            match u32::try_from(seq_u64) {
+                                Ok(seq) => resolve_seq(seq),
+                                Err(_) => Err(RpcError::lgr_idx_malformed(
+                                    "ledger_index out of u32 range",
+                                )),
+                            }
+                        } else {
+                            Err(RpcError::lgr_idx_malformed("ledger_index must be >= 0"))
+                        }
+                    }
+                    Some(_) => Err(RpcError::lgr_idx_malformed("invalid ledger_index type")),
+                }
+            };
+
+        match target {
+            Err(e) => {
+                let _ = reply.send(Err(e));
+            }
+            Ok(None) => {
+                // Open ("current") ledger is purely in-memory on `self.open_view`.
+                let _ = reply.send(self.handle_ledger_rpc(&params));
+            }
+            Ok(Some((hash, validated))) => {
+                let net_id = self.cfg.network_id.unwrap_or(0);
+                if let Some((header, tx_map)) = self.ledger_mgr.get_cached_header_and_tx_map(&hash)
+                {
+                    tokio::task::spawn_blocking(move || {
+                        let _ = reply.send(crate::rpc::history::format_ledger_with_txs(
+                            &header, &tx_map, validated, net_id, &params,
+                        ));
+                    });
+                } else {
+                    let store = self.ledger_mgr.tx_store();
+                    let cache = std::sync::Arc::clone(&self.recent_tx_cache);
+                    tokio::task::spawn_blocking(move || {
+                        let res = crate::rpc::history::ledger_with_txs_from_store(
+                            store.as_ref(),
+                            hash,
+                            cache.as_ref(),
+                            validated,
+                            net_id,
+                            &params,
+                        )
+                        .and_then(|opt| {
+                            opt.ok_or_else(|| RpcError::lgr_not_found("ledgerNotFound"))
+                        });
+                        let _ = reply.send(res);
+                    });
+                }
+            }
         }
     }
 

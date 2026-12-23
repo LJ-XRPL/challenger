@@ -29,7 +29,9 @@ const MAX_RPC_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RPC_PUBLIC_CONNECTIONS: usize = 448;
 const MAX_RPC_ADMIN_CONNECTIONS: usize = 64;
 const MAX_RPC_CONNECTIONS_PER_IP: usize = 32;
-const MAX_STREAM_CONNECTIONS: usize = 32;
+const MAX_PUBLIC_STREAM_CONNECTIONS: usize = 32;
+const MAX_ADMIN_STREAM_CONNECTIONS: usize = 16;
+const MAX_PUBLIC_STREAMS_PER_IP: usize = 4;
 const RPC_KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const RPC_MAX_REQUESTS_PER_CONN: usize = 10_000;
 const RPC_READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -114,6 +116,58 @@ impl IpConnectionTracker {
             tracker: Arc::clone(self),
             ip: key,
         })
+    }
+
+    fn try_acquire_strict(self: &Arc<Self>, ip: IpAddr) -> Option<IpConnectionPermit> {
+        let key = normalize_tracker_ip(ip);
+        let mut guard = self.counts.lock().ok()?;
+        let entry = guard.entry(key).or_insert(0);
+        if *entry >= self.max_per_ip {
+            return None;
+        }
+        *entry += 1;
+        Some(IpConnectionPermit {
+            tracker: Arc::clone(self),
+            ip: key,
+        })
+    }
+}
+
+struct StreamLimits {
+    public_streams: Arc<Semaphore>,
+    admin_streams: Arc<Semaphore>,
+    per_ip_public_streams: Arc<IpConnectionTracker>,
+}
+
+struct StreamPermit {
+    _pool: tokio::sync::OwnedSemaphorePermit,
+    _per_ip: Option<IpConnectionPermit>,
+}
+
+impl StreamLimits {
+    fn new(max_public: usize, max_admin: usize, max_public_per_ip: usize) -> Self {
+        Self {
+            public_streams: Arc::new(Semaphore::new(max_public)),
+            admin_streams: Arc::new(Semaphore::new(max_admin)),
+            per_ip_public_streams: Arc::new(IpConnectionTracker::new(max_public_per_ip)),
+        }
+    }
+
+    fn try_acquire(&self, peer_ip: IpAddr, is_admin: bool) -> Option<StreamPermit> {
+        if is_admin {
+            let pool = Arc::clone(&self.admin_streams).try_acquire_owned().ok()?;
+            Some(StreamPermit {
+                _pool: pool,
+                _per_ip: None,
+            })
+        } else {
+            let per_ip = self.per_ip_public_streams.try_acquire_strict(peer_ip)?;
+            let pool = Arc::clone(&self.public_streams).try_acquire_owned().ok()?;
+            Some(StreamPermit {
+                _pool: pool,
+                _per_ip: Some(per_ip),
+            })
+        }
     }
 }
 
@@ -315,7 +369,11 @@ pub async fn spawn_rpc_server(
     let local_addr = listener.local_addr()?;
     let public_connections = Arc::new(Semaphore::new(MAX_RPC_PUBLIC_CONNECTIONS));
     let admin_connections = Arc::new(Semaphore::new(MAX_RPC_ADMIN_CONNECTIONS));
-    let streams = Arc::new(Semaphore::new(MAX_STREAM_CONNECTIONS));
+    let streams = Arc::new(StreamLimits::new(
+        MAX_PUBLIC_STREAM_CONNECTIONS,
+        MAX_ADMIN_STREAM_CONNECTIONS,
+        MAX_PUBLIC_STREAMS_PER_IP,
+    ));
     let per_ip = Arc::new(IpConnectionTracker::new(MAX_RPC_CONNECTIONS_PER_IP));
 
     let task = tokio::spawn(async move {
@@ -396,7 +454,7 @@ async fn handle_http_connection(
     is_admin: bool,
     peer_ip: IpAddr,
     bound_ip: IpAddr,
-    streams: Arc<Semaphore>,
+    streams: Arc<StreamLimits>,
 ) {
     let mut buf = Vec::with_capacity(2048);
     let mut resp_buf = Vec::with_capacity(2048);
@@ -470,7 +528,7 @@ async fn handle_http_connection(
                         .await;
                         return;
                     }
-                    let Ok(_stream_permit) = Arc::clone(&streams).try_acquire_owned() else {
+                    let Some(_stream_permit) = streams.try_acquire(peer_ip, req_is_admin) else {
                         let _ = write_http_response(
                             &mut stream,
                             503,
@@ -551,7 +609,7 @@ async fn handle_http_connection(
                         .await;
                         return;
                     }
-                    let Ok(_stream_permit) = Arc::clone(&streams).try_acquire_owned() else {
+                    let Some(_stream_permit) = streams.try_acquire(peer_ip, true) else {
                         let _ = write_http_response(
                             &mut stream,
                             503,
@@ -1341,13 +1399,23 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
     let path_find_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (pf_tx, mut pf_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
     let mut last_pushed_seq: u32 = tip_rx.borrow().validated_seq;
+    // Track client-frame idle timeout independently so outbound server pushes
+    // (ledgerClosed, transactions_proposed, path_find) cannot reset it indefinitely.
+    let idle_sleep = tokio::time::sleep(WS_READ_IDLE_TIMEOUT);
+    tokio::pin!(idle_sleep);
 
     loop {
         tokio::select! {
-            frame = tokio::time::timeout(WS_READ_IDLE_TIMEOUT, ws_buf.next_frame(stream)) => {
-                let Ok(Ok((opcode, payload))) = frame else {
+            () = &mut idle_sleep => {
+                break;
+            }
+            frame = ws_buf.next_frame(stream) => {
+                let Ok((opcode, payload)) = frame else {
                     break;
                 };
+                idle_sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + WS_READ_IDLE_TIMEOUT);
                 match opcode {
                     0x01 => {
                         let resp = process_ws_rpc_frame(
@@ -2936,6 +3004,91 @@ mod tests {
         .await;
         assert!(ws_head.starts_with("HTTP/1.1 403"), "head={ws_head}");
 
+        running.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stream_limits_isolate_admin_streams_and_cap_public_per_ip() {
+        let limits = StreamLimits::new(8, 4, 2);
+
+        // Single public IPv4 is capped at 2 (< global public cap of 8).
+        let pub1: IpAddr = "203.0.113.1".parse().unwrap();
+        let p1 = limits.try_acquire(pub1, false).expect("pub1 #1");
+        let p2 = limits.try_acquire(pub1, false).expect("pub1 #2");
+        assert!(
+            limits.try_acquire(pub1, false).is_none(),
+            "single public IP must be capped below global public stream limit"
+        );
+
+        // IPv6 /64 prefix shares the same per-IP public stream cap.
+        let v6a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let v6b: IpAddr = "2001:db8:1:2::2".parse().unwrap();
+        let v6c: IpAddr = "2001:db8:1:2::3".parse().unwrap();
+        let p3 = limits.try_acquire(v6a, false).expect("v6a #1");
+        let p4 = limits.try_acquire(v6b, false).expect("v6b #2");
+        assert!(
+            limits.try_acquire(v6c, false).is_none(),
+            "same IPv6 /64 must share per-IP public stream cap"
+        );
+
+        // Exhaust the remaining 4 global public permits from other public IPs.
+        let pub2: IpAddr = "203.0.113.2".parse().unwrap();
+        let pub3: IpAddr = "203.0.113.3".parse().unwrap();
+        let pub4: IpAddr = "203.0.113.4".parse().unwrap();
+        let p5 = limits.try_acquire(pub2, false).expect("pub2 #1");
+        let p6 = limits.try_acquire(pub2, false).expect("pub2 #2");
+        let p7 = limits.try_acquire(pub3, false).expect("pub3 #1");
+        let p8 = limits.try_acquire(pub3, false).expect("pub3 #2");
+        assert!(
+            limits.try_acquire(pub4, false).is_none(),
+            "global public stream pool should now be exhausted"
+        );
+
+        // Admin streams (SSE /api/events and admin /ws) remain completely isolated.
+        let admin_ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let a1 = limits.try_acquire(admin_ip, true).expect("admin #1");
+        let a2 = limits.try_acquire(admin_ip, true).expect("admin #2");
+        let a3 = limits.try_acquire(admin_ip, true).expect("admin #3");
+        let a4 = limits.try_acquire(admin_ip, true).expect("admin #4");
+        assert!(limits.try_acquire(admin_ip, true).is_none());
+
+        drop((p1, p2, p3, p4, p5, p6, p7, p8, a1, a2, a3, a4));
+        assert!(limits.try_acquire(pub1, false).is_some());
+    }
+
+    #[tokio::test]
+    async fn public_ws_per_ip_cap_enforced_with_503_too_many_streams() {
+        let dir = temp_dir("rpc_public_ws_cap");
+        // Restrict admin to a non-loopback IP so 127.0.0.1 is treated as a public peer.
+        let ini = "[server]\nport_rpc\n[port_rpc]\nip = 127.0.0.1\nport = 5005\nprotocol = http\nadmin = 10.255.255.1\n";
+        let mut cfg = ValidatorConfig::from_ini_str(ini, &dir).unwrap();
+        cfg.rpc_addr.as_mut().unwrap().set_port(0);
+        cfg.start_fresh = true;
+        let running = ValidatorNode::start(cfg).await.unwrap();
+        let addr = running.handle().rpc_addr().unwrap();
+
+        let ws_req = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        let mut open_streams = Vec::new();
+        for _ in 0..MAX_PUBLIC_STREAMS_PER_IP {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(ws_req.as_bytes()).await.unwrap();
+            let mut resp = [0u8; 512];
+            let n = s.read(&mut resp).await.unwrap();
+            let head = std::str::from_utf8(&resp[..n]).unwrap();
+            assert!(
+                head.starts_with("HTTP/1.1 101"),
+                "expected 101 Switching Protocols, got: {head}"
+            );
+            open_streams.push(s);
+        }
+
+        // Next public WS from the same IP must be rejected with 503 too_many_streams.
+        let (head, body) = raw_http_call(addr, ws_req).await;
+        assert!(head.starts_with("HTTP/1.1 503"), "head={head}");
+        assert!(body.contains("too_many_streams"), "body={body}");
+
+        drop(open_streams);
         running.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }

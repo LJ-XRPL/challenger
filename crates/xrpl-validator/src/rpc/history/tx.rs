@@ -267,6 +267,8 @@ where
     Ok(result)
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn account_tx(manager: &mut LedgerManager, params: &Value) -> Result<Value, RpcError> {
     let p = parse_account_tx_params(manager.validated_seq_bounds(), params)?;
     if (p.start..=p.end).any(|seq| !manager.is_seq_validated(seq)) {
@@ -283,6 +285,16 @@ pub(crate) fn account_tx(manager: &mut LedgerManager, params: &Value) -> Result<
     })
 }
 
+/// Parses and validates the requested `[start, end]` ledger range for `account_tx`
+/// without doing any I/O so the event loop can snapshot only the requested window.
+pub(crate) fn parse_account_tx_range(
+    bounds: (u32, u32),
+    params: &Value,
+) -> Result<(u32, u32), RpcError> {
+    let p = parse_account_tx_params(bounds, params)?;
+    Ok((p.start, p.end))
+}
+
 /// Off-loop `account_tx` served directly from `TxLedgerStore` (`&dyn NodeStore`) and
 /// [`RecentTxCache`] without touching the consensus loop or hydrating `state_map`.
 pub(crate) fn account_tx_from_store(
@@ -292,7 +304,6 @@ pub(crate) fn account_tx_from_store(
     recent_validated: &[(u32, Hash256)],
     params: &Value,
 ) -> Result<Value, RpcError> {
-    let seq_to_hash: HashMap<u32, Hash256> = recent_validated.iter().copied().collect();
     let bounds = recent_validated
         .iter()
         .fold((0u32, 0u32), |(min, max), &(seq, _)| {
@@ -302,6 +313,20 @@ pub(crate) fn account_tx_from_store(
                 (min.min(seq), max.max(seq))
             }
         });
+    account_tx_from_store_with_bounds(network_id, store, cache, bounds, recent_validated, params)
+}
+
+/// Off-loop `account_tx` with explicit global validated `bounds` and a pre-sliced
+/// `validated_in_range` map covering only the requested `[start, end]` window.
+pub(crate) fn account_tx_from_store_with_bounds(
+    network_id: u32,
+    store: &dyn NodeStore,
+    cache: &RecentTxCache,
+    bounds: (u32, u32),
+    validated_in_range: &[(u32, Hash256)],
+    params: &Value,
+) -> Result<Value, RpcError> {
+    let seq_to_hash: HashMap<u32, Hash256> = validated_in_range.iter().copied().collect();
     let p = parse_account_tx_params(bounds, params)?;
     if (p.start..=p.end).any(|seq| !seq_to_hash.contains_key(&seq)) {
         return Err(RpcError::lgr_not_found(
@@ -1610,6 +1635,17 @@ impl RecentTxCache {
         guard.indexed_order.push_back((ledger_hash, accounts));
     }
 
+    pub(crate) fn insert_if_absent(
+        &self,
+        ledger_hash: Hash256,
+        header: LedgerHeader,
+        tx_map: SHAMap,
+    ) {
+        if self.get_ledger(&ledger_hash).is_none() {
+            let _ = self.insert(ledger_hash, header, tx_map);
+        }
+    }
+
     pub(super) fn insert(
         &self,
         ledger_hash: Hash256,
@@ -1950,7 +1986,7 @@ pub(crate) fn format_ledger_tx_entry_versioned(
     }
 }
 
-fn format_ledger_with_txs(
+pub(crate) fn format_ledger_with_txs(
     header: &LedgerHeader,
     tx_map: &SHAMap,
     validated: bool,
@@ -2027,9 +2063,15 @@ fn format_ledger_with_txs(
         );
     }
 
+    const MAX_LEDGER_INLINE_TXS: usize = 4096;
     if transactions {
         let mut txs_json = Vec::new();
         for (key, payload) in tx_map.iter() {
+            if txs_json.len() >= MAX_LEDGER_INLINE_TXS {
+                return Err(RpcError::invalid_params(
+                    "ledger has too many transactions for inline expansion; query by tx hash or ledger_data",
+                ));
+            }
             txs_json.push(format_ledger_tx_entry_versioned(
                 key,
                 payload,

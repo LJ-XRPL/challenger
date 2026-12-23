@@ -305,7 +305,7 @@ fn parse_dir_page_marker(params: &Value) -> Result<Option<(Hash256, u64)>, RpcEr
     Ok(Some((obj_key, page_idx)))
 }
 
-fn peek_next_view_dir_entry(
+pub(super) fn peek_next_view_dir_entry(
     view: &OpenView,
     root_key: Hash256,
     start_page: u64,
@@ -684,12 +684,19 @@ pub(super) fn noripple_check(view: &OpenView, params: &Value) -> Result<Value, R
         .and_then(Value::as_u64)
         .unwrap_or(300)
         .clamp(10, MAX_SCAN_ENTRIES as u64) as usize;
+    let max_scan = MAX_SCAN_ENTRIES;
+    let _scan_permit = acquire_gateway_scan_permit()?;
     let mut scanned = 0usize;
+    let mut truncated = false;
     dir_for_each(view, &Keylet::owner_dir(&account), |_key, sle| {
-        scanned += 1;
-        if problems.len() >= limit || scanned > MAX_AGGREGATE_SCAN_ENTRIES {
+        if problems.len() >= limit {
             return Ok(false);
         }
+        if scanned >= max_scan {
+            truncated = true;
+            return Ok(false);
+        }
+        scanned += 1;
         if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::RippleState as u16) {
             if let (Some(low_lim), Some(high_lim), Some(bal)) = (
                 sle.get_amount(&sf::LOW_LIMIT),
@@ -756,9 +763,18 @@ pub(super) fn noripple_check(view: &OpenView, params: &Value) -> Result<Value, R
                 }
             }
         }
+        if problems.len() >= limit {
+            return Ok(false);
+        }
         Ok(true)
     })
     .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?;
+
+    if truncated && problems.len() < limit {
+        return Err(RpcError::internal(format!(
+            "noripple_check scan limit ({max_scan} entries) exceeded before completing directory scan"
+        )));
+    }
 
     let mut out = serde_json::Map::new();
     out.insert("problems".to_owned(), json!(problems));

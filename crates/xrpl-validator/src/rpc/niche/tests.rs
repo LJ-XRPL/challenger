@@ -1133,3 +1133,296 @@ fn account_channels_paginates_with_marker() {
     .unwrap_err();
     assert_eq!(bad_marker.error, "invalidParams");
 }
+
+#[test]
+fn noripple_check_bounds_directory_scan_on_large_gateway_account() {
+    let gateway = AccountId::from_bytes([0x41; 20]);
+    let mut state = SHAMap::new(SHAMapKind::State);
+
+    // Gateway account with DefaultRipple enabled (no account-level problem).
+    let mut acct = STObject::new();
+    acct.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+        .unwrap();
+    acct.set_account(sf::ACCOUNT, gateway).unwrap();
+    acct.set_amount(sf::BALANCE, STAmount::xrp(100_000_000).unwrap())
+        .unwrap();
+    acct.set_u32(sf::SEQUENCE, 1).unwrap();
+    acct.set_u32(sf::FLAGS, LSF_DEFAULT_RIPPLE).unwrap();
+    state
+        .put(Keylet::account(&gateway).key.0, serialize(&acct).unwrap())
+        .unwrap();
+
+    // Populate 2,000 RippleState trustlines across directory pages (32 per page).
+    // The first 1,999 are properly configured (no_ripple=false for gateway); the
+    // 2,000th (far past MAX_SCAN_ENTRIES=400) has no_ripple=true so we can prove
+    // noripple_check stops at MAX_SCAN_ENTRIES instead of traversing all 2,000.
+    let total_lines = 2_000usize;
+    let usd = Currency::from_iso("USD").unwrap();
+    let mut line_keys = Vec::with_capacity(total_lines);
+    for i in 0..total_lines {
+        let mut peer_bytes = [0x90u8; 20];
+        peer_bytes[16..20].copy_from_slice(&(i as u32 + 1).to_be_bytes());
+        let peer = AccountId::from_bytes(peer_bytes);
+        let kl = Keylet::ripple_state(&gateway, &peer, &usd);
+        let (low_acct, high_acct, gw_is_low) = if gateway.as_bytes() < peer.as_bytes() {
+            (gateway, peer, true)
+        } else {
+            (peer, gateway, false)
+        };
+        let mut rs = STObject::new();
+        rs.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+            .unwrap();
+        rs.set_amount(
+            sf::LOW_LIMIT,
+            STAmount::iou(1_000, 0, usd, low_acct).unwrap(),
+        )
+        .unwrap();
+        rs.set_amount(
+            sf::HIGH_LIMIT,
+            STAmount::iou(1_000, 0, usd, high_acct).unwrap(),
+        )
+        .unwrap();
+        rs.set_amount(
+            sf::BALANCE,
+            STAmount::iou(0, 0, usd, gateway).unwrap(),
+        )
+        .unwrap();
+        let flags = if i == total_lines - 1 {
+            if gw_is_low {
+                LSF_LOW_NO_RIPPLE
+            } else {
+                LSF_HIGH_NO_RIPPLE
+            }
+        } else {
+            0u32
+        };
+        rs.set_u32(sf::FLAGS, flags).unwrap();
+        state.put(kl.key.0, serialize(&rs).unwrap()).unwrap();
+        line_keys.push(kl.key);
+    }
+
+    let root_key = Keylet::owner_dir(&gateway).key;
+    let chunks: Vec<&[Hash256]> = line_keys.chunks(32).collect();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let page_idx = idx as u64;
+        let page_kl = if page_idx == 0 {
+            Keylet::unchecked(root_key)
+        } else {
+            Keylet::page(root_key, page_idx)
+        };
+        let mut dir = STObject::new();
+        dir.set_u16(
+            sf::LEDGER_ENTRY_TYPE,
+            LedgerEntryType::DirectoryNode.as_u16(),
+        )
+        .unwrap();
+        dir.set_h256(sf::ROOT_INDEX, root_key).unwrap();
+        dir.set_vector256(sf::INDEXES, chunk.to_vec()).unwrap();
+        if idx + 1 < chunks.len() {
+            dir.set_u64(sf::INDEX_NEXT, page_idx + 1).unwrap();
+        }
+        if idx > 0 {
+            dir.set_u64(sf::INDEX_PREVIOUS, page_idx - 1).unwrap();
+        }
+        state.put(page_kl.key.0, serialize(&dir).unwrap()).unwrap();
+    }
+
+    let header = LedgerHeader {
+        ledger_seq: 60,
+        ..LedgerHeader::default()
+    };
+    let view = OpenView::from_maps(
+        header.clone(),
+        state,
+        SHAMap::new(SHAMapKind::TransactionWithMeta),
+        Rules::default(),
+        FeeSettings::default(),
+        true,
+    );
+
+    // 1. Large gateway account exceeding MAX_SCAN_ENTRIES with < limit problems must fail
+    // closed with an explicit error rather than silently returning incomplete `problems: []`.
+    let err = run_niche_on_view(
+        "noripple_check",
+        &view,
+        &header,
+        false,
+        true,
+        &json!({ "account": gateway.to_base58(), "role": "gateway" }),
+    )
+    .expect_err("noripple_check must fail closed when scan limit is exceeded");
+    assert_eq!(err.error, "internal");
+    assert!(
+        err.message.contains("scan limit"),
+        "expected scan limit error, got: {}",
+        err.message
+    );
+
+    // 2. When `limit` problems are found within the scan cap (role=user sees no_ripple=false
+    // as a problem on every trustline), noripple_check succeeds with `limit` problems.
+    let ok = run_niche_on_view(
+        "noripple_check",
+        &view,
+        &header,
+        false,
+        true,
+        &json!({ "account": gateway.to_base58(), "role": "user", "limit": 10 }),
+    )
+    .unwrap();
+    assert_eq!(ok["problems"].as_array().unwrap().len(), 10);
+}
+
+#[test]
+fn nft_offers_validates_sell_flag_marker_and_seeks_directly_to_offer_node() {
+    let nft_id = Hash256::from_bytes([0x55; 32]);
+    let alice = AccountId::from_bytes([0x11; 20]);
+    let mut state = SHAMap::new(SHAMapKind::State);
+
+    let make_offer = |seed: u8, is_sell: bool, offer_node: u64| -> (Hash256, Vec<u8>) {
+        let key = Hash256::from_bytes([seed; 32]);
+        let mut sle = STObject::new();
+        sle.set_u16(
+            sf::LEDGER_ENTRY_TYPE,
+            LedgerEntryType::NFTokenOffer.as_u16(),
+        )
+        .unwrap();
+        sle.set_h256(sf::NFTOKEN_ID, nft_id).unwrap();
+        sle.set_account(sf::OWNER, alice).unwrap();
+        sle.set_amount(sf::AMOUNT, STAmount::xrp(1_000_000).unwrap())
+            .unwrap();
+        sle.set_u32(sf::FLAGS, if is_sell { LSF_SELL_NFTOKEN } else { 0 })
+            .unwrap();
+        sle.set_u64(sf::NFTOKEN_OFFER_NODE, offer_node).unwrap();
+        (key, serialize(&sle).unwrap())
+    };
+
+    // Buy offers across page 0 and page 1.
+    let (buy_p0, buy_p0_bytes) = make_offer(0xA0, false, 0);
+    let (buy_p1_a, buy_p1_a_bytes) = make_offer(0xA1, false, 1);
+    let (buy_p1_b, buy_p1_b_bytes) = make_offer(0xA2, false, 1);
+    // Sell offer on page 0 of the sell directory.
+    let (sell_p0, sell_p0_bytes) = make_offer(0xB0, true, 0);
+
+    for (k, b) in [
+        (buy_p0, buy_p0_bytes),
+        (buy_p1_a, buy_p1_a_bytes),
+        (buy_p1_b, buy_p1_b_bytes),
+        (sell_p0, sell_p0_bytes),
+    ] {
+        state.put(k.0, b).unwrap();
+    }
+
+    // Buy directory: page 0 -> page 1.
+    let buy_root = Keylet::nft_buys(&nft_id).key;
+    let mut buy_dir0 = STObject::new();
+    buy_dir0
+        .set_u16(
+            sf::LEDGER_ENTRY_TYPE,
+            LedgerEntryType::DirectoryNode.as_u16(),
+        )
+        .unwrap();
+    buy_dir0.set_h256(sf::ROOT_INDEX, buy_root).unwrap();
+    buy_dir0.set_vector256(sf::INDEXES, vec![buy_p0]).unwrap();
+    buy_dir0.set_u64(sf::INDEX_NEXT, 1).unwrap();
+    state
+        .put(buy_root.0, serialize(&buy_dir0).unwrap())
+        .unwrap();
+
+    let mut buy_dir1 = STObject::new();
+    buy_dir1
+        .set_u16(
+            sf::LEDGER_ENTRY_TYPE,
+            LedgerEntryType::DirectoryNode.as_u16(),
+        )
+        .unwrap();
+    buy_dir1.set_h256(sf::ROOT_INDEX, buy_root).unwrap();
+    buy_dir1
+        .set_vector256(sf::INDEXES, vec![buy_p1_a, buy_p1_b])
+        .unwrap();
+    buy_dir1.set_u64(sf::INDEX_PREVIOUS, 0).unwrap();
+    state
+        .put(
+            Keylet::page(buy_root, 1).key.0,
+            serialize(&buy_dir1).unwrap(),
+        )
+        .unwrap();
+
+    // Sell directory: page 0.
+    let sell_root = Keylet::nft_sells(&nft_id).key;
+    let mut sell_dir0 = STObject::new();
+    sell_dir0
+        .set_u16(
+            sf::LEDGER_ENTRY_TYPE,
+            LedgerEntryType::DirectoryNode.as_u16(),
+        )
+        .unwrap();
+    sell_dir0.set_h256(sf::ROOT_INDEX, sell_root).unwrap();
+    sell_dir0.set_vector256(sf::INDEXES, vec![sell_p0]).unwrap();
+    state
+        .put(sell_root.0, serialize(&sell_dir0).unwrap())
+        .unwrap();
+
+    let header = LedgerHeader {
+        ledger_seq: 61,
+        ..LedgerHeader::default()
+    };
+    let view = OpenView::from_maps(
+        header.clone(),
+        state,
+        SHAMap::new(SHAMapKind::TransactionWithMeta),
+        Rules::default(),
+        FeeSettings::default(),
+        true,
+    );
+
+    // 1. Passing a sell offer as marker to nft_buy_offers must fail with invalidParams.
+    let err_buy = run_niche_on_view(
+        "nft_buy_offers",
+        &view,
+        &header,
+        false,
+        true,
+        &json!({
+            "nft_id": nft_id.to_string(),
+            "marker": sell_p0.to_string(),
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(err_buy.error, "invalidParams");
+
+    // 2. Passing a buy offer as marker to nft_sell_offers must fail with invalidParams.
+    let err_sell = run_niche_on_view(
+        "nft_sell_offers",
+        &view,
+        &header,
+        false,
+        true,
+        &json!({
+            "nft_id": nft_id.to_string(),
+            "marker": buy_p0.to_string(),
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(err_sell.error, "invalidParams");
+
+    // 3. Resuming from a page-1 marker seeks directly to NFTokenOfferNode=1 and returns only page-1 offers.
+    let resumed = run_niche_on_view(
+        "nft_buy_offers",
+        &view,
+        &header,
+        false,
+        true,
+        &json!({
+            "nft_id": nft_id.to_string(),
+            "marker": buy_p1_a.to_string(),
+        }),
+    )
+    .unwrap();
+    let ids: Vec<&str> = resumed["offers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["nft_offer_index"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec![buy_p1_a.to_string(), buy_p1_b.to_string()]);
+}

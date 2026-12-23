@@ -1282,6 +1282,7 @@ mod tests {
             edge_verifier: RwLock::new(edge_verifier),
             verified_fee_cache: std::sync::Mutex::new(None),
             live_fee_cache: RwLock::new(None),
+            live_fee_refresh_lock: Mutex::new(()),
             recent_headers: RwLock::new(VecDeque::new()),
             recent_validations: RwLock::new(VecDeque::new()),
             latest_ledger_seq: AtomicU64::new(0),

@@ -475,15 +475,30 @@ impl SHAMap {
         depth: u32,
         fat_leaves: bool,
     ) -> Result<Vec<(SHAMapNodeID, Vec<u8>)>, SHAMapError> {
-        if self.root.is_empty() {
+        self.get_node_fat_bounded(wanted, depth, fat_leaves, usize::MAX, usize::MAX)
+    }
+
+    /// Serializes the node at `wanted` and optionally its subtree descendants up to
+    /// `depth` levels as `(SHAMapNodeID, wire_bytes)` pairs, stopping immediately once
+    /// `max_nodes` or `max_bytes` would be exceeded.
+    pub fn get_node_fat_bounded(
+        &self,
+        wanted: &SHAMapNodeID,
+        depth: u32,
+        fat_leaves: bool,
+        max_nodes: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<(SHAMapNodeID, Vec<u8>)>, SHAMapError> {
+        if self.root.is_empty() || max_nodes == 0 || max_bytes == 0 {
             return Ok(Vec::new());
         }
         let mut cur_id = SHAMapNodeID::root();
         let mut cur_inner: &InnerNode = &self.root;
+        let mut budget = FatBudget::new(max_nodes, max_bytes);
 
         if wanted.is_root() {
             let mut out = Vec::new();
-            collect_fat_inner(cur_id, cur_inner, depth, fat_leaves, &mut out)?;
+            collect_fat_inner(cur_id, cur_inner, depth, fat_leaves, &mut budget, &mut out)?;
             return Ok(out);
         }
 
@@ -497,14 +512,26 @@ impl SHAMap {
                 }
                 BranchSlot::Leaf(leaf) => {
                     if d + 1 == wanted.depth() && cur_id.is_prefix_of(&leaf.key) {
-                        return Ok(vec![(cur_id, leaf.serialize_for_wire())]);
+                        if leaf.data.len() > max_bytes {
+                            return Ok(Vec::new());
+                        }
+                        let mut out = Vec::new();
+                        budget.try_push(&mut out, cur_id, leaf.serialize_for_wire());
+                        return Ok(out);
                     }
                     return Ok(Vec::new());
                 }
                 BranchSlot::Inner(child_inner) => {
                     if d + 1 == wanted.depth() {
                         let mut out = Vec::new();
-                        collect_fat_inner(cur_id, child_inner, depth, fat_leaves, &mut out)?;
+                        collect_fat_inner(
+                            cur_id,
+                            child_inner,
+                            depth,
+                            fat_leaves,
+                            &mut budget,
+                            &mut out,
+                        )?;
                         return Ok(out);
                     }
                     cur_inner = child_inner;
@@ -687,21 +714,71 @@ where
     }
 }
 
+struct FatBudget {
+    max_nodes: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    exhausted: bool,
+}
+
+impl FatBudget {
+    const fn new(max_nodes: usize, max_bytes: usize) -> Self {
+        Self {
+            max_nodes,
+            max_bytes,
+            total_bytes: 0,
+            exhausted: false,
+        }
+    }
+
+    const fn remaining_bytes(&self) -> usize {
+        self.max_bytes.saturating_sub(self.total_bytes)
+    }
+
+    fn try_push(
+        &mut self,
+        out: &mut Vec<(SHAMapNodeID, Vec<u8>)>,
+        id: SHAMapNodeID,
+        wire: Vec<u8>,
+    ) -> bool {
+        if self.exhausted || out.len() >= self.max_nodes {
+            self.exhausted = true;
+            return false;
+        }
+        let Some(new_bytes) = self.total_bytes.checked_add(wire.len()) else {
+            self.exhausted = true;
+            return false;
+        };
+        if new_bytes > self.max_bytes {
+            self.exhausted = true;
+            return false;
+        }
+        self.total_bytes = new_bytes;
+        out.push((id, wire));
+        true
+    }
+}
+
 fn collect_fat_inner(
     id: SHAMapNodeID,
     inner: &InnerNode,
     depth: u32,
     fat_leaves: bool,
+    budget: &mut FatBudget,
     out: &mut Vec<(SHAMapNodeID, Vec<u8>)>,
 ) -> Result<(), SHAMapError> {
-    out.push((id, inner.serialize_for_wire()));
-    if depth == 0 {
+    if !budget.try_push(out, id, inner.serialize_for_wire()) {
         return Ok(());
     }
-    let single_child = inner.branch_count() == 1;
-    let next_depth = if single_child { depth } else { depth - 1 };
+    if depth == 0 || out.len() >= budget.max_nodes {
+        return Ok(());
+    }
+    let next_depth = depth - 1;
 
     for (branch, slot) in inner.branches.iter().enumerate() {
+        if budget.exhausted || out.len() >= budget.max_nodes {
+            break;
+        }
         match slot {
             BranchSlot::Empty => {}
             BranchSlot::Unloaded(hash) => {
@@ -709,15 +786,73 @@ fn collect_fat_inner(
             }
             BranchSlot::Leaf(leaf) => {
                 if fat_leaves {
+                    if leaf.data.len() > budget.remaining_bytes() {
+                        budget.exhausted = true;
+                        break;
+                    }
                     let child_id = id.child(branch as u8)?;
-                    out.push((child_id, leaf.serialize_for_wire()));
+                    if !budget.try_push(out, child_id, leaf.serialize_for_wire()) {
+                        break;
+                    }
                 }
             }
             BranchSlot::Inner(child_inner) => {
                 let child_id = id.child(branch as u8)?;
-                collect_fat_inner(child_id, child_inner, next_depth, fat_leaves, out)?;
+                collect_fat_inner(child_id, child_inner, next_depth, fat_leaves, budget, out)?;
             }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod fat_tests {
+    use super::*;
+
+    #[test]
+    fn get_node_fat_bounded_enforces_byte_and_node_caps() {
+        let mut map = SHAMap::new(SHAMapKind::State);
+        let payload = vec![0xABu8; 200 * 1024]; // 200 KiB per leaf
+        for i in 0u8..64 {
+            let mut key = [0u8; 32];
+            // Place all 64 leaves under branch 0 at root, fanned out across depth-1/depth-2.
+            key[0] = i / 16; // nibbles: 0x00..0x03 -> all share top nibble 0!
+            key[1] = (i % 16) << 4;
+            key[2] = i;
+            map.put(key, payload.clone()).unwrap();
+        }
+
+        let max_nodes = 16;
+        let max_bytes = 1_048_576; // 1 MiB
+        let nodes = map
+            .get_node_fat_bounded(&SHAMapNodeID::root(), 3, true, max_nodes, max_bytes)
+            .unwrap();
+        let total_bytes: usize = nodes.iter().map(|(_, w)| w.len()).sum();
+        assert!(!nodes.is_empty());
+        assert!(
+            nodes.len() <= max_nodes,
+            "returned {} nodes, expected <= {max_nodes}",
+            nodes.len()
+        );
+        assert!(
+            total_bytes <= max_bytes,
+            "returned {total_bytes} bytes, expected <= {max_bytes}"
+        );
+
+        // Node-count cap also stops traversal early.
+        let capped_nodes = map
+            .get_node_fat_bounded(&SHAMapNodeID::root(), 3, true, 3, usize::MAX)
+            .unwrap();
+        assert_eq!(capped_nodes.len(), 3);
+
+        // Zero budget returns empty immediately.
+        assert!(map
+            .get_node_fat_bounded(&SHAMapNodeID::root(), 3, true, 0, max_bytes)
+            .unwrap()
+            .is_empty());
+        assert!(map
+            .get_node_fat_bounded(&SHAMapNodeID::root(), 3, true, max_nodes, 0)
+            .unwrap()
+            .is_empty());
+    }
 }

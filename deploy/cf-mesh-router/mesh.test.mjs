@@ -716,3 +716,128 @@ test('extra trusted manifest origins do not displace built-in FALLBACK_NODES (e.
   assert.equal(calls.at(-1).hostname, 'gcc.lukejudges.com')
 })
 
+test('R2 /archive/ledgers_v3 and /archive/state_v3 frame suffix and open-ended Range as 206 and reject unsatisfiable ranges with 416', async () => {
+  const totalSize = 50000
+  const fullData = Buffer.alloc(totalSize, 0x42)
+  const mockArchive = {
+    async get(key, opts) {
+      if (key !== 'ledgers_v3/000032000.cpack' && key !== 'state_v3/000032000.cstate') {
+        return null
+      }
+      if (!opts?.range) {
+        return { size: totalSize, body: fullData }
+      }
+      const r = opts.range
+      if (typeof r.suffix === 'number') {
+        const len = Math.min(r.suffix, totalSize)
+        return {
+          size: totalSize,
+          range: { suffix: r.suffix },
+          body: fullData.subarray(totalSize - len),
+        }
+      }
+      if (typeof r.offset === 'number' && typeof r.length === 'number') {
+        if (r.offset >= totalSize) {
+          throw new Error('Range Not Satisfiable')
+        }
+        const slice = fullData.subarray(r.offset, Math.min(totalSize, r.offset + r.length))
+        return {
+          size: totalSize,
+          range: { offset: r.offset, length: slice.length },
+          body: slice,
+        }
+      }
+      if (typeof r.offset === 'number') {
+        if (r.offset >= totalSize) {
+          return {
+            size: totalSize,
+            range: { offset: r.offset },
+            body: new ReadableStream({ start(c) { c.close() } }),
+          }
+        }
+        const slice = fullData.subarray(r.offset)
+        return {
+          size: totalSize,
+          range: { offset: r.offset },
+          body: slice,
+        }
+      }
+      throw new Error('Unexpected range shape')
+    },
+  }
+
+  const { send } = await fixture([], undefined, mockArchive)
+
+  for (const route of ['/archive/ledgers_v3/000032000.cpack', '/archive/state_v3/000032000.cstate']) {
+    // Suffix range (footer/trailer read like bytes=-12020)
+    const suffixResp = await send(route, { headers: { Range: 'bytes=-12020' } })
+    assert.equal(suffixResp.status, 206, route + ' suffix')
+    assert.equal(suffixResp.headers.get('content-range'), `bytes ${totalSize - 12020}-${totalSize - 1}/${totalSize}`)
+    assert.equal(suffixResp.headers.get('content-length'), '12020')
+    assert.equal((await suffixResp.arrayBuffer()).byteLength, 12020)
+
+    // Open-ended range (bytes=40000-)
+    const openResp = await send(route, { headers: { Range: 'bytes=40000-' } })
+    assert.equal(openResp.status, 206, route + ' open-ended')
+    assert.equal(openResp.headers.get('content-range'), `bytes 40000-${totalSize - 1}/${totalSize}`)
+    assert.equal(openResp.headers.get('content-length'), '10000')
+    assert.equal((await openResp.arrayBuffer()).byteLength, 10000)
+
+    // Explicit bounded range (bytes=100-199)
+    const boundedResp = await send(route, { headers: { Range: 'bytes=100-199' } })
+    assert.equal(boundedResp.status, 206, route + ' bounded')
+    assert.equal(boundedResp.headers.get('content-range'), `bytes 100-199/${totalSize}`)
+    assert.equal(boundedResp.headers.get('content-length'), '100')
+    assert.equal((await boundedResp.arrayBuffer()).byteLength, 100)
+
+    // Unsatisfiable open-ended range (bytes=999999999-) -> 416
+    const oobResp = await send(route, { headers: { Range: 'bytes=999999999-' } })
+    assert.equal(oobResp.status, 416, route + ' oob')
+    assert.equal(oobResp.headers.get('content-range'), `bytes */${totalSize}`)
+
+    // Invalid / zero-length / multi-range -> 416
+    for (const badRange of ['bytes=-0', 'bytes=500-100', 'bytes=0-1,2-3', 'items=0-10', 'bytes=-']) {
+      const badResp = await send(route, { headers: { Range: badRange } })
+      assert.equal(badResp.status, 416, `${route} ${badRange}`)
+    }
+  }
+})
+
+test('R2 /archive/ledgers_v3 and /archive/state_v3 return 502 upstream_storage_error (not 416) on R2 storage exceptions', async () => {
+  const failingArchive = {
+    async get() {
+      throw new Error('R2 backend timeout')
+    },
+  }
+  const { send } = await fixture([], undefined, failingArchive)
+
+  for (const route of ['/archive/ledgers_v3/000032000.cpack', '/archive/state_v3/000032000.cstate']) {
+    // Non-ranged request must return 502 (never 416)
+    const plainResp = await send(route)
+    assert.equal(plainResp.status, 502, route + ' non-ranged')
+    assert.deepEqual(await plainResp.json(), { error: 'upstream_storage_error' })
+
+    // Ranged request hitting a storage exception must also return 502 (not 416)
+    const rangedResp = await send(route, { headers: { Range: 'bytes=-12020' } })
+    assert.equal(rangedResp.status, 502, route + ' ranged storage failure')
+    assert.deepEqual(await rangedResp.json(), { error: 'upstream_storage_error' })
+  }
+
+  // Explicit R2 416/unsatisfiable range exception on a ranged request still maps to 416,
+  // while the same exception on a non-ranged request still maps to 502.
+  const rangeErrorArchive = {
+    async get() {
+      const err = new Error('Range Not Satisfiable')
+      err.status = 416
+      throw err
+    },
+  }
+  const { send: sendRangeErr } = await fixture([], undefined, rangeErrorArchive)
+  for (const route of ['/archive/ledgers_v3/000032000.cpack', '/archive/state_v3/000032000.cstate']) {
+    const rangedResp = await sendRangeErr(route, { headers: { Range: 'bytes=100-200' } })
+    assert.equal(rangedResp.status, 416, route + ' explicit R2 range error')
+    const plainResp = await sendRangeErr(route)
+    assert.equal(plainResp.status, 502, route + ' non-ranged never 416')
+  }
+})
+

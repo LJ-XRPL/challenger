@@ -415,7 +415,58 @@ pub struct ProposalResult {
     pub total_verified_proposals: u64,
 }
 
+/// Packs `TMProposeSet` fields into the compact binary wire format used by frame tag `0x04`,
+/// rejecting oversized public keys, oversized signatures, or frames exceeding `MAX_PROPOSAL_BYTES`.
+pub fn try_pack_proposal_wire(
+    propose_seq: u32,
+    close_time: u32,
+    previous_ledger: &[u8; 32],
+    current_tx_hash: &[u8; 32],
+    node_pub_key: &[u8],
+    signature: &[u8],
+) -> Result<Vec<u8>, LightError> {
+    let pk_len = u8::try_from(node_pub_key.len()).map_err(|_| {
+        LightError::Encoding(format!(
+            "proposal node_pub_key length {} exceeds u8::MAX ({})",
+            node_pub_key.len(),
+            u8::MAX
+        ))
+    })?;
+    let sig_len = u16::try_from(signature.len()).map_err(|_| {
+        LightError::Encoding(format!(
+            "proposal signature length {} exceeds u16::MAX ({})",
+            signature.len(),
+            u16::MAX
+        ))
+    })?;
+    let total_len = 75usize
+        .checked_add(node_pub_key.len())
+        .and_then(|n| n.checked_add(signature.len()))
+        .ok_or_else(|| LightError::Encoding("proposal wire length overflow".to_owned()))?;
+    if total_len > MAX_PROPOSAL_BYTES {
+        return Err(LightError::Encoding(format!(
+            "proposal wire length {total_len} exceeds {MAX_PROPOSAL_BYTES}-byte limit"
+        )));
+    }
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&propose_seq.to_be_bytes());
+    out.extend_from_slice(&close_time.to_be_bytes());
+    out.extend_from_slice(previous_ledger);
+    out.extend_from_slice(current_tx_hash);
+    out.push(pk_len);
+    out.extend_from_slice(node_pub_key);
+    out.extend_from_slice(&sig_len.to_be_bytes());
+    out.extend_from_slice(signature);
+    Ok(out)
+}
+
 /// Packs `TMProposeSet` fields into the compact binary wire format used by frame tag `0x04`.
+///
+/// # Panics
+///
+/// Panics if `node_pub_key` exceeds `u8::MAX`, `signature` exceeds `u16::MAX`, or the
+/// resulting frame exceeds `MAX_PROPOSAL_BYTES`. Prefer [`try_pack_proposal_wire`] for
+/// untrusted peer input.
 #[must_use]
 pub fn pack_proposal_wire(
     propose_seq: u32,
@@ -425,16 +476,15 @@ pub fn pack_proposal_wire(
     node_pub_key: &[u8],
     signature: &[u8],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(75 + node_pub_key.len() + signature.len());
-    out.extend_from_slice(&propose_seq.to_be_bytes());
-    out.extend_from_slice(&close_time.to_be_bytes());
-    out.extend_from_slice(previous_ledger);
-    out.extend_from_slice(current_tx_hash);
-    out.push(node_pub_key.len() as u8);
-    out.extend_from_slice(node_pub_key);
-    out.extend_from_slice(&(signature.len() as u16).to_be_bytes());
-    out.extend_from_slice(signature);
-    out
+    try_pack_proposal_wire(
+        propose_seq,
+        close_time,
+        previous_ledger,
+        current_tx_hash,
+        node_pub_key,
+        signature,
+    )
+    .expect("proposal wire fields exceed length limits")
 }
 
 type ProposalRoundMap = HashMap<NodePublicKey, (u32, [u8; 32], u32)>;
@@ -529,6 +579,11 @@ impl LightVerifier {
                 "publisher key has been revoked".to_owned(),
             ));
         }
+        if now_ripple_epoch == 0 {
+            return Err(LightError::Verification(
+                "current Ripple epoch timestamp cannot be zero".to_owned(),
+            ));
+        }
         let env: UnlEnvelope = serde_json::from_str(unl_json)
             .map_err(|e| LightError::Encoding(format!("invalid UNL JSON: {e}")))?;
         let global = Manifest::from_base64(&env.manifest).ok_or_else(|| {
@@ -619,7 +674,8 @@ impl LightVerifier {
             let Ok(list) = serde_json::from_slice::<UnlList>(&raw_blob) else {
                 continue;
             };
-            if list.effective <= now_ripple_epoch
+            if list.effective < list.expiration
+                && list.effective <= now_ripple_epoch
                 && now_ripple_epoch < list.expiration
                 && best
                     .as_ref()
@@ -823,12 +879,14 @@ impl LightVerifier {
         }
 
         if in_unl {
+            let quorum_required = self.quorum_required();
             if !self.proposals_by_prev.contains_key(&previous_ledger) {
-                evict_fifo_map(
+                evict_proposals_bucket(
                     &mut self.proposals_by_prev,
                     &mut self.proposals_order,
                     16,
-                    None,
+                    self.latest_quorum_hash,
+                    quorum_required,
                 );
                 self.proposals_order.push_back(previous_ledger);
             }
@@ -877,7 +935,14 @@ impl LightVerifier {
             converged,
             total_verified_proposals: self.total_verified_proposals,
         };
-        if in_unl {
+        if in_unl
+            && should_replace_latest_proposal_round(
+                self.latest_proposal_round.as_ref(),
+                &res,
+                previous_ledger,
+                self.latest_quorum_hash,
+            )
+        {
             self.latest_proposal_round = Some(res.clone());
         }
         Ok(res)
@@ -1710,6 +1775,108 @@ impl LightVerifier {
         }
         self.manifests.insert(m.master, m);
         true
+    }
+}
+
+fn proposal_round_leading_count(round: &ProposalRoundMap) -> usize {
+    let mut counts: HashMap<[u8; 32], usize> = HashMap::new();
+    let mut leading = 0usize;
+    for &(_, tx_hash, _) in round.values() {
+        let c = counts.entry(tx_hash).or_default();
+        *c += 1;
+        if *c > leading {
+            leading = *c;
+        }
+    }
+    leading
+}
+
+fn evict_proposals_bucket(
+    map: &mut HashMap<[u8; 32], ProposalRoundMap>,
+    order: &mut VecDeque<[u8; 32]>,
+    cap: usize,
+    keep: Option<[u8; 32]>,
+    quorum_required: usize,
+) {
+    const MAX_RETAINED_CONVERGED_ROUNDS: usize = 4;
+    let max_converged = MAX_RETAINED_CONVERGED_ROUNDS.min(cap / 2);
+
+    while map.len() >= cap {
+        order.retain(|k| map.contains_key(k));
+
+        let mut converged_buckets: usize = 0;
+        let mut oldest_converged: Option<usize> = None;
+        let mut best_non_converged: Option<(usize, (usize, usize))> = None;
+        let mut best_any: Option<(usize, (usize, usize))> = None;
+
+        for (idx, k) in order.iter().enumerate() {
+            let Some(round) = map.get(k) else {
+                continue;
+            };
+            let total = round.len();
+            let leading = proposal_round_leading_count(round);
+            let score = (total, leading);
+            let is_converged = quorum_required > 0 && leading >= quorum_required;
+            if is_converged {
+                converged_buckets += 1;
+            }
+            if keep == Some(*k) {
+                continue;
+            }
+            if is_converged && oldest_converged.is_none() {
+                oldest_converged = Some(idx);
+            }
+            if !is_converged && best_non_converged.is_none_or(|(_, best)| score < best) {
+                best_non_converged = Some((idx, score));
+            }
+            if best_any.is_none_or(|(_, best)| score < best) {
+                best_any = Some((idx, score));
+            }
+        }
+
+        let victim_idx = if converged_buckets > max_converged {
+            oldest_converged.or_else(|| best_non_converged.or(best_any).map(|(idx, _)| idx))
+        } else {
+            best_non_converged.or(best_any).map(|(idx, _)| idx)
+        };
+        let Some(victim_idx) = victim_idx else {
+            break;
+        };
+        if let Some(victim) = order.remove(victim_idx) {
+            map.remove(&victim);
+        } else {
+            break;
+        }
+    }
+}
+
+fn should_replace_latest_proposal_round(
+    current: Option<&ProposalResult>,
+    candidate: &ProposalResult,
+    candidate_prev: [u8; 32],
+    latest_quorum_hash: Option<[u8; 32]>,
+) -> bool {
+    let Some(cur) = current else {
+        return true;
+    };
+    if candidate.previous_ledger == cur.previous_ledger {
+        return true;
+    }
+    if candidate.converged {
+        return true;
+    }
+    if latest_quorum_hash == Some(candidate_prev) {
+        return true;
+    }
+    if cur.converged {
+        return false;
+    }
+    let cur_matches_quorum =
+        latest_quorum_hash.is_some_and(|h| cur.previous_ledger == hex::encode(h).to_uppercase());
+    if cur_matches_quorum {
+        candidate.total_proposers > cur.total_proposers
+    } else {
+        candidate.total_proposers >= cur.total_proposers
     }
 }
 
@@ -3817,5 +3984,174 @@ mod tests {
         let res = verifier.verify_validation_bytes_at(&v4, 203).unwrap();
         assert!(res.quorum_met);
         assert_eq!(res.quorum_count, 4);
+    }
+
+    #[test]
+    fn single_compromised_validator_cannot_evict_honest_proposal_round_or_overwrite_latest() {
+        let pub_m = make_keypair(200);
+        let pub_e = make_keypair(201);
+        // 5-validator UNL => quorum_required = 4.
+        let vals: Vec<_> = (0..5u8)
+            .map(|i| (make_keypair(210 + i * 2), make_keypair(211 + i * 2)))
+            .collect();
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+        let entries: Vec<_> = vals
+            .iter()
+            .map(|(m, e)| {
+                let man = make_manifest_bytes(&m.0, &m.1, Some((&e.0, &e.1)), 1);
+                (&m.1, Some(man))
+            })
+            .collect();
+        let unl = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            1,
+            1,
+            5000,
+            &entries,
+        );
+        verifier.ingest_unl(&unl, 200).unwrap();
+        assert_eq!(verifier.quorum_required(), 4);
+
+        let sign_proposal = |sk: &NodePrivateKey,
+                             pk: &NodePublicKey,
+                             seq: u32,
+                             close_time: u32,
+                             prev: [u8; 32],
+                             tx_set: [u8; 32]| {
+            let mut body = [0u8; 72];
+            body[0..4].copy_from_slice(&seq.to_be_bytes());
+            body[4..8].copy_from_slice(&close_time.to_be_bytes());
+            body[8..40].copy_from_slice(&prev);
+            body[40..72].copy_from_slice(&tx_set);
+            let sig = sk
+                .sign_prefixed(KeyType::Ed25519, HashPrefix::Proposal, &[&body])
+                .unwrap();
+            try_pack_proposal_wire(seq, close_time, &prev, &tx_set, pk.as_bytes(), &sig.0).unwrap()
+        };
+
+        // 3 honest validators propose for honest_prev.
+        let honest_prev = [0xAAu8; 32];
+        let honest_tx_set = [0xBBu8; 32];
+        for (_, e) in vals.iter().take(3) {
+            let wire = sign_proposal(&e.0, &e.1, 1, 200, honest_prev, honest_tx_set);
+            let res = verifier.verify_proposal_bytes_at(&wire, Some(200)).unwrap();
+            assert!(res.in_unl);
+            assert!(!res.converged);
+        }
+        assert_eq!(
+            verifier.latest_proposal_round().unwrap().previous_ledger,
+            hex::encode(honest_prev).to_uppercase()
+        );
+        assert_eq!(
+            verifier.latest_proposal_round().unwrap().total_proposers,
+            3
+        );
+
+        // Compromised validator 4 spams 16 distinct bogus previous_ledger hashes.
+        let (_, bad_e) = &vals[4];
+        for i in 0..16u32 {
+            let mut bogus_prev = [0x99u8; 32];
+            bogus_prev[..4].copy_from_slice(&i.to_be_bytes());
+            let wire = sign_proposal(&bad_e.0, &bad_e.1, 1, 201, bogus_prev, [0xCCu8; 32]);
+            let res = verifier.verify_proposal_bytes_at(&wire, Some(201)).unwrap();
+            assert!(res.in_unl);
+            assert!(!res.converged);
+        }
+
+        // Honest round must still retain 3 proposers and remain latest_proposal_round.
+        assert_eq!(
+            verifier
+                .proposals_by_prev
+                .get(&honest_prev)
+                .map(HashMap::len),
+            Some(3)
+        );
+        assert_eq!(
+            verifier.latest_proposal_round().unwrap().previous_ledger,
+            hex::encode(honest_prev).to_uppercase()
+        );
+        assert_eq!(
+            verifier.latest_proposal_round().unwrap().total_proposers,
+            3
+        );
+
+        // 4th honest validator arrives and converges the honest round.
+        let wire4 = sign_proposal(&vals[3].1 .0, &vals[3].1 .1, 1, 202, honest_prev, honest_tx_set);
+        let res4 = verifier
+            .verify_proposal_bytes_at(&wire4, Some(202))
+            .unwrap();
+        assert!(res4.converged);
+        assert_eq!(res4.leading_proposers, 4);
+        assert!(verifier.latest_proposal_round().unwrap().converged);
+    }
+
+    #[test]
+    fn ingest_unl_rejects_zero_timestamp_and_expired_or_inverted_bounds() {
+        let pub_m = make_keypair(220);
+        let pub_e = make_keypair(221);
+        let val = (make_keypair(222), make_keypair(223));
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+
+        let man = make_manifest_bytes(&val.0 .0, &val.0 .1, Some((&val.1 .0, &val.1 .1)), 1);
+        // Valid signed v1 UNL JSON omitting `effective` (defaults to 0) with expiration = 500.
+        let unl = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            1,
+            1,
+            500,
+            &[(&val.0 .1, Some(man))],
+        );
+
+        // now_ripple_epoch == 0 must fail closed and leave unl_count() == 0.
+        let err = verifier.ingest_unl(&unl, 0).unwrap_err();
+        assert!(matches!(err, LightError::Verification(_)));
+        assert_eq!(verifier.unl_count(), 0);
+
+        // Expired timestamp (now >= expiration) must fail.
+        let err = verifier.ingest_unl(&unl, 500).unwrap_err();
+        assert!(matches!(err, LightError::Verification(_)));
+        assert_eq!(verifier.unl_count(), 0);
+
+        // Valid timestamp succeeds.
+        assert!(verifier.ingest_unl(&unl, 200).is_ok());
+        assert_eq!(verifier.unl_count(), 1);
+    }
+
+    #[test]
+    fn try_pack_proposal_wire_rejects_oversized_pubkey_and_signature() {
+        let val = make_keypair(230);
+        let prev = [0x11u8; 32];
+        let tx_set = [0x22u8; 32];
+        let mut body = [0u8; 72];
+        body[0..4].copy_from_slice(&1u32.to_be_bytes());
+        body[4..8].copy_from_slice(&200u32.to_be_bytes());
+        body[8..40].copy_from_slice(&prev);
+        body[40..72].copy_from_slice(&tx_set);
+        let sig = val
+            .0
+            .sign_prefixed(KeyType::Ed25519, HashPrefix::Proposal, &[&body])
+            .unwrap();
+
+        // 289-byte pubkey wraps to 33 as u8 and embeds a valid length+signature in the overflow.
+        let mut forged_pk = Vec::with_capacity(289);
+        forged_pk.extend_from_slice(val.1.as_bytes());
+        forged_pk.extend_from_slice(&(sig.0.len() as u16).to_be_bytes());
+        forged_pk.extend_from_slice(&sig.0);
+        forged_pk.resize(289, 0u8);
+
+        let err = try_pack_proposal_wire(1, 200, &prev, &tx_set, &forged_pk, &[]).unwrap_err();
+        assert!(matches!(err, LightError::Encoding(_)));
+
+        // Oversized signature (> u16::MAX and > MAX_PROPOSAL_BYTES) rejected.
+        let big_sig = vec![0xAAu8; usize::from(u16::MAX) + 1];
+        let err = try_pack_proposal_wire(1, 200, &prev, &tx_set, val.1.as_bytes(), &big_sig)
+            .unwrap_err();
+        assert!(matches!(err, LightError::Encoding(_)));
+
+        // Valid lengths succeed.
+        let ok = try_pack_proposal_wire(1, 200, &prev, &tx_set, val.1.as_bytes(), &sig.0).unwrap();
+        assert_eq!(ok.len(), 75 + val.1.as_bytes().len() + sig.0.len());
     }
 }

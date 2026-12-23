@@ -634,7 +634,22 @@ impl VpnExitState {
                 "exit node missing --vpn-wg-pubkey configuration".to_string(),
             )
         })?;
-        if client_pubkey == server_pubkey {
+        let server_pubkey_trimmed = server_pubkey.trim();
+        let same_as_server = if let (Some(c_bytes), Some(mut s_bytes)) = (
+            b64_decode_32_canonical(&client_pubkey),
+            b64_decode_32_canonical(server_pubkey_trimmed),
+        ) {
+            s_bytes[31] &= 0x7f;
+            if is_non_canonical_curve25519_u(&s_bytes) {
+                let reduced = s_bytes[0].wrapping_sub(0xed);
+                s_bytes = [0u8; 32];
+                s_bytes[0] = reduced;
+            }
+            ct_eq_bytes(&c_bytes, &s_bytes)
+        } else {
+            client_pubkey == server_pubkey_trimmed
+        };
+        if same_as_server {
             return Err((
                 400,
                 "INVALID_WG_PUBKEY",
@@ -1109,16 +1124,26 @@ pub fn is_valid_wg_interface(s: &str) -> bool {
             .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// Returns true if the 32-byte little-endian Curve25519 u-coordinate is non-canonical
+/// (bit 255 set, or value >= p = 2^255 - 19).
+fn is_non_canonical_curve25519_u(bytes: &[u8; 32]) -> bool {
+    if (bytes[31] & 0x80) != 0 {
+        return true;
+    }
+    bytes[31] == 0x7f && bytes[1..31].iter().all(|&b| b == 0xff) && bytes[0] >= 0xed
+}
+
 /// Strictly validates a canonical 44-char Base64 WireGuard Curve25519 public key:
 /// - Exact canonical Base64 decoding to 32 bytes (re-encode matches input byte-for-byte)
+/// - Rejects non-canonical Curve25519 u-coordinates (bit 255 set or u >= 2^255 - 19)
 /// - Rejects all-zero and known Curve25519 low-order / small-subgroup points.
 pub fn is_valid_wg_pubkey_b64(s: &str) -> bool {
-    let Some(mut decoded) = b64_decode_32_canonical(s) else {
+    let Some(decoded) = b64_decode_32_canonical(s) else {
         return false;
     };
-    // Per RFC 7748 Section 5, X25519 clears bit 255 before scalar multiplication;
-    // mask bit 255 here so setting the MSB cannot bypass the low-order point check.
-    decoded[31] &= 0x7f;
+    if is_non_canonical_curve25519_u(&decoded) {
+        return false;
+    }
     !CURVE25519_LOW_ORDER_POINTS
         .iter()
         .any(|bad| ct_eq_bytes(&decoded, bad))
@@ -1270,6 +1295,10 @@ mod tests {
         let mut raw = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut raw);
         raw[0] |= 2;
+        raw[31] &= 0x7f;
+        if raw[31] == 0x7f {
+            raw[31] = 0x7e;
+        }
         b64_encode(&raw)
     }
 
@@ -1861,5 +1890,58 @@ mod tests {
             "expected reap_expired to invoke wg remove, log was: {log}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn non_canonical_curve25519_pubkeys_rejected_for_self_peer_and_validation() {
+        let server_pk = random_valid_pubkey();
+        let mut alias_bytes = b64_decode_32_canonical(&server_pk).unwrap();
+        assert_eq!(alias_bytes[31] & 0x80, 0);
+        alias_bytes[31] |= 0x80;
+        let alias_b64 = b64_encode(&alias_bytes);
+
+        // Bit-255 set alias must be rejected by is_valid_wg_pubkey_b64 and create_session.
+        assert!(!is_valid_wg_pubkey_b64(&alias_b64));
+
+        // Non-canonical u = (2^255 - 19) + 5 = 2^255 - 14 must also be rejected.
+        let mut ge_p = [0xffu8; 32];
+        ge_p[0] = 0xed + 5;
+        ge_p[31] = 0x7f;
+        let ge_p_b64 = b64_encode(&ge_p);
+        assert!(!is_valid_wg_pubkey_b64(&ge_p_b64));
+
+        // Exact p = 2^255 - 19 must be rejected, while p - 1 = 2^255 - 20 is canonical.
+        let mut eq_p = [0xffu8; 32];
+        eq_p[0] = 0xed;
+        eq_p[31] = 0x7f;
+        assert!(!is_valid_wg_pubkey_b64(&b64_encode(&eq_p)));
+
+        let cfg = VpnExitConfig {
+            enabled: true,
+            free_preview: true,
+            wg_manage: false,
+            endpoint: Some("vpn-ch.challenger.sh:51820".to_string()),
+            wg_pubkey: Some(server_pk),
+            ..VpnExitConfig::default()
+        };
+        let state = VpnExitState::new(cfg);
+        let err = state
+            .create_session(
+                "203.0.113.88".parse().unwrap(),
+                None,
+                CreateSessionRequest {
+                    client_wg_pubkey: alias_b64,
+                    client_mlkem_ek: None,
+                    dns_adblock: true,
+                    full_tunnel_ipv6: false,
+                    pq_psk: false,
+                    split_lan: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, 400);
+        assert_eq!(err.1, "INVALID_WG_PUBKEY");
+        assert_eq!(state.info(1).active_sessions, 0);
     }
 }

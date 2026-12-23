@@ -593,6 +593,7 @@ pub struct LedgerManager {
     deferred_validated_tip: Option<(u32, Hash256)>,
     seq_to_hash: BTreeMap<u32, Hash256>,
     validated_seqs: BTreeSet<u32>,
+    validated_hashes: HashSet<Hash256>,
     lcl_hash: Hash256,
     lcl_seq: u32,
     validated_hash: Hash256,
@@ -701,6 +702,7 @@ impl LedgerManager {
                     deferred_validated_tip: None,
                     seq_to_hash: BTreeMap::new(),
                     validated_seqs: BTreeSet::new(),
+                    validated_hashes: HashSet::new(),
                     lcl_hash: Hash256::ZERO,
                     lcl_seq: 0,
                     validated_hash: Hash256::ZERO,
@@ -830,6 +832,7 @@ impl LedgerManager {
             deferred_validated_tip: None,
             seq_to_hash: BTreeMap::new(),
             validated_seqs: BTreeSet::new(),
+            validated_hashes: HashSet::new(),
             lcl_hash,
             lcl_seq: 1,
             validated_hash: lcl_hash,
@@ -848,6 +851,7 @@ impl LedgerManager {
         };
         mgr.seq_to_hash.insert(1, lcl_hash);
         mgr.validated_seqs.insert(1);
+        mgr.validated_hashes.insert(lcl_hash);
         if flat_retained {
             mgr.cache_flat_tx(lcl_hash, header, tx_map);
         } else {
@@ -1178,6 +1182,10 @@ impl LedgerManager {
             pending_persist: HashMap::new(),
             pending_flat_persist: HashSet::new(),
             deferred_validated_tip: None,
+            validated_hashes: validated_seqs
+                .iter()
+                .filter_map(|seq| seq_to_hash.get(seq).copied())
+                .collect(),
             seq_to_hash,
             validated_seqs,
             lcl_hash: max_hash,
@@ -1504,6 +1512,42 @@ impl LedgerManager {
         out
     }
 
+    /// Returns validated `(seq, hash)` entries within `[min_seq, max_seq]` in ascending order.
+    #[must_use]
+    pub(crate) fn validated_hashes_in_range(
+        &self,
+        min_seq: u32,
+        max_seq: u32,
+    ) -> Vec<(u32, Hash256)> {
+        if min_seq > max_seq {
+            return Vec::new();
+        }
+        self.validated_seqs
+            .range(min_seq..=max_seq)
+            .filter_map(|&seq| self.seq_to_hash.get(&seq).map(|&h| (seq, h)))
+            .collect()
+    }
+
+    /// Returns `true` if `hash` is a known validated ledger hash (O(1) lookup).
+    #[must_use]
+    pub(crate) fn is_known_validated_hash(&self, hash: &Hash256) -> bool {
+        self.validated_hashes.contains(hash)
+    }
+
+    /// Returns any validated `(hash, header, tx_map)` still awaiting async disk persistence.
+    pub(crate) fn pending_persist_validated_pairs(&self) -> Vec<(Hash256, LedgerHeader, SHAMap)> {
+        self.pending_persist
+            .iter()
+            .filter(|(hash, snap)| self.is_hash_validated(snap.header.ledger_seq, hash))
+            .map(|(hash, snap)| {
+                let mut hdr = snap.header.clone();
+                hdr.accepted = true;
+                hdr.validated = true;
+                (*hash, hdr, snap.tx_map.clone())
+            })
+            .collect()
+    }
+
     /// Begins a two-phase background Bonneville compaction pass if any segment meets `opts`.
     #[cfg(test)]
     pub(crate) fn begin_bonneville_compaction(
@@ -1774,6 +1818,27 @@ impl LedgerManager {
             return Ok(None);
         };
         self.get_snapshot(&hash)
+    }
+
+    /// Returns `(LedgerHeader, tx_map)` if already cached in memory without performing disk I/O.
+    pub(crate) fn get_cached_header_and_tx_map(
+        &self,
+        hash: &Hash256,
+    ) -> Option<(LedgerHeader, SHAMap)> {
+        let mut pair = if let Some(snap) = self
+            .snapshots_by_hash
+            .get(hash)
+            .or_else(|| self.pending_persist.get(hash))
+        {
+            (snap.header.clone(), snap.tx_map.clone())
+        } else if let Some((hdr, tx_map)) = self.flat_tx_cache.get(hash) {
+            (hdr.clone(), tx_map.clone())
+        } else {
+            return None;
+        };
+        pair.0.accepted = true;
+        pair.0.validated = self.is_hash_validated(pair.0.ledger_seq, hash);
+        Some(pair)
     }
 
     /// Returns `(LedgerHeader, tx_map)` for `hash` without ever loading or hydrating
@@ -2113,6 +2178,7 @@ impl LedgerManager {
 
         self.seq_to_hash.insert(ledger_seq, ledger_hash);
         self.validated_seqs.insert(ledger_seq);
+        self.validated_hashes.insert(ledger_hash);
         if let Some(snap) = self.snapshots_by_hash.get_mut(&ledger_hash) {
             snap.header.accepted = true;
             snap.header.validated = true;
@@ -2172,6 +2238,7 @@ impl LedgerManager {
 
             self.seq_to_hash.insert(hdr_seq, cur_hash);
             self.validated_seqs.insert(hdr_seq);
+            self.validated_hashes.insert(cur_hash);
             cur_seq = hdr_seq;
             cur_hash = Hash256(parent_hash);
         }
@@ -3045,5 +3112,36 @@ mod h8_tests {
 
         drop(flat_lock);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validated_hashes_range_and_o1_lookup_are_bounded_and_exact() {
+        let mut mgr =
+            LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None).unwrap();
+
+        // Seed 5,000 synthetic validated ledgers in the in-memory index.
+        let mut expected = Vec::new();
+        for seq in 2u32..=5_001 {
+            let mut h_bytes = [0u8; 32];
+            h_bytes[..4].copy_from_slice(&seq.to_be_bytes());
+            let hash = Hash256(h_bytes);
+            mgr.seq_to_hash.insert(seq, hash);
+            mgr.validated_seqs.insert(seq);
+            mgr.validated_hashes.insert(hash);
+            if (1_500..=1_510).contains(&seq) {
+                expected.push((seq, hash));
+            }
+        }
+
+        // O(log N + range) query returns ONLY the requested sub-range in ascending order.
+        let slice = mgr.validated_hashes_in_range(1_500, 1_510);
+        assert_eq!(slice, expected);
+        assert!(mgr.validated_hashes_in_range(2_000, 1_999).is_empty());
+
+        // O(1) validated hash index contains every validated hash and rejects unknown ones.
+        assert!(mgr.is_known_validated_hash(&mgr.validated().1));
+        assert!(mgr.is_known_validated_hash(&expected[0].1));
+        assert!(mgr.is_known_validated_hash(&expected[10].1));
+        assert!(!mgr.is_known_validated_hash(&Hash256([0xEE; 32])));
     }
 }

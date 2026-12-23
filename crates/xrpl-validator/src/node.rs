@@ -280,6 +280,7 @@ impl ValidatorNode {
             tokio::sync::broadcast::channel::<Arc<String>>(2048);
         let (validated_tip_tx, validated_tip_rx) = watch::channel(build_published_tip(&ledger_mgr));
         let rpc_metrics = Arc::new(RpcRuntimeMetrics::default());
+        let recent_tx_cache = Arc::new(crate::rpc::history::RecentTxCache::default());
 
         let mut handle = ValidatorHandle::new(
             cmd_tx,
@@ -289,6 +290,7 @@ impl ValidatorNode {
             proposed_tx_tx.clone(),
             validated_tip_rx,
             Arc::clone(&rpc_metrics),
+            Arc::clone(&recent_tx_cache),
             local_peer_addr,
             cfg.node_public_key,
             validator_keys.map(|(pk, _)| pk),
@@ -467,6 +469,7 @@ impl ValidatorNode {
             event_loop_stalls: BTreeMap::new(),
             last_close_ledger_ms: 0,
             wrong_ledger_switches_total: 0,
+            recent_tx_cache,
             decider,
         };
 
@@ -562,6 +565,7 @@ pub(crate) struct NodeRuntime {
     event_loop_stalls: BTreeMap<String, u64>,
     last_close_ledger_ms: u64,
     wrong_ledger_switches_total: u64,
+    pub(crate) recent_tx_cache: Arc<crate::rpc::history::RecentTxCache>,
     decider: DeciderPlugin,
 }
 
@@ -3802,6 +3806,7 @@ mod tests {
             proposed_tx_tx,
             validated_tip_tx,
             rpc_metrics,
+            recent_tx_cache: Arc::new(crate::rpc::history::RecentTxCache::default()),
             last_telemetry_publish: Instant::now()
                 .checked_sub(Duration::from_secs(10))
                 .unwrap_or_else(Instant::now),

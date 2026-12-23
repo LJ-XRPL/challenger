@@ -249,41 +249,73 @@ async fn handle_rippled_rpc_inner(
         "fee" => {
             // Fast path: serve live Mainnet open-ledger fee & TxQ from our fallback hub
             // (cached for 750ms) so wallets never underpay during fee escalation / congestion.
+            const LIVE_FEE_TTL: Duration = Duration::from_millis(750);
+            const LIVE_FEE_NEG_TTL: Duration = Duration::from_millis(750);
+            let mut skip_live_hub_fee = false;
             if let Some((ts, cached)) = state.live_fee_cache.read().await.as_ref() {
-                if ts.elapsed() < Duration::from_millis(750) {
-                    return ok(cached.clone());
+                match cached {
+                    Some(val) if ts.elapsed() < LIVE_FEE_TTL => return ok(val.clone()),
+                    None if ts.elapsed() < LIVE_FEE_NEG_TTL => skip_live_hub_fee = true,
+                    _ => {}
                 }
             }
-            if !state.config.rpc_fallbacks.is_empty() {
-                let http_body = serde_json::json!({ "method": "fee", "params": [{}] });
-                for url in &state.config.rpc_fallbacks {
-                    if let Ok(resp) = state
-                        .rpc_http
-                        .post(url)
-                        .timeout(Duration::from_millis(1500))
-                        .json(&http_body)
-                        .send()
-                        .await
-                    {
-                        if resp.status().is_success() {
-                            if let Some(v) =
-                                read_bounded_rpc_json(resp, MAX_UPSTREAM_RPC_BODY_BYTES).await
+            if !skip_live_hub_fee && !state.config.rpc_fallbacks.is_empty() {
+                let _refresh_guard = state.live_fee_refresh_lock.lock().await;
+                let mut rechecked_skip = false;
+                if let Some((ts, cached)) = state.live_fee_cache.read().await.as_ref() {
+                    match cached {
+                        Some(val) if ts.elapsed() < LIVE_FEE_TTL => return ok(val.clone()),
+                        None if ts.elapsed() < LIVE_FEE_NEG_TTL => rechecked_skip = true,
+                        _ => {}
+                    }
+                }
+                if !rechecked_skip {
+                    let hub_permit = if already_holds_hub_permit {
+                        Some(None)
+                    } else {
+                        state.hub_rpc_sem.try_acquire().ok().map(Some)
+                    };
+                    if let Some(_permit) = hub_permit {
+                        let http_body = serde_json::json!({ "method": "fee", "params": [{}] });
+                        let mut fetched: Option<serde_json::Value> = None;
+                        for url in &state.config.rpc_fallbacks {
+                            if let Ok(resp) = state
+                                .rpc_http
+                                .post(url)
+                                .timeout(Duration::from_millis(1500))
+                                .json(&http_body)
+                                .send()
+                                .await
                             {
-                                if let Some(result) = v.get("result") {
-                                    let is_err = result.get("status").and_then(|s| s.as_str())
-                                        == Some("error");
-                                    if !is_err && result.get("drops").is_some() {
-                                        let mut res = result.clone();
-                                        if let Some(obj) = res.as_object_mut() {
-                                            obj.remove("status");
+                                if resp.status().is_success() {
+                                    if let Some(v) =
+                                        read_bounded_rpc_json(resp, MAX_UPSTREAM_RPC_BODY_BYTES)
+                                            .await
+                                    {
+                                        if let Some(result) = v.get("result") {
+                                            let is_err = result
+                                                .get("status")
+                                                .and_then(|s| s.as_str())
+                                                == Some("error");
+                                            if !is_err && result.get("drops").is_some() {
+                                                let mut res = result.clone();
+                                                if let Some(obj) = res.as_object_mut() {
+                                                    obj.remove("status");
+                                                }
+                                                fetched = Some(res);
+                                                break;
+                                            }
                                         }
-                                        *state.live_fee_cache.write().await =
-                                            Some((Instant::now(), res.clone()));
-                                        return ok(res);
                                     }
                                 }
                             }
                         }
+                        if let Some(res) = fetched {
+                            *state.live_fee_cache.write().await =
+                                Some((Instant::now(), Some(res.clone())));
+                            return ok(res);
+                        }
+                        *state.live_fee_cache.write().await = Some((Instant::now(), None));
                     }
                 }
             }
@@ -2863,10 +2895,8 @@ async fn proxy_rippled_rpc_inner(
                 let route_to_lakehouse = if p.forward {
                     effective_lo < open_pack_base
                 } else {
-                    p.ledger_max
-                        .is_some_and(|m| m < tip_seq.saturating_sub(1000))
-                        || p.marker
-                            .is_some_and(|(l, _)| l < tip_seq.saturating_sub(200))
+                    p.ledger_max.is_some_and(|m| m < open_pack_base)
+                        || p.marker.is_some_and(|(l, _)| l < open_pack_base)
                 };
                 if route_to_lakehouse {
                     if let Some(acct) = ws_req.get("account").and_then(|v| v.as_str()) {
@@ -3102,10 +3132,8 @@ async fn proxy_rippled_rpc_inner(
                 let route_to_lakehouse = if p.forward {
                     effective_lo < open_pack_base
                 } else {
-                    p.ledger_max
-                        .is_some_and(|m| m < tip_seq.saturating_sub(1000))
-                        || p.marker
-                            .is_some_and(|(l, _)| l < tip_seq.saturating_sub(200))
+                    p.ledger_max.is_some_and(|m| m < open_pack_base)
+                        || p.marker.is_some_and(|(l, _)| l < open_pack_base)
                 };
                 if route_to_lakehouse {
                     if let Ok(Some(res)) = lh
@@ -4400,6 +4428,7 @@ mod tests {
             edge_verifier: RwLock::new(edge_verifier),
             verified_fee_cache: std::sync::Mutex::new(None),
             live_fee_cache: RwLock::new(None),
+            live_fee_refresh_lock: Mutex::new(()),
             recent_headers: RwLock::new(VecDeque::new()),
             recent_validations: RwLock::new(VecDeque::new()),
             latest_ledger_seq: AtomicU64::new(95_000_000),
@@ -4820,6 +4849,127 @@ mod tests {
             1,
             "mock Hub must be queried exactly once per client request"
         );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn reverse_open_pack_marker_routes_to_hub_not_lakehouse() {
+        let tip_seq = 100_000_950u32;
+        let (url, hits, handle) = spawn_mock_hub(
+            "200 OK",
+            r#"{"result":{"status":"success","account":"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh","ledger_index_min":100000000,"ledger_index_max":100000500,"transactions":[{"tx_json":{"hash":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}],"validated":true}}"#,
+        )
+        .await;
+        let state = make_test_rpc_state(
+            vec![url],
+            Some(lakehouse::LakehouseReader::new_for_test(99_000_000)),
+            None,
+        )
+        .await;
+        state
+            .latest_ledger_seq
+            .store(u64::from(tip_seq), Ordering::Relaxed);
+
+        let acct_req = serde_json::json!({
+            "id": 11,
+            "command": "account_tx",
+            "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+            "forward": false,
+            "marker": { "ledger": 100_000_500, "seq": 0 }
+        });
+        let (acct_resp, acct_backend) =
+            proxy_rippled_rpc(&state, "account_tx", &acct_req, &serde_json::json!(11)).await;
+        assert_eq!(acct_backend, RpcBackend::Hub);
+        assert_eq!(acct_resp["status"], "success");
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        let nft_req = serde_json::json!({
+            "id": 12,
+            "command": "nft_history",
+            "nft_id": "000800006203F49C21D5D6E022CB16DE3538F248662FC73C29ABA6A90000000D",
+            "forward": false,
+            "marker": { "ledger": 100_000_500, "seq": 0 }
+        });
+        let (nft_resp, nft_backend) =
+            proxy_rippled_rpc(&state, "nft_history", &nft_req, &serde_json::json!(12)).await;
+        assert_eq!(nft_backend, RpcBackend::Hub);
+        assert_eq!(nft_resp["status"], "success");
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_fee_respects_hub_rpc_sem_and_coalesces_concurrent_callers() {
+        let (url, hits, handle) = spawn_mock_hub(
+            "200 OK",
+            r#"{"result":{"status":"success","current_ledger_size":"10","current_queue_size":"0","drops":{"base_fee":"10","median_fee":"5000","minimum_fee":"10","open_ledger_fee":"12"},"expected_ledger_size":"10","ledger_current_index":95000001,"levels":{"median_level":"128000","minimum_level":"256","open_ledger_level":"256","reference_level":"256"},"max_queue_size":"200"}}"#,
+        )
+        .await;
+        let state = make_test_rpc_state(vec![url], None, None).await;
+        // Seed recent_headers and verified_fee_cache so fallback works when hub_rpc_sem is held.
+        {
+            let mut hdr_frame = vec![0u8; 119];
+            hdr_frame[1..5].copy_from_slice(&95_000_000u32.to_be_bytes());
+            state
+                .recent_headers
+                .write()
+                .await
+                .push_back((Hash256([0x11; 32]), 95_000_000, Arc::new(hdr_frame)));
+            *state.verified_fee_cache.lock().unwrap() = Some((
+                95_000_000,
+                VerifiedFeeSettings {
+                    fee_base: 10,
+                    fee_ref: 10,
+                    reserve_base: 1_000_000,
+                    reserve_inc: 200_000,
+                },
+            ));
+        }
+
+        // 1) With all hub_rpc_sem permits held, WS `fee` sends 0 upstream hub requests.
+        let avail = state.hub_rpc_sem.available_permits();
+        let held = state.hub_rpc_sem.acquire_many(avail as u32).await.unwrap();
+        let client_ip: IpAddr = "198.51.100.10".parse().unwrap();
+        let (sat_resp, _) = handle_rippled_rpc(
+            &state,
+            client_ip,
+            serde_json::json!({ "id": 1, "command": "fee" }),
+        )
+        .await;
+        assert_eq!(sat_resp["status"], "success");
+        assert_eq!(sat_resp["result"]["drops"]["base_fee"], "10");
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            0,
+            "fee must not bypass hub_rpc_sem when saturated"
+        );
+        drop(held);
+
+        // 2) With expired cache and 20 concurrent WS `fee` calls, only 1 upstream POST is issued.
+        let mut futs = Vec::with_capacity(20);
+        for i in 0..20 {
+            let st = Arc::clone(&state);
+            futs.push(async move {
+                handle_rippled_rpc(
+                    &st,
+                    client_ip,
+                    serde_json::json!({ "id": i, "command": "fee" }),
+                )
+                .await
+            });
+        }
+        let results = futures_util::future::join_all(futs).await;
+        for (resp, _) in results {
+            assert_eq!(resp["status"], "success");
+            assert_eq!(resp["result"]["drops"]["open_ledger_fee"], "12");
+        }
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            1,
+            "20 concurrent WS fee calls must coalesce into 1 upstream hub POST"
+        );
+
         handle.abort();
     }
 }

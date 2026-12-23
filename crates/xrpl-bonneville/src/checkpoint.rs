@@ -36,6 +36,27 @@ pub(crate) const CHECKPOINT_TMP: &str = "checkpoint.tmp";
 pub(crate) fn state_checkpoint_tmp_name(compaction_gen: u64) -> String {
     format!("checkpoint.state.{compaction_gen}.tmp")
 }
+
+pub(crate) fn is_state_checkpoint_tmp_name(name: &str) -> bool {
+    name.strip_prefix("checkpoint.state.")
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .is_some_and(|gen_str| !gen_str.is_empty() && gen_str.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub(crate) fn remove_state_checkpoint_tmps(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(is_state_checkpoint_tmp_name)
+        {
+            let _ = crate::util::remove_if_exists(&entry.path());
+        }
+    }
+}
 const MAGIC: &[u8; 8] = b"XFSCKPT1";
 const END: &[u8; 8] = b"XFSCKEND";
 const FORMAT: u32 = 1;
@@ -396,6 +417,134 @@ fn validate_restored_par(arena: &Arena) -> bool {
     })
 }
 
+/// Verifies version sequence monotonicity, global uniqueness of garbage lists
+/// across all retained versions, and that every version's inner-node graph is
+/// acyclic with max depth <= 64 (so `find_leaf`/`succ`/`verify_inner` cannot
+/// loop or overflow their 64-nibble depth bounds).
+fn validate_version_trees(arena: &Arena, versions: &VecDeque<Version>) -> bool {
+    const IDX_MASK: u32 = (1u32 << CLASS_SHIFT) - 1;
+    const MAX_DEPTH: usize = 64;
+
+    let mut prev_seq = 0u32;
+    let mut seen_garbage_inner: HashSet<u32> = HashSet::new();
+    let mut seen_garbage_leaf: HashSet<u32> = HashSet::new();
+    for v in versions {
+        if v.seq == 0 || v.seq < prev_seq {
+            return false;
+        }
+        prev_seq = v.seq;
+        for &n in &v.garbage_inner {
+            if !seen_garbage_inner.insert(n) {
+                return false;
+            }
+        }
+        for &l in &v.garbage_leaf {
+            if !seen_garbage_leaf.insert(l) {
+                return false;
+            }
+        }
+    }
+
+    // Per inner node state: 0 = unvisited, 1 = on DFS stack (cycle), 2..=65 = done with height = state - 1.
+    let mut state: [Vec<u8>; 16] =
+        std::array::from_fn(|class| vec![0u8; arena.inner[class].len() as usize]);
+    struct Frame {
+        node: u32,
+        mask: u16,
+        leaf_mask: u16,
+        child_pos: u8,
+        max_child_h: u8,
+    }
+    let mut stack: Vec<Frame> = Vec::with_capacity(MAX_DEPTH);
+
+    for v in versions {
+        if v.root == NIL {
+            continue;
+        }
+        let rc = (v.root >> CLASS_SHIFT) as usize;
+        let ri = (v.root & IDX_MASK) as usize;
+        if state[rc][ri] >= 2 {
+            continue;
+        }
+        let root_view = arena.inner(v.root);
+        state[rc][ri] = 1;
+        stack.push(Frame {
+            node: v.root,
+            mask: root_view.mask(),
+            leaf_mask: root_view.leaf_mask(),
+            child_pos: 0,
+            max_child_h: 0,
+        });
+
+        while !stack.is_empty() {
+            let depth_after_top = stack.len();
+            let mut pushed: Option<Frame> = None;
+            {
+                let top = stack.last_mut().expect("non-empty DFS stack");
+                let view = arena.inner(top.node);
+                while top.mask != 0 {
+                    let b = top.mask.trailing_zeros();
+                    let bit = 1u16 << b;
+                    top.mask &= top.mask - 1;
+                    let pos = top.child_pos as usize;
+                    top.child_pos += 1;
+                    if top.leaf_mask & bit != 0 {
+                        continue;
+                    }
+                    let child = view.child(pos);
+                    let cc = (child >> CLASS_SHIFT) as usize;
+                    let ci = (child & IDX_MASK) as usize;
+                    let st = state[cc][ci];
+                    if st == 1 {
+                        return false;
+                    }
+                    if st >= 2 {
+                        let ch = st - 1;
+                        if depth_after_top + usize::from(ch) > MAX_DEPTH {
+                            return false;
+                        }
+                        top.max_child_h = top.max_child_h.max(ch);
+                    } else {
+                        if depth_after_top >= MAX_DEPTH {
+                            return false;
+                        }
+                        state[cc][ci] = 1;
+                        let cview = arena.inner(child);
+                        pushed = Some(Frame {
+                            node: child,
+                            mask: cview.mask(),
+                            leaf_mask: cview.leaf_mask(),
+                            child_pos: 0,
+                            max_child_h: 0,
+                        });
+                        break;
+                    }
+                }
+            }
+            if let Some(frame) = pushed {
+                stack.push(frame);
+                continue;
+            }
+            let done = stack.pop().expect("non-empty DFS stack");
+            let h = done.max_child_h + 1;
+            if usize::from(h) > MAX_DEPTH {
+                return false;
+            }
+            let dc = (done.node >> CLASS_SHIFT) as usize;
+            let di = (done.node & IDX_MASK) as usize;
+            state[dc][di] = h + 1;
+            let parent_depth_after = stack.len();
+            if let Some(parent) = stack.last_mut() {
+                if parent_depth_after + usize::from(h) > MAX_DEPTH {
+                    return false;
+                }
+                parent.max_child_h = parent.max_child_h.max(h);
+            }
+        }
+    }
+    true
+}
+
 fn read_checkpoint_file(file: &File, file_bytes: u64) -> Option<Loaded> {
     if file_bytes < 16 + 4 + 8 {
         return None;
@@ -426,7 +575,7 @@ fn read_checkpoint_file(file: &File, file_bytes: u64) -> Option<Loaded> {
         slabs.push(&mut arena.leaves);
         slabs.extend(arena.inner.iter_mut());
         for (slab_idx, (slab, m)) in slabs.iter().zip(&meta.slabs).enumerate() {
-            if m.entry != slab.meta().entry || m.free_count > m.len {
+            if m.entry != slab.meta().entry || m.len > slab.max_len() || m.free_count > m.len {
                 return None;
             }
             if m.free_head != NIL && m.free_head >= m.len {
@@ -491,7 +640,7 @@ fn read_checkpoint_file(file: &File, file_bytes: u64) -> Option<Loaded> {
             .chain(v.created_leaf.iter())
             .all(|&l| arena.is_valid_leaf_ref(l))
     });
-    if !versions_ok {
+    if !versions_ok || !validate_version_trees(&arena, &meta.versions) {
         return None;
     }
     Some(Loaded {
@@ -604,7 +753,7 @@ impl FlatState {
     /// will replay any ledgers after the last checkpoint or rebuild from the
     /// object log.
     pub fn close(mut self) -> Result<(), FlatStateError> {
-        if !self.versions.is_empty() && self.checkpoint_seq != Some(self.latest_seq()) {
+        if !self.versions.is_empty() && self.checkpoint_epoch != Some(self.commit_epoch) {
             self.checkpoint()?;
         } else if self.durable() {
             self.sync()?;
@@ -666,6 +815,7 @@ impl FlatState {
         let ckpt_seq = self.latest_seq();
         let ckpt_root = self.root_hash();
         self.checkpoint_seq = Some(ckpt_seq);
+        self.checkpoint_epoch = Some(self.commit_epoch);
         self.checkpoint_bytes = total;
         self.since_checkpoint = 0;
         self.prune_journal(remap, ranges_stale, ckpt_seq, ckpt_root, None)

@@ -241,7 +241,7 @@ impl Slab {
     }
 
     #[inline]
-    fn slot_mut(&mut self, idx: u32) -> &mut [u8] {
+    pub(crate) fn slot_mut(&mut self, idx: u32) -> &mut [u8] {
         let entries = self.chunk_entries();
         let entry = self.entry;
         let c = (idx >> self.shift) as usize;
@@ -384,6 +384,11 @@ impl Slab {
     /// Entries handed out so far, including freed ones (high-water mark).
     pub(crate) fn len(&self) -> u32 {
         self.len
+    }
+
+    /// Maximum number of entries this slab can address.
+    pub(crate) fn max_len(&self) -> u32 {
+        self.max_len
     }
 
     /// Entries currently in use.

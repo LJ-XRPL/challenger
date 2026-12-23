@@ -13,7 +13,7 @@ use xrpl_codec::sign::{verify_multisigner, verify_transaction_signature};
 use xrpl_codec::{deserialize, STAmount, TransactionType};
 use xrpl_crypto::{sha512_half_prefixed, HashPrefix, PublicKey};
 
-use crate::rpc_client::RpcClient;
+use crate::rpc_client::{RpcClient, RpcClientError};
 
 /// Default Challenger network manifest URL.
 pub const DEFAULT_MANIFEST_URL: &str = "https://challenger.lukejudges.com/network.json";
@@ -1405,6 +1405,8 @@ pub async fn tool_submit_preflight(rpc: Option<&RpcClient>, args: &Value) -> Res
     let mut validated_seq: Option<u64> = None;
     let mut acct_seq: Option<u32> = None;
     let mut acct_balance_drops: Option<u64> = None;
+    let mut acct_rpc_error: Option<(String, String)> = None;
+    let mut acct_transport_error: Option<String> = None;
 
     if let Some(client) = rpc {
         let (fee_res, ledger_res, acct_res) = tokio::join!(
@@ -1430,17 +1432,26 @@ pub async fn tool_submit_preflight(rpc: Option<&RpcClient>, args: &Value) -> Res
             rpc_checked = true;
             validated_seq = l.get("ledger_index").and_then(Value::as_u64);
         }
-        if let Ok(a) = acct_res {
-            rpc_checked = true;
-            if let Some(ad) = a.get("account_data") {
-                acct_seq = ad
-                    .get("Sequence")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok());
-                acct_balance_drops = ad
-                    .get("Balance")
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.parse::<u64>().ok());
+        match acct_res {
+            Ok(a) => {
+                rpc_checked = true;
+                if let Some(ad) = a.get("account_data") {
+                    acct_seq = ad
+                        .get("Sequence")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok());
+                    acct_balance_drops = ad
+                        .get("Balance")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.parse::<u64>().ok());
+                }
+            }
+            Err(RpcClientError::Rpc { code, message }) => {
+                rpc_checked = true;
+                acct_rpc_error = Some((code, message));
+            }
+            Err(err) => {
+                acct_transport_error = Some(err.to_string());
             }
         }
     }
@@ -1462,9 +1473,56 @@ pub async fn tool_submit_preflight(rpc: Option<&RpcClient>, args: &Value) -> Res
         "validated_ledger_seq": validated_seq,
         "account_sequence": acct_seq,
         "account_balance_drops": acct_balance_drops,
+        "account_info_error": acct_rpc_error.as_ref().map(|(c, _)| c.as_str()),
         "ticket_sequence": ticket_sequence,
         "last_ledger_sequence": last_ledger_seq,
     });
+
+    // 0. Account existence / account_info RPC error checks.
+    if let Some((code, message)) = acct_rpc_error {
+        if code == "actNotFound" {
+            return Ok(preflight_result(
+                false,
+                "terNO_ACCOUNT",
+                -96,
+                &format!("Account {account_str} not found on validated ledger ({code}: {message})."),
+                Some(tx_hash),
+                tx_type,
+                Some(account_str),
+                Some(fee_drops),
+                sequence,
+                checks,
+            ));
+        }
+        return Ok(preflight_result(
+            false,
+            "tefFAILURE",
+            -199,
+            &format!("account_info RPC error `{code}`: {message}"),
+            Some(tx_hash),
+            tx_type,
+            Some(account_str),
+            Some(fee_drops),
+            sequence,
+            checks,
+        ));
+    }
+    if rpc_checked {
+        if let Some(err_msg) = acct_transport_error {
+            return Ok(preflight_result(
+                false,
+                "terRETRY",
+                -99,
+                &format!("account_info RPC check failed while node was reachable: {err_msg}"),
+                Some(tx_hash),
+                tx_type,
+                Some(account_str),
+                Some(fee_drops),
+                sequence,
+                checks,
+            ));
+        }
+    }
 
     // 1. Fee >= required_fee_drops (for multi-sig: (1 + signers.len()) * open_ledger_fee).
     if fee_drops < required_fee_drops {
@@ -1505,40 +1563,52 @@ pub async fn tool_submit_preflight(rpc: Option<&RpcClient>, args: &Value) -> Res
         }
     }
 
-    // 3. Sequence vs AccountRoot.Sequence (bypassed when TicketSequence is present or Sequence == 0).
+    // 3. Sequence validation (Sequence == 0 is only valid when TicketSequence is present).
     if ticket_sequence.is_none() {
+        if sequence == Some(0) {
+            return Ok(preflight_result(
+                false,
+                "tefPAST_SEQ",
+                -190,
+                "Sequence 0 is invalid without TicketSequence.",
+                Some(tx_hash),
+                tx_type,
+                Some(account_str),
+                Some(fee_drops),
+                sequence,
+                checks,
+            ));
+        }
         if let (Some(seq), Some(live_seq)) = (sequence, acct_seq) {
-            if seq > 0 {
-                if seq < live_seq {
-                    return Ok(preflight_result(
-                        false,
-                        "tefPAST_SEQ",
-                        -190,
-                        &format!(
-                            "Sequence {seq} has already passed (account sequence is {live_seq})."
-                        ),
-                        Some(tx_hash),
-                        tx_type,
-                        Some(account_str),
-                        Some(fee_drops),
-                        sequence,
-                        checks,
-                    ));
-                }
-                if seq > live_seq.saturating_add(MAX_PRE_SEQ_GAP) {
-                    return Ok(preflight_result(
-                        false,
-                        "terPRE_SEQ",
-                        -92,
-                        &format!("Sequence {seq} is too far ahead of account sequence {live_seq}."),
-                        Some(tx_hash),
-                        tx_type,
-                        Some(account_str),
-                        Some(fee_drops),
-                        sequence,
-                        checks,
-                    ));
-                }
+            if seq < live_seq {
+                return Ok(preflight_result(
+                    false,
+                    "tefPAST_SEQ",
+                    -190,
+                    &format!(
+                        "Sequence {seq} has already passed (account sequence is {live_seq})."
+                    ),
+                    Some(tx_hash),
+                    tx_type,
+                    Some(account_str),
+                    Some(fee_drops),
+                    sequence,
+                    checks,
+                ));
+            }
+            if seq > live_seq.saturating_add(MAX_PRE_SEQ_GAP) {
+                return Ok(preflight_result(
+                    false,
+                    "terPRE_SEQ",
+                    -92,
+                    &format!("Sequence {seq} is too far ahead of account sequence {live_seq}."),
+                    Some(tx_hash),
+                    tx_type,
+                    Some(account_str),
+                    Some(fee_drops),
+                    sequence,
+                    checks,
+                ));
             }
         }
     }
@@ -2370,6 +2440,95 @@ mod tests {
             .unwrap();
         assert_eq!(res_ok["valid"], true, "{res_ok}");
         assert_eq!(res_ok["engine_result"], "tesSUCCESS");
+    }
+
+    #[tokio::test]
+    async fn submit_preflight_rejects_act_not_found_and_non_ticket_sequence_zero() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use xrpl_codec::sign::sign_transaction;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..6 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("\"fee\"") {
+                        r#"{"result":{"status":"success","drops":{"open_ledger_fee":"12"}}}"#
+                    } else if req.contains("\"ledger_closed\"") {
+                        r#"{"result":{"status":"success","ledger_index":1000}}"#
+                    } else {
+                        r#"{"result":{"status":"error","error":"actNotFound","error_message":"Account not found."}}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let rpc = RpcClient::new(&format!("http://{addr}")).unwrap();
+        let seed = Seed::from_passphrase("preflight-act-not-found");
+        let sk = seed.derive_secret_key(KeyType::Ed25519).unwrap();
+        let pk = sk.derive_public_key(KeyType::Ed25519).unwrap();
+        let owner = pk.account_id();
+        let dest = Seed::from_passphrase("preflight-dest")
+            .derive_secret_key(KeyType::Ed25519)
+            .unwrap()
+            .derive_public_key(KeyType::Ed25519)
+            .unwrap()
+            .account_id();
+
+        let make_signed = |seq: u32, ticket: Option<u32>| {
+            let mut tx = STObject::new();
+            tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+                .unwrap();
+            tx.set_account(sf::ACCOUNT, owner).unwrap();
+            tx.set_account(sf::DESTINATION, dest).unwrap();
+            tx.set_amount(sf::AMOUNT, STAmount::xrp(1_000_000).unwrap())
+                .unwrap();
+            tx.set_amount(sf::FEE, STAmount::xrp(12).unwrap()).unwrap();
+            tx.set_u32(sf::SEQUENCE, seq).unwrap();
+            if let Some(t) = ticket {
+                tx.set_u32(sf::TICKET_SEQUENCE, t).unwrap();
+            }
+            sign_transaction(&mut tx, &pk, &sk).unwrap();
+            hex::encode_upper(serialize(&tx).unwrap())
+        };
+
+        // 1. account_info returning actNotFound must fail with terNO_ACCOUNT (-96).
+        let res_no_acct = tool_submit_preflight(
+            Some(&rpc),
+            &json!({ "tx_blob": make_signed(1, None) }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res_no_acct["valid"], false, "{res_no_acct}");
+        assert_eq!(res_no_acct["engine_result"], "terNO_ACCOUNT");
+        assert_eq!(res_no_acct["engine_result_code"], -96);
+
+        // 2. Sequence == 0 without TicketSequence must fail (even offline without RPC).
+        let res_seq0 = tool_submit_preflight(None, &json!({ "tx_blob": make_signed(0, None) }))
+            .await
+            .unwrap();
+        assert_eq!(res_seq0["valid"], false, "{res_seq0}");
+        assert_eq!(res_seq0["engine_result"], "tefPAST_SEQ");
+
+        // 3. Sequence == 0 WITH TicketSequence still passes offline preflight.
+        let res_ticket =
+            tool_submit_preflight(None, &json!({ "tx_blob": make_signed(0, Some(7)) }))
+                .await
+                .unwrap();
+        assert_eq!(res_ticket["valid"], true, "{res_ticket}");
+        assert_eq!(res_ticket["engine_result"], "tesSUCCESS");
     }
 
     #[test]

@@ -15,11 +15,12 @@ use tokio::task::JoinHandle;
 use xrpl_crypto::{Hash256, NodePublicKey, SecretKey};
 
 use crate::error::OverlayError;
-use crate::framing::try_decode_frame;
+use crate::framing::{try_decode_frame, MessageType};
 use crate::handshake::{derive_txrr2_key, short_tx_id, PeerHandshakeInfo, ProtocolVersion};
 use crate::messages::{
     NodeStatus, PeerMessage, PingType, TMGetShortTxs, TMHaveShortTxs, TMLedgerInfoType, TMPing,
-    TMTransaction, TMTransactions, TransactionStatus, MAX_GET_SHORT_TXS,
+    TMTransaction, TMTransactions, TMValidation, TransactionStatus, MAX_GET_SHORT_TXS,
+    MAX_VALIDATION_WIRE_BYTES,
 };
 
 /// Unique identifier assigned to a connected peer within an [`crate::OverlayManager`].
@@ -3111,6 +3112,40 @@ async fn process_buffered_frames(
         };
 
         let (msg_type, payload) = decoded;
+        match msg_type {
+            MessageType::MtLedgerData => {
+                if !control_limiter.allow_ledger_data(payload.len()) {
+                    tracing::trace!(
+                        %peer_id,
+                        wire_bytes = payload.len(),
+                        "rate-limiting excess TMLedgerData at peer edge"
+                    );
+                    continue;
+                }
+            }
+            MessageType::MtGetObjects => {
+                if !control_limiter.allow_get_object_by_hash(payload.len()) {
+                    tracing::trace!(
+                        %peer_id,
+                        wire_bytes = payload.len(),
+                        "rate-limiting excess TMGetObjectByHash at peer edge"
+                    );
+                    continue;
+                }
+            }
+            MessageType::MtReplayDeltaResponse => {
+                if !control_limiter.allow_replay_delta_response(payload.len()) {
+                    tracing::trace!(
+                        %peer_id,
+                        wire_bytes = payload.len(),
+                        "rate-limiting excess TMReplayDeltaResponse at peer edge"
+                    );
+                    continue;
+                }
+            }
+            _ => {}
+        }
+
         let mut msg = match PeerMessage::decode(msg_type, &payload) {
             Ok(m) => m,
             Err(e) => return Err(format!("decode error for {}: {e}", msg_type.name())),
@@ -3366,36 +3401,6 @@ async fn process_buffered_frames(
                     continue;
                 }
             }
-            PeerMessage::LedgerData(_) => {
-                if !control_limiter.allow_ledger_data(payload.len()) {
-                    tracing::trace!(
-                        %peer_id,
-                        wire_bytes = payload.len(),
-                        "rate-limiting excess TMLedgerData at peer edge"
-                    );
-                    continue;
-                }
-            }
-            PeerMessage::GetObjectByHash(_) => {
-                if !control_limiter.allow_get_object_by_hash(payload.len()) {
-                    tracing::trace!(
-                        %peer_id,
-                        wire_bytes = payload.len(),
-                        "rate-limiting excess TMGetObjectByHash at peer edge"
-                    );
-                    continue;
-                }
-            }
-            PeerMessage::ReplayDeltaResponse(_) => {
-                if !control_limiter.allow_replay_delta_response(payload.len()) {
-                    tracing::trace!(
-                        %peer_id,
-                        wire_bytes = payload.len(),
-                        "rate-limiting excess TMReplayDeltaResponse at peer edge"
-                    );
-                    continue;
-                }
-            }
             PeerMessage::ProposeSet(prop) => {
                 if !control_limiter.allow_propose_set() {
                     tracing::trace!(%peer_id, "rate-limiting excess TMProposeSet at peer edge");
@@ -3448,24 +3453,47 @@ async fn process_buffered_frames(
                     tracing::trace!(%peer_id, "rate-limiting excess TMValidation at peer edge");
                     continue;
                 }
-                let val_key = val.key().0;
-                if control_limiter.has_seen_consensus(&val_key) {
-                    tracing::trace!(%peer_id, "dropping duplicate TMValidation at peer edge");
-                    continue;
-                }
                 if verify_consensus_signatures {
-                    if val.validation.len() < MIN_VALIDATION_WIRE_BYTES {
+                    if val.validation.len() < MIN_VALIDATION_WIRE_BYTES
+                        || val.validation.len() > MAX_VALIDATION_WIRE_BYTES
+                    {
                         tracing::debug!(
                             %peer_id,
                             len = val.validation.len(),
-                            "dropping short TMValidation at peer edge"
+                            "dropping out-of-bounds TMValidation at peer edge"
                         );
+                        continue;
+                    }
+                    let obj = match val.decode_strict_stobject() {
+                        Ok(obj) => obj,
+                        Err(e) => {
+                            tracing::debug!(
+                                %peer_id,
+                                error = %e,
+                                "dropping malformed TMValidation at peer edge"
+                            );
+                            continue;
+                        }
+                    };
+                    let val_key = match TMValidation::signing_key_from_stobject(&obj) {
+                        Ok(k) => k.0,
+                        Err(e) => {
+                            tracing::debug!(
+                                %peer_id,
+                                error = %e,
+                                "dropping unserializable TMValidation at peer edge"
+                            );
+                            continue;
+                        }
+                    };
+                    if control_limiter.has_seen_consensus(&val_key) {
+                        tracing::trace!(%peer_id, "dropping duplicate TMValidation at peer edge");
                         continue;
                     }
                     let verify_res = {
                         let guard = trusted_signers.read().ok();
                         let filter = guard.as_deref().and_then(Option::as_ref);
-                        val.verify_signature_if_trusted(filter)
+                        TMValidation::verify_stobject_if_trusted(&obj, filter)
                     };
                     match verify_res {
                         Ok(None) => {
@@ -3490,8 +3518,15 @@ async fn process_buffered_frames(
                             continue;
                         }
                     }
+                    pending_consensus_key = Some(val_key);
+                } else {
+                    let val_key = val.signing_key().unwrap_or_else(|_| val.key()).0;
+                    if control_limiter.has_seen_consensus(&val_key) {
+                        tracing::trace!(%peer_id, "dropping duplicate TMValidation at peer edge");
+                        continue;
+                    }
+                    pending_consensus_key = Some(val_key);
                 }
-                pending_consensus_key = Some(val_key);
             }
             _ => {}
         }
@@ -5785,5 +5820,410 @@ mod tests {
             drained += 1;
         }
         assert_eq!(drained, 3);
+    }
+
+    #[tokio::test]
+    async fn tm_validation_rejects_non_signing_field_malleability_and_dedups_by_signing_key() {
+        use crate::framing::encode_frame;
+        use xrpl_codec::{serialize, sf, sign_validation, STObject};
+        use xrpl_crypto::{KeyType, Seed};
+
+        let (val_pk, val_sk) = Seed::from_passphrase("unl-malleability-test-validator")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let mut st_val = STObject::new();
+        st_val.set_u32(sf::LEDGER_SEQUENCE, 91_000_001).unwrap();
+        st_val.set_u32(sf::SIGNING_TIME, 760_000_001).unwrap();
+        st_val
+            .set_h256(sf::LEDGER_HASH, Hash256([0x5A; 32]))
+            .unwrap();
+        sign_validation(&mut st_val, val_pk.as_public_key(), val_sk.as_secret_key()).unwrap();
+
+        let mut trusted_set = HashSet::new();
+        trusted_set.insert(val_pk.as_bytes().to_vec());
+
+        // Generate 150 mutated copies injecting distinct non-signing sf::TXN_SIGNATURE blobs
+        // (both ~256-byte and ~7 KiB sizes) and feed them into process_buffered_frames.
+        let mut mutated_buf = BytesMut::new();
+        for i in 0..150u32 {
+            let mut mutated = st_val.clone();
+            let blob_len = if i % 2 == 0 { 256 } else { 7 * 1024 };
+            let mut pad = vec![0xA5u8; blob_len];
+            pad[0..4].copy_from_slice(&i.to_be_bytes());
+            mutated.set_vl(sf::TXN_SIGNATURE, pad).unwrap();
+            let mutated_val = TMValidation {
+                validation: serialize(&mutated).unwrap(),
+                checked_signature: None,
+                hops: None,
+                sig_preverified: false,
+            };
+            // Direct API must reject both ~256-byte (non-signing field) and ~7 KiB (> 4096 B).
+            assert!(
+                mutated_val
+                    .verify_signature_if_trusted(Some(&trusted_set))
+                    .is_err(),
+                "mutated copy {i} (len={}) must fail verify_signature_if_trusted",
+                mutated_val.validation.len()
+            );
+            assert!(
+                mutated_val.verify_signature().is_err(),
+                "mutated copy {i} must fail verify_signature"
+            );
+            PeerMessage::Validation(mutated_val)
+                .encode_frame(&mut mutated_buf)
+                .unwrap();
+        }
+
+        let trusted = RwLock::new(Some(trusted_set));
+        let (event_tx, mut event_rx) = OverlayEventSender::channel(512, 512);
+        let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
+        let (write_tx, _write_rx) = mpsc::channel::<Bytes>(16);
+        let (bulk_write_tx, _bulk_write_rx) = mpsc::channel::<Bytes>(16);
+        let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
+        let (_peer_sd_tx, mut peer_sd_rx) = watch::channel(false);
+        let pings_sent = AtomicU64::new(0);
+        let gossip_stats = GossipStats::default();
+        let peer_pk = test_pubkey();
+        let info = Arc::new(RwLock::new(PeerInfo {
+            id: PeerId(1),
+            addr: "127.0.0.1:51235".parse().unwrap(),
+            direction: PeerDirection::Inbound,
+            tls: false,
+            tls_version: None,
+            user_agent: None,
+            state: PeerState::Active,
+            protocol_version: ProtocolVersion::V2_3,
+            public_key: peer_pk,
+            closed_ledger: None,
+            previous_ledger: None,
+            ledger_seq: None,
+            node_status: None,
+            tracking: TrackingState::Unknown,
+            latency: None,
+        }));
+        let mut pending_ping = None;
+        let mut limiter = PeerControlLimiter::default();
+        let mut oversized = false;
+
+        process_buffered_frames(
+            PeerId(1),
+            peer_pk,
+            &mut mutated_buf,
+            &mut oversized,
+            &mut pending_ping,
+            &mut limiter,
+            &info,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            true,
+            None,
+            None,
+            None,
+            &trusted,
+        )
+        .await
+        .expect("mutated TMValidations should be dropped without disconnecting");
+
+        assert!(
+            event_rx.try_recv().is_err(),
+            "zero mutated TMValidation events may be delivered to event_rx"
+        );
+
+        // Now send the original valid UNL validation twice (second with mutated sf::SIGNATURE):
+        // first must deliver once, second must be deduplicated by canonical signing key.
+        let valid_val = TMValidation {
+            validation: serialize(&st_val).unwrap(),
+            checked_signature: None,
+            hops: None,
+            sig_preverified: false,
+        };
+        let mut alt_sig_obj = st_val.clone();
+        alt_sig_obj.set_vl(sf::SIGNATURE, vec![0x30; 70]).unwrap();
+        let alt_sig_val = TMValidation {
+            validation: serialize(&alt_sig_obj).unwrap(),
+            checked_signature: None,
+            hops: None,
+            sig_preverified: false,
+        };
+        assert_eq!(
+            valid_val.signing_key().unwrap(),
+            alt_sig_val.signing_key().unwrap(),
+            "canonical signing_key must ignore sf::SIGNATURE mutations"
+        );
+
+        let mut valid_buf = BytesMut::new();
+        PeerMessage::Validation(valid_val.clone())
+            .encode_frame(&mut valid_buf)
+            .unwrap();
+        PeerMessage::Validation(alt_sig_val)
+            .encode_frame(&mut valid_buf)
+            .unwrap();
+
+        process_buffered_frames(
+            PeerId(1),
+            peer_pk,
+            &mut valid_buf,
+            &mut oversized,
+            &mut pending_ping,
+            &mut limiter,
+            &info,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            true,
+            None,
+            None,
+            None,
+            &trusted,
+        )
+        .await
+        .expect("valid TMValidation and deduped replay should succeed");
+
+        let delivered = event_rx.try_recv().expect("expected 1 valid TMValidation");
+        assert!(matches!(
+            delivered,
+            OverlayEvent::Message {
+                message: PeerMessage::Validation(v),
+                ..
+            } if v.sig_preverified
+        ));
+        assert!(
+            event_rx.try_recv().is_err(),
+            "signature-mutated replay must be deduplicated"
+        );
+
+        // Even with verify_consensus_signatures = false, a non-signing-field mutation of the
+        // same validation must hash to the same canonical signing key and be deduplicated.
+        let mut unverified_mut = st_val.clone();
+        unverified_mut
+            .set_vl(sf::TXN_SIGNATURE, vec![0x99; 64])
+            .unwrap();
+        let mut unverified_buf = BytesMut::new();
+        let unverified_val = TMValidation {
+            validation: serialize(&unverified_mut).unwrap(),
+            checked_signature: None,
+            hops: None,
+            sig_preverified: false,
+        };
+        encode_frame(
+            MessageType::MtValidation,
+            &PeerMessage::Validation(unverified_val).to_proto_bytes(),
+            &mut unverified_buf,
+        )
+        .unwrap();
+        process_buffered_frames(
+            PeerId(1),
+            peer_pk,
+            &mut unverified_buf,
+            &mut oversized,
+            &mut pending_ping,
+            &mut limiter,
+            &info,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            false,
+            None,
+            None,
+            None,
+            &trusted,
+        )
+        .await
+        .expect("unverified non-signing mutation should be deduplicated");
+        assert!(
+            event_rx.try_recv().is_err(),
+            "non-signing mutation must be deduplicated even when verify_consensus_signatures=false"
+        );
+    }
+
+    #[tokio::test]
+    async fn large_frame_rate_limit_runs_before_protobuf_decode() {
+        use crate::framing::encode_frame;
+        use crate::messages::{
+            ObjectType, TMGetObjectByHash, TMIndexedObject, TMLedgerNode, TMReplayDeltaResponse,
+        };
+
+        let peer_pk = test_pubkey();
+        let info = Arc::new(RwLock::new(PeerInfo {
+            id: PeerId(7),
+            addr: "127.0.0.1:51235".parse().unwrap(),
+            direction: PeerDirection::Inbound,
+            tls: false,
+            tls_version: None,
+            user_agent: None,
+            state: PeerState::Active,
+            protocol_version: ProtocolVersion::V2_3,
+            public_key: peer_pk,
+            closed_ledger: None,
+            previous_ledger: None,
+            ledger_seq: None,
+            node_status: None,
+            tracking: TrackingState::Unknown,
+            latency: None,
+        }));
+        let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
+        let (write_tx, _write_rx) = mpsc::channel::<Bytes>(16);
+        let (bulk_write_tx, _bulk_write_rx) = mpsc::channel::<Bytes>(16);
+        let (event_tx, mut event_rx) = OverlayEventSender::channel(64, 64);
+        let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
+        let (_peer_sd_tx, mut peer_sd_rx) = watch::channel(false);
+        let pings_sent = AtomicU64::new(0);
+        let gossip_stats = GossipStats::default();
+        let trusted = RwLock::new(None);
+        let mut pending_ping = None;
+        let mut limiter = PeerControlLimiter::default();
+        let mut oversized = false;
+
+        // 1. MtReplayDeltaResponse: first frame consumes the 4 MiB/s byte budget; second 4 MiB
+        // frame contains invalid Protobuf bytes (wire type 7) and must be rate-limited BEFORE
+        // PeerMessage::decode (returning Ok(()) instead of a decode error).
+        let valid_replay = PeerMessage::ReplayDeltaResponse(TMReplayDeltaResponse {
+            ledger_hash: Hash256([0x11; 32]),
+            ledger_header: None,
+            transactions: vec![vec![0x22; 4 * 1024 * 1024 - 128]],
+            error: None,
+        });
+        let mut invalid_proto_4m = vec![0xFFu8; 4 * 1024 * 1024];
+        invalid_proto_4m[0] = 0x0F; // field 1, invalid wire type 7
+
+        let mut buf = BytesMut::new();
+        valid_replay.encode_frame(&mut buf).unwrap();
+        encode_frame(
+            MessageType::MtReplayDeltaResponse,
+            &invalid_proto_4m,
+            &mut buf,
+        )
+        .unwrap();
+
+        process_buffered_frames(
+            PeerId(7),
+            peer_pk,
+            &mut buf,
+            &mut oversized,
+            &mut pending_ping,
+            &mut limiter,
+            &info,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            false,
+            None,
+            None,
+            None,
+            &trusted,
+        )
+        .await
+        .expect("second 4 MiB MtReplayDeltaResponse must be rate-limited before Protobuf decode");
+
+        // 2. MtGetObjects: first frame consumes the 4 MiB/s budget; second 4 MiB invalid Protobuf
+        // frame must be rate-limited before decode.
+        let valid_get_obj = PeerMessage::GetObjectByHash(TMGetObjectByHash {
+            object_type: ObjectType::OtLedger,
+            query: false,
+            ledger_hash: None,
+            fat: None,
+            objects: vec![TMIndexedObject {
+                hash: Some(Hash256([0x33; 32])),
+                node_id: None,
+                index: None,
+                data: Some(vec![0x44; 4 * 1024 * 1024 - 128]),
+                ledger_seq: None,
+            }],
+        });
+        valid_get_obj.encode_frame(&mut buf).unwrap();
+        encode_frame(MessageType::MtGetObjects, &invalid_proto_4m, &mut buf).unwrap();
+
+        process_buffered_frames(
+            PeerId(7),
+            peer_pk,
+            &mut buf,
+            &mut oversized,
+            &mut pending_ping,
+            &mut limiter,
+            &info,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            false,
+            None,
+            None,
+            None,
+            &trusted,
+        )
+        .await
+        .expect("second 4 MiB MtGetObjects must be rate-limited before Protobuf decode");
+
+        // 3. MtLedgerData: two 8 MiB frames consume the 16 MiB/s budget; third invalid Protobuf
+        // frame must be rate-limited before decode.
+        let valid_ld = PeerMessage::LedgerData(TMLedgerData {
+            ledger_hash: Hash256([0x55; 32]),
+            ledger_seq: 91_000_002,
+            info_type: TMLedgerInfoType::LiAsNode,
+            nodes: vec![TMLedgerNode {
+                nodedata: vec![0x66; 8 * 1024 * 1024 - 128],
+                nodeid: None,
+                id: None,
+                depth: None,
+            }],
+            request_cookie: None,
+            error: None,
+        });
+        valid_ld.encode_frame(&mut buf).unwrap();
+        valid_ld.encode_frame(&mut buf).unwrap();
+        encode_frame(MessageType::MtLedgerData, &invalid_proto_4m, &mut buf).unwrap();
+
+        process_buffered_frames(
+            PeerId(7),
+            peer_pk,
+            &mut buf,
+            &mut oversized,
+            &mut pending_ping,
+            &mut limiter,
+            &info,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            false,
+            None,
+            None,
+            None,
+            &trusted,
+        )
+        .await
+        .expect("excess MtLedgerData must be rate-limited before Protobuf decode");
+
+        // Drain any admitted events.
+        while event_rx.try_recv().is_ok() {}
     }
 }

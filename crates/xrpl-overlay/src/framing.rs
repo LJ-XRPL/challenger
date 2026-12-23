@@ -33,10 +33,9 @@ pub const fn max_payload_len(msg_type: MessageType) -> usize {
         | MessageType::MtStatusChange
         | MessageType::MtProposeLedger => 4 * 1024,
         MessageType::MtHaveShortTxs | MessageType::MtValidation => 8 * 1024,
-        MessageType::MtLedgerData
-        | MessageType::MtTransactions
-        | MessageType::MtGetObjects
-        | MessageType::MtReplayDeltaResponse => 16 * 1024 * 1024,
+        MessageType::MtTransactions => 16 * 1024 * 1024,
+        MessageType::MtLedgerData => 8 * 1024 * 1024,
+        MessageType::MtGetObjects | MessageType::MtReplayDeltaResponse => 4 * 1024 * 1024,
         MessageType::MtManifests
         | MessageType::MtValidatorListCollection
         | MessageType::MtTransaction
@@ -478,7 +477,13 @@ mod tests {
         assert_eq!(max_payload_len(MessageType::MtProposeLedger), 4 * 1024);
         assert_eq!(max_payload_len(MessageType::MtValidation), 8 * 1024);
         assert_eq!(max_payload_len(MessageType::MtTransaction), 1024 * 1024);
-        assert_eq!(max_payload_len(MessageType::MtLedgerData), 16 * 1024 * 1024);
+        assert_eq!(max_payload_len(MessageType::MtTransactions), 16 * 1024 * 1024);
+        assert_eq!(max_payload_len(MessageType::MtLedgerData), 8 * 1024 * 1024);
+        assert_eq!(max_payload_len(MessageType::MtGetObjects), 4 * 1024 * 1024);
+        assert_eq!(
+            max_payload_len(MessageType::MtReplayDeltaResponse),
+            4 * 1024 * 1024
+        );
         assert_eq!(max_payload_len(MessageType::Unknown(999)), 64 * 1024);
 
         // Header claiming 8 KiB + 1 for MtValidation rejected before buffering body
@@ -494,9 +499,35 @@ mod tests {
             }
         ));
 
-        // Same size is accepted for MtTransaction (1 MiB cap) and MtLedgerData (16 MiB cap)
+        // Same size is accepted for MtTransaction (1 MiB cap) and MtLedgerData (8 MiB cap)
         hdr[4..6].copy_from_slice(&MessageType::MtTransaction.as_u16().to_be_bytes());
         assert!(try_decode_header(&hdr).unwrap().is_some());
+
+        // Headers claiming > 4 MiB for MtGetObjects / MtReplayDeltaResponse and > 8 MiB for
+        // MtLedgerData are rejected from the 6-byte header alone before buffering.
+        let over_4m = (4 * 1024 * 1024u32 + 1).to_be_bytes();
+        for ty in [MessageType::MtGetObjects, MessageType::MtReplayDeltaResponse] {
+            hdr[0..4].copy_from_slice(&over_4m);
+            hdr[4..6].copy_from_slice(&ty.as_u16().to_be_bytes());
+            assert!(matches!(
+                try_decode_header(&hdr).unwrap_err(),
+                OverlayError::PayloadTooLarge {
+                    size: 4_194_305,
+                    max: 4_194_304
+                }
+            ));
+        }
+
+        let over_8m = (8 * 1024 * 1024u32 + 1).to_be_bytes();
+        hdr[0..4].copy_from_slice(&over_8m);
+        hdr[4..6].copy_from_slice(&MessageType::MtLedgerData.as_u16().to_be_bytes());
+        assert!(matches!(
+            try_decode_header(&hdr).unwrap_err(),
+            OverlayError::PayloadTooLarge {
+                size: 8_388_609,
+                max: 8_388_608
+            }
+        ));
 
         // encode_frame also enforces per-type cap
         let mut dst = BytesMut::new();

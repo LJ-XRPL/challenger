@@ -15,6 +15,9 @@ pub const DEFAULT_XRPLA_MIRROR: &str = "https://xrpla-data.firstledger.net/mainn
 const RECORD_MAX: usize = 16 << 20;
 const SECTION_MAX: usize = 128 << 20;
 const SEGMENT_MAX: usize = 512 << 20;
+const CATALOG_POINTER_MAX: usize = 64 << 10;
+const CATALOG_MAX: usize = 64 << 20;
+const DIRECTORY_MAX: usize = 64 << 20;
 const ITEMS_MAX: usize = 4_000_000;
 const RECIPE_ARGS: [usize; 11] = [0, 1, 1, 2, 3, 2, 2, 1, 5, 1, 1];
 
@@ -80,31 +83,64 @@ fn sha512_half(data: &[u8]) -> [u8; 32] {
     out
 }
 
+async fn read_response_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            return Err(format!(
+                "{label}: content-length {cl} exceeds limit {max_bytes}"
+            ));
+        }
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|cl| usize::try_from(cl).ok())
+        .unwrap_or(0)
+        .min(max_bytes)
+        .min(64 * 1024);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("{label}: {e}"))? {
+        let new_len = buf
+            .len()
+            .checked_add(chunk.len())
+            .ok_or_else(|| format!("{label}: response size overflow"))?;
+        if new_len > max_bytes {
+            return Err(format!(
+                "{label}: response body exceeds limit {max_bytes}"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 pub async fn fetch_catalog(http: &reqwest::Client, mirror: &str) -> Result<Catalog, String> {
     let base = mirror.trim_end_matches('/');
     let cur_url = format!("{base}/catalog/current.json");
-    let cur: CurrentPointer = http
+    let cur_resp = http
         .get(&cur_url)
         .send()
         .await
         .map_err(|e| format!("fetch {cur_url}: {e}"))?
         .error_for_status()
-        .map_err(|e| format!("status {cur_url}: {e}"))?
-        .json()
-        .await
-        .map_err(|e| format!("json {cur_url}: {e}"))?;
+        .map_err(|e| format!("status {cur_url}: {e}"))?;
+    let cur_raw =
+        read_response_bounded(cur_resp, CATALOG_POINTER_MAX, &format!("read {cur_url}")).await?;
+    let cur: CurrentPointer =
+        serde_json::from_slice(&cur_raw).map_err(|e| format!("json {cur_url}: {e}"))?;
 
     let cat_url = format!("{base}/{}", cur.object.trim_start_matches('/'));
-    let raw = http
+    let cat_resp = http
         .get(&cat_url)
         .send()
         .await
         .map_err(|e| format!("fetch {cat_url}: {e}"))?
         .error_for_status()
-        .map_err(|e| format!("status {cat_url}: {e}"))?
-        .bytes()
-        .await
-        .map_err(|e| format!("bytes {cat_url}: {e}"))?;
+        .map_err(|e| format!("status {cat_url}: {e}"))?;
+    let raw = read_response_bounded(cat_resp, CATALOG_MAX, &format!("bytes {cat_url}")).await?;
 
     if hex::encode(sha256(&raw)) != cur.sha256 {
         return Err(format!("catalog sha256 mismatch for {}", cur.object));
@@ -123,16 +159,28 @@ pub async fn fetch_xrpp_directory(
         range.object.trim_start_matches('/')
     );
     // First 92 bytes tell us how many segments (n) are in the directory.
-    let dir_bytes_len = 92u64 + 56u64 * (range.segments as u64) + 48u64;
+    let dir_bytes_len = 56u64
+        .checked_mul(u64::from(range.segments))
+        .and_then(|v| v.checked_add(92 + 48))
+        .ok_or_else(|| "XRPP directory length overflow".to_string())?;
+    if dir_bytes_len > DIRECTORY_MAX as u64 {
+        return Err(format!(
+            "XRPP directory length {dir_bytes_len} exceeds DIRECTORY_MAX ({DIRECTORY_MAX})"
+        ));
+    }
+    let range_end = dir_bytes_len
+        .checked_sub(1)
+        .ok_or_else(|| "XRPP directory range underflow".to_string())?;
     let resp = http
         .get(&url)
-        .header("Range", format!("bytes=0-{}", dir_bytes_len - 1))
+        .header("Range", format!("bytes=0-{range_end}"))
         .send()
         .await
         .map_err(|e| format!("range dir {url}: {e}"))?
         .error_for_status()
         .map_err(|e| format!("range dir status {url}: {e}"))?;
-    let data = resp.bytes().await.map_err(|e| e.to_string())?;
+    let data =
+        read_response_bounded(resp, dir_bytes_len as usize, &format!("range dir {url}")).await?;
     parse_xrpp_directory(&data, &range.directory_sha256, range.size)
 }
 
@@ -142,12 +190,23 @@ pub async fn fetch_xrpp_segment(
     range: &CatalogRange,
     seg: &XrppSegment,
 ) -> Result<Vec<u8>, String> {
+    if seg.length == 0 || seg.length > SEGMENT_MAX as u64 {
+        return Err(format!(
+            "invalid XRPP segment length {} (must be in 1..={SEGMENT_MAX})",
+            seg.length
+        ));
+    }
     let url = format!(
         "{}/{}",
         mirror.trim_end_matches('/'),
         range.object.trim_start_matches('/')
     );
-    let end = seg.offset + seg.length - 1;
+    let end = seg
+        .offset
+        .checked_add(seg.length)
+        .and_then(|v| v.checked_sub(1))
+        .ok_or_else(|| "XRPP segment range overflow".to_string())?;
+    let seg_len = seg.length as usize;
     let mut last_err = String::new();
     for attempt in 0..5usize {
         match http
@@ -156,11 +215,13 @@ pub async fn fetch_xrpp_segment(
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                Ok(b) if b.len() as u64 == seg.length => return Ok(b.to_vec()),
-                Ok(b) => last_err = format!("short segment read: {} vs {}", b.len(), seg.length),
-                Err(e) => last_err = e.to_string(),
-            },
+            Ok(resp) if resp.status().is_success() => {
+                match read_response_bounded(resp, seg_len, "segment").await {
+                    Ok(b) if b.len() == seg_len => return Ok(b),
+                    Ok(b) => last_err = format!("short segment read: {} vs {seg_len}", b.len()),
+                    Err(e) => last_err = e,
+                }
+            }
             Ok(resp) => last_err = format!("HTTP {}", resp.status()),
             Err(e) => last_err = e.to_string(),
         }
@@ -169,7 +230,7 @@ pub async fn fetch_xrpp_segment(
     Err(format!(
         "fetch segment {}..{}: {last_err}",
         seg.first,
-        seg.first + seg.count - 1
+        seg.first.saturating_add(seg.count.saturating_sub(1))
     ))
 }
 
@@ -210,6 +271,11 @@ fn parse_xrpp_directory(
         .checked_add(table_bytes)
         .and_then(|v| v.checked_add(48))
         .ok_or("XRPP directory size overflow")?;
+    if dir_size > DIRECTORY_MAX {
+        return Err(format!(
+            "XRPP directory size {dir_size} exceeds DIRECTORY_MAX ({DIRECTORY_MAX})"
+        ));
+    }
     if data.len() < dir_size {
         return Err("truncated XRPP directory".into());
     }
@@ -227,7 +293,12 @@ fn parse_xrpp_directory(
         let s_len = le_u64(data, at + 16)?;
         let mut digest = [0u8; 32];
         digest.copy_from_slice(&data[at + 24..at + 56]);
-        if s_first != expected_seq || s_count == 0 || s_off != offset {
+        if s_first != expected_seq
+            || s_count == 0
+            || s_off != offset
+            || s_len == 0
+            || s_len > SEGMENT_MAX as u64
+        {
             return Err("invalid XRPP segment table".into());
         }
         expected_seq = expected_seq
@@ -351,6 +422,69 @@ fn push_blob(out: &mut Vec<u8>, b: &[u8]) {
     out.extend_from_slice(b);
 }
 
+fn var_encoded_len(mut n: u64) -> usize {
+    let mut len = 1usize;
+    while n >= 128 {
+        len += 1;
+        n >>= 7;
+    }
+    len
+}
+
+fn push_var_bounded(out: &mut Vec<u8>, n: u64, limit: usize) -> Result<(), String> {
+    let need = var_encoded_len(n);
+    if out.len().checked_add(need).is_none_or(|t| t > limit) {
+        return Err("XTC1 decoded output exceeds SECTION_MAX".into());
+    }
+    push_var(out, n);
+    Ok(())
+}
+
+fn push_slice_bounded(out: &mut Vec<u8>, b: &[u8], limit: usize) -> Result<(), String> {
+    if out.len().checked_add(b.len()).is_none_or(|t| t > limit) {
+        return Err("XTC1 decoded output exceeds SECTION_MAX".into());
+    }
+    out.extend_from_slice(b);
+    Ok(())
+}
+
+fn push_blob_bounded(out: &mut Vec<u8>, b: &[u8], limit: usize) -> Result<(), String> {
+    let need = var_encoded_len(b.len() as u64)
+        .checked_add(b.len())
+        .ok_or_else(|| "XTC1 decoded output size overflow".to_string())?;
+    if out.len().checked_add(need).is_none_or(|t| t > limit) {
+        return Err("XTC1 decoded output exceeds SECTION_MAX".into());
+    }
+    push_blob(out, b);
+    Ok(())
+}
+
+enum XtcColumn<'a> {
+    Slices(Vec<&'a [u8]>),
+    Dict {
+        dict: Vec<&'a [u8]>,
+        indices: Vec<usize>,
+    },
+    Numeric {
+        width: usize,
+        bytes: Vec<u8>,
+    },
+}
+
+impl<'a> XtcColumn<'a> {
+    fn get(&self, idx: usize) -> Option<&[u8]> {
+        match self {
+            Self::Slices(vals) => vals.get(idx).copied(),
+            Self::Dict { dict, indices } => indices.get(idx).and_then(|&d| dict.get(d).copied()),
+            Self::Numeric { width, bytes } => {
+                let start = idx.checked_mul(*width)?;
+                let end = start.checked_add(*width)?;
+                bytes.get(start..end)
+            }
+        }
+    }
+}
+
 /// Decodes `XTC1` columnar transaction page into canonical flat tx-page bytes.
 fn decode_transaction_columns(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut r = Reader::new(data);
@@ -359,10 +493,10 @@ fn decode_transaction_columns(data: &[u8]) -> Result<Vec<u8>, String> {
     }
     let header_bytes = r.bytes()?;
     let ns = r.var(1_000_000.min(data.len()))?;
-    let mut shapes: Vec<Vec<(&[u8], usize)>> = Vec::with_capacity(ns);
+    let mut shapes: Vec<Vec<(&[u8], usize)>> = Vec::with_capacity(ns.min(4096));
     for _ in 0..ns {
         let n = r.var(65536)?;
-        let mut s = Vec::with_capacity(n);
+        let mut s = Vec::with_capacity(n.min(4096));
         for _ in 0..n {
             let lit = r.bytes()?;
             let c = r.var(65536)?;
@@ -372,7 +506,8 @@ fn decode_transaction_columns(data: &[u8]) -> Result<Vec<u8>, String> {
     }
     let mut layout = Reader::new(r.bytes()?);
     let nc = r.var(65536)?;
-    let mut columns: Vec<Vec<Vec<u8>>> = Vec::with_capacity(nc);
+    let mut columns: Vec<XtcColumn<'_>> = Vec::with_capacity(nc.min(4096));
+    let mut decoded_col_bytes: usize = 0;
     for _ in 0..nc {
         let width = r.var(64)?;
         let mut c = Reader::new(r.bytes()?);
@@ -380,38 +515,58 @@ fn decode_transaction_columns(data: &[u8]) -> Result<Vec<u8>, String> {
         let count = c.var(SECTION_MAX)?;
         let mut q = Reader::new(c.bytes()?);
         c.end()?;
-        let mut vals: Vec<Vec<u8>> = Vec::with_capacity(count.min(4096));
-        let take_val = |qr: &mut Reader<'_>| -> Result<Vec<u8>, String> {
-            let s = if width > 0 {
-                qr.take(width)?
+        fn take_col_slice<'a>(qr: &mut Reader<'a>, width: usize) -> Result<&'a [u8], String> {
+            if width > 0 {
+                qr.take(width)
             } else {
-                qr.bytes()?
-            };
-            Ok(s.to_vec())
-        };
-        match mode {
+                qr.bytes()
+            }
+        }
+        let col = match mode {
             0 => {
+                let mut vals = Vec::with_capacity(count.min(4096));
                 for _ in 0..count {
-                    vals.push(take_val(&mut q)?);
+                    let s = take_col_slice(&mut q, width)?;
+                    decoded_col_bytes = decoded_col_bytes
+                        .checked_add(s.len())
+                        .filter(|&t| t <= SECTION_MAX)
+                        .ok_or("XTC1 decoded column data exceeds SECTION_MAX")?;
+                    vals.push(s);
                 }
+                XtcColumn::Slices(vals)
             }
             1 => {
                 let dn = q.var(count)?;
                 let mut dict = Vec::with_capacity(dn.min(4096));
                 for _ in 0..dn {
-                    dict.push(take_val(&mut q)?);
+                    dict.push(take_col_slice(&mut q, width)?);
                 }
+                let mut indices = Vec::with_capacity(count.min(4096));
                 for _ in 0..count {
                     let idx = q.var(dn)?;
-                    vals.push(dict.get(idx).ok_or("col dict oob")?.clone());
+                    let entry = dict.get(idx).ok_or("col dict oob")?;
+                    decoded_col_bytes = decoded_col_bytes
+                        .checked_add(entry.len())
+                        .filter(|&t| t <= SECTION_MAX)
+                        .ok_or("XTC1 decoded column data exceeds SECTION_MAX")?;
+                    indices.push(idx);
                 }
+                XtcColumn::Dict { dict, indices }
             }
             2 => {
                 if width == 0 || width > 8 {
                     return Err("bad numeric col width".into());
                 }
+                let col_bytes = count
+                    .checked_mul(width)
+                    .ok_or("numeric col size overflow")?;
+                decoded_col_bytes = decoded_col_bytes
+                    .checked_add(col_bytes)
+                    .filter(|&t| t <= SECTION_MAX)
+                    .ok_or("XTC1 decoded column data exceeds SECTION_MAX")?;
                 let mut last: i128 = 0;
                 let bound: u128 = 1u128 << (width * 8);
+                let mut bytes = Vec::with_capacity(col_bytes.min(65_536));
                 for _ in 0..count {
                     let n = q.wide(bound * 2)?;
                     let delta: i128 = if (n & 1) != 0 {
@@ -424,56 +579,78 @@ fn decode_transaction_columns(data: &[u8]) -> Result<Vec<u8>, String> {
                         return Err("numeric col overflow".into());
                     }
                     let mut x = last as u64;
-                    let mut v = vec![0u8; width];
+                    let mut v = [0u8; 8];
                     for j in (0..width).rev() {
                         v[j] = (x & 255) as u8;
                         x >>= 8;
                     }
-                    vals.push(v);
+                    bytes.extend_from_slice(&v[..width]);
                 }
+                XtcColumn::Numeric { width, bytes }
             }
             _ => return Err("unknown XTC1 col mode".into()),
-        }
+        };
         q.end()?;
-        columns.push(vals);
+        columns.push(col);
     }
     r.end()?;
 
     let mut h = Reader::new(header_bytes);
     let n = h.var(256)?;
     let mut out = Vec::new();
-    push_var(&mut out, n as u64);
+    push_var_bounded(&mut out, n as u64, SECTION_MAX)?;
     let mut positions = vec![0usize; columns.len()];
     for _ in 0..n {
         let seq = h.little(4)? as u32;
         let hdr = h.bytes()?;
         let count = h.var(1_000_000)?;
-        out.extend_from_slice(&seq.to_le_bytes());
-        push_blob(&mut out, hdr);
-        push_var(&mut out, count as u64);
+        push_slice_bounded(&mut out, &seq.to_le_bytes(), SECTION_MAX)?;
+        push_blob_bounded(&mut out, hdr, SECTION_MAX)?;
+        push_var_bounded(&mut out, count as u64, SECTION_MAX)?;
         for _ in 0..count {
             let size = layout.var(RECORD_MAX)?;
             let sid = layout.var(shapes.len())?;
-            let mut tx = Vec::with_capacity(size);
+            let tx_wire_len = var_encoded_len(size as u64)
+                .checked_add(size)
+                .ok_or("XTC1 decoded output size overflow")?;
+            if out
+                .len()
+                .checked_add(tx_wire_len)
+                .is_none_or(|t| t > SECTION_MAX)
+            {
+                return Err("XTC1 decoded output exceeds SECTION_MAX".into());
+            }
+            let mut tx = Vec::with_capacity(size.min(65_536));
             if sid == 0 {
-                tx.extend_from_slice(layout.bytes()?);
+                let raw_tx = layout.bytes()?;
+                if raw_tx.len() != size {
+                    return Err("XTC1 tx size mismatch".into());
+                }
+                tx.extend_from_slice(raw_tx);
             } else {
                 let shape = shapes.get(sid - 1).ok_or("shape id oob")?;
                 for &(lit, cid) in shape {
+                    if tx.len().checked_add(lit.len()).is_none_or(|t| t > size) {
+                        return Err("XTC1 tx size limit exceeded".into());
+                    }
                     tx.extend_from_slice(lit);
                     if cid > 0 {
                         let pos_slot = positions.get_mut(cid - 1).ok_or("col id oob")?;
                         let p = *pos_slot;
                         *pos_slot += 1;
                         let col = columns.get(cid - 1).ok_or("col id oob")?;
-                        tx.extend_from_slice(col.get(p).ok_or("col pos oob")?);
+                        let val = col.get(p).ok_or("col pos oob")?;
+                        if tx.len().checked_add(val.len()).is_none_or(|t| t > size) {
+                            return Err("XTC1 tx size limit exceeded".into());
+                        }
+                        tx.extend_from_slice(val);
                     }
                 }
             }
             if tx.len() != size {
                 return Err("XTC1 tx size mismatch".into());
             }
-            push_blob(&mut out, &tx);
+            push_blob_bounded(&mut out, &tx, SECTION_MAX)?;
         }
     }
     h.end()?;
@@ -1085,4 +1262,208 @@ pub fn decode_xrph_segment(
     }
 
     Ok(out_ledgers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_synthetic_xrpp_dir(s_len: u64) -> (Vec<u8>, String, u64) {
+        let mut buf = vec![0u8; 92 + 56 + 48];
+        buf[0..4].copy_from_slice(b"XRPP");
+        buf[4..6].copy_from_slice(&1u16.to_le_bytes());
+        buf[8..12].copy_from_slice(&100u32.to_le_bytes()); // first
+        buf[12..16].copy_from_slice(&100u32.to_le_bytes()); // last
+        buf[16..20].copy_from_slice(&1u32.to_le_bytes()); // n = 1 segment
+
+        let dir_size = buf.len() as u64;
+        let at = 92;
+        buf[at..at + 4].copy_from_slice(&100u32.to_le_bytes()); // s_first
+        buf[at + 4..at + 8].copy_from_slice(&1u32.to_le_bytes()); // s_count
+        buf[at + 8..at + 16].copy_from_slice(&dir_size.to_le_bytes()); // s_off
+        buf[at + 16..at + 24].copy_from_slice(&s_len.to_le_bytes()); // s_len
+
+        let idx_off = dir_size + s_len;
+        let idx_len = 16u64;
+        let idx_at = 92 + 56;
+        buf[idx_at..idx_at + 8].copy_from_slice(&idx_off.to_le_bytes());
+        buf[idx_at + 8..idx_at + 16].copy_from_slice(&idx_len.to_le_bytes());
+
+        let expected_sha256 = hex::encode(sha256(&buf));
+        let file_size = idx_off + idx_len + 32;
+        (buf, expected_sha256, file_size)
+    }
+
+    #[test]
+    fn parse_xrpp_directory_rejects_zero_and_oversized_segment_length() {
+        // Valid baseline passes
+        let (ok_buf, ok_sha, ok_size) = build_synthetic_xrpp_dir(128);
+        let dir = parse_xrpp_directory(&ok_buf, &ok_sha, ok_size).unwrap();
+        assert_eq!(dir.segments.len(), 1);
+        assert_eq!(dir.segments[0].length, 128);
+
+        // (a) s_len == 0 must fail
+        let (zero_buf, zero_sha, zero_size) = build_synthetic_xrpp_dir(0);
+        let err_zero = parse_xrpp_directory(&zero_buf, &zero_sha, zero_size).unwrap_err();
+        assert!(
+            err_zero.contains("invalid XRPP segment table"),
+            "unexpected error for s_len=0: {err_zero}"
+        );
+
+        // (b) s_len == SEGMENT_MAX + 1 must fail
+        let (big_buf, big_sha, big_size) = build_synthetic_xrpp_dir(SEGMENT_MAX as u64 + 1);
+        let err_big = parse_xrpp_directory(&big_buf, &big_sha, big_size).unwrap_err();
+        assert!(
+            err_big.contains("invalid XRPP segment table"),
+            "unexpected error for oversized s_len: {err_big}"
+        );
+    }
+
+    #[test]
+    fn decode_transaction_columns_rejects_mode1_dict_and_shape_literal_oom_bombs() {
+        const ENTRY_SIZE: usize = 64 * 1024;
+        const REFS: usize = 10_000;
+
+        // (a) Mode-1 width-0 column containing one 64 KiB dictionary entry referenced 10,000 times
+        //     (640 MiB > SECTION_MAX = 128 MiB).
+        {
+            let mut hdr = Vec::new();
+            push_var(&mut hdr, 1); // 1 ledger
+            hdr.extend_from_slice(&1u32.to_le_bytes()); // seq
+            push_blob(&mut hdr, b"hdr"); // header
+            push_var(&mut hdr, REFS as u64); // 10,000 txs
+
+            let mut layout = Vec::new();
+            for _ in 0..REFS {
+                push_var(&mut layout, ENTRY_SIZE as u64);
+                push_var(&mut layout, 1); // shape 1
+            }
+
+            let mut q = Vec::new();
+            push_var(&mut q, 1); // dn = 1
+            push_blob(&mut q, &vec![0xABu8; ENTRY_SIZE]); // 64 KiB dict entry
+            for _ in 0..REFS {
+                push_var(&mut q, 0); // index 0 repeated 10,000 times
+            }
+
+            let mut col_body = Vec::new();
+            col_body.push(1); // mode 1 (dict)
+            push_var(&mut col_body, REFS as u64); // count
+            push_blob(&mut col_body, &q);
+
+            let mut xtc = Vec::new();
+            xtc.extend_from_slice(b"XTC1");
+            push_blob(&mut xtc, &hdr);
+            push_var(&mut xtc, 1); // ns = 1
+            push_var(&mut xtc, 1); // shape len = 1
+            push_blob(&mut xtc, b""); // empty literal
+            push_var(&mut xtc, 1); // cid = 1
+            push_blob(&mut xtc, &layout);
+            push_var(&mut xtc, 1); // nc = 1
+            push_var(&mut xtc, 0); // width = 0 (variable-width)
+            push_blob(&mut xtc, &col_body);
+
+            let err = decode_transaction_columns(&xtc).unwrap_err();
+            assert!(
+                err.contains("SECTION_MAX"),
+                "expected SECTION_MAX error for mode-1 dict bomb, got: {err}"
+            );
+        }
+
+        // (b) Shape with a 64 KiB literal and cid = 0 referenced 10,000 times
+        //     (640 MiB > SECTION_MAX = 128 MiB).
+        {
+            let mut hdr = Vec::new();
+            push_var(&mut hdr, 1); // 1 ledger
+            hdr.extend_from_slice(&1u32.to_le_bytes());
+            push_blob(&mut hdr, b"hdr");
+            push_var(&mut hdr, REFS as u64);
+
+            let mut layout = Vec::new();
+            for _ in 0..REFS {
+                push_var(&mut layout, ENTRY_SIZE as u64);
+                push_var(&mut layout, 1); // shape 1
+            }
+
+            let mut xtc = Vec::new();
+            xtc.extend_from_slice(b"XTC1");
+            push_blob(&mut xtc, &hdr);
+            push_var(&mut xtc, 1); // ns = 1
+            push_var(&mut xtc, 1); // shape len = 1
+            push_blob(&mut xtc, &vec![0xCDu8; ENTRY_SIZE]); // 64 KiB literal
+            push_var(&mut xtc, 0); // cid = 0
+            push_blob(&mut xtc, &layout);
+            push_var(&mut xtc, 0); // nc = 0
+
+            let err = decode_transaction_columns(&xtc).unwrap_err();
+            assert!(
+                err.contains("SECTION_MAX"),
+                "expected SECTION_MAX error for shape literal bomb, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_transaction_columns_valid_roundtrip() {
+        // 1 ledger with 2 txs: shape = [(b"TX:", cid=1), (b"#", cid=2)]
+        // col 1 (mode 1 dict, width 0): ["ALICE", "ALICE"]
+        // col 2 (mode 2 numeric, width 2): [10, 12] -> big-endian [0,10], [0,12]
+        let mut hdr = Vec::new();
+        push_var(&mut hdr, 1);
+        hdr.extend_from_slice(&42u32.to_le_bytes());
+        push_blob(&mut hdr, b"HDR");
+        push_var(&mut hdr, 2);
+
+        let mut layout = Vec::new();
+        for _ in 0..2 {
+            push_var(&mut layout, (3 + 5 + 1 + 2) as u64);
+            push_var(&mut layout, 1);
+        }
+
+        // col 1: mode 1 dict
+        let mut q1 = Vec::new();
+        push_var(&mut q1, 1);
+        push_blob(&mut q1, b"ALICE");
+        push_var(&mut q1, 0);
+        push_var(&mut q1, 0);
+        let mut col1 = Vec::new();
+        col1.push(1);
+        push_var(&mut col1, 2);
+        push_blob(&mut col1, &q1);
+
+        // col 2: mode 2 numeric width 2: delta +10 (zigzag 20), delta +2 (zigzag 4)
+        let mut q2 = Vec::new();
+        push_var(&mut q2, 20);
+        push_var(&mut q2, 4);
+        let mut col2 = Vec::new();
+        col2.push(2);
+        push_var(&mut col2, 2);
+        push_blob(&mut col2, &q2);
+
+        let mut xtc = Vec::new();
+        xtc.extend_from_slice(b"XTC1");
+        push_blob(&mut xtc, &hdr);
+        push_var(&mut xtc, 1); // ns = 1
+        push_var(&mut xtc, 2); // 2 parts
+        push_blob(&mut xtc, b"TX:");
+        push_var(&mut xtc, 1);
+        push_blob(&mut xtc, b"#");
+        push_var(&mut xtc, 2);
+        push_blob(&mut xtc, &layout);
+        push_var(&mut xtc, 2); // nc = 2
+        push_var(&mut xtc, 0); // col 1 width = 0
+        push_blob(&mut xtc, &col1);
+        push_var(&mut xtc, 2); // col 2 width = 2
+        push_blob(&mut xtc, &col2);
+
+        let flat = decode_transaction_columns(&xtc).unwrap();
+        let mut r = Reader::new(&flat);
+        assert_eq!(r.var(256).unwrap(), 1);
+        assert_eq!(r.little(4).unwrap(), 42);
+        assert_eq!(r.bytes().unwrap(), b"HDR");
+        assert_eq!(r.var(1_000_000).unwrap(), 2);
+        assert_eq!(r.bytes().unwrap(), b"TX:ALICE#\x00\x0a");
+        assert_eq!(r.bytes().unwrap(), b"TX:ALICE#\x00\x0c");
+        r.end().unwrap();
+    }
 }
