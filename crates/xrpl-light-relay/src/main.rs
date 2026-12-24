@@ -1826,6 +1826,7 @@ pub(crate) struct CookieProofEntry {
     pub(crate) proof_key: ProofKey,
     pub(crate) generation: u64,
     pub(crate) queried_peers: HashMap<PeerId, Instant>,
+    pub(crate) timed_out_peers: HashSet<PeerId>,
     pub(crate) fallback_pending: bool,
     pub(crate) last_error_resp: Option<TMProofPathResponse>,
     pub(crate) unverified_resp: Option<TMProofPathResponse>,

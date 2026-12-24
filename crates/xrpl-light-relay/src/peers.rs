@@ -1271,6 +1271,7 @@ async fn handle_proof_ledger_data_with_verdict(
                 if let Some(entry) = removed {
                     for (other_id, other_sent_at) in entry.queried_peers {
                         if other_id != peer_id
+                            && !entry.timed_out_peers.contains(&other_id)
                             && sent_at.saturating_duration_since(other_sent_at) >= PROOF_HEDGE_DELAY
                         {
                             pm.record_hedge_miss(
@@ -1907,6 +1908,7 @@ mod tests {
                     (PeerId(2), now),
                     (PeerId(3), now),
                 ]),
+                timed_out_peers: HashSet::new(),
                 fallback_pending: false,
                 last_error_resp: None,
                 unverified_resp: None,
@@ -2061,6 +2063,7 @@ mod tests {
                 proof_key,
                 generation: 1,
                 queried_peers: HashMap::from([(peer_id, Instant::now())]),
+                timed_out_peers: HashSet::new(),
                 fallback_pending: false,
                 last_error_resp: None,
                 unverified_resp: None,
@@ -2111,6 +2114,7 @@ mod tests {
                 proof_key,
                 generation: 2,
                 queried_peers: HashMap::from([(peer_id, Instant::now())]),
+                timed_out_peers: HashSet::new(),
                 fallback_pending: false,
                 last_error_resp: None,
                 unverified_resp: None,
@@ -2187,6 +2191,7 @@ mod tests {
                 proof_key,
                 generation: 3,
                 queried_peers: HashMap::from([(peer_id, Instant::now())]),
+                timed_out_peers: HashSet::new(),
                 fallback_pending: false,
                 last_error_resp: None,
                 unverified_resp: None,
@@ -2221,6 +2226,7 @@ mod tests {
                     (PeerId(1), Instant::now()),
                     (PeerId(2), Instant::now()),
                 ]),
+                timed_out_peers: HashSet::new(),
                 fallback_pending: false,
                 last_error_resp: None,
                 unverified_resp: None,
@@ -2309,6 +2315,7 @@ mod tests {
                 proof_key,
                 generation: 1,
                 queried_peers: HashMap::new(),
+                timed_out_peers: HashSet::new(),
                 fallback_pending: false,
                 last_error_resp: None,
                 unverified_resp: None,
@@ -2353,6 +2360,7 @@ mod tests {
                     proof_key,
                     generation: cookie as u64,
                     queried_peers: queried,
+                    timed_out_peers: HashSet::new(),
                     fallback_pending: false,
                     last_error_resp: None,
                     unverified_resp: None,
@@ -2489,6 +2497,7 @@ mod tests {
                         (PeerId(1), primary_sent),
                         (PeerId(2), secondary_sent),
                     ]),
+                    timed_out_peers: HashSet::new(),
                     fallback_pending: true,
                     last_error_resp: None,
                     unverified_resp: None,
@@ -2620,6 +2629,245 @@ mod tests {
             state.overlay.peers().await.len(),
             4,
             "all 4 healthy >110ms peers must remain connected with zero evictions"
+        );
+
+        state.overlay.shutdown().await;
+        for ov in peer_overlays {
+            ov.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn two_peer_late_proof_survives_first_wait_and_skips_double_penalty() {
+        use xrpl_codec::{serialize, serialize_for_signing, sf, STObject, STValue};
+        use xrpl_crypto::{HashPrefix, KeyType, NodePrivateKey, SecretKey};
+        use xrpl_overlay::messages::TMLedgerNode;
+
+        let (state, _rx) = make_test_relay_state(vec![], 4).await;
+
+        // Connect 2 loopback TLS peers so `handle_proof_request` runs the 2-peer first_wait path.
+        let mut peer_overlays = Vec::new();
+        for _ in 0..2 {
+            let sk = NodePrivateKey::from_secret_key(SecretKey::random());
+            let pk = sk.derive_public_key(KeyType::Secp256k1).unwrap();
+            let mut cfg = OverlayConfig::new(pk, sk, "127.0.0.1:0".parse().unwrap());
+            cfg.transport_mode = TransportMode::Tls;
+            let (ov, _prx) = OverlayManager::start(cfg).await.unwrap();
+            let addr = ov.local_addr();
+            state
+                .overlay
+                .connect_with_mode(addr, TransportMode::Tls)
+                .await
+                .unwrap();
+            peer_overlays.push(ov);
+        }
+        assert_eq!(state.overlay.peers().await.len(), 2);
+
+        // Seed a 1-validator UNL + signed validation so `ledger_hash` is quorum-validated.
+        let mk_kp = || {
+            let sk = NodePrivateKey::from_secret_key(SecretKey::random());
+            let pk = sk.derive_public_key(KeyType::Ed25519).unwrap();
+            (sk, pk)
+        };
+        let (pub_m_sk, pub_m_pk) = mk_kp();
+        let (pub_e_sk, pub_e_pk) = mk_kp();
+        let (val_sk, val_pk) = mk_kp();
+
+        let mut man = STObject::new();
+        man.insert(sf::SEQUENCE, STValue::UInt32(1)).unwrap();
+        man.insert(sf::PUBLIC_KEY, STValue::Vl(pub_m_pk.as_bytes().to_vec()))
+            .unwrap();
+        man.insert(
+            sf::SIGNING_PUB_KEY,
+            STValue::Vl(pub_e_pk.as_bytes().to_vec()),
+        )
+        .unwrap();
+        let man_payload = serialize_for_signing(&man).unwrap();
+        let msig = pub_m_sk
+            .sign_prefixed(KeyType::Ed25519, HashPrefix::Manifest, &[&man_payload])
+            .unwrap();
+        let esig = pub_e_sk
+            .sign_prefixed(KeyType::Ed25519, HashPrefix::Manifest, &[&man_payload])
+            .unwrap();
+        man.insert(sf::MASTER_SIGNATURE, STValue::Vl(msig.0))
+            .unwrap();
+        man.insert(sf::SIGNATURE, STValue::Vl(esig.0)).unwrap();
+        let manifest_b64 = openssl::base64::encode_block(&serialize(&man).unwrap());
+        let blob_json = serde_json::json!({
+            "sequence": 1,
+            "effective": 100,
+            "expiration": 1000,
+            "validators": [{
+                "validation_public_key": hex::encode_upper(val_pk.as_bytes())
+            }],
+        })
+        .to_string();
+        let blob_sig = hex::encode(
+            pub_e_sk
+                .sign(KeyType::Ed25519, blob_json.as_bytes())
+                .unwrap()
+                .0,
+        );
+        let unl_json = serde_json::json!({
+            "version": 1,
+            "manifest": manifest_b64,
+            "blob": openssl::base64::encode_block(blob_json.as_bytes()),
+            "signature": blob_sig,
+        })
+        .to_string();
+
+        let ledger_hash = Hash256([0x5Au8; 32]);
+        let key = Hash256([0xA5u8; 32]);
+        let mut val_obj = STObject::new();
+        val_obj
+            .insert(sf::FLAGS, STValue::UInt32(xrpl_codec::VF_FULL_VALIDATION))
+            .unwrap();
+        val_obj
+            .insert(sf::LEDGER_SEQUENCE, STValue::UInt32(95_000_000))
+            .unwrap();
+        val_obj.insert(sf::SIGNING_TIME, STValue::UInt32(200)).unwrap();
+        val_obj
+            .insert(sf::LEDGER_HASH, STValue::Hash256(ledger_hash))
+            .unwrap();
+        xrpl_codec::sign::sign_validation(&mut val_obj, val_pk.as_public_key(), val_sk.as_secret_key())
+            .unwrap();
+        let val_bytes = serialize(&val_obj).unwrap();
+
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m_pk.as_bytes())).unwrap();
+        verifier.ingest_unl(&unl_json, 200).unwrap();
+        assert!(verifier.verify_validation_bytes_at(&val_bytes, 200).unwrap().quorum_met);
+        assert!(verifier.is_quorum_validated(ledger_hash.as_bytes()));
+        *state.edge_verifier.write().await = verifier;
+
+        let st_req = Arc::clone(&state);
+        let req_task = tokio::spawn(async move {
+            crate::requests::handle_proof_request(
+                &st_req,
+                "203.0.113.5".parse().unwrap(),
+                "late-2peer".to_owned(),
+                hex::encode(ledger_hash.as_bytes()),
+                hex::encode(key.as_bytes()),
+                "state".to_owned(),
+            )
+            .await
+        });
+
+        // Wait past PROOF_FIRST_TRY_TIMEOUT (350ms) and verify the 2-peer cookie was NOT aborted.
+        let mut cookie_and_peer = None;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let guard = state.cookie_to_proof.lock().unwrap();
+            if let Some((&c, e)) = guard.iter().next() {
+                if !e.fallback_pending {
+                    assert!(
+                        !e.queried_peers.is_empty(),
+                        "primary/secondary must remain in queried_peers after first_wait"
+                    );
+                    assert!(
+                        !e.timed_out_peers.is_empty(),
+                        "timed-out peer must be recorded in timed_out_peers"
+                    );
+                    let pid = *e.timed_out_peers.iter().next().unwrap();
+                    cookie_and_peer = Some((c, pid));
+                    break;
+                }
+            }
+        }
+        let (cookie, late_peer) =
+            cookie_and_peer.expect("cookie must survive first_wait with timed_out_peers populated");
+        assert!(!req_task.is_finished(), "2-peer request must not abort with ReNoLedger");
+
+        let mut leaf = vec![0x11u8; 40];
+        leaf.extend_from_slice(key.as_bytes());
+        leaf.push(1u8);
+        let root_nid = xrpl_shamap::SHAMapNodeID::root().to_bytes().to_vec();
+        handle_proof_ledger_data_with_verdict(
+            &state,
+            late_peer,
+            xrpl_overlay::messages::TMLedgerData {
+                ledger_hash,
+                ledger_seq: 95_000_000,
+                info_type: TMLedgerInfoType::LiAsNode,
+                nodes: vec![TMLedgerNode {
+                    nodedata: leaf.clone(),
+                    nodeid: Some(root_nid.clone()),
+                    id: None,
+                    depth: None,
+                }],
+                request_cookie: Some(cookie),
+                error: None,
+            },
+            Some(ProofCacheVerdict::Verified),
+        )
+        .await;
+
+        match req_task.await.unwrap() {
+            ServerMsg::ProofRes {
+                error: None,
+                path_hex,
+                ..
+            } => assert!(!path_hex.is_empty(), "late valid reply must yield verified proof"),
+            other => panic!("expected verified ProofRes, got {other:?}"),
+        }
+
+        // (b) Already timed-out peer in `timed_out_peers` must NOT be double-penalized by
+        // `record_hedge_miss` when another peer later delivers a verified reply.
+        let p_slow = PeerId(901);
+        let p_fast = PeerId(902);
+        let rtt_after_timeout = {
+            let mut pm = state.peer_model.lock().unwrap();
+            pm.observe_connect_rtt(p_slow, 120);
+            pm.record_timeout(p_slow, PROOF_FIRST_TRY_TIMEOUT.as_millis() as u64);
+            pm.peer_rtt_ms(p_slow).unwrap()
+        };
+        let proof_key2: ProofKey = (Hash256([0x6Bu8; 32]), key, TMLedgerMapType::LmAccountState);
+        let cookie2 = 7777u32;
+        let (tx2, mut rx2) = oneshot::channel();
+        state
+            .pending_proofs
+            .lock()
+            .unwrap()
+            .insert(proof_key2, (1, vec![tx2]));
+        let now = Instant::now();
+        state.cookie_to_proof.lock().unwrap().insert(
+            cookie2,
+            CookieProofEntry {
+                proof_key: proof_key2,
+                generation: 1,
+                queried_peers: HashMap::from([
+                    (p_slow, now - Duration::from_millis(500)),
+                    (p_fast, now - Duration::from_millis(10)),
+                ]),
+                timed_out_peers: HashSet::from([p_slow]),
+                fallback_pending: false,
+                last_error_resp: None,
+                unverified_resp: None,
+            },
+        );
+        handle_proof_ledger_data_with_verdict(
+            &state,
+            p_fast,
+            xrpl_overlay::messages::TMLedgerData {
+                ledger_hash: proof_key2.0,
+                ledger_seq: 95_000_000,
+                info_type: TMLedgerInfoType::LiAsNode,
+                nodes: vec![TMLedgerNode {
+                    nodedata: leaf,
+                    nodeid: Some(root_nid),
+                    id: None,
+                    depth: None,
+                }],
+                request_cookie: Some(cookie2),
+                error: None,
+            },
+            Some(ProofCacheVerdict::Verified),
+        )
+        .await;
+        assert!(rx2.try_recv().is_ok());
+        let rtt_after_reply = state.peer_model.lock().unwrap().peer_rtt_ms(p_slow).unwrap();
+        assert_eq!(
+            rtt_after_reply, rtt_after_timeout,
+            "peer already in timed_out_peers must not incur a second hedge-miss penalty"
         );
 
         state.overlay.shutdown().await;

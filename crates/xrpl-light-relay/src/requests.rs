@@ -324,6 +324,7 @@ pub(super) async fn handle_proof_request(
                 proof_key,
                 generation,
                 queried_peers: HashMap::new(),
+                timed_out_peers: HashSet::new(),
                 fallback_pending: peers.len() > 1,
                 last_error_resp: None,
                 unverified_resp: None,
@@ -458,6 +459,7 @@ pub(super) async fn handle_proof_request(
                     unregister_queried(fallback);
                     return Err("failed to send proof request to peers".to_owned());
                 }
+                secondary_queried = Some(fallback);
             } else {
                 return Err("failed to send proof request to peer".to_owned());
             }
@@ -500,9 +502,12 @@ pub(super) async fn handle_proof_request(
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     if let Some(entry) = map.get_mut(&cookie) {
-                        let p = entry.queried_peers.remove(&primary).is_some();
-                        let s = secondary_queried
-                            .filter(|sec_id| entry.queried_peers.remove(sec_id).is_some());
+                        let p = entry.queried_peers.contains_key(&primary)
+                            && entry.timed_out_peers.insert(primary);
+                        let s = secondary_queried.filter(|sec_id| {
+                            entry.queried_peers.contains_key(sec_id)
+                                && entry.timed_out_peers.insert(*sec_id)
+                        });
                         (p, s)
                     } else {
                         (false, None)
@@ -519,7 +524,9 @@ pub(super) async fn handle_proof_request(
                 let fallback_targets: Vec<PeerId> = peers
                     .iter()
                     .enumerate()
-                    .filter(|(i, _)| *i != idx && Some(*i) != secondary_idx)
+                    .filter(|(i, p)| {
+                        *i != idx && Some(*i) != secondary_idx && Some(p.id) != secondary_queried
+                    })
                     .map(|(_, p)| p.id)
                     .collect();
                 if let Some(entry) = state

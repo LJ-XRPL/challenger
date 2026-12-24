@@ -1075,6 +1075,7 @@ fn parse_gateway_balances_hotwallets(
     Err(("invalidHotwallet", "Invalid hotwallet."))
 }
 
+#[derive(Debug)]
 struct ParsedTxParams {
     min_ledger: Option<u32>,
     max_ledger: Option<u32>,
@@ -1122,16 +1123,25 @@ fn parse_tx_rpc_params(
     };
     let min_ledger = parse_strict_u32("min_ledger")?;
     let max_ledger = parse_strict_u32("max_ledger")?;
-    if let (Some(lo), Some(hi)) = (min_ledger, max_ledger) {
-        if lo > hi {
+    match (min_ledger, max_ledger) {
+        (Some(lo), Some(hi)) => {
+            if lo > hi {
+                return Err((
+                    "invalidLgrRange",
+                    "Invalid ledger range: min_ledger > max_ledger.",
+                ));
+            }
+            if hi.saturating_sub(lo) > 1000 {
+                return Err(("excessiveLgrRange", "Ledger range exceeds 1000 ledgers."));
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => {
             return Err((
                 "invalidLgrRange",
-                "Invalid ledger range: min_ledger > max_ledger.",
+                "Both min_ledger and max_ledger must be specified together.",
             ));
         }
-        if hi.saturating_sub(lo) > 1000 {
-            return Err(("excessiveLgrRange", "Ledger range exceeds 1000 ledgers."));
-        }
+        (None, None) => {}
     }
     Ok(ParsedTxParams {
         min_ledger,
@@ -1301,6 +1311,9 @@ async fn try_lakehouse_state_rpc(
             map_res(lh.handle_amm_info_rpc(a1, a2, seq, tip_seq).await)
         }
         "ledger_data" => {
+            if ws_req.get("type").is_some() {
+                return None;
+            }
             let limit = clamped_limit(64);
             let marker = ws_req.get("marker");
             let binary = ws_req
@@ -1361,7 +1374,7 @@ async fn try_lakehouse_state_rpc(
             )
         }
         "book_offers" => {
-            if ws_req.get("taker").is_some() {
+            if ws_req.get("taker").is_some() || ws_req.get("domain").is_some() {
                 return None;
             }
             let tg = ws_req.get("taker_gets")?;
@@ -2760,13 +2773,17 @@ async fn proxy_rippled_rpc_inner(
                 .and_then(|v| v.as_str())
             {
                 let parsed = parsed_tx_params.as_ref();
-                let min_l = parsed.and_then(|p| p.min_ledger);
-                let max_l = parsed.and_then(|p| p.max_ledger).or_else(|| {
-                    ws_req
+                let (min_l, max_l) = match parsed.and_then(|p| p.min_ledger.zip(p.max_ledger)) {
+                    Some((lo, hi)) => (Some(lo), Some(hi)),
+                    None => match ws_req
                         .get("ledger_index")
                         .and_then(|v| v.as_u64())
                         .and_then(|n| u32::try_from(n).ok())
-                });
+                    {
+                        Some(l) => (Some(l), Some(l)),
+                        None => (None, None),
+                    },
+                };
                 let binary = parsed.map(|p| p.binary).unwrap_or(false);
                 let api_ver = parse_api_version(ws_req);
                 if let Some(res) = lh.get_cached_tx(txh, binary, api_ver).await {
@@ -3849,15 +3866,20 @@ async fn proxy_rippled_rpc_inner(
                         .or_else(|| ws_req.get("tx_hash"))
                         .and_then(|v| v.as_str())
                     {
-                        let min_l = ws_req
-                            .get("min_ledger")
-                            .and_then(|v| v.as_u64())
-                            .and_then(|n| u32::try_from(n).ok());
-                        let max_l = ws_req
-                            .get("max_ledger")
-                            .or_else(|| ws_req.get("ledger_index"))
-                            .and_then(|v| v.as_u64())
-                            .and_then(|n| u32::try_from(n).ok());
+                        let (min_l, max_l) = match parsed_tx_params
+                            .as_ref()
+                            .and_then(|p| p.min_ledger.zip(p.max_ledger))
+                        {
+                            Some((lo, hi)) => (Some(lo), Some(hi)),
+                            None => match ws_req
+                                .get("ledger_index")
+                                .and_then(|v| v.as_u64())
+                                .and_then(|n| u32::try_from(n).ok())
+                            {
+                                Some(l) => (Some(l), Some(l)),
+                                None => (None, None),
+                            },
+                        };
                         let binary = ws_req
                             .get("binary")
                             .and_then(|v| v.as_bool())
@@ -6055,5 +6077,81 @@ mod tests {
         assert_eq!(r5["error"], "slowDown");
 
         handle.abort();
+    }
+
+    #[test]
+    fn tx_params_reject_one_sided_range_and_accept_bounded_pair() {
+        let h = "A".repeat(64);
+        assert_eq!(
+            parse_tx_rpc_params(&serde_json::json!({
+                "command": "tx",
+                "transaction": h,
+                "min_ledger": 90_000_000,
+            }))
+            .unwrap_err()
+            .0,
+            "invalidLgrRange"
+        );
+        assert_eq!(
+            parse_tx_rpc_params(&serde_json::json!({
+                "command": "tx",
+                "transaction": h,
+                "max_ledger": 90_000_500,
+            }))
+            .unwrap_err()
+            .0,
+            "invalidLgrRange"
+        );
+        let ok = parse_tx_rpc_params(&serde_json::json!({
+            "command": "tx",
+            "transaction": h,
+            "min_ledger": 90_000_000,
+            "max_ledger": 90_001_000,
+        }))
+        .unwrap();
+        assert_eq!(ok.min_ledger, Some(90_000_000));
+        assert_eq!(ok.max_ledger, Some(90_001_000));
+
+        let unhinted = parse_tx_rpc_params(&serde_json::json!({
+            "command": "tx",
+            "transaction": h,
+        }))
+        .unwrap();
+        assert_eq!(unhinted.min_ledger, None);
+        assert_eq!(unhinted.max_ledger, None);
+    }
+
+    #[tokio::test]
+    async fn try_lakehouse_state_rpc_bypasses_ledger_data_type_and_book_offers_domain() {
+        let cp_seq = 90_000_000u32;
+        let tip_seq = 90_005_000u32;
+        let lh = lakehouse::LakehouseReader::new_for_test(cp_seq);
+
+        let ld_req = serde_json::json!({
+            "command": "ledger_data",
+            "ledger_index": cp_seq,
+            "type": "offer",
+            "limit": 10,
+        });
+        assert!(
+            try_lakehouse_state_rpc(&lh, "ledger_data", &ld_req, cp_seq, tip_seq, &serde_json::json!(1))
+                .await
+                .is_none(),
+            "ledger_data with type filter must bypass Lakehouse"
+        );
+
+        let bo_req = serde_json::json!({
+            "command": "book_offers",
+            "ledger_index": cp_seq,
+            "taker_gets": { "currency": "XRP" },
+            "taker_pays": { "currency": "USD", "issuer": "rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B" },
+            "domain": "0000000000000000000000000000000000000000000000000000000000000001",
+        });
+        assert!(
+            try_lakehouse_state_rpc(&lh, "book_offers", &bo_req, cp_seq, tip_seq, &serde_json::json!(2))
+                .await
+                .is_none(),
+            "book_offers with domain filter must bypass Lakehouse"
+        );
     }
 }

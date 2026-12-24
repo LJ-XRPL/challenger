@@ -168,7 +168,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok["ready_to_sign"], true);
-        assert_eq!(ok["signing_digest_hex"].as_str().unwrap().len(), 64);
+        assert!(ok.get("signing_digest_hex").is_none());
         assert!(!ok["unsigned_tx_blob_hex"].as_str().unwrap().is_empty());
     }
 
@@ -1169,7 +1169,7 @@ mod tests {
             "PaymentChannelCreate"
         );
         assert_eq!(chan["unsigned_tx_json"]["SettleDelay"], 3600);
-        assert_eq!(chan["signing_digest_hex"].as_str().unwrap().len(), 64);
+        assert!(chan.get("signing_digest_hex").is_none());
         assert!(!chan["unsigned_tx_blob_hex"].as_str().unwrap().is_empty());
 
         // 4. xrpl_escrow_prepare builds canonical unsigned EscrowCreate blob & digest
@@ -1189,7 +1189,7 @@ mod tests {
             .unwrap();
         assert_eq!(esc["unsigned_tx_json"]["TransactionType"], "EscrowCreate");
         assert_eq!(esc["unsigned_tx_json"]["FinishAfter"], 810_000_000);
-        assert_eq!(esc["signing_digest_hex"].as_str().unwrap().len(), 64);
+        assert!(esc.get("signing_digest_hex").is_none());
         assert!(!esc["unsigned_tx_blob_hex"].as_str().unwrap().is_empty());
 
         // 5. xrpl_escrow_prepare rejects invalid parameters cleanly

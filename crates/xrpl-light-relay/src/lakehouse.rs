@@ -732,6 +732,16 @@ impl LakehouseReader {
         self.stats.tx_lookups.fetch_add(1, Ordering::Relaxed);
         let cache_key = (tx_hash_hex.trim().to_ascii_uppercase(), binary, api_version);
         if let Some(hit) = self.tx_cache.write().await.get(&cache_key) {
+            if min_ledger.is_some() || max_ledger.is_some() {
+                let seq_ok = hit
+                    .get("ledger_index")
+                    .and_then(Value::as_u64)
+                    .and_then(|s| u32::try_from(s).ok())
+                    .is_some_and(|s| {
+                        min_ledger.is_none_or(|lo| s >= lo) && max_ledger.is_none_or(|hi| s <= hi)
+                    });
+                return Ok(seq_ok.then_some(hit));
+            }
             return Ok(Some(hit));
         }
         let hash_bytes = hex::decode(&cache_key.0).map_err(|_| "invalid tx hash hex".to_owned())?;
@@ -741,13 +751,11 @@ impl LakehouseReader {
         let mut p8 = [0u8; 8];
         p8.copy_from_slice(&hash_bytes[..8]);
 
-        // Unhinted scans check the latest 8 shards (8,000 ledgers) in a single parallel wave so
-        // older historical tx lookups never stall for 15s doing 40 serial R2 requests.
-        let shard_budget = if min_ledger.is_some() || max_ledger.is_some() {
-            MAX_SHARD_SCAN
-        } else {
-            8
-        };
+        // Bounded ranges (<= 1,000 ledgers) span at most 2 shards; cap ranged scans to 2 shards
+        // with a wall-clock deadline so wide/one-sided hints cannot amplify into 100 R2 reads.
+        // Unhinted scans check the latest 8 shards (8,000 ledgers) in a single parallel wave.
+        let is_ranged = min_ledger.is_some() || max_ledger.is_some();
+        let shard_budget = if is_ranged { 2 } else { 8 };
         let hi = max_ledger.unwrap_or(tip_seq).min(tip_seq);
         let lo = min_ledger.unwrap_or_else(|| hi.saturating_sub((shard_budget as u32) * PACK_SIZE));
         let hi_base = (hi / PACK_SIZE) * PACK_SIZE;
@@ -763,8 +771,12 @@ impl LakehouseReader {
             base -= PACK_SIZE;
         }
 
+        let deadline = is_ranged.then(|| Instant::now() + std::time::Duration::from_secs(5));
         // Fetch shards in parallel batches of 8.
         for chunk in bases.chunks(8) {
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                break;
+            }
             let futs = chunk.iter().map(|&b| async move {
                 let key = format!("tx_idx_v3/{b:09}.txfp.zst");
                 let comp = self.r2_get(&key, None).await.ok().flatten()?;
@@ -778,10 +790,36 @@ impl LakehouseReader {
                     Some(seqs)
                 }
             });
-            let results = futures_util::future::join_all(futs).await;
+            let results = if let Some(dl) = deadline {
+                let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                match tokio::time::timeout(rem, futures_util::future::join_all(futs)).await {
+                    Ok(r) => r,
+                    Err(_) => break,
+                }
+            } else {
+                futures_util::future::join_all(futs).await
+            };
             for seqs in results.into_iter().flatten() {
                 for seq in seqs {
-                    if let Ok(Some(bl)) = self.get_ledger(seq).await {
+                    if min_ledger.is_some_and(|lo| seq < lo)
+                        || max_ledger.is_some_and(|hi| seq > hi)
+                    {
+                        continue;
+                    }
+                    let bl_opt = if let Some(dl) = deadline {
+                        let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                            return Ok(None);
+                        };
+                        match tokio::time::timeout(rem, self.get_ledger(seq)).await {
+                            Ok(Ok(v)) => v,
+                            _ => return Ok(None),
+                        }
+                    } else {
+                        self.get_ledger(seq).await.ok().flatten()
+                    };
+                    if let Some(bl) = bl_opt {
                         if let Some(res) =
                             extract_tx_from_ledger(&bl, &hash_bytes, binary, api_version)?
                         {
@@ -990,6 +1028,16 @@ impl LakehouseReader {
         };
         let cache_key = (tx_hash_hex.trim().to_ascii_uppercase(), binary, api_version);
         if let Some(hit) = self.tx_cache.write().await.get(&cache_key) {
+            if min_ledger.is_some() || max_ledger.is_some() {
+                let seq_ok = hit
+                    .get("ledger_index")
+                    .and_then(Value::as_u64)
+                    .and_then(|s| u32::try_from(s).ok())
+                    .is_some_and(|s| {
+                        min_ledger.is_none_or(|lo| s >= lo) && max_ledger.is_none_or(|hi| s <= hi)
+                    });
+                return Ok(seq_ok.then_some(hit));
+            }
             return Ok(Some(hit));
         }
         if min_ledger.is_some() || max_ledger.is_some() {

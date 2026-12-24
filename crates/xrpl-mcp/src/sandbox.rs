@@ -722,6 +722,26 @@ pub fn simulate_tx_sync(
     }))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SigningKeyType {
+    Secp256k1,
+    Ed25519,
+}
+
+/// Validates and classifies a caller-supplied 33-byte `SigningPubKey` (including curve-point check).
+fn classify_signing_pub_key(tx_json: &Value) -> Option<SigningKeyType> {
+    let pk_hex = tx_json.get("SigningPubKey").and_then(Value::as_str)?;
+    if pk_hex.len() != 66 {
+        return None;
+    }
+    let bytes = hex::decode(pk_hex).ok()?;
+    let pk = xrpl_crypto::PublicKey::from_slice(&bytes).ok()?;
+    match pk.key_type() {
+        xrpl_crypto::KeyType::Ed25519 => Some(SigningKeyType::Ed25519),
+        xrpl_crypto::KeyType::Secp256k1 => Some(SigningKeyType::Secp256k1),
+    }
+}
+
 /// Validates, simulates, and builds a key-free signing handoff package for a human wallet.
 pub fn prepare_tx_sync(
     rpc: Option<RpcClient>,
@@ -742,33 +762,53 @@ pub fn prepare_tx_sync(
 
     let sim = simulate_tx_sync(rpc, tip, tx_json, pre_seed)?;
     let normalized = sim["normalized_tx"].clone();
-    let tx_obj = STObject::from_json(&normalized).map_err(|e| format!("encode tx failed: {e}"))?;
-    let unsigned_blob =
-        serialize(&tx_obj).map_err(|e| format!("binary serialization failed: {e}"))?;
-    let signing_bytes =
-        serialize_for_signing(&tx_obj).map_err(|e| format!("signing serialization failed: {e}"))?;
-    let mut prefixed = Vec::with_capacity(4 + signing_bytes.len());
-    prefixed.extend_from_slice(&HashPrefix::TxSign.as_bytes());
-    prefixed.extend_from_slice(&signing_bytes);
-    let signing_digest = sha512_half(&prefixed);
+    let key_type = classify_signing_pub_key(tx_json);
 
-    let mut xaman_tx = normalized.clone();
+    let mut xaman_tx = normalized;
     if let Some(m) = xaman_tx.as_object_mut() {
-        m.remove("SigningPubKey");
+        if key_type.is_none() {
+            m.remove("SigningPubKey");
+        }
         m.remove("TxnSignature");
     }
 
-    Ok(json!({
+    let tx_obj = STObject::from_json(&xaman_tx).map_err(|e| format!("encode tx failed: {e}"))?;
+    let unsigned_blob =
+        serialize(&tx_obj).map_err(|e| format!("binary serialization failed: {e}"))?;
+
+    let signing_info = match key_type {
+        Some(kt) => {
+            let signing_bytes = serialize_for_signing(&tx_obj)
+                .map_err(|e| format!("signing serialization failed: {e}"))?;
+            let mut prefixed = Vec::with_capacity(4 + signing_bytes.len());
+            prefixed.extend_from_slice(&HashPrefix::TxSign.as_bytes());
+            prefixed.extend_from_slice(&signing_bytes);
+            let (alg, digest_hex) = match kt {
+                SigningKeyType::Secp256k1 => {
+                    ("secp256k1", hex::encode_upper(sha512_half(&prefixed)))
+                }
+                SigningKeyType::Ed25519 => ("ed25519", hex::encode_upper(&prefixed)),
+            };
+            Some((alg, digest_hex))
+        }
+        None => None,
+    };
+
+    let mut resp = json!({
         "ready_to_sign": sim["success"].as_bool().unwrap_or(false),
         "simulation": sim,
         "unsigned_tx_json": xaman_tx,
         "unsigned_tx_blob_hex": hex::encode_upper(&unsigned_blob),
-        "signing_digest_hex": hex::encode_upper(signing_digest),
         "handoff": {
             "xaman_payload": { "txjson": xaman_tx },
             "warning": "Review the simulation state_diffs carefully and sign only in your own wallet (Xaman, Crossmark, Ledger, or offline signer). Never share seeds with an LLM."
         }
-    }))
+    });
+    if let (Some(obj), Some((alg, digest_hex))) = (resp.as_object_mut(), signing_info) {
+        obj.insert("signing_algorithm".to_owned(), Value::String(alg.to_owned()));
+        obj.insert("signing_digest_hex".to_owned(), Value::String(digest_hex));
+    }
+    Ok(resp)
 }
 
 struct ForkSandbox {
@@ -1177,5 +1217,99 @@ mod tests {
         // Next exec exceeding 256 cumulative txs must fail cleanly.
         let err = mgr.exec(&id, &batch[..1], false).unwrap_err();
         assert!(err.contains("cumulative limit"), "got: {err}");
+    }
+
+    #[test]
+    fn prepare_tx_omits_signing_digest_without_valid_signing_pub_key() {
+        let alice_str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let bob_str = "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe";
+        let alice = AccountId::from_base58(alice_str).unwrap();
+        let tip = LiveTip::default();
+
+        for pk in [
+            None,
+            Some(""),
+            Some("0404EEC318D6B15C512EF26C8D1271E22F3F552F542C2F67B1B036CD24DC2D1DAE"),
+        ] {
+            let mut tx = json!({
+                "TransactionType": "Payment",
+                "Account": alice_str,
+                "Destination": bob_str,
+                "Amount": "1000000"
+            });
+            if let Some(k) = pk {
+                tx["SigningPubKey"] = Value::String(k.to_owned());
+            }
+            let res = prepare_tx_sync(None, &tip, &tx, Some(&[(alice, 1_000_000_000)])).unwrap();
+            assert!(res.get("signing_digest_hex").is_none());
+            assert!(res.get("signing_algorithm").is_none());
+            assert!(res["unsigned_tx_json"].get("SigningPubKey").is_none());
+        }
+    }
+
+    #[test]
+    fn prepare_tx_computes_secp256k1_signing_digest_with_pubkey() {
+        let alice_str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let bob_str = "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe";
+        let alice = AccountId::from_base58(alice_str).unwrap();
+        let tip = LiveTip::default();
+        let secp_pk = "0204EEC318D6B15C512EF26C8D1271E22F3F552F542C2F67B1B036CD24DC2D1DAE";
+
+        let res = prepare_tx_sync(
+            None,
+            &tip,
+            &json!({
+                "TransactionType": "Payment",
+                "Account": alice_str,
+                "Destination": bob_str,
+                "Amount": "1000000",
+                "SigningPubKey": secp_pk
+            }),
+            Some(&[(alice, 1_000_000_000)]),
+        )
+        .unwrap();
+
+        assert_eq!(res["signing_algorithm"], "secp256k1");
+        assert_eq!(res["unsigned_tx_json"]["SigningPubKey"], secp_pk);
+        let digest = res["signing_digest_hex"].as_str().unwrap();
+        assert_eq!(digest.len(), 64);
+
+        let tx_obj = STObject::from_json(&res["unsigned_tx_json"]).unwrap();
+        let mut expected_preimage = Vec::from(HashPrefix::TxSign.as_bytes());
+        expected_preimage.extend_from_slice(&serialize_for_signing(&tx_obj).unwrap());
+        assert_eq!(digest, hex::encode_upper(sha512_half(&expected_preimage)));
+    }
+
+    #[test]
+    fn prepare_tx_computes_ed25519_raw_signing_payload_with_pubkey() {
+        let alice_str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let bob_str = "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe";
+        let alice = AccountId::from_base58(alice_str).unwrap();
+        let tip = LiveTip::default();
+        let ed_pk = hex::encode_upper(SANDBOX_SIGNER_PUBKEY);
+
+        let res = prepare_tx_sync(
+            None,
+            &tip,
+            &json!({
+                "TransactionType": "Payment",
+                "Account": alice_str,
+                "Destination": bob_str,
+                "Amount": "1000000",
+                "SigningPubKey": ed_pk
+            }),
+            Some(&[(alice, 1_000_000_000)]),
+        )
+        .unwrap();
+
+        assert_eq!(res["signing_algorithm"], "ed25519");
+        assert_eq!(res["unsigned_tx_json"]["SigningPubKey"], ed_pk);
+        let payload = res["signing_digest_hex"].as_str().unwrap();
+        assert!(payload.starts_with("53545800"), "got: {payload}");
+
+        let tx_obj = STObject::from_json(&res["unsigned_tx_json"]).unwrap();
+        let mut expected = Vec::from(HashPrefix::TxSign.as_bytes());
+        expected.extend_from_slice(&serialize_for_signing(&tx_obj).unwrap());
+        assert_eq!(payload, hex::encode_upper(&expected));
     }
 }
