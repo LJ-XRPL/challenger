@@ -239,6 +239,36 @@ fn create_unique_temp_file(
 }
 
 const DOWNLOAD_MAX_RETRIES: usize = 3;
+const DOWNLOAD_RETRY_BASE_BACKOFF: std::time::Duration = if cfg!(test) {
+    std::time::Duration::ZERO
+} else {
+    std::time::Duration::from_millis(500)
+};
+const DOWNLOAD_RETRY_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn is_retryable_download_error(err: &ValidatorError) -> bool {
+    match err {
+        ValidatorError::Database(_) => false,
+        ValidatorError::Config(msg)
+            if msg.starts_with("failed to launch curl:")
+                || msg.starts_with("failed to capture curl stdout") =>
+        {
+            false
+        }
+        ValidatorError::Config(_) => true,
+        ValidatorError::Io(io_err) => matches!(
+            io_err.kind(),
+            std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::BrokenPipe
+        ),
+        _ => false,
+    }
+}
 
 fn curl_download_command(source: &str, max_filesize: &str) -> std::process::Command {
     let mut cmd = std::process::Command::new("curl");
@@ -264,6 +294,23 @@ fn curl_download_command(source: &str, max_filesize: &str) -> std::process::Comm
 fn download_with_retries<F>(
     dl_path: &Path,
     max_retries: usize,
+    attempt_fn: F,
+) -> Result<(), ValidatorError>
+where
+    F: FnMut(&mut File) -> Result<(), ValidatorError>,
+{
+    download_with_retries_with_backoff(
+        dl_path,
+        max_retries,
+        DOWNLOAD_RETRY_BASE_BACKOFF,
+        attempt_fn,
+    )
+}
+
+fn download_with_retries_with_backoff<F>(
+    dl_path: &Path,
+    max_retries: usize,
+    base_backoff: std::time::Duration,
     mut attempt_fn: F,
 ) -> Result<(), ValidatorError>
 where
@@ -283,9 +330,16 @@ where
                     .write(true)
                     .truncate(true)
                     .open(dl_path);
+                let retryable = is_retryable_download_error(&e);
                 last_err = Some(e);
-                if attempt < max_retries {
-                    continue;
+                if !retryable || attempt >= max_retries {
+                    break;
+                }
+                if !base_backoff.is_zero() {
+                    let delay = base_backoff
+                        .saturating_mul(1u32 << attempt.min(4))
+                        .min(DOWNLOAD_RETRY_MAX_BACKOFF);
+                    std::thread::sleep(delay);
                 }
             }
         }
@@ -415,6 +469,11 @@ pub fn bootstrap_snapshot_into_db(
                 .wait()
                 .map_err(|e| ValidatorError::Config(format!("failed to wait on curl: {e}")))?;
             if !status.success() {
+                if status.code() == Some(63) {
+                    return Err(ValidatorError::Database(format!(
+                        "downloaded snapshot exceeds maximum allowed size ({MAX_SNAPSHOT_BYTES} bytes)"
+                    )));
+                }
                 return Err(ValidatorError::Config(format!(
                     "failed to download bootstrap snapshot from {source} (curl exit {status})"
                 )));
@@ -965,6 +1024,41 @@ mod tests {
         assert_eq!(fail_attempts, DOWNLOAD_MAX_RETRIES + 1);
         assert!(err.to_string().contains("always fails"));
         assert!(fs::read(&dl_path).unwrap().is_empty());
+
+        drop(guard);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn download_with_retries_aborts_immediately_on_size_cap_violation() {
+        let dir = std::env::temp_dir().join(format!(
+            "challenger_snap_cap_abort_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let (f, guard) = create_unique_temp_file(&dir, ".cap", ".tmp").unwrap();
+        drop(f);
+        let dl_path = guard.0.clone();
+
+        let mut attempts = 0usize;
+        let err = download_with_retries(&dl_path, DOWNLOAD_MAX_RETRIES, |out| {
+            attempts += 1;
+            copy_capped(&[0x55u8; 9][..], out, 8, "downloaded snapshot").map(|_| ())
+        })
+        .expect_err("size-cap violation must fail");
+        assert_eq!(attempts, 1, "non-transient size-cap error must not be retried");
+        assert!(
+            err.to_string().contains("exceeds maximum allowed size"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            fs::read(&dl_path).unwrap().is_empty(),
+            "dl_path must be truncated empty after size-cap failure"
+        );
 
         drop(guard);
         let _ = fs::remove_dir_all(dir);

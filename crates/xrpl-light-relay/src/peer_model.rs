@@ -197,6 +197,34 @@ impl PeerDecisionModel {
         st.timeout_ewma = (1.0 - EWMA_ALPHA) * st.timeout_ewma + EWMA_ALPHA;
     }
 
+    pub(crate) fn record_hedge_miss(&mut self, peer: PeerId, elapsed_ms: u64) {
+        let lat = (elapsed_ms as f64).clamp(1.0, 10_000.0);
+        let ctx = PeerContext {
+            overlay_rtt_ms: elapsed_ms,
+            seq_lag: 0.0,
+            is_backfill: false,
+            stalled: false,
+        };
+        if self.peers.len() > 256 && !self.peers.contains_key(&peer) {
+            self.peers.clear();
+        }
+        let st = self
+            .peers
+            .entry(peer)
+            .or_insert_with(|| PeerStats::new(lat));
+        let x = Self::features(st, ctx);
+        Self::sgd_update(&mut self.weights, &x, 0.0);
+
+        st.obs = st.obs.saturating_add(1);
+        st.useful_ewma *= 1.0 - EWMA_ALPHA;
+        if lat > st.rtt_ewma_ms {
+            st.rtt_ewma_ms = (1.0 - EWMA_ALPHA) * st.rtt_ewma_ms + EWMA_ALPHA * lat;
+        }
+        if st.replies == 0 {
+            st.timeout_ewma = (1.0 - EWMA_ALPHA) * st.timeout_ewma + EWMA_ALPHA;
+        }
+    }
+
     /// Returns the current EWMA RTT estimate in ms for `peer`, if known.
     pub(crate) fn peer_rtt_ms(&self, peer: PeerId) -> Option<f64> {
         self.peers.get(&peer).map(|st| st.rtt_ewma_ms)

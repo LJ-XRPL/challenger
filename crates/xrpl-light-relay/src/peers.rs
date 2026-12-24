@@ -351,6 +351,28 @@ async fn dial_discovered_peers_bounded(
     stats
 }
 
+fn has_dialable_discovered_candidate(
+    discovered: &VecDeque<SocketAddr>,
+    live_peers: &[xrpl_overlay::PeerInfo],
+    connector: &PeerConnectorState,
+    now: Instant,
+    policy: &PeerConnectorPolicy,
+) -> bool {
+    discovered.iter().any(|addr| {
+        let target_ip = addr.ip().to_canonical();
+        let target_subnet = peer_subnet_key(target_ip);
+        !connector.is_backed_off(target_ip, target_subnet, now, policy)
+            && !live_peers
+                .iter()
+                .any(|p| p.addr.ip().to_canonical() == target_ip)
+            && live_peers
+                .iter()
+                .filter(|p| peer_subnet_key(p.addr.ip()) == target_subnet)
+                .count()
+                < 2
+    })
+}
+
 async fn run_peer_connector_cycle(
     state: &Arc<AppState>,
     connector: &mut PeerConnectorState,
@@ -454,10 +476,19 @@ async fn run_peer_connector_cycle(
                 .await;
         }
     } else {
-        // Regional convergence: when peer slots are full and fresher discovered peers exist,
+        // Regional convergence: when peer slots are full and fresher dialable discovered peers exist,
         // evict the single worst toxic or high-RTT (>110ms) non-local, non-seed peer so the
         // next cycle dials a potentially closer regional XRPL peer without risking seed eclipse.
-        let has_candidates = !state.discovered_peers.lock().await.is_empty();
+        let has_candidates = {
+            let discovered = state.discovered_peers.lock().await;
+            has_dialable_discovered_candidate(
+                &discovered,
+                &current,
+                connector,
+                Instant::now(),
+                policy,
+            )
+        };
         if has_candidates && current.len() >= 4 {
             let candidate = state.peer_model.lock().ok().and_then(|pm| {
                 pm.worst_eviction_candidate(&current, 110.0, |p| {
@@ -1230,13 +1261,25 @@ async fn handle_proof_ledger_data_with_verdict(
             maybe_complete_failed_cookie(state, cookie);
         }
         ProofCacheVerdict::Verified => {
-            state
+            let removed = state
                 .cookie_to_proof
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&cookie);
             if let Ok(mut pm) = state.peer_model.lock() {
                 pm.record_reply(peer_id, sent_at.elapsed().as_millis() as u64, true, false);
+                if let Some(entry) = removed {
+                    for (other_id, other_sent_at) in entry.queried_peers {
+                        if other_id != peer_id
+                            && sent_at.saturating_duration_since(other_sent_at) >= PROOF_HEDGE_DELAY
+                        {
+                            pm.record_hedge_miss(
+                                other_id,
+                                other_sent_at.elapsed().as_millis() as u64,
+                            );
+                        }
+                    }
+                }
             }
             state.put_cached_proof(proof_key, resp.clone()).await;
             if let Some(waiters) =
@@ -2403,5 +2446,185 @@ mod tests {
         record_consensus_dedup(&mut q, &mut s, id1);
         assert!(s.contains(&id1));
         assert_eq!(q.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn silent_low_rtt_peer_penalized_and_evicted_on_hedged_proof_completions() {
+        let (state, _rx) = make_test_relay_state(vec![], 4).await;
+        let ledger_hash = Hash256([0x51; 32]);
+        let key = Hash256([0x52; 32]);
+        let proof_key: ProofKey = (ledger_hash, key, TMLedgerMapType::LmAccountState);
+
+        {
+            let mut pm = state.peer_model.lock().unwrap();
+            pm.observe_connect_rtt(PeerId(1), 20);
+            pm.observe_connect_rtt(PeerId(2), 80);
+        }
+
+        let mut leaf = vec![0xAB; 16];
+        leaf.extend_from_slice(key.as_bytes());
+        leaf.push(1u8);
+        let root_nid = xrpl_shamap::SHAMapNodeID::new(0, *key.as_bytes())
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+
+        for i in 1..=8u32 {
+            let cookie = 9400 + i;
+            let (tx, mut rx) = oneshot::channel();
+            state
+                .pending_proofs
+                .lock()
+                .unwrap()
+                .insert(proof_key, (i as u64, vec![tx]));
+            let now = Instant::now();
+            let primary_sent = now - Duration::from_millis(80);
+            let secondary_sent = now - Duration::from_millis(10);
+            state.cookie_to_proof.lock().unwrap().insert(
+                cookie,
+                CookieProofEntry {
+                    proof_key,
+                    generation: i as u64,
+                    queried_peers: HashMap::from([
+                        (PeerId(1), primary_sent),
+                        (PeerId(2), secondary_sent),
+                    ]),
+                    fallback_pending: true,
+                    last_error_resp: None,
+                    unverified_resp: None,
+                },
+            );
+            handle_proof_ledger_data_with_verdict(
+                &state,
+                PeerId(2),
+                xrpl_overlay::messages::TMLedgerData {
+                    ledger_hash,
+                    ledger_seq: 95_000_000,
+                    info_type: TMLedgerInfoType::LiAsNode,
+                    nodes: vec![xrpl_overlay::messages::TMLedgerNode {
+                        nodedata: leaf.clone(),
+                        nodeid: Some(root_nid.clone()),
+                        id: None,
+                        depth: None,
+                    }],
+                    request_cookie: Some(cookie),
+                    error: None,
+                },
+                Some(ProofCacheVerdict::Verified),
+            )
+            .await;
+            assert!(rx.try_recv().is_ok());
+        }
+
+        let make_info = |id: PeerId, ip: &str| {
+            let sk = NodePrivateKey::from_secret_key(SecretKey::random());
+            let pk = sk.derive_public_key(KeyType::Secp256k1).unwrap();
+            xrpl_overlay::PeerInfo {
+                id,
+                addr: ip.parse().unwrap(),
+                direction: xrpl_overlay::PeerDirection::Outbound,
+                tls: true,
+                tls_version: Some("TLSv1.3".to_owned()),
+                user_agent: None,
+                state: xrpl_overlay::PeerState::Active,
+                protocol_version: xrpl_overlay::ProtocolVersion { major: 2, minor: 1 },
+                public_key: pk,
+                closed_ledger: None,
+                previous_ledger: None,
+                ledger_seq: None,
+                node_status: None,
+                tracking: xrpl_overlay::TrackingState::Diverged,
+                latency: None,
+            }
+        };
+        let peers = vec![
+            make_info(PeerId(1), "203.0.113.1:51235"),
+            make_info(PeerId(2), "203.0.113.2:51235"),
+        ];
+        let ctx = PeerContext {
+            overlay_rtt_ms: 120,
+            seq_lag: 0.0,
+            is_backfill: false,
+            stalled: false,
+        };
+        let pm = state.peer_model.lock().unwrap();
+        assert!(
+            pm.score(PeerId(1), ctx) < pm.score(PeerId(2), ctx),
+            "silent PeerId(1) must score below responding PeerId(2)"
+        );
+        assert_eq!(
+            pm.fast_peer_count(&peers, 80.0),
+            1,
+            "silent PeerId(1) must be excluded from fast_peer_count"
+        );
+        let evicted = pm.worst_eviction_candidate(&peers, 110.0, |_| false);
+        assert!(
+            matches!(evicted, Some((id, _)) if id == PeerId(1)),
+            "silent PeerId(1) must be selected by worst_eviction_candidate, got {evicted:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn regional_eviction_skips_when_discovered_peers_are_undialable() {
+        let (state, _relay_rx) = make_test_relay_state(vec![], 4).await;
+        let mut peer_overlays = Vec::new();
+        for i in 1..=4u8 {
+            let sk = NodePrivateKey::from_secret_key(SecretKey::random());
+            let pk = sk.derive_public_key(KeyType::Secp256k1).unwrap();
+            let mut cfg =
+                OverlayConfig::new(pk, sk, format!("127.0.{i}.1:0").parse().unwrap());
+            cfg.transport_mode = TransportMode::Tls;
+            let (ov, _rx) = OverlayManager::start(cfg).await.unwrap();
+            let addr = ov.local_addr();
+            let pid = state
+                .overlay
+                .connect_with_mode(addr, TransportMode::Tls)
+                .await
+                .unwrap();
+            state.peer_model.lock().unwrap().observe_connect_rtt(pid, 300);
+            peer_overlays.push(ov);
+        }
+
+        let live = state.overlay.peers().await;
+        assert_eq!(live.len(), 4);
+
+        let policy = PeerConnectorPolicy::default();
+        let mut connector = PeerConnectorState::default();
+        let backed_off_addr: SocketAddr = "198.51.100.77:51235".parse().unwrap();
+        connector.record_failure(
+            backed_off_addr.ip(),
+            peer_subnet_key(backed_off_addr.ip()),
+            Instant::now(),
+            &policy,
+        );
+
+        {
+            let mut q = state.discovered_peers.lock().await;
+            q.push_back(live[0].addr);
+            q.push_back(backed_off_addr);
+        }
+
+        assert!(
+            !has_dialable_discovered_candidate(
+                &*state.discovered_peers.lock().await,
+                &live,
+                &connector,
+                Instant::now(),
+                &policy,
+            ),
+            "already-connected and backed-off discovered peers must not count as dialable"
+        );
+
+        let _ = run_peer_connector_cycle(&state, &mut connector, &policy).await;
+        assert_eq!(
+            state.overlay.peers().await.len(),
+            4,
+            "all 4 healthy >110ms peers must remain connected with zero evictions"
+        );
+
+        state.overlay.shutdown().await;
+        for ov in peer_overlays {
+            ov.shutdown().await;
+        }
     }
 }

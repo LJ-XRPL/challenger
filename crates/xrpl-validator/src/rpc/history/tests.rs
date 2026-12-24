@@ -2879,3 +2879,72 @@ fn state_only_snapshot_ctid_sets_searched_all_false_and_nft_history_returns_lgr_
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn ledger_header_only_succeeds_on_state_only_snapshot_without_tx_map() {
+    let mut hdr = LedgerHeader {
+        ledger_seq: 42,
+        drops: 100_000_000_000_000_000,
+        parent_hash: [0x11; 32],
+        tx_hash: [0xAB; 32],
+        account_hash: [0x22; 32],
+        parent_close_time: 100,
+        close_time: 110,
+        close_time_resolution: 10,
+        close_flags: 0,
+        hash: [0u8; 32],
+        accepted: true,
+        validated: true,
+    };
+    hdr.hash = compute_ledger_header_hash(&hdr);
+    let lgr_hash = Hash256(hdr.hash);
+
+    let store = MemoryNodeStore::new();
+    store
+        .store(xrpl_nodestore::NodeObject::from_ledger_header(&hdr))
+        .unwrap();
+    let cache = RecentTxCache::new();
+
+    // Header-only query succeeds even when tx_map nodes are absent and scan gate is saturated.
+    let gate = super::tx::TxStoreScanGate::new();
+    let _permits: Vec<_> = (0..super::tx::MAX_CONCURRENT_UNINDEXED_TX_SCANS)
+        .map(|_| {
+            gate.try_acquire(super::tx::MAX_CONCURRENT_UNINDEXED_TX_SCANS)
+                .unwrap()
+        })
+        .collect();
+    let resp = super::tx::ledger_with_txs_from_store_with_gate(
+        &store,
+        lgr_hash,
+        &cache,
+        true,
+        0,
+        &json!({}),
+        &gate,
+    )
+    .unwrap()
+    .expect("header-only ledger query must succeed on state-only snapshot");
+    assert_eq!(resp["ledger_hash"], hex::encode_upper(hdr.hash));
+    assert_eq!(resp["validated"], true);
+
+    // Also via public ledger_with_txs_from_store wrapper.
+    let resp2 = ledger_with_txs_from_store(&store, lgr_hash, &cache, true, 0, &json!({}))
+        .unwrap()
+        .expect("header-only ledger_with_txs_from_store must succeed");
+    assert_eq!(resp2["ledger_hash"], hex::encode_upper(hdr.hash));
+    assert_eq!(resp2["validated"], true);
+
+    // Requesting transactions on a state-only snapshot still returns Ok(None).
+    assert!(
+        ledger_with_txs_from_store(
+            &store,
+            lgr_hash,
+            &cache,
+            true,
+            0,
+            &json!({ "transactions": true }),
+        )
+        .unwrap()
+        .is_none()
+    );
+}

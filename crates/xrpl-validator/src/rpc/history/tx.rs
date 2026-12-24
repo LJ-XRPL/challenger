@@ -2508,7 +2508,7 @@ pub(crate) fn format_ledger_with_txs(
     network_id: u32,
     params: &Value,
 ) -> Result<Value, RpcError> {
-    format_ledger_with_txs_inner(header, tx_map, false, validated, network_id, params)
+    format_ledger_with_txs_inner(header, Some(tx_map), false, validated, network_id, params)
 }
 
 /// Off-loop `ledger(ledger_index: "current")` formatter for the open ledger
@@ -2519,12 +2519,12 @@ pub(crate) fn format_open_ledger_with_txs(
     network_id: u32,
     params: &Value,
 ) -> Result<Value, RpcError> {
-    format_ledger_with_txs_inner(header, tx_map, true, false, network_id, params)
+    format_ledger_with_txs_inner(header, Some(tx_map), true, false, network_id, params)
 }
 
 fn format_ledger_with_txs_inner(
     header: &LedgerHeader,
-    tx_map: &SHAMap,
+    tx_map: Option<&SHAMap>,
     is_open: bool,
     validated: bool,
     network_id: u32,
@@ -2606,6 +2606,9 @@ fn format_ledger_with_txs_inner(
 
     const MAX_LEDGER_INLINE_TXS: usize = 4096;
     if transactions {
+        let Some(tx_map) = tx_map else {
+            return Err(RpcError::lgr_not_found("ledgerNotFound"));
+        };
         let mut txs_json = Vec::new();
         for (key, payload) in tx_map.iter() {
             if txs_json.len() >= MAX_LEDGER_INLINE_TXS {
@@ -2681,6 +2684,30 @@ pub(crate) fn ledger_with_txs_from_store(
     )
 }
 
+fn load_ledger_header_only(
+    store: &dyn NodeStore,
+    ledger_hash: &[u8; 32],
+) -> Result<Option<LedgerHeader>, RpcError> {
+    let Some(obj) = store.fetch(ledger_hash).map_err(syntax)? else {
+        return Ok(None);
+    };
+    if obj.object_type != xrpl_nodestore::NodeObjectType::HotLedger {
+        return Err(syntax(xrpl_nodestore::NodeStoreError::UnexpectedObjectType {
+            expected: "HotLedger",
+            actual: obj.object_type,
+        }));
+    }
+    let header = LedgerHeader::decode_prefixed(&obj.data, false).map_err(syntax)?;
+    if header.hash != *ledger_hash {
+        return Err(syntax(format!(
+            "ledger header hash mismatch: expected {}, got {}",
+            hex::encode_upper(ledger_hash),
+            hex::encode_upper(header.hash),
+        )));
+    }
+    Ok(Some(header))
+}
+
 pub(super) fn ledger_with_txs_from_store_with_gate(
     store: &dyn NodeStore,
     ledger_hash: Hash256,
@@ -2699,6 +2726,17 @@ pub(super) fn ledger_with_txs_from_store_with_gate(
             params,
         )
         .map(Some);
+    }
+    let want_txs = params
+        .get("transactions")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !want_txs {
+        let Some(header) = load_ledger_header_only(store, &ledger_hash.0)? else {
+            return Ok(None);
+        };
+        return format_ledger_with_txs_inner(&header, None, false, validated, network_id, params)
+            .map(Some);
     }
     let _scan_permit = gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?;
     let Some((header, tx_map)) = load_tx_map_if_available(store, &ledger_hash.0)? else {

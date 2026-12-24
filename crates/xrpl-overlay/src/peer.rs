@@ -809,15 +809,15 @@ struct PeerControlLimiter {
     ping_window: Option<(Instant, u32)>,
     status_window: Option<(Instant, u32)>,
     endpoints_window: Option<(Instant, u32)>,
-    manifests_window: Option<(Instant, u32)>,
-    vl_window: Option<(Instant, u32)>,
+    manifests_window: Option<(Instant, u32, usize)>,
+    vl_window: Option<(Instant, u32, usize)>,
     propose_window: Option<(Instant, u32)>,
     validation_window: Option<(Instant, u32)>,
     have_tx_set_window: Option<(Instant, u32)>,
     have_short_txs_window: Option<(Instant, u32)>,
     get_short_txs_window: Option<(Instant, u32)>,
-    get_ledger_window: Option<(Instant, u32)>,
-    have_transactions_window: Option<(Instant, u32)>,
+    get_ledger_window: Option<(Instant, u32, usize)>,
+    have_transactions_window: Option<(Instant, u32, usize)>,
     misc_control_window: Option<(Instant, u32)>,
     ledger_data_window: Option<(Instant, u32, usize)>,
     get_object_by_hash_window: Option<(Instant, u32, usize)>,
@@ -886,12 +886,24 @@ impl PeerControlLimiter {
         Self::check(&mut self.endpoints_window, 4, Duration::from_secs(10))
     }
 
-    fn allow_manifests(&mut self) -> bool {
-        Self::check(&mut self.manifests_window, 4, Duration::from_secs(10))
+    fn allow_manifests(&mut self, bytes: usize) -> bool {
+        Self::check_frames_and_bytes(
+            &mut self.manifests_window,
+            bytes,
+            4,
+            2 * 1024 * 1024,
+            Duration::from_secs(10),
+        )
     }
 
-    fn allow_validator_list_collection(&mut self) -> bool {
-        Self::check(&mut self.vl_window, 2, Duration::from_secs(10))
+    fn allow_validator_list_collection(&mut self, bytes: usize) -> bool {
+        Self::check_frames_and_bytes(
+            &mut self.vl_window,
+            bytes,
+            2,
+            2 * 1024 * 1024,
+            Duration::from_secs(10),
+        )
     }
 
     fn allow_propose_set(&mut self) -> bool {
@@ -914,14 +926,22 @@ impl PeerControlLimiter {
         Self::check(&mut self.get_short_txs_window, 64, Duration::from_secs(1))
     }
 
-    fn allow_get_ledger(&mut self) -> bool {
-        Self::check(&mut self.get_ledger_window, 256, Duration::from_secs(1))
+    fn allow_get_ledger(&mut self, bytes: usize) -> bool {
+        Self::check_frames_and_bytes(
+            &mut self.get_ledger_window,
+            bytes,
+            256,
+            4 * 1024 * 1024,
+            Duration::from_secs(1),
+        )
     }
 
-    fn allow_have_transactions(&mut self) -> bool {
-        Self::check(
+    fn allow_have_transactions(&mut self, bytes: usize) -> bool {
+        Self::check_frames_and_bytes(
             &mut self.have_transactions_window,
+            bytes,
             256,
+            4 * 1024 * 1024,
             Duration::from_secs(1),
         )
     }
@@ -3354,74 +3374,48 @@ async fn process_buffered_frames(
         };
 
         let (msg_type, payload) = decoded;
-        match msg_type {
-            MessageType::MtLedgerData => {
-                if !control_limiter.allow_ledger_data(payload.len()) {
-                    tracing::trace!(
-                        %peer_id,
-                        wire_bytes = payload.len(),
-                        "rate-limiting excess TMLedgerData at peer edge"
-                    );
-                    continue;
-                }
+        let allowed = match msg_type {
+            MessageType::MtPing => control_limiter.allow_ping(),
+            MessageType::MtStatusChange => control_limiter.allow_status_change(),
+            MessageType::MtEndpoints => control_limiter.allow_endpoints(),
+            MessageType::MtManifests => control_limiter.allow_manifests(payload.len()),
+            MessageType::MtValidatorListCollection => {
+                control_limiter.allow_validator_list_collection(payload.len())
             }
-            MessageType::MtGetObjects => {
-                if !control_limiter.allow_get_object_by_hash(payload.len()) {
-                    tracing::trace!(
-                        %peer_id,
-                        wire_bytes = payload.len(),
-                        "rate-limiting excess TMGetObjectByHash at peer edge"
-                    );
-                    continue;
-                }
+            MessageType::MtProposeLedger => control_limiter.allow_propose_set(),
+            MessageType::MtValidation => control_limiter.allow_validation(),
+            MessageType::MtHaveSet => control_limiter.allow_have_tx_set(),
+            MessageType::MtHaveShortTxs => control_limiter.allow_have_short_txs(),
+            MessageType::MtGetShortTxs => control_limiter.allow_get_short_txs(),
+            MessageType::MtGetLedger => control_limiter.allow_get_ledger(payload.len()),
+            MessageType::MtHaveTransactions => {
+                control_limiter.allow_have_transactions(payload.len())
             }
+            MessageType::MtLedgerData => control_limiter.allow_ledger_data(payload.len()),
+            MessageType::MtGetObjects => control_limiter.allow_get_object_by_hash(payload.len()),
             MessageType::MtProofPathResponse => {
-                if !control_limiter.allow_proof_path_response(payload.len()) {
-                    tracing::trace!(
-                        %peer_id,
-                        wire_bytes = payload.len(),
-                        "rate-limiting excess TMProofPathResponse at peer edge"
-                    );
-                    continue;
-                }
+                control_limiter.allow_proof_path_response(payload.len())
             }
             MessageType::MtReplayDeltaResponse => {
-                if !control_limiter.allow_replay_delta_response(payload.len()) {
-                    tracing::trace!(
-                        %peer_id,
-                        wire_bytes = payload.len(),
-                        "rate-limiting excess TMReplayDeltaResponse at peer edge"
-                    );
-                    continue;
-                }
+                control_limiter.allow_replay_delta_response(payload.len())
             }
-            MessageType::MtTransaction => {
-                if !control_limiter.allow_transaction(payload.len()) {
-                    tracing::trace!(
-                        %peer_id,
-                        wire_bytes = payload.len(),
-                        "rate-limiting excess TMTransaction at peer edge"
-                    );
-                    continue;
-                }
-            }
-            MessageType::MtTransactions => {
-                if !control_limiter.allow_transactions(payload.len()) {
-                    tracing::trace!(
-                        %peer_id,
-                        wire_bytes = payload.len(),
-                        "rate-limiting excess TMTransactions at peer edge"
-                    );
-                    continue;
-                }
-            }
-            MessageType::MtGetShortTxs => {
-                if !control_limiter.allow_get_short_txs() {
-                    tracing::trace!(%peer_id, "rate-limiting excess TMGetShortTxs at peer edge");
-                    continue;
-                }
-            }
-            _ => {}
+            MessageType::MtTransaction => control_limiter.allow_transaction(payload.len()),
+            MessageType::MtTransactions => control_limiter.allow_transactions(payload.len()),
+            MessageType::MtHello
+            | MessageType::MtCluster
+            | MessageType::MtSquelch
+            | MessageType::MtProofPathReq
+            | MessageType::MtReplayDeltaReq
+            | MessageType::Unknown(_) => control_limiter.allow_misc_control(),
+        };
+        if !allowed {
+            tracing::trace!(
+                %peer_id,
+                msg_type = msg_type.name(),
+                wire_bytes = payload.len(),
+                "rate-limiting excess frame at peer edge"
+            );
+            continue;
         }
 
         let mut msg = match PeerMessage::decode(msg_type, &payload) {
@@ -3439,10 +3433,6 @@ async fn process_buffered_frames(
 
         match &mut msg {
             PeerMessage::Ping(ping) => {
-                if !control_limiter.allow_ping() {
-                    tracing::trace!(%peer_id, "rate-limiting excess TMPing at peer edge");
-                    continue;
-                }
                 match ping.ping_type {
                     PingType::PtPing => {
                         let pong = PeerMessage::Ping(TMPing {
@@ -3461,7 +3451,7 @@ async fn process_buffered_frames(
                     }
                     PingType::PtPong => {
                         if let Some((expected_seq, sent_at)) = *pending_ping {
-                            if ping.seq == Some(expected_seq) || ping.seq.is_none() {
+                            if ping.seq == Some(expected_seq) {
                                 let rtt = sent_at.elapsed();
                                 *pending_ping = None;
                                 if let Ok(mut guard) = info.write() {
@@ -3476,10 +3466,6 @@ async fn process_buffered_frames(
                 }
             }
             PeerMessage::StatusChange(status) => {
-                if !control_limiter.allow_status_change() {
-                    tracing::trace!(%peer_id, "rate-limiting excess TMStatusChange at peer edge");
-                    continue;
-                }
                 let local_seq = table.read().ok().and_then(|t| t.local_ledger_seq);
                 if let Ok(mut guard) = info.write() {
                     if let Some(ns) = status.new_status {
@@ -3504,27 +3490,6 @@ async fn process_buffered_frames(
                     if let Some(prev) = status.ledger_hash_previous {
                         guard.previous_ledger = Some(prev);
                     }
-                }
-            }
-            PeerMessage::Endpoints(_) => {
-                if !control_limiter.allow_endpoints() {
-                    tracing::trace!(%peer_id, "rate-limiting excess TMEndpoints at peer edge");
-                    continue;
-                }
-            }
-            PeerMessage::Manifests(_) => {
-                if !control_limiter.allow_manifests() {
-                    tracing::trace!(%peer_id, "rate-limiting excess TMManifests at peer edge");
-                    continue;
-                }
-            }
-            PeerMessage::ValidatorListCollection(_) => {
-                if !control_limiter.allow_validator_list_collection() {
-                    tracing::trace!(
-                        %peer_id,
-                        "rate-limiting excess TMValidatorListCollection at peer edge"
-                    );
-                    continue;
                 }
             }
             PeerMessage::Transaction(tx) => {
@@ -3602,10 +3567,6 @@ async fn process_buffered_frames(
                 }
             }
             PeerMessage::HaveShortTxs(have) => {
-                if !control_limiter.allow_have_short_txs() {
-                    tracing::trace!(%peer_id, "rate-limiting excess TMHaveShortTxs at peer edge");
-                    continue;
-                }
                 if let Some(reader) = txrr2_reader.as_deref_mut() {
                     let now = Instant::now();
                     reader.inflight_pulls.prune(now);
@@ -3699,20 +3660,7 @@ async fn process_buffered_frames(
                 }
                 continue;
             }
-            PeerMessage::HaveTransactionSet(_) => {
-                if !control_limiter.allow_have_tx_set() {
-                    tracing::trace!(
-                        %peer_id,
-                        "rate-limiting excess TMHaveTransactionSet at peer edge"
-                    );
-                    continue;
-                }
-            }
             PeerMessage::ProposeSet(prop) => {
-                if !control_limiter.allow_propose_set() {
-                    tracing::trace!(%peer_id, "rate-limiting excess TMProposeSet at peer edge");
-                    continue;
-                }
                 let suppression_key = prop.suppression_id().0;
                 if control_limiter.has_seen_consensus(&suppression_key) {
                     tracing::trace!(
@@ -3756,10 +3704,6 @@ async fn process_buffered_frames(
                 pending_consensus_key = Some(suppression_key);
             }
             PeerMessage::Validation(val) => {
-                if !control_limiter.allow_validation() {
-                    tracing::trace!(%peer_id, "rate-limiting excess TMValidation at peer edge");
-                    continue;
-                }
                 if verify_consensus_signatures {
                     if val.validation.len() < MIN_VALIDATION_WIRE_BYTES
                         || val.validation.len() > MAX_VALIDATION_WIRE_BYTES
@@ -3835,41 +3779,23 @@ async fn process_buffered_frames(
                     pending_consensus_key = Some(val_key);
                 }
             }
-            PeerMessage::GetLedger(_) => {
-                if !control_limiter.allow_get_ledger() {
-                    tracing::trace!(%peer_id, "rate-limiting excess TMGetLedger at peer edge");
-                    continue;
-                }
-            }
-            PeerMessage::HaveTransactions(_) => {
-                if !control_limiter.allow_have_transactions() {
-                    tracing::trace!(
-                        %peer_id,
-                        "rate-limiting excess TMHaveTransactions at peer edge"
-                    );
-                    continue;
-                }
-            }
-            PeerMessage::Hello(_)
+            PeerMessage::Endpoints(_)
+            | PeerMessage::Manifests(_)
+            | PeerMessage::ValidatorListCollection(_)
+            | PeerMessage::HaveTransactionSet(_)
+            | PeerMessage::GetLedger(_)
+            | PeerMessage::HaveTransactions(_)
+            | PeerMessage::Hello(_)
             | PeerMessage::Cluster(_)
             | PeerMessage::Squelch(_)
             | PeerMessage::ProofPathRequest(_)
             | PeerMessage::ReplayDeltaRequest(_)
-            | PeerMessage::Unknown { .. } => {
-                if !control_limiter.allow_misc_control() {
-                    tracing::trace!(
-                        %peer_id,
-                        msg_type = msg_type.name(),
-                        "rate-limiting excess control/unknown frame at peer edge"
-                    );
-                    continue;
-                }
-            }
-            PeerMessage::LedgerData(_)
+            | PeerMessage::Unknown { .. }
+            | PeerMessage::LedgerData(_)
             | PeerMessage::GetObjectByHash(_)
             | PeerMessage::ProofPathResponse(_)
             | PeerMessage::ReplayDeltaResponse(_) => {
-                // Already rate-limited pre-decode by frame count and wire bytes above.
+                // Already rate-limited pre-decode above.
             }
         }
 
@@ -6783,11 +6709,11 @@ mod tests {
         }
         assert!(!lim.allow_misc_control());
         for _ in 0..256 {
-            assert!(lim.allow_get_ledger());
-            assert!(lim.allow_have_transactions());
+            assert!(lim.allow_get_ledger(64));
+            assert!(lim.allow_have_transactions(64));
         }
-        assert!(!lim.allow_get_ledger());
-        assert!(!lim.allow_have_transactions());
+        assert!(!lim.allow_get_ledger(64));
+        assert!(!lim.allow_have_transactions(64));
 
         // Empty TMTransactions frames must be dropped at the peer edge without consuming bulk_tx.
         let pk = test_pubkey();
@@ -7358,5 +7284,191 @@ mod tests {
         )
         .await
         .expect("65th TMGetShortTxs must be dropped pre-decode by PeerControlLimiter");
+    }
+
+    #[tokio::test]
+    async fn pre_decode_rate_limits_metadata_and_byte_budgets_drop_excess_before_decode() {
+        let pk = test_pubkey();
+        let peer_id = PeerId(44);
+        let (event_tx, _event_rx) = OverlayEventSender::channel(32, 32);
+        let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
+        let (write_tx, _write_rx) = mpsc::channel::<Bytes>(16);
+        let (bulk_write_tx, _bulk_write_rx) = mpsc::channel::<Bytes>(16);
+        let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
+        let (_peer_sd_tx, mut peer_sd_rx) = watch::channel(false);
+        let pings_sent = AtomicU64::new(0);
+        let gossip_stats = GossipStats::default();
+        let trusted = RwLock::new(None);
+        let info = test_peer_info(peer_id, pk);
+        let mut pending_ping = None;
+        let mut limiter = PeerControlLimiter::default();
+        let mut oversized = false;
+
+        let mut buf = BytesMut::new();
+        for _ in 0..2 {
+            PeerMessage::ValidatorListCollection(TMValidatorListCollection {
+                version: 1,
+                manifest: Vec::new(),
+                blobs: Vec::new(),
+            })
+            .encode_frame(&mut buf)
+            .unwrap();
+        }
+        crate::framing::encode_frame(
+            MessageType::MtValidatorListCollection,
+            &[0xFF, 0xFF],
+            &mut buf,
+        )
+        .unwrap();
+        for _ in 0..4 {
+            PeerMessage::Manifests(TMManifests {
+                list: Vec::new(),
+                history: None,
+            })
+            .encode_frame(&mut buf)
+            .unwrap();
+        }
+        crate::framing::encode_frame(MessageType::MtManifests, &[0xFF, 0xFF], &mut buf).unwrap();
+        for _ in 0..4 {
+            PeerMessage::Endpoints(TMEndpoints {
+                version: 2,
+                endpoints_v2: Vec::new(),
+            })
+            .encode_frame(&mut buf)
+            .unwrap();
+        }
+        crate::framing::encode_frame(MessageType::MtEndpoints, &[0xFF, 0xFF], &mut buf).unwrap();
+
+        // Exhaust the 4 MiB/s byte budget for MtGetLedger and MtHaveTransactions, then verify
+        // subsequent malformed frames are dropped pre-decode without disconnecting the peer.
+        for _ in 0..4 {
+            assert!(limiter.allow_get_ledger(1024 * 1024));
+            assert!(limiter.allow_have_transactions(1024 * 1024));
+        }
+        assert!(!limiter.allow_get_ledger(1));
+        assert!(!limiter.allow_have_transactions(1));
+        crate::framing::encode_frame(MessageType::MtGetLedger, &[0xFF, 0xFF], &mut buf).unwrap();
+        crate::framing::encode_frame(MessageType::MtHaveTransactions, &[0xFF, 0xFF], &mut buf)
+            .unwrap();
+
+        process_buffered_frames(
+            peer_id,
+            pk,
+            &mut buf,
+            &mut oversized,
+            &mut pending_ping,
+            &mut limiter,
+            &info,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            false,
+            None,
+            None,
+            None,
+            &trusted,
+        )
+        .await
+        .expect("rate-limited malformed frames must be dropped pre-decode");
+    }
+
+    #[tokio::test]
+    async fn pt_pong_requires_exact_ping_cookie_match() {
+        let pk = test_pubkey();
+        let peer_id = PeerId(45);
+        let (event_tx, _event_rx) = OverlayEventSender::channel(16, 16);
+        let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
+        let (write_tx, _write_rx) = mpsc::channel::<Bytes>(16);
+        let (bulk_write_tx, _bulk_write_rx) = mpsc::channel::<Bytes>(16);
+        let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
+        let (_peer_sd_tx, mut peer_sd_rx) = watch::channel(false);
+        let pings_sent = AtomicU64::new(0);
+        let gossip_stats = GossipStats::default();
+        let trusted = RwLock::new(None);
+        let info = test_peer_info(peer_id, pk);
+        let mut pending_ping = Some((42u32, Instant::now()));
+        let mut limiter = PeerControlLimiter::default();
+        let mut oversized = false;
+
+        // PtPong with seq: None or wrong seq must not satisfy pending_ping or set latency.
+        let mut buf = BytesMut::new();
+        for bad_seq in [None, Some(99)] {
+            PeerMessage::Ping(TMPing {
+                ping_type: PingType::PtPong,
+                seq: bad_seq,
+                ping_time: None,
+                net_time: None,
+            })
+            .encode_frame(&mut buf)
+            .unwrap();
+        }
+        process_buffered_frames(
+            peer_id,
+            pk,
+            &mut buf,
+            &mut oversized,
+            &mut pending_ping,
+            &mut limiter,
+            &info,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            false,
+            None,
+            None,
+            None,
+            &trusted,
+        )
+        .await
+        .unwrap();
+        assert!(pending_ping.is_some());
+        assert_eq!(pending_ping.unwrap().0, 42);
+        assert!(info.read().unwrap().latency.is_none());
+
+        // Matching cookie satisfies pending_ping and records latency.
+        PeerMessage::Ping(TMPing {
+            ping_type: PingType::PtPong,
+            seq: Some(42),
+            ping_time: None,
+            net_time: None,
+        })
+        .encode_frame(&mut buf)
+        .unwrap();
+        process_buffered_frames(
+            peer_id,
+            pk,
+            &mut buf,
+            &mut oversized,
+            &mut pending_ping,
+            &mut limiter,
+            &info,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            false,
+            None,
+            None,
+            None,
+            &trusted,
+        )
+        .await
+        .unwrap();
+        assert!(pending_ping.is_none());
+        assert!(info.read().unwrap().latency.is_some());
     }
 }

@@ -424,12 +424,15 @@ pub(super) async fn handle_proof_request(
         if !primary_ok {
             unregister_queried(primary);
         }
+        let mut secondary_queried: Option<PeerId> = None;
         if dual_cast_now {
             let sec_ok = if let Some(sec_i) = secondary_idx {
                 let sec_id = peers[sec_i].id;
                 register_queried(sec_id);
                 let ok = state.overlay.send_to(sec_id, &msg).await.is_ok();
-                if !ok {
+                if ok {
+                    secondary_queried = Some(sec_id);
+                } else {
                     unregister_queried(sec_id);
                 }
                 ok
@@ -447,6 +450,7 @@ pub(super) async fn handle_proof_request(
                     unregister_queried(sec_id);
                     return Err("failed to send proof request to peers".to_owned());
                 }
+                secondary_queried = Some(sec_id);
             } else if peers.len() > 1 {
                 let fallback = peers[(idx + 1) % peers.len()].id;
                 register_queried(fallback);
@@ -470,7 +474,9 @@ pub(super) async fn handle_proof_request(
                     if let Some(sec_i) = secondary_idx {
                         let sec_id = peers[sec_i].id;
                         register_queried(sec_id);
-                        if state.overlay.send_to(sec_id, &msg).await.is_err() {
+                        if state.overlay.send_to(sec_id, &msg).await.is_ok() {
+                            secondary_queried = Some(sec_id);
+                        } else {
                             unregister_queried(sec_id);
                         }
                     }
@@ -488,8 +494,27 @@ pub(super) async fn handle_proof_request(
             Ok(Ok(resp)) => return Ok(resp),
             Ok(Err(_)) => return Err("proof request cancelled".to_owned()),
             Err(_) if peers.len() > 1 => {
+                let (prim_still_silent, sec_still_silent) = {
+                    let mut map = state
+                        .cookie_to_proof
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = map.get_mut(&cookie) {
+                        let p = entry.queried_peers.remove(&primary).is_some();
+                        let s = secondary_queried
+                            .filter(|sec_id| entry.queried_peers.remove(sec_id).is_some());
+                        (p, s)
+                    } else {
+                        (false, None)
+                    }
+                };
                 if let Ok(mut pm) = state.peer_model.lock() {
-                    pm.record_timeout(primary, adaptive_first_ms);
+                    if prim_still_silent {
+                        pm.record_timeout(primary, adaptive_first_ms);
+                    }
+                    if let Some(sec_id) = sec_still_silent {
+                        pm.record_timeout(sec_id, first_wait.as_millis() as u64);
+                    }
                 }
                 let fallback_targets: Vec<PeerId> = peers
                     .iter()
