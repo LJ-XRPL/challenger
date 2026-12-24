@@ -1364,7 +1364,7 @@ mod tests {
         let auth_secp = channel_authorize(&json!({
             "channel_id": ch_id.to_string(),
             "amount": amount,
-            "secret": seed_b58,
+            "secret": *seed_b58,
         }))
         .unwrap();
         assert_eq!(auth_secp["status"], "success");
@@ -1410,7 +1410,7 @@ mod tests {
         assert!(channel_authorize(&json!({
             "channel_id": ch_id.to_string(),
             "amount": amount,
-            "secret": seed_b58,
+            "secret": *seed_b58,
             "seed_hex": seed_hex,
         }))
         .is_err());

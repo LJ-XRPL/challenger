@@ -247,7 +247,7 @@ fn parse_args() -> Result<CliConfig, String> {
 fn parse_args_from<I, S>(iter: I) -> Result<CliConfig, String>
 where
     I: IntoIterator<Item = S>,
-    S: AsRef<str>,
+    S: AsRef<str> + Into<String>,
 {
     let mut listen: SocketAddr = "0.0.0.0:8080".parse().expect("valid default socket addr");
     let mut network = Network::Testnet;
@@ -480,16 +480,16 @@ where
                 vpn_exit.free_preview = true;
             }
             "--vpn-access-token" => {
-                let v = args
-                    .next()
-                    .ok_or("--vpn-access-token requires a secret token")?
-                    .as_ref()
-                    .trim()
-                    .to_owned();
-                if v.len() < 16 {
+                let raw = zeroize::Zeroizing::new(
+                    args.next()
+                        .ok_or("--vpn-access-token requires a secret token")?
+                        .into(),
+                );
+                let trimmed = raw.trim();
+                if trimmed.len() < 16 {
                     return Err("--vpn-access-token must be at least 16 chars".to_string());
                 }
-                vpn_exit.access_token = Some(v);
+                vpn_exit.access_token_hash = Some(xrpl_crypto::secret_sha256(trimmed.as_bytes()));
             }
             "--vpn-region" => {
                 vpn_exit.region = args

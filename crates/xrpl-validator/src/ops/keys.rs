@@ -146,7 +146,7 @@ fn cmd_create(args: &[String]) -> Result<ExitCode, ValidatorError> {
         key_type: kt_str.to_owned(),
         master_public_key: pub_key.to_base58(),
         master_public_key_hex: hex::encode_upper(pub_key.as_bytes()),
-        master_seed: seed.to_base58(),
+        master_seed: seed.to_base58().to_string(),
         master_secret_hex: hex::encode_upper(sec_key.as_secret_key().as_bytes()),
         manifest_sequence: 0,
         revoked: false,

@@ -315,7 +315,7 @@ fn init_shielded_validator_topology(args: &InitArgs) -> Result<InitSummary, Vali
         let _ = writeln!(cfg, "[peer_tls]\ntls\n");
         if is_validator {
             let _ = writeln!(cfg, "[peer_private]\n1\n");
-            let _ = writeln!(cfg, "[validation_seed]\n{seed_b58}\n");
+            let _ = writeln!(cfg, "[validation_seed]\n{}\n", seed_b58.as_str());
             let _ = writeln!(cfg, "[ips_fixed]\nhub-1 51235\nhub-2 51236\n");
         } else {
             let _ = writeln!(cfg, "[ips]\nr.ripple.com 51235\ns1.ripple.com 51235\n");

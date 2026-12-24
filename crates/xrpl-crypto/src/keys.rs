@@ -73,9 +73,15 @@ pub(crate) fn secret_sha512_half(chunks: &[&[u8]]) -> Zeroizing<[u8; 32]> {
     out
 }
 
-pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+/// Compares two byte slices in constant time using `subtle::ConstantTimeEq`.
+#[must_use]
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     use k256::elliptic_curve::subtle::ConstantTimeEq;
     a.len() == b.len() && bool::from(a.ct_eq(b))
+}
+
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    constant_time_eq(a, b)
 }
 
 /// Cryptographic signature algorithms supported by XRPL.
@@ -922,10 +928,10 @@ macro_rules! define_private_key_wrapper {
                 Self::from_slice(&bytes)
             }
 
-            /// Encodes this private key as a Base58Check token.
+            /// Encodes this private key as a Base58Check token wrapped in `Zeroizing`.
             #[must_use]
-            pub fn to_base58(&self) -> String {
-                encode_base58_fixed($token, self.0.as_bytes())
+            pub fn to_base58(&self) -> Zeroizing<String> {
+                Zeroizing::new(encode_base58_fixed($token, self.0.as_bytes()))
             }
 
             /// Returns a reference to the underlying `SecretKey`.
@@ -1076,10 +1082,10 @@ impl Seed {
         Self::from_slice(&bytes)
     }
 
-    /// Encodes this seed as a Base58Check `FamilySeed` (`s...`) string.
+    /// Encodes this seed as a Base58Check `FamilySeed` (`s...`) string wrapped in `Zeroizing`.
     #[must_use]
-    pub fn to_base58(&self) -> String {
-        encode_base58_fixed(TokenType::FamilySeed, &self.0)
+    pub fn to_base58(&self) -> Zeroizing<String> {
+        Zeroizing::new(encode_base58_fixed(TokenType::FamilySeed, &self.0))
     }
 
     /// Returns the raw 16-byte seed array reference.
@@ -1324,5 +1330,45 @@ mod libsecp256k1_differential_tests {
             zero,
             zero
         ));
+    }
+}
+
+#[cfg(test)]
+mod zeroize_ct_tests {
+    use super::*;
+
+    #[test]
+    fn secret_to_base58_returns_zeroizing_and_ct_helpers_match() {
+        let seed = Seed::from_passphrase("masterpassphrase");
+        let seed_b58: Zeroizing<String> = seed.to_base58();
+        assert_eq!(Seed::from_base58(&seed_b58).unwrap(), seed);
+
+        let node_sk = NodePrivateKey::from_slice(&[0x11; 32]).unwrap();
+        let node_b58: Zeroizing<String> = node_sk.to_base58();
+        assert_eq!(
+            NodePrivateKey::from_base58(&node_b58)
+                .unwrap()
+                .as_secret_key()
+                .as_bytes(),
+            node_sk.as_secret_key().as_bytes()
+        );
+
+        let acct_sk = AccountPrivateKey::from_slice(&[0x22; 32]).unwrap();
+        let acct_b58: Zeroizing<String> = acct_sk.to_base58();
+        assert_eq!(
+            AccountPrivateKey::from_base58(&acct_b58)
+                .unwrap()
+                .as_secret_key()
+                .as_bytes(),
+            acct_sk.as_secret_key().as_bytes()
+        );
+
+        let digest = crate::secret_sha256(b"secret-bearer-token");
+        assert_eq!(digest, crate::sha256(b"secret-bearer-token"));
+        assert!(constant_time_eq(&digest, &digest));
+        let mut flipped = digest;
+        flipped[15] ^= 1;
+        assert!(!constant_time_eq(&digest, &flipped));
+        assert!(!constant_time_eq(&digest, &digest[..31]));
     }
 }

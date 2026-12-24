@@ -211,7 +211,7 @@ fn test_passphrase_seed_vectors() {
 
     for (passphrase, expected_b58) in cases {
         let seed = Seed::from_passphrase(passphrase);
-        assert_eq!(seed.to_base58(), expected_b58);
+        assert_eq!(seed.to_base58().as_str(), expected_b58);
         let decoded = Seed::from_base58(expected_b58).unwrap();
         assert_eq!(seed, decoded);
     }
@@ -252,7 +252,7 @@ fn test_genesis_and_masterpassphrase_secp256k1_and_ed25519() {
         "aBQG8RQAzjs1eTKFEAQXr2gS4utcDiEC9wmi7pfUPTi27VCahwgw"
     );
     assert_eq!(
-        acct_sk.to_base58(),
+        acct_sk.to_base58().as_str(),
         "p9JfM6HHi64m6mvB6v5k7G2b1cXzGmYiCNJf6GHPKvFTWdeRVjh"
     );
     assert_eq!(
@@ -280,7 +280,7 @@ fn test_genesis_and_masterpassphrase_secp256k1_and_ed25519() {
         "n94a1u4jAz288pZLtw6yFWVbi89YamiC6JBXPVUj5zmExe5fTVg9"
     );
     assert_eq!(
-        node_sk.to_base58(),
+        node_sk.to_base58().as_str(),
         "pnen77YEeUd4fFKG7iycBWcwKpTaeFRkW2WFostaATy1DSupwXe"
     );
     assert_eq!(
@@ -306,7 +306,7 @@ fn test_genesis_and_masterpassphrase_secp256k1_and_ed25519() {
         "nHUeeJCSY2dM71oxM8Cgjouf5ekTuev2mwDpc374aLMxzDLXNmjf"
     );
     assert_eq!(
-        ed_node_sk.to_base58(),
+        ed_node_sk.to_base58().as_str(),
         "paKv46LztLqK3GaKz1rG2nQGN6M4JLyRtxFBYFTw4wAVHtGys36"
     );
     assert_eq!(
@@ -320,7 +320,7 @@ fn test_genesis_and_masterpassphrase_secp256k1_and_ed25519() {
         "aKGheSBjmCsKJVuLNKRAKpZXT6wpk2FCuEZAXJupXgdAxX5THCqR"
     );
     assert_eq!(
-        ed_acct_sk.to_base58(),
+        ed_acct_sk.to_base58().as_str(),
         "pwDQjwEhbUBmPuEjFpEG75bFhv2obkCB7NxQsfFxM7xGHBMVPu9"
     );
     assert_eq!(
@@ -344,7 +344,7 @@ fn test_validator_keys_and_key_generation_vectors() {
     // ValidatorKeys_test.cpp (two independent validator configs: [validation_seed] and [validator_token])
     let val_seed = Seed::from_base58("shUwVw52ofnCUX5m7kPTKzJdr4HEH").unwrap();
     let (val_pk, val_sk) = val_seed.derive_node_keypair(KeyType::Secp256k1).unwrap();
-    assert_eq!(val_seed.to_base58(), "shUwVw52ofnCUX5m7kPTKzJdr4HEH");
+    assert_eq!(val_seed.to_base58().as_str(), "shUwVw52ofnCUX5m7kPTKzJdr4HEH");
     assert_eq!(
         NodePrivateKey::from_base58(&val_sk.to_base58())
             .unwrap()
@@ -355,7 +355,7 @@ fn test_validator_keys_and_key_generation_vectors() {
 
     let token_sk_b58 = "paQmjZ37pKKPMrgadBLsuf9ab7Y7EUNzh27LQrZqoexpAs31nJi";
     let token_sk = NodePrivateKey::from_base58(token_sk_b58).unwrap();
-    assert_eq!(token_sk.to_base58(), token_sk_b58);
+    assert_eq!(token_sk.to_base58().as_str(), token_sk_b58);
     let token_pk = token_sk.derive_public_key(KeyType::Secp256k1).unwrap();
     assert_eq!(
         NodePublicKey::from_base58(&token_pk.to_base58()).unwrap(),
@@ -817,8 +817,8 @@ fn test_zero_panic_invalid_keys_and_redacted_debug() {
     assert_eq!(format!("{zero_sk:?}"), "SecretKey([REDACTED])");
     assert_eq!(format!("{node_sk:?}"), "NodePrivateKey([REDACTED])");
     assert_eq!(format!("{acct_sk:?}"), "AccountPrivateKey([REDACTED])");
-    assert!(!format!("{node_sk:?}").contains(&node_sk.to_base58()));
-    assert!(!format!("{acct_sk:?}").contains(&acct_sk.to_base58()));
+    assert!(!format!("{node_sk:?}").contains(node_sk.to_base58().as_str()));
+    assert!(!format!("{acct_sk:?}").contains(acct_sk.to_base58().as_str()));
 
     // NodePublicKey and AccountPublicKey traits: Copy, Hash, Ord, Serde JSON
     let mut set = HashSet::new();

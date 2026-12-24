@@ -823,7 +823,7 @@ fn sign_rpc_enforces_strict_seed_s_ed_fee_cap_and_network_id() {
     typo_seed.pop();
     typo_seed.push('r');
     let err_typo = sign_rpc(
-        &json!({ "secret": typo_seed, "tx_json": tx_template }),
+        &json!({ "secret": *typo_seed, "tx_json": tx_template }),
         None,
         None,
     )
@@ -886,7 +886,7 @@ fn sign_rpc_enforces_strict_seed_s_ed_fee_cap_and_network_id() {
     let mut high_fee_tx = tx_template;
     high_fee_tx["Fee"] = json!("2000000");
     let err_fee = sign_rpc(
-        &json!({ "seed": valid_seed, "tx_json": high_fee_tx }),
+        &json!({ "seed": *valid_seed, "tx_json": high_fee_tx }),
         None,
         None,
     )
@@ -894,7 +894,7 @@ fn sign_rpc_enforces_strict_seed_s_ed_fee_cap_and_network_id() {
     assert!(err_fee.message.contains("exceeds safety cap"));
 
     let ok_override = sign_rpc(
-        &json!({ "seed": valid_seed, "max_fee_drops": 2_500_000, "tx_json": high_fee_tx }),
+        &json!({ "seed": *valid_seed, "max_fee_drops": 2_500_000, "tx_json": high_fee_tx }),
         None,
         Some(0),
     )
@@ -911,7 +911,7 @@ fn sign_rpc_enforces_strict_seed_s_ed_fee_cap_and_network_id() {
         "Fee": "12",
     });
     let ok_dm = sign_rpc(
-        &json!({ "seed": valid_seed, "tx_json": deliver_max_only }),
+        &json!({ "seed": *valid_seed, "tx_json": deliver_max_only }),
         None,
         None,
     )
@@ -928,7 +928,7 @@ fn sign_rpc_enforces_strict_seed_s_ed_fee_cap_and_network_id() {
         "Fee": "12",
     });
     let err_dm = sign_rpc(
-        &json!({ "seed": valid_seed, "tx_json": conflicting_dm }),
+        &json!({ "seed": *valid_seed, "tx_json": conflicting_dm }),
         None,
         None,
     )

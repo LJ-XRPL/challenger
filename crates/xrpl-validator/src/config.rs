@@ -1627,7 +1627,8 @@ mod tests {
     fn rejects_mutually_exclusive_seed_and_token_and_bad_ports_and_amendments() {
         let seed = Seed::from_passphrase("test-seed").to_base58();
         let conflict_ini = format!(
-            "[server]\nport_rpc_admin_local\n[port_rpc_admin_local]\nport = 5005\nip = 127.0.0.1\nprotocol = http\n[validation_seed]\n{seed}\n[validator_token]\neyJ2YWxpZGF0aW9uX3NlY3JldF9rZXkiOiAiMDAwMCIsICJtYW5pZmVzdCI6ICJBQUFBIn0=\n"
+            "[server]\nport_rpc_admin_local\n[port_rpc_admin_local]\nport = 5005\nip = 127.0.0.1\nprotocol = http\n[validation_seed]\n{}\n[validator_token]\neyJ2YWxpZGF0aW9uX3NlY3JldF9rZXkiOiAiMDAwMCIsICJtYW5pZmVzdCI6ICJBQUFBIn0=\n",
+            seed.as_str()
         );
         assert!(ValidatorConfig::from_ini_str(&conflict_ini, Path::new(".")).is_err());
 

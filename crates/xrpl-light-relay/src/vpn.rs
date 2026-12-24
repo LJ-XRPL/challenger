@@ -14,7 +14,6 @@ use fips203::ml_kem_1024;
 use fips203::traits::{Encaps, SerDes};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
@@ -70,7 +69,8 @@ const CURVE25519_LOW_ORDER_POINTS: &[[u8; 32]] = &[
 pub struct VpnExitConfig {
     pub enabled: bool,
     pub free_preview: bool,
-    pub access_token: Option<String>,
+    /// Precomputed SHA-256 digest of `--vpn-access-token`; plaintext is never retained in state.
+    pub access_token_hash: Option<[u8; 32]>,
     pub region: String,
     pub endpoint: Option<String>,
     pub wg_pubkey: Option<String>,
@@ -93,8 +93,8 @@ impl std::fmt::Debug for VpnExitConfig {
             .field("enabled", &self.enabled)
             .field("free_preview", &self.free_preview)
             .field(
-                "access_token",
-                &self.access_token.as_ref().map(|_| "<redacted>"),
+                "access_token_hash",
+                &self.access_token_hash.as_ref().map(|_| "<redacted>"),
             )
             .field("region", &self.region)
             .field("endpoint", &self.endpoint)
@@ -118,7 +118,7 @@ impl Default for VpnExitConfig {
         Self {
             enabled: false,
             free_preview: false,
-            access_token: None,
+            access_token_hash: None,
             region: "unknown".to_string(),
             endpoint: None,
             wg_pubkey: None,
@@ -321,7 +321,8 @@ fn default_true() -> bool {
 pub struct CreateSessionResponse {
     pub session_id: String,
     /// 256-bit Bearer capability required for renewal or DELETE /vpn/session/:id.
-    pub management_token: String,
+    #[serde(serialize_with = "serialize_zeroizing_str")]
+    pub management_token: Zeroizing<String>,
     pub assigned_ip: String,
     pub server_wg_pubkey: String,
     pub endpoint: String,
@@ -421,7 +422,7 @@ impl VpnExitState {
             };
         }
 
-        let admission_mode = if self.config.access_token.is_some() {
+        let admission_mode = if self.config.access_token_hash.is_some() {
             "bearer-token"
         } else if self.config.free_preview {
             "free-preview"
@@ -624,14 +625,10 @@ impl VpnExitState {
         self.check_rate_limit(peer_ip)?;
 
         // Fail-closed admission control: require either --vpn-access-token or explicit --vpn-free-preview.
-        if let Some(ref expected) = self.config.access_token {
+        if let Some(ref expected_hash) = self.config.access_token_hash {
             let supplied = bearer_token.unwrap_or("");
             // Compare fixed-length SHA-256 digests in constant time to avoid leaking token length.
-            let is_access_ok = !supplied.is_empty()
-                && ct_eq_bytes(
-                    &sha256_bytes(supplied.as_bytes()),
-                    &sha256_bytes(expected.as_bytes()),
-                );
+            let is_access_ok = verify_token_hash(supplied, expected_hash);
             if !is_access_ok && !self.verify_renewal_token(req.client_wg_pubkey.trim(), supplied) {
                 return Err((
                     401,
@@ -1179,10 +1176,17 @@ pub fn is_valid_wg_pubkey_b64(s: &str) -> bool {
         .any(|bad| ct_eq_bytes(&decoded, bad))
 }
 
-fn generate_management_token() -> (String, [u8; 32]) {
+fn serialize_zeroizing_str<S: serde::Serializer>(
+    v: &Zeroizing<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(v.as_str())
+}
+
+fn generate_management_token() -> (Zeroizing<String>, [u8; 32]) {
     let mut raw = Zeroizing::new([0u8; 32]);
     rand::rngs::OsRng.fill_bytes(&mut raw[..]);
-    let token = hex::encode(&raw[..]);
+    let token = Zeroizing::new(hex::encode(&raw[..]));
     let digest = sha256_bytes(token.as_bytes());
     (token, digest)
 }
@@ -1196,23 +1200,11 @@ fn verify_token_hash(supplied: &str, expected_hash: &[u8; 32]) -> bool {
 }
 
 fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    let out = hasher.finalize();
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&out);
-    arr
+    xrpl_crypto::secret_sha256(data)
 }
 
 fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    xrpl_crypto::constant_time_eq(a, b)
 }
 
 fn generate_session_id() -> String {
@@ -1599,7 +1591,7 @@ mod tests {
         let cfg = VpnExitConfig {
             enabled: true,
             free_preview: false,
-            access_token: None,
+            access_token_hash: None,
             endpoint: Some("vpn-ch.challenger.sh:51820".to_string()),
             wg_pubkey: Some(random_valid_pubkey()),
             ..VpnExitConfig::default()
@@ -2008,6 +2000,68 @@ mod tests {
         assert_eq!(
             attacker_err.0, 429,
             "saturated attacker bucket must not be evicted by non-saturated IP flood"
+        );
+    }
+
+    #[test]
+    fn ct_eq_bytes_handles_equal_single_bit_and_length_mismatch() {
+        let a = sha256_bytes(b"challenger-vpn-token");
+        let mut b = a;
+        assert!(ct_eq_bytes(&a, &b));
+        for idx in [0usize, 15, 31] {
+            b[idx] ^= 1;
+            assert!(!ct_eq_bytes(&a, &b));
+            b[idx] ^= 1;
+        }
+        assert!(!ct_eq_bytes(&a, &a[..31]));
+    }
+
+    #[tokio::test]
+    async fn access_token_hash_admission_and_management_token_zeroizing_serialization() {
+        let secret = "super-secret-admission-token-2026";
+        let expected_hash = sha256_bytes(secret.as_bytes());
+        assert!(verify_token_hash(secret, &expected_hash));
+        assert!(!verify_token_hash("wrong-token", &expected_hash));
+        assert!(!verify_token_hash("", &expected_hash));
+
+        // End-to-end authenticated create_session admission via precomputed access_token_hash
+        let cfg = VpnExitConfig {
+            enabled: true,
+            free_preview: false,
+            access_token_hash: Some(expected_hash),
+            endpoint: Some("1.2.3.4:51820".to_string()),
+            wg_pubkey: Some(b64_encode(&[0x11; 32])),
+            wg_manage: false,
+            pq_psk: false,
+            ..VpnExitConfig::default()
+        };
+        let state = VpnExitState::new(cfg);
+        let client_ip: IpAddr = "203.0.113.55".parse().unwrap();
+        let make_req = || CreateSessionRequest {
+            client_wg_pubkey: b64_encode(&[0x22; 32]),
+            client_mlkem_ek: None,
+            pq_psk: false,
+            dns_adblock: false,
+            full_tunnel_ipv6: false,
+            split_lan: false,
+        };
+        assert_eq!(
+            state
+                .create_session(client_ip, Some("wrong-token"), make_req())
+                .await
+                .unwrap_err()
+                .0,
+            401
+        );
+        let resp = state
+            .create_session(client_ip, Some(secret), make_req())
+            .await
+            .expect("valid Bearer token must admit session");
+        let _: &Zeroizing<String> = &resp.management_token;
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(
+            json["management_token"].as_str(),
+            Some(resp.management_token.as_str())
         );
     }
 }

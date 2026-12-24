@@ -84,6 +84,19 @@ impl Drop for ZeroizeSha256 {
     }
 }
 
+/// Computes the SHA-256 digest of `data` while zeroizing the directly controlled
+/// `Sha256` hasher state and temporary digest buffer before returning.
+#[must_use]
+pub fn secret_sha256(data: &[u8]) -> [u8; 32] {
+    let mut hasher = ZeroizeSha256(Sha256::new());
+    hasher.0.update(data);
+    let mut digest = hasher.0.finalize_reset();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    zeroize_bytes(&mut digest);
+    out
+}
+
 fn double_sha256_checksum(data: &[u8]) -> Zeroizing<[u8; 4]> {
     let mut hasher = ZeroizeSha256(Sha256::new());
     hasher.0.update(data);
