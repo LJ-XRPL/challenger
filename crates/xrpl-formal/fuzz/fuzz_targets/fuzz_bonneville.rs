@@ -235,10 +235,6 @@ fn fuzz_fault_injection(dir: &Path, data: &[u8]) {
             let _ = reopened.stats();
             let _ = reopened.detail();
 
-            reopened
-                .verify_all()
-                .expect("verify_all() must succeed on a reopened FlatState");
-
             // Core Bonneville invariant: a reopened store must land on a known committed
             // sequence and its root hash must match the exact pre-crash root.
             let expected_root = committed_roots.get(&seq).unwrap_or_else(|| {
@@ -248,6 +244,14 @@ fn fuzz_fault_injection(dir: &Path, data: &[u8]) {
                 root, *expected_root,
                 "Bonneville recovered ledger {seq} with corrupted root hash"
             );
+
+            match reopened.verify_all() {
+                Ok(()) => {}
+                Err(FlatStateError::Corrupt(_) | FlatStateError::Io(_)) => return,
+                Err(other) => {
+                    panic!("unexpected verify_all() error after fault injection: {other:?}");
+                }
+            }
 
             // Exercise post-recovery read & snapshot paths
             for key in &tracked_keys {

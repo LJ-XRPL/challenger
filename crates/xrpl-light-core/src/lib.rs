@@ -913,6 +913,7 @@ impl LightVerifier {
             self.total_verified_proposals += 1;
         }
 
+        let mut round_updated = false;
         if in_unl {
             let quorum_required = self.quorum_required();
             if !self.proposals_by_prev.contains_key(&previous_ledger) {
@@ -928,9 +929,10 @@ impl LightVerifier {
             let round = self.proposals_by_prev.entry(previous_ledger).or_default();
             let replace = round
                 .get(&master_pk)
-                .is_none_or(|(prev_seq, _, _)| propose_seq >= *prev_seq);
+                .is_none_or(|(prev_seq, _, _)| propose_seq > *prev_seq);
             if replace {
                 round.insert(master_pk, (propose_seq, current_tx_hash, close_time));
+                round_updated = true;
             }
         }
 
@@ -971,6 +973,7 @@ impl LightVerifier {
             total_verified_proposals: self.total_verified_proposals,
         };
         if in_unl
+            && round_updated
             && should_replace_latest_proposal_round(
                 self.latest_proposal_round.as_ref(),
                 &res,
@@ -978,7 +981,13 @@ impl LightVerifier {
                 self.latest_quorum_hash,
             )
         {
-            self.latest_proposal_round = Some(res.clone());
+            let mut next_round = res.clone();
+            if let Some(cur) = self.latest_proposal_round.as_ref() {
+                if cur.previous_ledger == next_round.previous_ledger {
+                    next_round.close_time = cur.close_time.max(next_round.close_time);
+                }
+            }
+            self.latest_proposal_round = Some(next_round);
         }
         Ok(res)
     }
@@ -1892,22 +1901,25 @@ fn should_replace_latest_proposal_round(
     if candidate.previous_ledger == cur.previous_ledger {
         return true;
     }
-    if candidate.converged {
+    let candidate_matches_quorum = latest_quorum_hash == Some(candidate_prev);
+    let cur_matches_quorum = latest_quorum_hash
+        .is_some_and(|h| cur.previous_ledger == hex::encode(h).to_uppercase());
+    if cur_matches_quorum && !candidate_matches_quorum {
+        return false;
+    }
+    if candidate.close_time < cur.close_time {
+        return false;
+    }
+    if candidate_matches_quorum {
         return true;
     }
-    if latest_quorum_hash == Some(candidate_prev) {
-        return true;
+    if candidate.converged {
+        return !cur.converged || candidate.close_time > cur.close_time;
     }
     if cur.converged {
         return false;
     }
-    let cur_matches_quorum =
-        latest_quorum_hash.is_some_and(|h| cur.previous_ledger == hex::encode(h).to_uppercase());
-    if cur_matches_quorum {
-        candidate.total_proposers > cur.total_proposers
-    } else {
-        candidate.total_proposers >= cur.total_proposers
-    }
+    candidate.total_proposers >= cur.total_proposers
 }
 
 fn evict_validations_bucket(
@@ -2036,6 +2048,11 @@ fn verify_shamap_path(
         .map_err(|e| LightError::Verification(format!("invalid SHAMap terminal node: {e}")))?
     {
         xrpl_shamap::DecodedNode::Inner { .. } => SHAMapProofOutcome::ExcludedEmptyBranch,
+        xrpl_shamap::DecodedNode::InnerV2 { .. } => {
+            return Err(LightError::Verification(
+                "v2 INR\\0 inner node not supported in v1 SHAMap proof".to_owned(),
+            ));
+        }
         xrpl_shamap::DecodedNode::Leaf {
             kind: found_kind,
             key: found_key,
@@ -4196,5 +4213,204 @@ mod tests {
         // Valid lengths succeed.
         let ok = try_pack_proposal_wire(1, 200, &prev, &tx_set, val.1.as_bytes(), &sig.0).unwrap();
         assert_eq!(ok.len(), 75 + val.1.as_bytes().len() + sig.0.len());
+    }
+
+    #[test]
+    fn stale_converged_proposal_replay_cannot_rollback_latest_proposal_round() {
+        let pub_m = make_keypair(240);
+        let pub_e = make_keypair(241);
+        let vals: Vec<_> = (0..5)
+            .map(|i| (make_keypair(242 + i * 2), make_keypair(243 + i * 2)))
+            .collect();
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+        let entries: Vec<_> = vals
+            .iter()
+            .map(|(m, e)| {
+                let man = make_manifest_bytes(&m.0, &m.1, Some((&e.0, &e.1)), 1);
+                (&m.1, Some(man))
+            })
+            .collect();
+        let unl = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            1,
+            1,
+            5000,
+            &entries,
+        );
+        verifier.ingest_unl(&unl, 200).unwrap();
+        assert_eq!(verifier.quorum_required(), 4);
+
+        let sign_proposal = |sk: &NodePrivateKey,
+                             pk: &NodePublicKey,
+                             seq: u32,
+                             close_time: u32,
+                             prev: [u8; 32],
+                             tx_set: [u8; 32]| {
+            let mut body = [0u8; 72];
+            body[0..4].copy_from_slice(&seq.to_be_bytes());
+            body[4..8].copy_from_slice(&close_time.to_be_bytes());
+            body[8..40].copy_from_slice(&prev);
+            body[40..72].copy_from_slice(&tx_set);
+            let sig = sk
+                .sign_prefixed(KeyType::Ed25519, HashPrefix::Proposal, &[&body])
+                .unwrap();
+            try_pack_proposal_wire(seq, close_time, &prev, &tx_set, pk.as_bytes(), &sig.0).unwrap()
+        };
+
+        // Converge older round `old_prev` at close_time = 200.
+        let old_prev = [0x10u8; 32];
+        let old_tx_set = [0x11u8; 32];
+        let mut old_wires = Vec::new();
+        for (_, e) in vals.iter().take(4) {
+            let wire = sign_proposal(&e.0, &e.1, 1, 200, old_prev, old_tx_set);
+            verifier.verify_proposal_bytes_at(&wire, Some(200)).unwrap();
+            old_wires.push(wire);
+        }
+        assert!(verifier.latest_proposal_round().unwrap().converged);
+        assert_eq!(
+            verifier.latest_proposal_round().unwrap().previous_ledger,
+            hex::encode(old_prev).to_uppercase()
+        );
+
+        // Advance to a newer converged round `mid_prev` at close_time = 205.
+        let mid_prev = [0x20u8; 32];
+        let mid_tx_set = [0x21u8; 32];
+        for (_, e) in vals.iter().take(4) {
+            let wire = sign_proposal(&e.0, &e.1, 1, 205, mid_prev, mid_tx_set);
+            verifier.verify_proposal_bytes_at(&wire, Some(205)).unwrap();
+        }
+        assert_eq!(
+            verifier.latest_proposal_round().unwrap().previous_ledger,
+            hex::encode(mid_prev).to_uppercase()
+        );
+
+        // Replaying an exact duplicate or higher-seq proposal from older `old_prev`
+        // (close_time = 200 < 205) must not roll back `latest_proposal_round`.
+        verifier
+            .verify_proposal_bytes_at(&old_wires[0], Some(205))
+            .unwrap();
+        let stale_higher_seq = sign_proposal(
+            &vals[0].1 .0,
+            &vals[0].1 .1,
+            2,
+            200,
+            old_prev,
+            old_tx_set,
+        );
+        verifier
+            .verify_proposal_bytes_at(&stale_higher_seq, Some(205))
+            .unwrap();
+        assert_eq!(
+            verifier.latest_proposal_round().unwrap().previous_ledger,
+            hex::encode(mid_prev).to_uppercase()
+        );
+
+        // Quorum-validate `tip_prev`, then receive 1 proposal on `tip_prev` (not yet converged).
+        let tip_prev = [0x30u8; 32];
+        for (_, e) in vals.iter().take(4) {
+            let v = make_validation_bytes(&e.0, &e.1, tip_prev, 10, VF_FULL_VALIDATION, 210);
+            verifier.verify_validation_bytes_at(&v, 210).unwrap();
+        }
+        let tip_wire = sign_proposal(&vals[0].1 .0, &vals[0].1 .1, 1, 210, tip_prev, [0x31u8; 32]);
+        verifier
+            .verify_proposal_bytes_at(&tip_wire, Some(210))
+            .unwrap();
+        assert_eq!(
+            verifier.latest_proposal_round().unwrap().previous_ledger,
+            hex::encode(tip_prev).to_uppercase()
+        );
+
+        // Even a higher-seq, equal-close-time proposal on older converged `old_prev`
+        // must not replace the active tip round matching `latest_quorum_hash`.
+        let old_converged_replay = sign_proposal(
+            &vals[0].1 .0,
+            &vals[0].1 .1,
+            3,
+            210,
+            old_prev,
+            old_tx_set,
+        );
+        verifier
+            .verify_proposal_bytes_at(&old_converged_replay, Some(210))
+            .unwrap();
+        assert_eq!(
+            verifier.latest_proposal_round().unwrap().previous_ledger,
+            hex::encode(tip_prev).to_uppercase()
+        );
+    }
+
+    #[test]
+    fn proposal_round_does_not_replace_equal_close_time_converged_or_decrease_close_time() {
+        let pub_m = make_keypair(200);
+        let pub_e = make_keypair(201);
+        let vals: Vec<_> = (0..5)
+            .map(|i| (make_keypair(202 + i * 2), make_keypair(203 + i * 2)))
+            .collect();
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+        let entries: Vec<_> = vals
+            .iter()
+            .map(|(m, e)| {
+                let man = make_manifest_bytes(&m.0, &m.1, Some((&e.0, &e.1)), 1);
+                (&m.1, Some(man))
+            })
+            .collect();
+        let unl = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            1,
+            1,
+            5000,
+            &entries,
+        );
+        verifier.ingest_unl(&unl, 300).unwrap();
+        assert_eq!(verifier.quorum_required(), 4);
+
+        let sign_proposal = |sk: &NodePrivateKey,
+                             pk: &NodePublicKey,
+                             seq: u32,
+                             close_time: u32,
+                             prev: [u8; 32],
+                             tx_set: [u8; 32]| {
+            let mut body = [0u8; 72];
+            body[0..4].copy_from_slice(&seq.to_be_bytes());
+            body[4..8].copy_from_slice(&close_time.to_be_bytes());
+            body[8..40].copy_from_slice(&prev);
+            body[40..72].copy_from_slice(&tx_set);
+            let sig = sk
+                .sign_prefixed(KeyType::Ed25519, HashPrefix::Proposal, &[&body])
+                .unwrap();
+            try_pack_proposal_wire(seq, close_time, &prev, &tx_set, pk.as_bytes(), &sig.0).unwrap()
+        };
+
+        // Converge round A at close_time = 300.
+        let prev_a = [0x40u8; 32];
+        let tx_a = [0x41u8; 32];
+        for (_, e) in vals.iter().take(4) {
+            let w = sign_proposal(&e.0, &e.1, 1, 300, prev_a, tx_a);
+            verifier.verify_proposal_bytes_at(&w, Some(300)).unwrap();
+        }
+        assert!(verifier.latest_proposal_round().unwrap().converged);
+        assert_eq!(verifier.latest_proposal_round().unwrap().close_time, 300);
+
+        // A later proposal on the same round A with lower close_time must not decrease close_time.
+        let lower_ct = sign_proposal(&vals[4].1 .0, &vals[4].1 .1, 1, 290, prev_a, tx_a);
+        verifier
+            .verify_proposal_bytes_at(&lower_ct, Some(300))
+            .unwrap();
+        assert_eq!(verifier.latest_proposal_round().unwrap().close_time, 300);
+
+        // Converging another round B at the exact same close_time = 300 must not replace
+        // already-converged round A when neither matches `latest_quorum_hash`.
+        let prev_b = [0x50u8; 32];
+        let tx_b = [0x51u8; 32];
+        for (_, e) in vals.iter().take(4) {
+            let w = sign_proposal(&e.0, &e.1, 1, 300, prev_b, tx_b);
+            verifier.verify_proposal_bytes_at(&w, Some(300)).unwrap();
+        }
+        assert_eq!(
+            verifier.latest_proposal_round().unwrap().previous_ledger,
+            hex::encode(prev_a).to_uppercase()
+        );
     }
 }

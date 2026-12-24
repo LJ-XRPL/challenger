@@ -23,7 +23,7 @@ use r2::{ObjectStore, R2Client};
 use roaring::RoaringBitmap;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -1068,6 +1068,105 @@ async fn main() -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Default)]
+struct XrplaPendingState {
+    pending: BTreeMap<u32, BTreeMap<u32, BinaryLedger>>,
+    completed_pack_bases: HashSet<u32>,
+}
+
+async fn xrpla_pack_exists_complete<S: TailPackStore>(
+    store: &S,
+    pack_prefix: &str,
+    acct_prefix: &str,
+    tx_prefix: &str,
+    base: u32,
+) -> Result<bool, String> {
+    let pack_key = format!("{pack_prefix}/{base:09}.cpack");
+    let idx_key = format!("{acct_prefix}/{base:09}.roar.zst");
+    let tx_key = format!("{tx_prefix}/{base:09}.txfp.zst");
+    Ok(store.exists(&pack_key).await?
+        && store.exists(&idx_key).await?
+        && store.exists(&tx_key).await?)
+}
+
+fn collect_ready_xrpla_buckets(
+    pending: &mut BTreeMap<u32, BTreeMap<u32, BinaryLedger>>,
+    completed_pack_bases: &mut HashSet<u32>,
+    ledgers: Vec<BinaryLedger>,
+    min_target: u32,
+    max_target: u32,
+    pack_size: u32,
+) -> Vec<(u32, Vec<BinaryLedger>)> {
+    for bl in ledgers {
+        if bl.seq < min_target || bl.seq > max_target {
+            continue;
+        }
+        let base = (bl.seq / pack_size) * pack_size;
+        if completed_pack_bases.contains(&base) {
+            continue;
+        }
+        pending.entry(base).or_default().insert(bl.seq, bl);
+    }
+    let ready_bases: Vec<u32> = pending
+        .iter()
+        .filter(|(&base, m)| {
+            let expected_start = base.max(min_target);
+            let expected_end = base.saturating_add(pack_size - 1).min(max_target);
+            let expected_len = (expected_end.saturating_sub(expected_start) + 1) as usize;
+            m.len() == expected_len
+        })
+        .map(|(&b, _)| b)
+        .collect();
+    ready_bases
+        .into_iter()
+        .filter_map(|b| {
+            completed_pack_bases.insert(b);
+            pending.remove(&b).map(|m| (b, m.into_values().collect()))
+        })
+        .collect()
+}
+
+async fn finish_xrpla_bootstrap(
+    handles: Vec<tokio::task::JoinHandle<Result<(), String>>>,
+    pending_shared: &tokio::sync::Mutex<XrplaPendingState>,
+) -> Result<(), String> {
+    let mut first_err: Option<String> = None;
+    for h in handles {
+        match h.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                warn!(err = %e, "xrpla bootstrap worker failed");
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            Err(e) => {
+                warn!(err = %e, "xrpla bootstrap worker join error");
+                if first_err.is_none() {
+                    first_err = Some(format!("xrpla worker join error: {e}"));
+                }
+            }
+        }
+    }
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+    let state = pending_shared.lock().await;
+    if !state.pending.is_empty() {
+        let summary: Vec<String> = state
+            .pending
+            .iter()
+            .map(|(base, m)| format!("base={base} ({} ledgers)", m.len()))
+            .collect();
+        return Err(format!(
+            "xrpla bootstrap finished with {} incomplete pack bucket(s): {}",
+            state.pending.len(),
+            summary.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 async fn run_xrpla_bootstrap(
     cfg: &Config,
     store: &ObjectStore,
@@ -1112,8 +1211,8 @@ async fn run_xrpla_bootstrap(
 
     let concurrency = cfg.workers.clamp(1, 16);
     let sem = Arc::new(Semaphore::new(concurrency));
-    let pending_shared: Arc<tokio::sync::Mutex<BTreeMap<u32, Vec<BinaryLedger>>>> =
-        Arc::new(tokio::sync::Mutex::new(BTreeMap::new()));
+    let pending_shared: Arc<tokio::sync::Mutex<XrplaPendingState>> =
+        Arc::new(tokio::sync::Mutex::new(XrplaPendingState::default()));
     let mut handles = Vec::new();
 
     for range in ranges {
@@ -1137,13 +1236,9 @@ async fn run_xrpla_bootstrap(
 
         handles.push(tokio::spawn(async move {
             let _permit = permit;
-            let dir = match xrpla::fetch_xrpp_directory(&http_c, &cfg_c.xrpla_mirror, &range).await {
-                Ok(d) => d,
-                Err(e) => {
-                    warn!(object = %range.object, err = %e, "skipping range on dir fetch error");
-                    return Ok::<(), String>(());
-                }
-            };
+            let dir = xrpla::fetch_xrpp_directory(&http_c, &cfg_c.xrpla_mirror, &range)
+                .await
+                .map_err(|e| format!("xrpp directory fetch failed for {}: {e}", range.object))?;
             let mut segs = dir.segments;
             segs.reverse();
 
@@ -1156,13 +1251,31 @@ async fn run_xrpla_bootstrap(
                     let b0 = (seg.first.max(min_target) / cfg_c.pack_size) * cfg_c.pack_size;
                     let b1 = (seg_last.min(max_target) / cfg_c.pack_size) * cfg_c.pack_size;
                     let mut all_exist = true;
+                    let mut existing_bases = Vec::new();
                     let mut b = b0;
                     while b <= b1 {
-                        if !store_c.exists(&format!("{pack_prefix}/{b:09}.cpack")).await.unwrap_or(false) {
+                        if xrpla_pack_exists_complete(
+                            &store_c,
+                            pack_prefix,
+                            acct_prefix,
+                            tx_prefix,
+                            b,
+                        )
+                        .await
+                        .unwrap_or(false)
+                        {
+                            existing_bases.push(b);
+                        } else {
                             all_exist = false;
-                            break;
                         }
                         b += cfg_c.pack_size;
+                    }
+                    if !existing_bases.is_empty() {
+                        let mut pguard = pending_c.lock().await;
+                        for eb in existing_bases {
+                            pguard.completed_pack_bases.insert(eb);
+                            pguard.pending.remove(&eb);
+                        }
                     }
                     if all_exist {
                         continue;
@@ -1177,37 +1290,38 @@ async fn run_xrpla_bootstrap(
                 .await
                 .map_err(|e| e.to_string())??;
 
-                let ready_buckets: Vec<(u32, Vec<BinaryLedger>)> = {
+                let ready_buckets = {
                     let mut pguard = pending_c.lock().await;
-                    for bl in ledgers {
-                        if bl.seq < min_target || bl.seq > max_target {
-                            continue;
-                        }
-                        let base = (bl.seq / cfg_c.pack_size) * cfg_c.pack_size;
-                        pguard.entry(base).or_default().push(bl);
-                    }
-                    let ready_bases: Vec<u32> = pguard
-                        .iter()
-                        .filter(|(&base, v)| {
-                            let expected_start = base.max(min_target);
-                            let expected_end = (base + cfg_c.pack_size - 1).min(max_target);
-                            let expected_len = (expected_end.saturating_sub(expected_start) + 1) as usize;
-                            v.len() >= expected_len
-                        })
-                        .map(|(&b, _)| b)
-                        .collect();
-                    ready_bases
-                        .into_iter()
-                        .filter_map(|b| pguard.remove(&b).map(|v| (b, v)))
-                        .collect()
+                    let XrplaPendingState {
+                        pending,
+                        completed_pack_bases,
+                    } = &mut *pguard;
+                    collect_ready_xrpla_buckets(
+                        pending,
+                        completed_pack_bases,
+                        ledgers,
+                        min_target,
+                        max_target,
+                        cfg_c.pack_size,
+                    )
                 };
 
-                for (base, mut bucket) in ready_buckets {
+                for (base, bucket) in ready_buckets {
                     {
-                        bucket.sort_by_key(|l| l.seq);
-                        bucket.dedup_by_key(|l| l.seq);
                         let pack_key = format!("{pack_prefix}/{base:09}.cpack");
-                        if !cfg_c.overwrite && store_c.exists(&pack_key).await? {
+                        if !cfg_c.overwrite
+                            && xrpla_pack_exists_complete(
+                                &store_c,
+                                pack_prefix,
+                                acct_prefix,
+                                tx_prefix,
+                                base,
+                            )
+                            .await?
+                        {
+                            let mut pguard = pending_c.lock().await;
+                            pguard.completed_pack_bases.insert(base);
+                            pguard.pending.remove(&base);
                             continue;
                         }
                         let pack_size = cfg_c.pack_size;
@@ -1331,11 +1445,7 @@ async fn run_xrpla_bootstrap(
         }));
     }
 
-    for h in handles {
-        if let Err(e) = h.await {
-            warn!(err = %e, "worker join error");
-        }
-    }
+    finish_xrpla_bootstrap(handles, &pending_shared).await?;
 
     info!(
         packs_done = packs_done.load(Ordering::Relaxed),
@@ -2559,5 +2669,144 @@ mod tests {
         );
 
         let _ = tokio::fs::remove_dir_all(&tmp_root).await;
+    }
+
+    #[tokio::test]
+    async fn xrpla_bootstrap_propagates_worker_errors_dedups_pending_and_fails_on_leftovers() {
+        let mk_ledger = |seq: u32| BinaryLedger {
+            seq,
+            header: vec![0u8; 118],
+            txs: Vec::new(),
+        };
+
+        // (1) Worker Err causes finish_xrpla_bootstrap to return Err.
+        {
+            let pending = tokio::sync::Mutex::new(XrplaPendingState::default());
+            let handles = vec![
+                tokio::spawn(async { Ok::<(), String>(()) }),
+                tokio::spawn(async { Err::<(), String>("dir fetch failed".into()) }),
+            ];
+            let err = finish_xrpla_bootstrap(handles, &pending).await.unwrap_err();
+            assert!(
+                err.contains("dir fetch failed"),
+                "expected worker error propagation, got: {err}"
+            );
+        }
+
+        // (2) Duplicate seq ledgers do not trigger premature pack emission; pack emits only
+        //     once all distinct expected seqs arrive, and subsequent overlapping ledgers for
+        //     completed or pre-existing pack bases are ignored cleanly without leaving leftovers.
+        {
+            let mut state = XrplaPendingState::default();
+            state.completed_pack_bases.insert(96); // pre-populated skipped/existing base on resume
+            let ready = collect_ready_xrpla_buckets(
+                &mut state.pending,
+                &mut state.completed_pack_bases,
+                vec![
+                    mk_ledger(98),
+                    mk_ledger(99),
+                    mk_ledger(100),
+                    mk_ledger(100),
+                    mk_ledger(101),
+                    mk_ledger(101),
+                ],
+                96,
+                103,
+                4,
+            );
+            assert!(
+                ready.is_empty(),
+                "duplicate seqs and pre-completed bases must not trigger premature pack emission"
+            );
+            assert!(!state.pending.contains_key(&96));
+            assert_eq!(state.pending.get(&100).map(|m| m.len()), Some(2));
+
+            let ready2 = collect_ready_xrpla_buckets(
+                &mut state.pending,
+                &mut state.completed_pack_bases,
+                vec![mk_ledger(102), mk_ledger(103)],
+                96,
+                103,
+                4,
+            );
+            assert_eq!(ready2.len(), 1);
+            assert_eq!(ready2[0].0, 100);
+            let seqs: Vec<u32> = ready2[0].1.iter().map(|l| l.seq).collect();
+            assert_eq!(seqs, vec![100, 101, 102, 103]);
+            assert!(state.pending.is_empty());
+            assert!(state.completed_pack_bases.contains(&100));
+
+            // Overlapping duplicate ledgers for already-completed base 100 must be ignored.
+            let ready3 = collect_ready_xrpla_buckets(
+                &mut state.pending,
+                &mut state.completed_pack_bases,
+                vec![mk_ledger(100), mk_ledger(101)],
+                96,
+                103,
+                4,
+            );
+            assert!(ready3.is_empty());
+            assert!(
+                state.pending.is_empty(),
+                "completed pack base must not recreate partial bucket"
+            );
+        }
+
+        // (3) Leftover incomplete buckets in pending_shared cause finish_xrpla_bootstrap to return Err.
+        {
+            let mut state = XrplaPendingState::default();
+            let ready = collect_ready_xrpla_buckets(
+                &mut state.pending,
+                &mut state.completed_pack_bases,
+                vec![mk_ledger(200), mk_ledger(201)],
+                200,
+                203,
+                4,
+            );
+            assert!(ready.is_empty());
+            let pending = tokio::sync::Mutex::new(state);
+            let handles = vec![tokio::spawn(async { Ok::<(), String>(()) })];
+            let err = finish_xrpla_bootstrap(handles, &pending).await.unwrap_err();
+            assert!(
+                err.contains("incomplete pack bucket"),
+                "expected incomplete bucket error, got: {err}"
+            );
+        }
+
+        // (4) Resume check requires .cpack AND both companion index objects (.roar.zst + .txfp.zst).
+        {
+            let store = MockTailStore::new(None);
+            let base = 300_000u32;
+            store
+                .put(&format!("ledgers_v3/{base:09}.cpack"), vec![1], "application/octet-stream")
+                .await
+                .unwrap();
+            assert!(
+                !xrpla_pack_exists_complete(&store, "ledgers_v3", "acct_idx_v3", "tx_idx_v3", base)
+                    .await
+                    .unwrap(),
+                "pack with only .cpack must not be treated as complete on resume"
+            );
+            store
+                .put(&format!("acct_idx_v3/{base:09}.roar.zst"), vec![1], "application/zstd")
+                .await
+                .unwrap();
+            assert!(
+                !xrpla_pack_exists_complete(&store, "ledgers_v3", "acct_idx_v3", "tx_idx_v3", base)
+                    .await
+                    .unwrap(),
+                "pack missing .txfp.zst must not be treated as complete on resume"
+            );
+            store
+                .put(&format!("tx_idx_v3/{base:09}.txfp.zst"), vec![1], "application/zstd")
+                .await
+                .unwrap();
+            assert!(
+                xrpla_pack_exists_complete(&store, "ledgers_v3", "acct_idx_v3", "tx_idx_v3", base)
+                    .await
+                    .unwrap(),
+                "pack with .cpack + .roar.zst + .txfp.zst must be treated as complete on resume"
+            );
+        }
     }
 }

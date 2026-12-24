@@ -70,6 +70,8 @@ impl SHAMap {
                 "cannot diff SHAMaps of different SHAMapKind",
             ));
         }
+        self.ensure_root_loaded()?;
+        other.ensure_root_loaded()?;
         if Arc::ptr_eq(&self.root, &other.root) || self.root_hash() == other.root_hash() {
             return Ok(Vec::new());
         }
@@ -93,6 +95,7 @@ impl SHAMap {
 
     /// Inspects the node at `(depth, path)` in this [`SHAMap`].
     pub fn slot_at(&self, depth: u8, path: &[u8; 32]) -> Result<SHAMapSlotView<'_>, SHAMapError> {
+        self.ensure_root_loaded()?;
         if depth == 0 {
             let h = self.root.hash();
             return Ok(if h == [0u8; 32] {
@@ -142,6 +145,7 @@ impl SHAMap {
         path: &[u8; 32],
         f: &mut impl FnMut([u8; 32], &[u8]),
     ) -> Result<(), SHAMapError> {
+        self.ensure_root_loaded()?;
         fn walk_inner(
             node: &InnerNode,
             f: &mut impl FnMut([u8; 32], &[u8]),

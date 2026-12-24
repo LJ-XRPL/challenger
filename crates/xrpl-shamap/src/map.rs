@@ -39,6 +39,7 @@ pub struct SHAMap {
     pub(crate) root: Arc<InnerNode>,
     pub(crate) state: SHAMapState,
     pub(crate) expected_root_hash: Option<[u8; 32]>,
+    pub(crate) root_loaded: bool,
 }
 
 impl SHAMap {
@@ -50,6 +51,7 @@ impl SHAMap {
             root: Arc::new(InnerNode::new()),
             state: SHAMapState::Modifying,
             expected_root_hash: None,
+            root_loaded: true,
         }
     }
 
@@ -68,6 +70,7 @@ impl SHAMap {
                 SHAMapState::Synching
             },
             expected_root_hash: Some(root_hash),
+            root_loaded: root_hash == [0u8; 32],
         }
     }
 
@@ -82,6 +85,7 @@ impl SHAMap {
                 SHAMapState::Modifying | SHAMapState::Immutable => SHAMapState::Modifying,
             },
             expected_root_hash: self.expected_root_hash,
+            root_loaded: self.root_loaded,
         }
     }
 
@@ -93,6 +97,7 @@ impl SHAMap {
             root: Arc::clone(&self.root),
             state: SHAMapState::Immutable,
             expected_root_hash: self.expected_root_hash,
+            root_loaded: self.root_loaded,
         }
     }
 
@@ -121,12 +126,35 @@ impl SHAMap {
 
     fn ensure_mutable(&self) -> Result<(), SHAMapError> {
         match self.state {
-            SHAMapState::Modifying => Ok(()),
+            SHAMapState::Modifying => {
+                if !self.root_loaded {
+                    return Err(SHAMapError::InvalidState(
+                        "cannot mutate a SHAMap whose root is not loaded",
+                    ));
+                }
+                Ok(())
+            }
             SHAMapState::Immutable => Err(SHAMapError::Immutable),
             SHAMapState::Synching => {
                 Err(SHAMapError::InvalidState("cannot mutate a syncing SHAMap"))
             }
         }
+    }
+
+    /// Returns the expected non-zero root hash if the root has not been installed yet.
+    pub(crate) fn unfetched_root_hash(&self) -> Option<[u8; 32]> {
+        if !self.root_loaded {
+            self.expected_root_hash.filter(|&h| h != [0u8; 32])
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn ensure_root_loaded(&self) -> Result<(), SHAMapError> {
+        if let Some(hash) = self.unfetched_root_hash() {
+            return Err(SHAMapError::MissingNode { hash });
+        }
+        Ok(())
     }
 
     /// Returns the canonical 32-byte Merkle root hash (`[0u8; 32]` when empty).
@@ -295,6 +323,7 @@ impl SHAMap {
     /// Looks up `key`, returning `Err(SHAMapError::MissingNode)` if an unloaded branch
     /// is encountered along the search path.
     pub fn try_get(&self, key: &[u8; 32]) -> Result<Option<&[u8]>, SHAMapError> {
+        self.ensure_root_loaded()?;
         Ok(find_leaf(&self.root, 0, key)?.map(|leaf| leaf.data.as_slice()))
     }
 
@@ -342,6 +371,7 @@ impl SHAMap {
         &self,
         mut visitor: impl FnMut(SHAMapNodeInfo) -> bool,
     ) -> Result<(), SHAMapError> {
+        self.ensure_root_loaded()?;
         if self.root.is_empty() {
             return Ok(());
         }
@@ -357,6 +387,10 @@ impl SHAMap {
         base: Option<&SHAMap>,
         mut visitor: impl FnMut(SHAMapNodeInfo) -> bool,
     ) -> Result<(), SHAMapError> {
+        self.ensure_root_loaded()?;
+        if let Some(b) = base {
+            b.ensure_root_loaded()?;
+        }
         if self.root.is_empty() {
             return Ok(());
         }
@@ -1044,6 +1078,7 @@ mod tests {
             state: SHAMapState::Immutable,
             root: Arc::new(root),
             expected_root_hash: None,
+            root_loaded: true,
         };
         let mut fork = pruned.snapshot();
         let before_hash = fork.root_hash();
@@ -1052,5 +1087,59 @@ mod tests {
         assert!(matches!(err, SHAMapError::MissingNode { hash } if hash == leaf2_hash));
         assert_eq!(fork.root_hash(), before_hash);
         assert!(fork.contains_key(&k1));
+    }
+
+    #[test]
+    fn hydrated_syncing_map_deleting_final_leaf_stays_complete() {
+        let mut src = SHAMap::new(SHAMapKind::State);
+        let key = [0x42u8; 32];
+        src.insert(key, vec![1, 2, 3, 4]).unwrap();
+        let root_hash = src.root_hash();
+
+        let mut synced = SHAMap::new_syncing(SHAMapKind::State, root_hash);
+        assert!(!synced.is_complete());
+        let fat = src.get_node_fat(&SHAMapNodeID::root(), 2, true).unwrap();
+        for (id, wire) in fat {
+            synced.add_known_node_wire(&id, &wire).unwrap();
+        }
+        assert!(synced.is_complete());
+        assert_eq!(synced.try_get(&key).unwrap(), Some(&[1, 2, 3, 4][..]));
+
+        assert!(synced.try_delete(&key).unwrap());
+        assert!(synced.is_empty());
+        assert!(synced.is_complete());
+        assert_eq!(synced.try_get(&key).unwrap(), None);
+    }
+
+    #[test]
+    fn unhydrated_syncing_map_set_immutable_snapshot_stays_incomplete_and_rejects_mutation() {
+        let expected = [0x77u8; 32];
+        let mut syncing = SHAMap::new_syncing(SHAMapKind::State, expected);
+        assert!(!syncing.is_complete());
+
+        syncing.set_immutable();
+        let mut snap = syncing.snapshot();
+        assert!(!snap.is_complete());
+        assert_eq!(snap.missing_nodes(1), vec![(SHAMapNodeID::root(), expected)]);
+        assert!(matches!(
+            snap.insert([0x11u8; 32], vec![1]),
+            Err(SHAMapError::InvalidState(_))
+        ));
+        assert!(matches!(
+            snap.put([0x11u8; 32], vec![1]),
+            Err(SHAMapError::InvalidState(_))
+        ));
+        assert!(matches!(
+            snap.try_delete(&[0x11u8; 32]),
+            Err(SHAMapError::InvalidState(_))
+        ));
+        assert!(matches!(
+            snap.slot_at(0, &[0u8; 32]),
+            Err(SHAMapError::MissingNode { hash }) if hash == expected
+        ));
+        assert!(matches!(
+            snap.visit_subtree_leaves(0, &[0u8; 32], &mut |_, _| {}),
+            Err(SHAMapError::MissingNode { hash }) if hash == expected
+        ));
     }
 }

@@ -17,7 +17,8 @@ use crate::checkpoint::{self, Loaded, CHECKPOINT_FILE, CHECKPOINT_TMP};
 use crate::error::FlatStateError;
 use crate::hashindex::HashIndex;
 use crate::journal::{
-    sync_dir, Entry, Journal, FLAG_RANGE_DROPPED, FLAG_UNDO_DROPPED, KIND_BULK_START, KIND_LEDGER,
+    sync_dir, Entry, Journal, FLAG_RANGE_DROPPED, FLAG_UNDO_DROPPED, KIND_BASE, KIND_BULK_START,
+    KIND_LEDGER,
 };
 use crate::log::{
     padded_len, parse_record, read_segment_header, scan_records, Loc, Parsed, ScanEnd,
@@ -128,6 +129,7 @@ impl FlatState {
         let _ = std::fs::remove_file(dir.join(CHECKPOINT_TMP));
         let _ = std::fs::remove_file(dir.join("journal.tmp"));
         checkpoint::remove_state_checkpoint_tmps(&dir);
+        crate::compact::remove_compact_tmps(&dir);
         let seg_files = crate::log::list_segment_files(&dir)?;
         let loaded =
             checkpoint::load(&dir)?.filter(|ck| checkpoint_segments_present(ck, &seg_files));
@@ -828,7 +830,15 @@ impl FlatState {
             self.journal.rewrite(&[], self.durable())?;
             return Ok(());
         }
+        let min_seg_id = if entries[0].kind == KIND_BASE {
+            entries[0].start.0
+        } else {
+            0
+        };
         for (id, _, _) in seg_files {
+            if *id < min_seg_id {
+                continue;
+            }
             match self.log.open_segment(*id, None, 0, 0) {
                 Ok(()) | Err(FlatStateError::Corrupt(_)) => {}
                 Err(e) => return Err(e),

@@ -110,14 +110,7 @@ impl SHAMap {
     /// map initialized with `root_hash == [0u8; 32]`).
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        if self.is_syncing() {
-            let root_needed =
-                self.expected_root_hash.is_some_and(|h| h != [0u8; 32]) && self.root.is_empty();
-            if root_needed {
-                return false;
-            }
-        }
-        !self.root.has_unloaded
+        self.unfetched_root_hash().is_none() && !self.root.has_unloaded
     }
 
     /// Returns up to `max` missing `(SHAMapNodeID, expected_hash)` pairs needed to
@@ -127,13 +120,8 @@ impl SHAMap {
         if max == 0 {
             return Vec::new();
         }
-        if self.is_syncing() && self.root.is_empty() {
-            if let Some(expected) = self.expected_root_hash {
-                if expected != [0u8; 32] {
-                    return vec![(SHAMapNodeID::root(), expected)];
-                }
-            }
-            return Vec::new();
+        if let Some(expected) = self.unfetched_root_hash() {
+            return vec![(SHAMapNodeID::root(), expected)];
         }
         if !self.root.has_unloaded {
             return Vec::new();
@@ -189,6 +177,7 @@ impl SHAMap {
                 root: Arc::new(InnerNode::new()),
                 state: SHAMapState::Immutable,
                 expected_root_hash: None,
+                root_loaded: true,
             });
         }
 
@@ -200,6 +189,7 @@ impl SHAMap {
                     root: Arc::clone(&b.root),
                     state: SHAMapState::Immutable,
                     expected_root_hash: None,
+                    root_loaded: true,
                 });
             }
         }
@@ -253,6 +243,7 @@ impl SHAMap {
             root,
             state: SHAMapState::Immutable,
             expected_root_hash: None,
+            root_loaded: true,
         })
     }
 
@@ -294,7 +285,7 @@ impl SHAMap {
         if self.is_immutable() {
             return Err(SHAMapError::Immutable);
         }
-        if !self.is_syncing() || !self.root.is_empty() {
+        if !self.is_syncing() || self.root_loaded {
             return Err(SHAMapError::InvalidState(
                 "add_root_node requires an empty syncing SHAMap",
             ));
@@ -314,6 +305,7 @@ impl SHAMap {
         let root = InnerNode::from_child_hashes(&child_hashes);
         let _ = root.cached_hash.set(actual);
         self.root = Arc::new(root);
+        self.root_loaded = true;
         self.maybe_finish_sync();
         Ok(())
     }
@@ -327,7 +319,7 @@ impl SHAMap {
             return Err(SHAMapError::Immutable);
         }
         if id.is_root() {
-            if self.root.is_empty() && self.expected_root_hash.is_some() {
+            if !self.root_loaded && self.expected_root_hash.is_some() {
                 return self.apply_root_node(decoded);
             }
             let expected = self.root_hash();
@@ -338,7 +330,7 @@ impl SHAMap {
             return Ok(());
         }
 
-        if self.is_syncing() && self.root.is_empty() {
+        if self.is_syncing() && !self.root_loaded {
             return Err(SHAMapError::InvalidState(
                 "root node must be added before child nodes",
             ));
@@ -356,9 +348,10 @@ impl SHAMap {
     pub fn graft_missing_from(&mut self, donor: &SHAMap) -> usize {
         if self.is_immutable()
             || !self.is_syncing()
-            || self.root.is_empty()
+            || !self.root_loaded
             || self.kind != donor.kind
             || donor.is_syncing()
+            || !donor.root_loaded
             || donor.root.is_empty()
         {
             return 0;
@@ -405,7 +398,7 @@ impl SHAMap {
     pub fn graft_from_cache(&mut self, cache: &SHAMapNodeCache) -> usize {
         if self.is_immutable()
             || !self.is_syncing()
-            || self.root.is_empty()
+            || !self.root_loaded
             || self.kind != cache.kind
             || cache.nodes.is_empty()
         {
@@ -489,6 +482,7 @@ impl SHAMap {
         max_nodes: usize,
         max_bytes: usize,
     ) -> Result<Vec<(SHAMapNodeID, Vec<u8>)>, SHAMapError> {
+        self.ensure_root_loaded()?;
         if self.root.is_empty() || max_nodes == 0 || max_bytes == 0 {
             return Ok(Vec::new());
         }
@@ -630,6 +624,9 @@ pub(crate) fn synced_slot(
             let _ = node.cached_hash.set(hash);
             Ok(BranchSlot::Inner(Arc::new(node)))
         }
+        DecodedNode::InnerV2 { .. } => Err(SHAMapError::InvalidPrefixedNode(
+            "v2 INR\\0 inner nodes are not supported in v1 SHAMap".to_owned(),
+        )),
         DecodedNode::Leaf {
             kind,
             key,
@@ -685,6 +682,10 @@ where
 
     match decoded {
         DecodedNode::Leaf { .. } => synced_slot(decoded, &node_id, kind).map_err(E::from),
+        DecodedNode::InnerV2 { .. } => Err(SHAMapError::InvalidPrefixedNode(
+            "v2 INR\\0 inner nodes are not supported in v1 SHAMap".to_owned(),
+        )
+        .into()),
         DecodedNode::Inner { child_hashes, hash } => {
             if node_id.depth() >= MAX_DEPTH {
                 return Err(SHAMapError::InvalidState("SHAMap depth exceeds MAX_DEPTH").into());
@@ -897,5 +898,96 @@ mod fat_tests {
             .get_node_fat_bounded(&SHAMapNodeID::root(), 3, true, max_nodes, 0)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn unhydrated_syncing_map_fails_closed_across_apis() {
+        let expected = [0x42u8; 32];
+        let key = [0x11u8; 32];
+        let empty = SHAMap::new(SHAMapKind::State);
+        let mut map = SHAMap::new_syncing(SHAMapKind::State, expected);
+
+        assert!(!map.is_complete());
+        assert!(matches!(
+            map.try_get(&key),
+            Err(SHAMapError::MissingNode { hash }) if hash == expected
+        ));
+        assert!(matches!(
+            map.try_diff(&empty),
+            Err(SHAMapError::MissingNode { hash }) if hash == expected
+        ));
+        assert!(matches!(
+            empty.try_diff(&map),
+            Err(SHAMapError::MissingNode { hash }) if hash == expected
+        ));
+        assert!(matches!(
+            map.verify_deep(),
+            Err(SHAMapError::MissingNode { hash }) if hash == expected
+        ));
+        assert!(matches!(
+            map.visit_nodes(|_| true),
+            Err(SHAMapError::MissingNode { hash }) if hash == expected
+        ));
+        assert!(matches!(
+            map.visit_new_nodes(Some(&empty), |_| true),
+            Err(SHAMapError::MissingNode { hash }) if hash == expected
+        ));
+        assert!(matches!(
+            map.get_node_fat_bounded(&SHAMapNodeID::root(), 1, true, 16, 1024),
+            Err(SHAMapError::MissingNode { hash }) if hash == expected
+        ));
+        assert!(matches!(
+            map.prove(&key),
+            Err(SHAMapError::MissingNode { hash }) if hash == expected
+        ));
+
+        // Remains incomplete and fails closed even after set_immutable() / immutable_snapshot().
+        let snap = map.immutable_snapshot();
+        map.set_immutable();
+        for m in [&map, &snap] {
+            assert!(!m.is_complete());
+            assert!(matches!(
+                m.try_get(&key),
+                Err(SHAMapError::MissingNode { hash }) if hash == expected
+            ));
+            assert!(matches!(
+                m.try_diff(&empty),
+                Err(SHAMapError::MissingNode { hash }) if hash == expected
+            ));
+            assert!(matches!(
+                m.verify_deep(),
+                Err(SHAMapError::MissingNode { hash }) if hash == expected
+            ));
+            assert!(matches!(
+                m.get_node_fat_bounded(&SHAMapNodeID::root(), 1, true, 16, 1024),
+                Err(SHAMapError::MissingNode { hash }) if hash == expected
+            ));
+            assert!(matches!(
+                m.prove(&key),
+                Err(SHAMapError::MissingNode { hash }) if hash == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn add_root_node_prefixed_rejects_v2_inr_inner_node() {
+        let mut child_hashes = [[0u8; 32]; BRANCH_FACTOR];
+        child_hashes[0] = [0x11u8; 32];
+        child_hashes[5] = [0x22u8; 32];
+        let h_v2 = crate::node::compute_inner_hash_v2(&child_hashes);
+
+        let mut inr_bytes = Vec::new();
+        inr_bytes.extend_from_slice(&xrpl_crypto::HashPrefix::InnerNodeV2.as_bytes());
+        let mask: u16 = (1 << 0) | (1 << 5);
+        inr_bytes.extend_from_slice(&mask.to_be_bytes());
+        inr_bytes.extend_from_slice(&child_hashes[0]);
+        inr_bytes.extend_from_slice(&child_hashes[5]);
+
+        let decoded = DecodedNode::from_prefixed_bytes(&inr_bytes).unwrap();
+        assert!(matches!(decoded, DecodedNode::InnerV2 { hash, .. } if hash == h_v2));
+
+        let mut map = SHAMap::new_syncing(SHAMapKind::State, h_v2);
+        assert!(map.add_root_node_prefixed(&inr_bytes).is_err());
+        assert!(!map.is_complete());
     }
 }

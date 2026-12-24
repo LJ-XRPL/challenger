@@ -838,7 +838,7 @@ fn resolve_node_id(node: &TMLedgerNode) -> Option<SHAMapNodeID> {
         Some(key) => key,
         None => match DecodedNode::from_wire_bytes(&node.nodedata).ok()? {
             DecodedNode::Leaf { key, .. } => key,
-            DecodedNode::Inner { .. } => return None,
+            DecodedNode::Inner { .. } | DecodedNode::InnerV2 { .. } => return None,
         },
     };
     SHAMapNodeID::new(depth, key).ok()

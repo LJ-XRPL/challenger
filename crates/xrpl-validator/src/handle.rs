@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch, Semaphore};
@@ -1123,14 +1123,26 @@ impl ValidatorHandle {
     /// Fetches a comprehensive ground-level runtime telemetry snapshot.
     pub async fn telemetry(&self) -> Result<TelemetrySnapshot, RpcError> {
         let (tx, rx) = oneshot::channel();
-        self.admin_cmd_tx
-            .send(QueuedCommand {
-                enqueued_at: Instant::now(),
-                cmd: NodeCommand::Telemetry(tx),
-            })
+        match self.admin_cmd_tx.try_send(QueuedCommand {
+            enqueued_at: Instant::now(),
+            cmd: NodeCommand::Telemetry(tx),
+        }) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.rpc_metrics
+                    .rpc_requests_rejected_overload_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(RpcError::too_busy(
+                    "Node admin command queue is saturated; try again shortly.",
+                ));
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err(RpcError::bad_syntax("validator node has shut down"));
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(5), rx)
             .await
-            .map_err(|_| RpcError::bad_syntax("validator node has shut down"))?;
-        rx.await
+            .map_err(|_| RpcError::too_busy("telemetry request timed out; try again shortly."))?
             .map_err(|_| RpcError::bad_syntax("validator node dropped telemetry reply"))
     }
 

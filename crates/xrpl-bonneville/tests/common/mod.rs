@@ -216,7 +216,7 @@ pub fn walk_by_id(fs: &FlatState, seq: u32, expected_root: Hash) -> Model {
         let decoded = DecodedNode::from_wire_bytes(&wire).expect("wire bytes decode");
         assert_eq!(decoded.hash(), want, "hash of node {id:?}");
         match decoded {
-            DecodedNode::Inner { child_hashes, .. } => {
+            DecodedNode::Inner { child_hashes, .. } | DecodedNode::InnerV2 { child_hashes, .. } => {
                 for (b, h) in child_hashes.iter().enumerate() {
                     if *h != [0u8; 32] {
                         stack.push((id.child(b as u8).expect("child id"), *h));

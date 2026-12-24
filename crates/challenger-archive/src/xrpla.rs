@@ -500,19 +500,33 @@ impl<'a> XtcColumn<'a> {
 
 /// Decodes `XTC1` columnar transaction page into canonical flat tx-page bytes.
 fn decode_transaction_columns(data: &[u8]) -> Result<Vec<u8>, String> {
+    decode_transaction_columns_with_limit(data, SECTION_MAX)
+}
+
+fn decode_transaction_columns_with_limit(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     let mut r = Reader::new(data);
     if r.take(4)? != b"XTC1" {
         return Err("bad XTC1 magic".into());
     }
     let header_bytes = r.bytes()?;
     let ns = r.var(1_000_000.min(data.len()))?;
+    let mut mem_bytes: usize = 0;
+    let mut charge = |n: usize| -> Result<(), String> {
+        mem_bytes = mem_bytes
+            .checked_add(n)
+            .filter(|&t| t <= limit)
+            .ok_or_else(|| "XTC1 decoded column data exceeds SECTION_MAX".to_string())?;
+        Ok(())
+    };
     let mut shapes: Vec<Vec<(&[u8], usize)>> = Vec::with_capacity(ns.min(4096));
     for _ in 0..ns {
+        charge(std::mem::size_of::<Vec<(&[u8], usize)>>())?;
         let n = r.var(65536)?;
         let mut s = Vec::with_capacity(n.min(4096));
         for _ in 0..n {
             let lit = r.bytes()?;
             let c = r.var(65536)?;
+            charge(std::mem::size_of::<(&[u8], usize)>())?;
             s.push((lit, c));
         }
         shapes.push(s);
@@ -520,8 +534,8 @@ fn decode_transaction_columns(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut layout = Reader::new(r.bytes()?);
     let nc = r.var(65536)?;
     let mut columns: Vec<XtcColumn<'_>> = Vec::with_capacity(nc.min(4096));
-    let mut decoded_col_bytes: usize = 0;
     for _ in 0..nc {
+        charge(std::mem::size_of::<XtcColumn<'_>>())?;
         let width = r.var(64)?;
         let mut c = Reader::new(r.bytes()?);
         let mode = c.byte()?;
@@ -540,10 +554,10 @@ fn decode_transaction_columns(data: &[u8]) -> Result<Vec<u8>, String> {
                 let mut vals = Vec::with_capacity(count.min(4096));
                 for _ in 0..count {
                     let s = take_col_slice(&mut q, width)?;
-                    decoded_col_bytes = decoded_col_bytes
+                    let elem_bytes = std::mem::size_of::<&[u8]>()
                         .checked_add(s.len())
-                        .filter(|&t| t <= SECTION_MAX)
                         .ok_or("XTC1 decoded column data exceeds SECTION_MAX")?;
+                    charge(elem_bytes)?;
                     vals.push(s);
                 }
                 XtcColumn::Slices(vals)
@@ -552,16 +566,17 @@ fn decode_transaction_columns(data: &[u8]) -> Result<Vec<u8>, String> {
                 let dn = q.var(count)?;
                 let mut dict = Vec::with_capacity(dn.min(4096));
                 for _ in 0..dn {
+                    charge(std::mem::size_of::<&[u8]>())?;
                     dict.push(take_col_slice(&mut q, width)?);
                 }
                 let mut indices = Vec::with_capacity(count.min(4096));
                 for _ in 0..count {
                     let idx = q.var(dn)?;
                     let entry = dict.get(idx).ok_or("col dict oob")?;
-                    decoded_col_bytes = decoded_col_bytes
+                    let elem_bytes = std::mem::size_of::<usize>()
                         .checked_add(entry.len())
-                        .filter(|&t| t <= SECTION_MAX)
                         .ok_or("XTC1 decoded column data exceeds SECTION_MAX")?;
+                    charge(elem_bytes)?;
                     indices.push(idx);
                 }
                 XtcColumn::Dict { dict, indices }
@@ -573,10 +588,7 @@ fn decode_transaction_columns(data: &[u8]) -> Result<Vec<u8>, String> {
                 let col_bytes = count
                     .checked_mul(width)
                     .ok_or("numeric col size overflow")?;
-                decoded_col_bytes = decoded_col_bytes
-                    .checked_add(col_bytes)
-                    .filter(|&t| t <= SECTION_MAX)
-                    .ok_or("XTC1 decoded column data exceeds SECTION_MAX")?;
+                charge(col_bytes)?;
                 let mut last: i128 = 0;
                 let bound: u128 = 1u128 << (width * 8);
                 let mut bytes = Vec::with_capacity(col_bytes.min(65_536));
@@ -611,26 +623,22 @@ fn decode_transaction_columns(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut h = Reader::new(header_bytes);
     let n = h.var(256)?;
     let mut out = Vec::new();
-    push_var_bounded(&mut out, n as u64, SECTION_MAX)?;
+    push_var_bounded(&mut out, n as u64, limit)?;
     let mut positions = vec![0usize; columns.len()];
     for _ in 0..n {
         let seq = h.little(4)? as u32;
         let hdr = h.bytes()?;
         let count = h.var(1_000_000)?;
-        push_slice_bounded(&mut out, &seq.to_le_bytes(), SECTION_MAX)?;
-        push_blob_bounded(&mut out, hdr, SECTION_MAX)?;
-        push_var_bounded(&mut out, count as u64, SECTION_MAX)?;
+        push_slice_bounded(&mut out, &seq.to_le_bytes(), limit)?;
+        push_blob_bounded(&mut out, hdr, limit)?;
+        push_var_bounded(&mut out, count as u64, limit)?;
         for _ in 0..count {
             let size = layout.var(RECORD_MAX)?;
             let sid = layout.var(shapes.len())?;
             let tx_wire_len = var_encoded_len(size as u64)
                 .checked_add(size)
                 .ok_or("XTC1 decoded output size overflow")?;
-            if out
-                .len()
-                .checked_add(tx_wire_len)
-                .is_none_or(|t| t > SECTION_MAX)
-            {
+            if out.len().checked_add(tx_wire_len).is_none_or(|t| t > limit) {
                 return Err("XTC1 decoded output exceeds SECTION_MAX".into());
             }
             let mut tx = Vec::with_capacity(size.min(65_536));
@@ -663,7 +671,7 @@ fn decode_transaction_columns(data: &[u8]) -> Result<Vec<u8>, String> {
             if tx.len() != size {
                 return Err("XTC1 tx size mismatch".into());
             }
-            push_blob_bounded(&mut out, &tx, SECTION_MAX)?;
+            push_blob_bounded(&mut out, &tx, limit)?;
         }
     }
     h.end()?;
@@ -756,6 +764,16 @@ fn decode_xrph_segment_with_limits(
     expected_digest: &[u8; 32],
     output_max: usize,
     view_cache_max: usize,
+) -> Result<Vec<BinaryLedger>, String> {
+    decode_xrph_segment_with_budgets(data, expected_digest, output_max, view_cache_max, SECTION_MAX)
+}
+
+fn decode_xrph_segment_with_budgets(
+    data: &[u8],
+    expected_digest: &[u8; 32],
+    output_max: usize,
+    view_cache_max: usize,
+    section_mem_max: usize,
 ) -> Result<Vec<BinaryLedger>, String> {
     if data.len() < 82 || data.len() > SEGMENT_MAX {
         return Err("XRPH segment size out of bounds".into());
@@ -887,7 +905,7 @@ fn decode_xrph_segment_with_limits(
             let orig_len = raw.len();
             raw = match mode {
                 0 => raw[1..].to_vec(),
-                1 => decode_transaction_columns(&raw[1..])?,
+                1 => decode_transaction_columns_with_limit(&raw[1..], section_mem_max)?,
                 _ => return Err(format!("unknown v3 tx page mode {mode}")),
             };
             if raw.len() > orig_len {
@@ -953,21 +971,36 @@ fn decode_xrph_segment_with_limits(
     if dr.take(4)? != b"XHD2" {
         return Err("invalid XHD2 dictionary magic".into());
     }
+    let mut xhd2_mem_bytes: usize = 0;
+    let mut charge_xhd2 = |bytes: usize| -> Result<(), String> {
+        xhd2_mem_bytes = xhd2_mem_bytes
+            .checked_add(bytes)
+            .filter(|&t| t <= section_mem_max)
+            .ok_or("XHD2 dictionary exceeds SECTION_MAX")?;
+        Ok(())
+    };
     let hc = dr.var(65536)?;
     let mut headers: Vec<Vec<u8>> = Vec::with_capacity(hc.min(4096));
     for _ in 0..hc {
-        headers.push(dr.bytes()?.to_vec());
+        let hb = dr.bytes()?;
+        charge_xhd2(std::mem::size_of::<Vec<u8>>().saturating_add(hb.len()))?;
+        headers.push(hb.to_vec());
     }
     let vc = dr.var(ITEMS_MAX)?;
     let mut values: Vec<usize> = Vec::with_capacity(vc.min(4096));
     for _ in 0..vc {
+        charge_xhd2(std::mem::size_of::<usize>())?;
         values.push(dr.pos);
         dr.bytes()?;
     }
     let idc = dr.var(ITEMS_MAX)?;
     let mut hash_modes: Vec<u8> = Vec::with_capacity(idc.min(4096));
     let mut hash_offs: Vec<usize> = Vec::with_capacity(idc.min(4096));
+    let id_entry_bytes = std::mem::size_of::<u8>()
+        + std::mem::size_of::<usize>()
+        + std::mem::size_of::<Option<[u8; 32]>>();
     for _ in 0..idc {
+        charge_xhd2(id_entry_bytes)?;
         let mode = dr.byte()?;
         if mode > 10 {
             return Err("bad hash recipe".into());
@@ -983,7 +1016,9 @@ fn decode_xrph_segment_with_limits(
     }
     let ac = dr.var(ITEMS_MAX)?;
     let mut atom_offs: Vec<usize> = Vec::with_capacity(ac.min(4096));
+    let atom_entry_bytes = std::mem::size_of::<usize>() + std::mem::size_of::<Option<Vec<u8>>>();
     for _ in 0..ac {
+        charge_xhd2(atom_entry_bytes)?;
         atom_offs.push(dr.pos);
         let _hdr = dr.var(headers.len())?;
         let kind = dr.var(4)?;
@@ -998,6 +1033,7 @@ fn decode_xrph_segment_with_limits(
     let sc = dr.var(ITEMS_MAX)?;
     let mut shapes: Vec<Vec<usize>> = Vec::with_capacity(sc.min(4096));
     for _ in 0..sc {
+        charge_xhd2(std::mem::size_of::<Vec<usize>>())?;
         let sz = dr.var(65536)?;
         let mut sh = Vec::with_capacity(sz.min(4096));
         for _ in 0..sz {
@@ -1005,6 +1041,7 @@ fn decode_xrph_segment_with_limits(
             if hid >= headers.len() {
                 return Err("shape header index oob".into());
             }
+            charge_xhd2(std::mem::size_of::<usize>())?;
             sh.push(hid);
         }
         shapes.push(sh);
@@ -2090,5 +2127,138 @@ mod tests {
             build_synthetic_xrph_segment(2, 1, 1, 1, &[(1, 1, 0, 4096)], &sections);
         let err = decode_xrph_segment(&seg, &digest).unwrap_err();
         assert!(err.contains("tx_count mismatch"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn decode_rejects_zero_byte_struct_overhead_amplification_in_xtc1_and_xhd2() {
+        const BUDGET: usize = 4096;
+        let empty_hdr = || {
+            let mut hdr = Vec::new();
+            push_var(&mut hdr, 0); // 0 ledgers
+            hdr
+        };
+
+        // (a) XTC1 width=0, mode=0 empty slices exceed BUDGET via Vec<&[u8]> element overhead.
+        {
+            const COUNT: usize = 512; // 512 * size_of::<&[u8]>() = 8192 > 4096
+            let mut q = Vec::new();
+            for _ in 0..COUNT {
+                push_blob(&mut q, b"");
+            }
+            let mut col_body = Vec::new();
+            col_body.push(0); // mode 0
+            push_var(&mut col_body, COUNT as u64);
+            push_blob(&mut col_body, &q);
+
+            let mut xtc = Vec::new();
+            xtc.extend_from_slice(b"XTC1");
+            push_blob(&mut xtc, &empty_hdr());
+            push_var(&mut xtc, 0); // ns = 0
+            push_blob(&mut xtc, b""); // empty layout
+            push_var(&mut xtc, 1); // nc = 1
+            push_var(&mut xtc, 0); // width = 0
+            push_blob(&mut xtc, &col_body);
+
+            let err = decode_transaction_columns_with_limit(&xtc, BUDGET).unwrap_err();
+            assert!(
+                err.contains("SECTION_MAX"),
+                "expected SECTION_MAX budget error for mode-0 empty slices, got: {err}"
+            );
+        }
+
+        // (b) XTC1 width=0, mode=1 empty dict entry repeated many times exceeds BUDGET.
+        {
+            const COUNT: usize = 1024; // 1024 * size_of::<usize>() = 8192 > 4096
+            let mut q = Vec::new();
+            push_var(&mut q, 1); // dn = 1
+            push_blob(&mut q, b""); // empty dict entry
+            for _ in 0..COUNT {
+                push_var(&mut q, 0);
+            }
+            let mut col_body = Vec::new();
+            col_body.push(1); // mode 1
+            push_var(&mut col_body, COUNT as u64);
+            push_blob(&mut col_body, &q);
+
+            let mut xtc = Vec::new();
+            xtc.extend_from_slice(b"XTC1");
+            push_blob(&mut xtc, &empty_hdr());
+            push_var(&mut xtc, 0); // ns = 0
+            push_blob(&mut xtc, b""); // empty layout
+            push_var(&mut xtc, 1); // nc = 1
+            push_var(&mut xtc, 0); // width = 0
+            push_blob(&mut xtc, &col_body);
+
+            let err = decode_transaction_columns_with_limit(&xtc, BUDGET).unwrap_err();
+            assert!(
+                err.contains("SECTION_MAX"),
+                "expected SECTION_MAX budget error for mode-1 empty dict refs, got: {err}"
+            );
+        }
+
+        // (c) XTC1 many (b"", 0) shape pairs exceed BUDGET via Vec<(&[u8], usize)> overhead.
+        {
+            const PAIRS: usize = 256; // 256 * size_of::<(&[u8], usize)>() = 6144 > 4096
+            let mut xtc = Vec::new();
+            xtc.extend_from_slice(b"XTC1");
+            push_blob(&mut xtc, &empty_hdr());
+            push_var(&mut xtc, 1); // ns = 1
+            push_var(&mut xtc, PAIRS as u64);
+            for _ in 0..PAIRS {
+                push_blob(&mut xtc, b"");
+                push_var(&mut xtc, 0);
+            }
+            push_blob(&mut xtc, b""); // empty layout
+            push_var(&mut xtc, 0); // nc = 0
+
+            let err = decode_transaction_columns_with_limit(&xtc, BUDGET).unwrap_err();
+            assert!(
+                err.contains("SECTION_MAX"),
+                "expected SECTION_MAX budget error for shape pairs, got: {err}"
+            );
+        }
+
+        // (d) XHD2 dictionary with many hid=0 shape entries exceeds BUDGET.
+        {
+            const ENTRIES: usize = 1024; // 1024 * size_of::<usize>() = 8192 > 4096
+            let mut tx_raw = Vec::new();
+            push_var(&mut tx_raw, 1);
+            tx_raw.extend_from_slice(&1u32.to_le_bytes());
+            push_blob(&mut tx_raw, b"");
+            push_var(&mut tx_raw, 0);
+
+            let mut dict_raw = Vec::new();
+            dict_raw.extend_from_slice(b"XHD2");
+            push_var(&mut dict_raw, 1); // hc = 1
+            push_blob(&mut dict_raw, b""); // header 0
+            push_var(&mut dict_raw, 0); // vc = 0
+            push_var(&mut dict_raw, 0); // idc = 0
+            push_var(&mut dict_raw, 0); // ac = 0
+            push_var(&mut dict_raw, 1); // sc = 1
+            push_var(&mut dict_raw, ENTRIES as u64);
+            for _ in 0..ENTRIES {
+                push_var(&mut dict_raw, 0); // hid = 0
+            }
+
+            let mut hist_raw = Vec::new();
+            push_var(&mut hist_raw, 1);
+            push_var(&mut hist_raw, 0);
+            push_var(&mut hist_raw, 0);
+
+            let sections = vec![
+                (dict_raw.len() as u32, zstd_compress(&dict_raw)),
+                (tx_raw.len() as u32, zstd_compress(&tx_raw)),
+                (hist_raw.len() as u32, zstd_compress(&hist_raw)),
+            ];
+            let (seg, digest) =
+                build_synthetic_xrph_segment(2, 1, 1, 1, &[(1, 1, 0, 0)], &sections);
+            let err =
+                decode_xrph_segment_with_budgets(&seg, &digest, 65_536, 65_536, BUDGET)
+                    .unwrap_err();
+            assert!(
+                err.contains("SECTION_MAX"),
+                "expected SECTION_MAX budget error for XHD2 shapes, got: {err}"
+            );
+        }
     }
 }

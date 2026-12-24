@@ -144,11 +144,19 @@ pub fn compute_inner_hash_v2(child_hashes: &[[u8; 32]; BRANCH_FACTOR]) -> [u8; 3
 /// Decoded representation of a wire-serialized or `NodeStore`-prefixed SHAMap node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecodedNode {
-    /// Decoded inner node with 16 child hashes (`[0; 32]` for empty branches) and computed node hash.
+    /// Decoded v1 inner node (`MIN\0` / wire inner) with 16 child hashes (`[0; 32]` for empty
+    /// branches) and computed v1 node hash.
     Inner {
         /// Child hashes for branches `0..16`.
         child_hashes: Box<[[u8; 32]; BRANCH_FACTOR]>,
-        /// Computed node hash (`MIN\0`, or `INR\0` if decoded from a v2 `INR\0` prefix).
+        /// Computed v1 (`MIN\0`) node hash.
+        hash: [u8; 32],
+    },
+    /// Decoded v2 inner node (`INR\0`) with 16 child hashes and computed v2 node hash.
+    InnerV2 {
+        /// Child hashes for branches `0..16`.
+        child_hashes: Box<[[u8; 32]; BRANCH_FACTOR]>,
+        /// Computed v2 (`INR\0`) node hash.
         hash: [u8; 32],
     },
     /// Decoded leaf node.
@@ -169,7 +177,9 @@ impl DecodedNode {
     #[must_use]
     pub const fn hash(&self) -> [u8; 32] {
         match self {
-            Self::Inner { hash, .. } | Self::Leaf { hash, .. } => *hash,
+            Self::Inner { hash, .. } | Self::InnerV2 { hash, .. } | Self::Leaf { hash, .. } => {
+                *hash
+            }
         }
     }
 
@@ -177,7 +187,7 @@ impl DecodedNode {
     #[must_use]
     pub const fn node_type(&self) -> SHAMapNodeType {
         match self {
-            Self::Inner { .. } => SHAMapNodeType::Inner,
+            Self::Inner { .. } | Self::InnerV2 { .. } => SHAMapNodeType::Inner,
             Self::Leaf { kind, .. } => kind.leaf_node_type(),
         }
     }
@@ -469,7 +479,7 @@ fn decode_prefixed_bytes(bytes: &[u8], strict: bool) -> Result<DecodedNode, SHAM
                 "empty INR\\0 inner node".to_owned(),
             ));
         }
-        Ok(DecodedNode::Inner { child_hashes, hash })
+        Ok(DecodedNode::InnerV2 { child_hashes, hash })
     } else {
         Err(SHAMapError::InvalidPrefixedNode(format!(
             "unknown HashPrefix: {}",

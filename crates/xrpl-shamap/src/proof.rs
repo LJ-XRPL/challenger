@@ -136,6 +136,11 @@ pub(crate) fn verify_and_decode_proof_path(
                 depth += 1;
                 decoded_nodes.push(decoded);
             }
+            DecodedNode::InnerV2 { .. } => {
+                return Err(SHAMapError::InvalidProof(
+                    "v2 INR\\0 inner node not supported in v1 SHAMap proof".to_owned(),
+                ));
+            }
             DecodedNode::Leaf {
                 kind,
                 key: leaf_key,
@@ -222,14 +227,8 @@ impl SHAMap {
 
     /// Generates a structured Merkle inclusion or exclusion [`SHAMapProof`] for `key`.
     pub fn prove(&self, key: &[u8; 32]) -> Result<SHAMapProof, SHAMapError> {
+        self.ensure_root_loaded()?;
         if self.root.is_empty() {
-            if self.is_syncing() {
-                if let Some(expected) = self.expected_root_hash {
-                    if expected != [0u8; 32] {
-                        return Err(SHAMapError::MissingNode { hash: expected });
-                    }
-                }
-            }
             return Ok(SHAMapProof {
                 kind: self.kind,
                 key: *key,

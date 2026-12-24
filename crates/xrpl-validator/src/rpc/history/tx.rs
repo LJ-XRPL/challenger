@@ -376,9 +376,7 @@ pub(super) fn account_tx_from_store_with_bounds_and_gate(
                 .map_err(syntax)?
                 .ok_or_else(|| RpcError::lgr_not_found("validated ledger is not available"))?;
             visit(&header, &tx_map, accounts.as_mut())?;
-            if p.end.saturating_sub(seq) < RECENT_TX_CACHE_CAP as u32 {
-                cache.insert(ledger_hash, header, tx_map);
-            }
+            let _ = cache.insert_if_recent_validated(ledger_hash, header, tx_map);
         }
         if let Some(set) = accounts {
             cache.insert_account_index(ledger_hash, set.into_iter().collect());
@@ -2086,6 +2084,24 @@ pub(crate) fn tx_lookup_from_store(
     cache: &RecentTxCache,
     params: &Value,
 ) -> Result<Value, RpcError> {
+    tx_lookup_from_store_with_gate(
+        node_net_id,
+        store,
+        recent_validated,
+        cache,
+        params,
+        global_tx_store_scan_gate(),
+    )
+}
+
+pub(super) fn tx_lookup_from_store_with_gate(
+    node_net_id: u32,
+    store: &dyn NodeStore,
+    recent_validated: &[(u32, Hash256)],
+    cache: &RecentTxCache,
+    params: &Value,
+    gate: &TxStoreScanGate,
+) -> Result<Value, RpcError> {
     let api_version = parse_api_version(params)?;
     let parsed = parse_tx_lookup_params(params)?;
     match parsed.query {
@@ -2109,9 +2125,17 @@ pub(crate) fn tx_lookup_from_store(
                 let cached = if let Some(entry) = cache.get_ledger(&ledger_hash) {
                     Some(entry)
                 } else {
+                    let _scan_permit = gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?;
                     load_ledger_header_and_tx_map(store, &ledger_hash.0)
                         .map_err(syntax)?
-                        .map(|(header, tx_map)| cache.insert(ledger_hash, header, tx_map))
+                        .map(|(header, tx_map)| {
+                            match cache.insert_if_recent_validated(ledger_hash, header, tx_map) {
+                                Ok(entry) => entry,
+                                Err((header, tx_map)) => {
+                                    Arc::new(CachedTxLedger { header, tx_map })
+                                }
+                            }
+                        })
                 };
                 if let Some(entry) = cached {
                     if let Some((tx_hash, bytes)) =
@@ -2194,7 +2218,7 @@ pub(crate) fn tx_lookup_from_store(
                         continue;
                     }
                     if scan_permit.is_none() {
-                        scan_permit = Some(acquire_tx_store_scan_permit()?);
+                        scan_permit = Some(gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?);
                     }
                     let Some((header, tx_map)) =
                         load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?

@@ -2478,3 +2478,182 @@ fn tx_lookup_hash_to_ctid_roundtrip_on_non_mainnet_cold_and_warm() {
     assert_eq!(wrong.error, "wrongNetwork");
     assert_eq!(wrong.code, Some(4));
 }
+
+#[test]
+fn ctid_lookup_enforces_scan_gate_and_does_not_evict_hot_tip_cache() {
+    use xrpl_nodestore::{save_ledger_header_and_tx_map, MemoryNodeStore};
+    use xrpl_shamap::{compute_ledger_header_hash, LedgerHeader, SHAMap, SHAMapKind};
+
+    let store = MemoryNodeStore::new();
+    let make_ledger = |seq: u32| {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, 0).unwrap();
+        tx.set_account(sf::ACCOUNT, AccountId::from_bytes([0x51; 20]))
+            .unwrap();
+        tx.set_account(sf::DESTINATION, AccountId::from_bytes([0x52; 20]))
+            .unwrap();
+        tx.set_amount(sf::AMOUNT, STAmount::xrp(100).unwrap())
+            .unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(10).unwrap()).unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        let mut meta = STObject::new();
+        meta.set_u8(sf::TRANSACTION_RESULT, 0).unwrap();
+        meta.set_u32(sf::TRANSACTION_INDEX, 0).unwrap();
+        let mut leaf = Vec::new();
+        write_vl(&serialize(&tx).unwrap(), &mut leaf).unwrap();
+        write_vl(&serialize(&meta).unwrap(), &mut leaf).unwrap();
+        let mut raw = [0u8; 32];
+        raw[..4].copy_from_slice(&seq.to_be_bytes());
+        let tx_hash = Hash256(raw);
+        let mut tx_map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        tx_map.insert(tx_hash.0, leaf).unwrap();
+        tx_map.set_immutable();
+        let mut hdr = LedgerHeader {
+            ledger_seq: seq,
+            tx_hash: tx_map.root_hash(),
+            close_time: seq,
+            accepted: true,
+            validated: true,
+            ..Default::default()
+        };
+        hdr.hash = compute_ledger_header_hash(&hdr);
+        save_ledger_header_and_tx_map(&store, &hdr, &tx_map).unwrap();
+        (Hash256(hdr.hash), hdr, tx_map, tx_hash)
+    };
+
+    let tip = 300u32;
+    let old_seq = tip - 200;
+    let (old_hash, _, _, old_tx_hash) = make_ledger(old_seq);
+    let ctid_old = format!("{:016X}", (0xCu64 << 60) | (u64::from(old_seq) << 32));
+
+    // 1. Saturated TxStoreScanGate rejects uncached TxQuery::Ctid with tooBusy.
+    let gate = super::tx::TxStoreScanGate::new();
+    let permits: Vec<_> = (0..super::tx::MAX_CONCURRENT_UNINDEXED_TX_SCANS)
+        .map(|_| {
+            gate.try_acquire(super::tx::MAX_CONCURRENT_UNINDEXED_TX_SCANS)
+                .unwrap()
+        })
+        .collect();
+    let cold_cache = RecentTxCache::default();
+    let err = super::tx::tx_lookup_from_store_with_gate(
+        0,
+        &store,
+        &[(old_seq, old_hash)],
+        &cold_cache,
+        &json!({ "ctid": ctid_old }),
+        &gate,
+    )
+    .expect_err("saturated gate must reject uncached CTID lookup");
+    assert_eq!(err.error, "tooBusy");
+    drop(permits);
+
+    // 2. CTID lookup for seq = tip - 200 succeeds without evicting hot tip cache entries.
+    let hot_cache = RecentTxCache::default();
+    let mut oldest_hot_hash = Hash256([0u8; 32]);
+    for seq in (tip - 127)..=tip {
+        let (h, hdr, map, _) = make_ledger(seq);
+        if seq == tip - 127 {
+            oldest_hot_hash = h;
+        }
+        hot_cache.insert_if_absent(h, hdr, map);
+    }
+
+    let found = tx_lookup_from_store(
+        0,
+        &store,
+        &[(old_seq, old_hash)],
+        &hot_cache,
+        &json!({ "ctid": ctid_old }),
+    )
+    .expect("historical CTID lookup must succeed via temporary CachedTxLedger");
+    assert_eq!(found["hash"], old_tx_hash.to_string());
+    assert!(
+        try_ledger_with_txs_cached(&hot_cache, &oldest_hot_hash, true, 0, &json!({})).is_some(),
+        "CTID lookup at tip-200 must not evict hot tip cache entries"
+    );
+    assert!(
+        try_ledger_with_txs_cached(&hot_cache, &old_hash, true, 0, &json!({})).is_none(),
+        "CTID lookup at tip-200 must not insert historical ledger into RecentTxCache"
+    );
+}
+
+#[test]
+fn account_tx_historical_range_does_not_evict_hot_tip_cache() {
+    use xrpl_nodestore::{save_ledger_header_and_tx_map, MemoryNodeStore};
+    use xrpl_shamap::{compute_ledger_header_hash, LedgerHeader, SHAMap, SHAMapKind};
+
+    let store = MemoryNodeStore::new();
+    let acct = AccountId::from_bytes([0x61; 20]);
+    let make_ledger = |seq: u32| {
+        let mut tx_map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        let (key, payload) = make_tx_with_meta(acct, 0, seq);
+        tx_map.put(key, payload).unwrap();
+        tx_map.set_immutable();
+        let mut hdr = LedgerHeader {
+            ledger_seq: seq,
+            tx_hash: tx_map.root_hash(),
+            close_time: seq,
+            accepted: true,
+            validated: true,
+            ..Default::default()
+        };
+        hdr.hash = compute_ledger_header_hash(&hdr);
+        save_ledger_header_and_tx_map(&store, &hdr, &tx_map).unwrap();
+        (Hash256(hdr.hash), hdr, tx_map)
+    };
+
+    let mut validated_in_range = Vec::new();
+    let mut hist_227_hash = Hash256([0u8; 32]);
+    for seq in 100u32..=227u32 {
+        let (h, _, _) = make_ledger(seq);
+        if seq == 227 {
+            hist_227_hash = h;
+        }
+        validated_in_range.push((seq, h));
+    }
+
+    let hot_cache = RecentTxCache::default();
+    let mut oldest_hot_hash = Hash256([0u8; 32]);
+    let mut tip_hash = Hash256([0u8; 32]);
+    for seq in 373u32..=500u32 {
+        let (h, hdr, map) = make_ledger(seq);
+        if seq == 373 {
+            oldest_hot_hash = h;
+        }
+        if seq == 500 {
+            tip_hash = h;
+        }
+        hot_cache.insert_if_absent(h, hdr, map);
+    }
+
+    let gate = super::tx::TxStoreScanGate::new();
+    let resp = super::tx::account_tx_from_store_with_bounds_and_gate(
+        0,
+        &store,
+        &hot_cache,
+        (100, 500),
+        &validated_in_range,
+        &json!({
+            "account": acct.to_base58(),
+            "ledger_index_min": 100,
+            "ledger_index_max": 227,
+            "limit": 5,
+        }),
+        &gate,
+    )
+    .expect("historical account_tx must succeed");
+    assert_eq!(resp["transactions"].as_array().unwrap().len(), 5);
+
+    assert!(
+        try_ledger_with_txs_cached(&hot_cache, &oldest_hot_hash, true, 0, &json!({})).is_some(),
+        "account_tx over 100..=227 must not evict oldest hot tip entry (373)"
+    );
+    assert!(
+        try_ledger_with_txs_cached(&hot_cache, &tip_hash, true, 0, &json!({})).is_some(),
+        "account_tx over 100..=227 must not evict tip entry (500)"
+    );
+    assert!(
+        try_ledger_with_txs_cached(&hot_cache, &hist_227_hash, true, 0, &json!({})).is_none(),
+        "historical ledger 227 must not be inserted into RecentTxCache when tip is 500"
+    );
+}

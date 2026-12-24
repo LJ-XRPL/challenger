@@ -21,6 +21,7 @@ use tracing::warn;
 
 use crate::dashboard::{DASHBOARD_HERO_JPG, DASHBOARD_HTML, DASHBOARD_ICON_PNG};
 use crate::error::{RpcError, ValidatorError};
+use crate::handle::CachedTelemetry;
 use crate::node::ValidatorHandle;
 use crate::telemetry::render_prometheus_metrics;
 
@@ -451,13 +452,20 @@ pub async fn spawn_rpc_server(
 }
 
 const TELEMETRY_HTTP_CACHE_TTL: Duration = Duration::from_millis(500);
+const TELEMETRY_HTTP_CACHE_ERR_TTL: Duration = Duration::from_millis(250);
 
-/// Lightweight HTTP-layer 500ms TTL cache for `/api/telemetry` JSON snapshots.
-/// Protects the validator event loop from burst scraping when the background
-/// watch snapshot is not yet populated.
+struct TelemetryHttpCacheState {
+    entry: Option<(Instant, Arc<CachedTelemetry>)>,
+    last_err: Option<(Instant, RpcError)>,
+}
+
+/// Lightweight HTTP-layer 500ms TTL cache for `/api/telemetry`, `/metrics`,
+/// and `/api/events` fallback snapshots. Protects the validator event loop from
+/// burst scraping when the background watch snapshot is not yet populated.
 struct TelemetryHttpCache {
     ttl: Duration,
-    entry: std::sync::Mutex<Option<(Instant, Arc<Vec<u8>>)>>,
+    err_ttl: Duration,
+    state: std::sync::Mutex<TelemetryHttpCacheState>,
     refresh_lock: tokio::sync::Mutex<()>,
 }
 
@@ -465,26 +473,87 @@ impl TelemetryHttpCache {
     fn new(ttl: Duration) -> Self {
         Self {
             ttl,
-            entry: std::sync::Mutex::new(None),
+            err_ttl: TELEMETRY_HTTP_CACHE_ERR_TTL,
+            state: std::sync::Mutex::new(TelemetryHttpCacheState {
+                entry: None,
+                last_err: None,
+            }),
             refresh_lock: tokio::sync::Mutex::new(()),
         }
     }
 
-    fn get_fresh(&self, now: Instant) -> Option<Arc<Vec<u8>>> {
-        let guard = self.entry.lock().unwrap_or_else(|e| e.into_inner());
+    fn get_fresh(&self, now: Instant) -> Option<Arc<CachedTelemetry>> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard
+            .entry
             .as_ref()
             .filter(|(ts, _)| now.saturating_duration_since(*ts) < self.ttl)
             .map(|(_, body)| Arc::clone(body))
     }
 
-    fn store(&self, now: Instant, body: Arc<Vec<u8>>) {
-        let mut guard = self.entry.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some((now, body));
+    fn get_recent_err(&self, now: Instant) -> Option<RpcError> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .last_err
+            .as_ref()
+            .filter(|(ts, _)| now.saturating_duration_since(*ts) < self.err_ttl)
+            .map(|(_, err)| err.clone())
+    }
+
+    fn store(&self, now: Instant, body: Arc<CachedTelemetry>) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry = Some((now, body));
+        guard.last_err = None;
+    }
+
+    fn store_err(&self, now: Instant, err: RpcError) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.last_err = Some((now, err));
     }
 
     async fn lock_refresh(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.refresh_lock.lock().await
+    }
+
+    async fn get_or_refresh(&self, handle: &ValidatorHandle) -> Result<Arc<CachedTelemetry>, RpcError> {
+        if let Some(cached) = handle.cached_telemetry() {
+            return Ok(cached);
+        }
+        let now = Instant::now();
+        if let Some(cached) = self.get_fresh(now) {
+            return Ok(cached);
+        }
+        if let Some(err) = self.get_recent_err(now) {
+            return Err(err);
+        }
+        let _refresh_guard = self.lock_refresh().await;
+        if let Some(cached) = handle.cached_telemetry() {
+            return Ok(cached);
+        }
+        let now = Instant::now();
+        if let Some(cached) = self.get_fresh(now) {
+            return Ok(cached);
+        }
+        if let Some(err) = self.get_recent_err(now) {
+            return Err(err);
+        }
+        let snap = match handle.telemetry().await {
+            Ok(snap) => snap,
+            Err(err) => {
+                self.store_err(Instant::now(), err.clone());
+                return Err(err);
+            }
+        };
+        let json_bytes = Arc::new(serde_json::to_vec(&snap).unwrap_or_else(|_| {
+            br#"{"error":"telemetry serialization failed"}"#.to_vec()
+        }));
+        let prometheus_bytes = Arc::new(render_prometheus_metrics(&snap).into_bytes());
+        let cached = Arc::new(CachedTelemetry {
+            json_bytes,
+            prometheus_bytes,
+        });
+        self.store(Instant::now(), Arc::clone(&cached));
+        Ok(cached)
     }
 }
 
@@ -663,7 +732,7 @@ async fn handle_http_connection(
                         .await;
                         return;
                     };
-                    serve_telemetry_sse(&mut stream, &handle).await;
+                    serve_telemetry_sse(&mut stream, &handle, &telemetry_cache).await;
                     return;
                 }
                 "/api/telemetry" => {
@@ -679,32 +748,8 @@ async fn handle_http_connection(
                         )
                         .await
                     } else if !force_live {
-                        if let Some(cached) = handle.cached_telemetry() {
-                            write_http_response(
-                                &mut stream,
-                                200,
-                                "OK",
-                                "application/json; charset=utf-8",
-                                None,
-                                &cached.json_bytes,
-                                keep_alive,
-                            )
-                            .await
-                        } else if let Some(cached) = telemetry_cache.get_fresh(Instant::now()) {
-                            write_http_response(
-                                &mut stream,
-                                200,
-                                "OK",
-                                "application/json; charset=utf-8",
-                                None,
-                                &cached,
-                                keep_alive,
-                            )
-                            .await
-                        } else {
-                            let _refresh_guard = telemetry_cache.lock_refresh().await;
-                            if let Some(cached) = handle.cached_telemetry() {
-                                drop(_refresh_guard);
+                        match telemetry_cache.get_or_refresh(&handle).await {
+                            Ok(cached) => {
                                 write_http_response(
                                     &mut stream,
                                     200,
@@ -715,61 +760,20 @@ async fn handle_http_connection(
                                     keep_alive,
                                 )
                                 .await
-                            } else if let Some(cached) = telemetry_cache.get_fresh(Instant::now()) {
-                                drop(_refresh_guard);
+                            }
+                            Err(err) => {
+                                let bytes =
+                                    serde_json::to_vec(&err.into_envelope()).unwrap_or_default();
                                 write_http_response(
                                     &mut stream,
-                                    200,
-                                    "OK",
+                                    503,
+                                    "Service Unavailable",
                                     "application/json; charset=utf-8",
                                     None,
-                                    &cached,
-                                    keep_alive,
+                                    &bytes,
+                                    false,
                                 )
                                 .await
-                            } else {
-                                match handle.telemetry().await {
-                                    Ok(snap) => {
-                                        let bytes = match serde_json::to_vec(&snap) {
-                                            Ok(vec) => {
-                                                let bytes = Arc::new(vec);
-                                                telemetry_cache
-                                                    .store(Instant::now(), Arc::clone(&bytes));
-                                                bytes
-                                            }
-                                            Err(_) => Arc::new(
-                                                br#"{"error":"telemetry serialization failed"}"#
-                                                    .to_vec(),
-                                            ),
-                                        };
-                                        drop(_refresh_guard);
-                                        write_http_response(
-                                            &mut stream,
-                                            200,
-                                            "OK",
-                                            "application/json; charset=utf-8",
-                                            None,
-                                            &bytes,
-                                            keep_alive,
-                                        )
-                                        .await
-                                    }
-                                    Err(err) => {
-                                        drop(_refresh_guard);
-                                        let bytes = serde_json::to_vec(&err.into_envelope())
-                                            .unwrap_or_default();
-                                        write_http_response(
-                                            &mut stream,
-                                            503,
-                                            "Service Unavailable",
-                                            "application/json; charset=utf-8",
-                                            None,
-                                            &bytes,
-                                            false,
-                                        )
-                                        .await
-                                    }
-                                }
                             }
                         }
                     } else {
@@ -818,28 +822,16 @@ async fn handle_http_connection(
                             false,
                         )
                         .await
-                    } else if let Some(cached) = handle.cached_telemetry() {
-                        write_http_response(
-                            &mut stream,
-                            200,
-                            "OK",
-                            "text/plain; version=0.0.4; charset=utf-8",
-                            None,
-                            &cached.prometheus_bytes,
-                            keep_alive,
-                        )
-                        .await
                     } else {
-                        match handle.telemetry().await {
-                            Ok(snap) => {
-                                let text = render_prometheus_metrics(&snap);
+                        match telemetry_cache.get_or_refresh(&handle).await {
+                            Ok(cached) => {
                                 write_http_response(
                                     &mut stream,
                                     200,
                                     "OK",
                                     "text/plain; version=0.0.4; charset=utf-8",
                                     None,
-                                    text.as_bytes(),
+                                    &cached.prometheus_bytes,
                                     keep_alive,
                                 )
                                 .await
@@ -1381,7 +1373,11 @@ async fn read_http_request(
     .unwrap_or(Err(HttpReadError::Closed))
 }
 
-async fn serve_telemetry_sse(stream: &mut TcpStream, handle: &ValidatorHandle) {
+async fn serve_telemetry_sse(
+    stream: &mut TcpStream,
+    handle: &ValidatorHandle,
+    telemetry_cache: &TelemetryHttpCache,
+) {
     let header = "HTTP/1.1 200 OK\r\n\
 Content-Type: text/event-stream; charset=utf-8\r\n\
 Cache-Control: no-cache, no-transform\r\n\
@@ -1395,17 +1391,15 @@ X-Accel-Buffering: no\r\n\r\n";
     }
 
     let mut rx = handle.subscribe_telemetry();
-    // Push the latest cached snapshot immediately if available; otherwise fetch once.
+    // Push the latest cached snapshot immediately if available; otherwise fetch once via coalesced cache.
     let initial = rx.borrow_and_update().clone();
     if let Some(cached) = initial {
         if write_sse_json(stream, &cached.json_bytes).await.is_err() {
             return;
         }
-    } else if let Ok(snap) = handle.telemetry().await {
-        if let Ok(bytes) = serde_json::to_vec(&snap) {
-            if write_sse_json(stream, &bytes).await.is_err() {
-                return;
-            }
+    } else if let Ok(cached) = telemetry_cache.get_or_refresh(handle).await {
+        if write_sse_json(stream, &cached.json_bytes).await.is_err() {
+            return;
         }
     }
 
@@ -3312,7 +3306,10 @@ mod tests {
         let t0 = Instant::now();
         assert!(cache.get_fresh(t0).is_none());
 
-        let snap1 = Arc::new(br#"{"seq":1}"#.to_vec());
+        let snap1 = Arc::new(CachedTelemetry {
+            json_bytes: Arc::new(br#"{"seq":1}"#.to_vec()),
+            prometheus_bytes: Arc::new(b"seq 1\n".to_vec()),
+        });
         cache.store(t0, Arc::clone(&snap1));
 
         // Within 500ms TTL, the exact same Arc payload is reused.
@@ -3329,13 +3326,17 @@ mod tests {
         let t_exp = t0 + Duration::from_millis(500);
         assert!(cache.get_fresh(t_exp).is_none());
 
-        let snap2 = Arc::new(br#"{"seq":2}"#.to_vec());
+        let snap2 = Arc::new(CachedTelemetry {
+            json_bytes: Arc::new(br#"{"seq":2}"#.to_vec()),
+            prometheus_bytes: Arc::new(b"seq 2\n".to_vec()),
+        });
         cache.store(t_exp, Arc::clone(&snap2));
         let hit_new = cache
             .get_fresh(t_exp + Duration::from_millis(50))
             .expect("refreshed cache hit");
         assert!(Arc::ptr_eq(&snap2, &hit_new));
-        assert_eq!(&**hit_new, br#"{"seq":2}"#);
+        assert_eq!(&*hit_new.json_bytes, br#"{"seq":2}"#);
+        assert_eq!(&*hit_new.prometheus_bytes, b"seq 2\n");
     }
 
     #[tokio::test]
@@ -3353,7 +3354,10 @@ mod tests {
                 }
                 let n = fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(20)).await;
-                let body = Arc::new(format!(r#"{{"fetch":{n}}}"#).into_bytes());
+                let body = Arc::new(CachedTelemetry {
+                    json_bytes: Arc::new(format!(r#"{{"fetch":{n}}}"#).into_bytes()),
+                    prometheus_bytes: Arc::new(format!("fetch {n}\n").into_bytes()),
+                });
                 cache.store(Instant::now(), Arc::clone(&body));
                 body
             }));
@@ -3366,5 +3370,151 @@ mod tests {
         for body in &results[1..] {
             assert!(Arc::ptr_eq(&results[0], body));
         }
+    }
+
+    #[tokio::test]
+    async fn metrics_coalesces_telemetry_fallback_and_telemetry_fails_fast_when_admin_queue_full() {
+        use crate::handle::{NodeCommand, PublishedTip, QueuedCommand};
+        use tokio::sync::mpsc;
+
+        // Capture a valid TelemetrySnapshot from a brief standalone node.
+        let dir = temp_dir("rpc_metrics_coalesce");
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.peer_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.rpc_addr = None;
+        cfg.start_fresh = true;
+        let running = ValidatorNode::start(cfg).await.unwrap();
+        let snap = running.handle().telemetry().await.unwrap();
+        running.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+
+        let make_tip = || {
+            Arc::new(PublishedTip {
+                validated_seq: 0,
+                validated_hash: xrpl_crypto::Hash256::ZERO,
+                lcl_seq: 0,
+                lcl_hash: xrpl_crypto::Hash256::ZERO,
+                validated_header: None,
+                validated_snapshot: None,
+                rules: xrpl_tx_engine::Rules::default(),
+                fees: xrpl_tx_engine::FeeSettings::default(),
+                durable_seq: 0,
+                durable_hash: xrpl_crypto::Hash256::ZERO,
+                ledger_closed_envelope: Arc::from([]),
+                ledger_header_envelope: None,
+                header_raw_hex: None,
+                header_meta_json: None,
+                tx_store: Arc::new(xrpl_nodestore::MemoryNodeStore::new()),
+                recent_validated: Arc::from([]),
+                recent_snapshots: Arc::from([]),
+                network_id: None,
+            })
+        };
+
+        // Build a ValidatorHandle with watch telemetry = None and a capacity-1 admin queue.
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<QueuedCommand>(1);
+        let (admin_cmd_tx, mut admin_cmd_rx) = mpsc::channel::<QueuedCommand>(1);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (_telemetry_tx, telemetry_rx) = watch::channel::<Option<Arc<CachedTelemetry>>>(None);
+        let (proposed_tx_tx, _) = tokio::sync::broadcast::channel::<Arc<String>>(4);
+        let (_tip_tx, tip_rx) = watch::channel(make_tip());
+        let handle = ValidatorHandle::new(
+            cmd_tx,
+            admin_cmd_tx.clone(),
+            shutdown_tx.clone(),
+            telemetry_rx,
+            proposed_tx_tx,
+            tip_rx,
+            Arc::new(RpcRuntimeMetrics::default()),
+            Arc::new(history::RecentTxCache::default()),
+            "127.0.0.1:0".parse().unwrap(),
+            xrpl_crypto::NodePublicKey::from_bytes([0x02; 33]).unwrap(),
+            None,
+        );
+
+        let (addr, server_task) = spawn_rpc_server(
+            "127.0.0.1:0".parse().unwrap(),
+            &["127.0.0.1".to_owned()],
+            handle.clone(),
+            shutdown_rx,
+        )
+        .await
+        .unwrap();
+
+        let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fetches_bg = Arc::clone(&fetches);
+        let snap_bg = snap.clone();
+        let responder = tokio::spawn(async move {
+            while let Some(q) = admin_cmd_rx.recv().await {
+                if let NodeCommand::Telemetry(reply) = q.cmd {
+                    fetches_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    let _ = reply.send(snap_bg.clone());
+                }
+            }
+            admin_cmd_rx
+        });
+
+        // 1. Concurrent GET /metrics requests coalesce into a single NodeCommand::Telemetry.
+        let mut reqs = Vec::new();
+        for _ in 0..6 {
+            reqs.push(tokio::spawn(async move {
+                raw_http_call(
+                    addr,
+                    "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                )
+                .await
+            }));
+        }
+        let mut bodies = Vec::new();
+        for r in reqs {
+            let (head, body) = r.await.unwrap();
+            assert!(head.starts_with("HTTP/1.1 200"), "head={head}");
+            bodies.push(body);
+        }
+        assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 1);
+        for body in &bodies[1..] {
+            assert_eq!(body, &bodies[0]);
+        }
+
+        // Stop the responder and keep the receiver alive so we can saturate admin_cmd_tx.
+        let _ = shutdown_tx.send(true);
+        let _ = server_task.await;
+        responder.abort();
+        let _ = responder.await;
+
+        // 2. When admin_cmd_tx is full, handle.telemetry() fails fast with tooBusy.
+        let (full_tx, _full_rx) = mpsc::channel::<QueuedCommand>(1);
+        let (dummy_tx, _dummy_rx) = tokio::sync::oneshot::channel();
+        full_tx
+            .try_send(QueuedCommand {
+                enqueued_at: Instant::now(),
+                cmd: NodeCommand::Telemetry(dummy_tx),
+            })
+            .unwrap();
+        let (_t2_tx, t2_rx) = watch::channel::<Option<Arc<CachedTelemetry>>>(None);
+        let (p2_tx, _) = tokio::sync::broadcast::channel::<Arc<String>>(4);
+        let (c2_tx, _c2_rx) = mpsc::channel::<QueuedCommand>(1);
+        let (s2_tx, _s2_rx) = watch::channel(false);
+        let (_tip2_tx, tip2_rx) = watch::channel(make_tip());
+        let full_handle = ValidatorHandle::new(
+            c2_tx,
+            full_tx,
+            s2_tx,
+            t2_rx,
+            p2_tx,
+            tip2_rx,
+            Arc::new(RpcRuntimeMetrics::default()),
+            Arc::new(history::RecentTxCache::default()),
+            "127.0.0.1:0".parse().unwrap(),
+            xrpl_crypto::NodePublicKey::from_bytes([0x02; 33]).unwrap(),
+            None,
+        );
+        let err = full_handle
+            .telemetry()
+            .await
+            .expect_err("saturated admin_cmd_tx must fail fast");
+        assert_eq!(err.error, "tooBusy");
     }
 }

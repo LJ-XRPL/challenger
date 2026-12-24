@@ -62,6 +62,7 @@ fn reference_path(root: &[u8; 32], kind: SHAMapKind, key: &[u8; 32], path: &[Vec
     let first = path.first().ok_or(())?;
     let outcome = match DecodedNode::from_wire_bytes(first).map_err(|_| ())? {
         DecodedNode::Inner { .. } => SHAMapProofOutcome::ExcludedEmptyBranch,
+        DecodedNode::InnerV2 { .. } => return Err(()),
         DecodedNode::Leaf { key: found_key, .. } if found_key == *key => SHAMapProofOutcome::Included,
         DecodedNode::Leaf { key: found_key, .. } => SHAMapProofOutcome::ExcludedDivergentLeaf { found_key },
     };

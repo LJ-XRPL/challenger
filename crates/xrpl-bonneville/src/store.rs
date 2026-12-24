@@ -464,6 +464,8 @@ pub struct FlatState {
     pub(crate) checkpoint_bytes: u64,
     pub(crate) compaction_gen: u64,
     pub(crate) compaction_commit_in_flight: Arc<AtomicBool>,
+    pub(crate) pending_undo_remap: std::collections::HashMap<Loc, Loc>,
+    pub(crate) pending_ranges_stale: bool,
     pub(crate) recovery: RecoveryReport,
     /// Exclusive advisory lock on the directory, held for the store's lifetime.
     _lock: File,
@@ -561,6 +563,8 @@ impl FlatState {
             checkpoint_bytes: 0,
             compaction_gen: 0,
             compaction_commit_in_flight: Arc::new(AtomicBool::new(false)),
+            pending_undo_remap: std::collections::HashMap::new(),
+            pending_ranges_stale: false,
             recovery: RecoveryReport::default(),
             _lock: lock,
         }
@@ -2063,10 +2067,16 @@ impl FlatState {
         }
         remove_if_exists(&self.cfg.dir.join(CHECKPOINT_FILE))?;
         crate::checkpoint::remove_state_checkpoint_tmps(&self.cfg.dir);
+        crate::compact::remove_compact_tmps(&self.cfg.dir);
         for id in self.log.ids() {
             self.log.remove_segment(id)?;
         }
         self.log.forget_all();
+        for (_, path, _) in list_segment_files(&self.cfg.dir)? {
+            remove_if_exists(&path)?;
+        }
+        self.pending_undo_remap.clear();
+        self.pending_ranges_stale = false;
         self.refresh_lookup_snapshot();
         if durable {
             sync_dir(&self.cfg.dir)?;

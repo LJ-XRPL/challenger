@@ -862,6 +862,7 @@ impl FlatState {
                 entries.push(e);
             }
         }
+        let effective_ranges_stale = ranges_stale || self.pending_ranges_stale;
         let mut saw_oldest = false;
         for (idx, e) in entries.iter_mut().enumerate() {
             if e.seq == keep_from && !saw_oldest {
@@ -875,17 +876,25 @@ impl FlatState {
                 Some(ci) => idx <= ci,
                 None => e.seq <= ckpt_seq,
             };
-            if ranges_stale && at_or_before_ckpt {
+            if effective_ranges_stale && at_or_before_ckpt {
                 e.flags |= FLAG_RANGE_DROPPED;
             }
-            if let Some(remap) = remap {
+            if !self.pending_undo_remap.is_empty() || remap.is_some() {
                 for (_, loc) in &mut e.undo {
-                    if let Some(new) = remap.get(loc) {
-                        *loc = *new;
+                    if let Some(&new) = self.pending_undo_remap.get(loc) {
+                        *loc = new;
+                    }
+                    if let Some(remap) = remap {
+                        if let Some(&new) = remap.get(loc) {
+                            *loc = new;
+                        }
                     }
                 }
             }
         }
-        self.journal.rewrite(&entries, self.durable())
+        self.journal.rewrite(&entries, self.durable())?;
+        self.pending_undo_remap.clear();
+        self.pending_ranges_stale = false;
+        Ok(())
     }
 }

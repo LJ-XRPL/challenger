@@ -162,6 +162,9 @@ fn check_path_by_id(fs: &FlatState, seq: u32, root: Hash, key: &Key, blob: &[u8]
                 want = child_hashes[usize::from(nibble)];
                 assert_ne!(want, [0u8; 32]);
             }
+            DecodedNode::InnerV2 { .. } => {
+                panic!("unexpected v2 INR\\0 inner node in v1 wire path");
+            }
             DecodedNode::Leaf {
                 key: k, data, hash, ..
             } => {

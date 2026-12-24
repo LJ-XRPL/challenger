@@ -18,7 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -35,6 +35,27 @@ use crate::store::FlatState;
 
 /// Bytes buffered before compaction output is written.
 const OUT_BUF: usize = 8 << 20;
+
+pub(crate) fn compact_tmp_path(dir: &Path, id: u32) -> PathBuf {
+    dir.join(format!("compact-{id:06}.tmp"))
+}
+
+pub(crate) fn is_compact_tmp_name(name: &str) -> bool {
+    name.strip_prefix("compact-")
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub(crate) fn remove_compact_tmps(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_str().is_some_and(is_compact_tmp_name) {
+            let _ = crate::util::remove_if_exists(&entry.path());
+        }
+    }
+}
 
 /// Tuning for [`FlatState::compact_with`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -159,6 +180,7 @@ fn collect_wanted_undo(
     entries: &[crate::journal::Entry],
     oldest: u32,
     source_set: &HashSet<u32>,
+    pending_remap: &HashMap<Loc, Loc>,
 ) -> HashSet<Loc> {
     let mut wanted = HashSet::new();
     let mut saw_oldest = false;
@@ -173,8 +195,9 @@ fn collect_wanted_undo(
         wanted.extend(
             e.undo
                 .iter()
-                .map(|(_, loc)| *loc)
-                .filter(|loc| !loc.is_none() && source_set.contains(&loc.seg())),
+                .filter(|(_, loc)| !loc.is_none())
+                .map(|(_, loc)| pending_remap.get(loc).copied().unwrap_or(*loc))
+                .filter(|loc| source_set.contains(&loc.seg())),
         );
     }
     wanted
@@ -259,7 +282,12 @@ impl FlatState {
         live.sort_unstable();
 
         // Journal undo pointers into the sources must follow their records.
-        let wanted = collect_wanted_undo(&self.journal.read_all()?, oldest, &source_set);
+        let wanted = collect_wanted_undo(
+            &self.journal.read_all()?,
+            oldest,
+            &source_set,
+            &self.pending_undo_remap,
+        );
         let mut remap: HashMap<Loc, Loc> = HashMap::with_capacity(wanted.len());
 
         let mut out = Output {
@@ -370,6 +398,11 @@ impl FlatState {
         &mut self,
         opts: CompactOptions,
     ) -> Result<Option<CompactionJob>, FlatStateError> {
+        if self.compaction_commit_in_flight.load(Ordering::Acquire) {
+            return Err(FlatStateError::invalid(
+                "compaction commit is already in flight",
+            ));
+        }
         let Some(oldest) = self.versions.front().map(|v| v.seq) else {
             return Ok(None);
         };
@@ -463,63 +496,59 @@ impl FlatState {
     /// `checkpoint.tmp` completely off-lock.
     pub fn prepare_compaction_commit(
         &mut self,
-        output: CompactionOutput,
+        mut output: CompactionOutput,
     ) -> Result<PendingCompactionCommit, FlatStateError> {
         if output.generation != self.compaction_gen {
-            for seg in output.new_segments {
-                let _ = crate::util::remove_if_exists(&seg.path);
-            }
             return Err(FlatStateError::invalid(format!(
                 "stale compaction generation {} (current {})",
                 output.generation, self.compaction_gen
             )));
         }
         if self.compaction_commit_in_flight.load(Ordering::Acquire) {
-            for seg in output.new_segments {
-                let _ = crate::util::remove_if_exists(&seg.path);
-            }
             return Err(FlatStateError::invalid(
                 "compaction commit is already in flight",
             ));
         }
         if self.versions.is_empty() {
-            for seg in output.new_segments {
-                let _ = crate::util::remove_if_exists(&seg.path);
-            }
             return Err(FlatStateError::invalid(
                 "cannot commit compaction on an empty store",
             ));
         }
 
         // Perform all fallible I/O before mutating `self.log` or `self.arena` so a
-        // failure leaves the live store completely untouched and cleans up output files.
+        // failure leaves the live store completely untouched and `CompactionOutput::drop`
+        // cleans up output files.
         let source_set: HashSet<u32> = output.source_ids.iter().copied().collect();
         let oldest = self.versions.front().map(|v| v.seq).unwrap_or(0);
         let durable = self.durable();
-        let journal_entries = match self.journal.read_all() {
-            Ok(entries) => entries,
-            Err(err) => {
-                for seg in output.new_segments {
-                    let _ = crate::util::remove_if_exists(&seg.path);
-                }
-                return Err(err);
-            }
-        };
+        let journal_entries = self.journal.read_all()?;
         if durable {
             // The checkpoint must never describe data that is not on disk yet.
-            if let Err(err) = self.sync() {
-                for seg in output.new_segments {
-                    let _ = crate::util::remove_if_exists(&seg.path);
-                }
-                return Err(err);
-            }
+            self.sync()?;
+        }
+
+        // Rename staged `compact-NNNNNN.tmp` files into `objects-NNNNNN.log` only
+        // once validation and sync succeed. Updating `seg.path` in place ensures
+        // `CompactionOutput::drop` cleans up even if a later rename or dir sync fails.
+        for seg in &mut output.new_segments {
+            let final_path = segment_path(&self.cfg.dir, seg.id);
+            std::fs::rename(&seg.path, &final_path)?;
+            seg.path = final_path;
+        }
+        if durable && !output.new_segments.is_empty() {
+            crate::journal::sync_dir(&self.cfg.dir)?;
         }
 
         // Build undo_remap from the current journal (including ledgers committed while
         // compaction ran off-lock). Any subsequent `apply_ledger` during Phase 2 will
         // see the relocated leaf locations and never emit undo pointers into `sources`.
         let checkpoint_journal_len = journal_entries.len();
-        let wanted_undo = collect_wanted_undo(&journal_entries, oldest, &source_set);
+        let wanted_undo = collect_wanted_undo(
+            &journal_entries,
+            oldest,
+            &source_set,
+            &self.pending_undo_remap,
+        );
         let mut undo_remap: HashMap<Loc, Loc> = HashMap::with_capacity(wanted_undo.len());
         if !wanted_undo.is_empty() {
             for &(_, old_loc, new_loc, _) in &output.leaf_relocations {
@@ -530,7 +559,7 @@ impl FlatState {
         }
 
         let before = self.log.total_bytes();
-        for seg in output.new_segments {
+        for seg in output.new_segments.drain(..) {
             self.log.attach_segment(Segment::new_prepared(
                 seg.id,
                 seg.file,
@@ -556,6 +585,20 @@ impl FlatState {
             }
         }
 
+        // Compose undo relocations into `self.pending_undo_remap` so even if Phase 2/3
+        // fails or is dropped, the next journal rewrite remaps all relocated undo pointers.
+        if !undo_remap.is_empty() {
+            for dst in self.pending_undo_remap.values_mut() {
+                if let Some(&next) = undo_remap.get(dst) {
+                    *dst = next;
+                }
+            }
+            for (old_loc, new_loc) in undo_remap {
+                self.pending_undo_remap.insert(old_loc, new_loc);
+            }
+        }
+        self.pending_ranges_stale = true;
+
         let checkpoint_seq = self.latest_seq();
         let checkpoint_epoch = self.commit_epoch;
         let checkpoint_root = self.root_hash();
@@ -577,10 +620,10 @@ impl FlatState {
             checkpoint_bytes,
             meta,
             arena,
-            source_ids: output.source_ids,
-            undo_remap,
+            source_ids: std::mem::take(&mut output.source_ids),
             stats: output.stats,
             log_bytes_before: before,
+            finalized: false,
             in_flight: Arc::clone(&self.compaction_commit_in_flight),
         })
     }
@@ -593,11 +636,10 @@ impl FlatState {
     /// segment handles.
     pub fn finalize_compaction_commit(
         &mut self,
-        pending: PendingCompactionCommit,
+        mut pending: PendingCompactionCommit,
     ) -> Result<CompactStats, FlatStateError> {
         let dir = self.cfg.dir.clone();
         if pending.generation != self.compaction_gen {
-            let _ = crate::util::remove_if_exists(&dir.join(CHECKPOINT_TMP));
             return Err(FlatStateError::invalid(format!(
                 "stale compaction generation {} (current {})",
                 pending.generation, self.compaction_gen
@@ -606,9 +648,7 @@ impl FlatState {
 
         let durable = self.durable();
         std::fs::rename(dir.join(CHECKPOINT_TMP), dir.join(CHECKPOINT_FILE))?;
-        if durable {
-            crate::journal::sync_dir(&dir)?;
-        }
+        pending.finalized = true;
         self.checkpoint_seq = Some(pending.checkpoint_seq);
         self.checkpoint_epoch = Some(pending.checkpoint_epoch);
         self.checkpoint_bytes = pending.checkpoint_bytes;
@@ -616,16 +656,19 @@ impl FlatState {
             .commit_epoch
             .saturating_sub(pending.checkpoint_epoch)
             .min(u64::from(u32::MAX)) as u32;
+        self.compaction_gen = self.compaction_gen.wrapping_add(1);
 
+        if durable {
+            crate::journal::sync_dir(&dir)?;
+        }
         self.prune_journal(
-            Some(&pending.undo_remap),
+            None,
             true,
             pending.checkpoint_seq,
             pending.checkpoint_root,
             Some(pending.checkpoint_journal_len),
         )?;
 
-        self.compaction_gen = self.compaction_gen.wrapping_add(1);
         for id in &pending.source_ids {
             if let Some(handle) = self.log.forget_segment(*id) {
                 handle.mark_unlink_on_drop();
@@ -682,9 +725,9 @@ pub struct PendingCompactionCommit {
     meta: Vec<u8>,
     arena: ArenaSnapshot,
     source_ids: Vec<u32>,
-    undo_remap: HashMap<Loc, Loc>,
     stats: CompactStats,
     log_bytes_before: u64,
+    finalized: bool,
     in_flight: Arc<AtomicBool>,
 }
 
@@ -694,15 +737,25 @@ impl PendingCompactionCommit {
     /// Writes and `sync_data()`s `checkpoint.tmp` from the snapshotted copy-on-write arena
     /// and checkpoint metadata.
     pub fn write_checkpoint_tmp(&self) -> Result<(), FlatStateError> {
-        let written =
-            checkpoint::write_tmp_from_snapshot(&self.dir, &self.meta, &self.arena, self.durable)?;
-        debug_assert_eq!(written, self.checkpoint_bytes);
-        Ok(())
+        match checkpoint::write_tmp_from_snapshot(&self.dir, &self.meta, &self.arena, self.durable)
+        {
+            Ok(written) => {
+                debug_assert_eq!(written, self.checkpoint_bytes);
+                Ok(())
+            }
+            Err(err) => {
+                let _ = crate::util::remove_if_exists(&self.dir.join(CHECKPOINT_TMP));
+                Err(err)
+            }
+        }
     }
 }
 
 impl Drop for PendingCompactionCommit {
     fn drop(&mut self) {
+        if !self.finalized {
+            let _ = crate::util::remove_if_exists(&self.dir.join(CHECKPOINT_TMP));
+        }
         self.in_flight.store(false, Ordering::Release);
     }
 }
@@ -745,6 +798,14 @@ pub struct CompactionOutput {
     new_segments: Vec<PreparedSegment>,
     leaf_relocations: Vec<(u32, Loc, Loc, u64)>,
     stats: CompactStats,
+}
+
+impl Drop for CompactionOutput {
+    fn drop(&mut self) {
+        for seg in &self.new_segments {
+            let _ = crate::util::remove_if_exists(&seg.path);
+        }
+    }
 }
 
 impl CompactionJob {
@@ -803,14 +864,13 @@ impl CompactionJob {
                             }
                             let seg_id = self.first_out_id + next_out_offset;
                             next_out_offset += 1;
-                            let path = segment_path(&self.dir, seg_id);
+                            let path = compact_tmp_path(&self.dir, seg_id);
                             let file = OpenOptions::new()
                                 .read(true)
                                 .write(true)
                                 .create(true)
                                 .truncate(true)
                                 .open(&path)?;
-                            file.write_all_at(&encode_segment_header(seg_id, self.clean_seq), 0)?;
                             new_segments.push(PreparedSegment {
                                 id: seg_id,
                                 path,
@@ -820,6 +880,9 @@ impl CompactionJob {
                                 live_bytes: 0,
                                 tomb_bytes: 0,
                             });
+                            let seg = new_segments.last().expect("just pushed");
+                            seg.file
+                                .write_all_at(&encode_segment_header(seg_id, self.clean_seq), 0)?;
                             buf_start = SEG_HEADER_LEN;
                         }
                         let cur = new_segments.last_mut().ok_or_else(|| {
@@ -899,5 +962,263 @@ impl CompactionJob {
             leaf_relocations,
             stats,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    use super::*;
+    use crate::{FlatStateConfig, Key, SyncMode};
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(prefix: &str) -> Self {
+            let n = TMP_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "bonneville-compact-{prefix}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn key(id: u8) -> Key {
+        let mut k = [0u8; 32];
+        k[0] = id;
+        k[31] = id.wrapping_mul(17);
+        k
+    }
+
+    fn cfg(dir: &Path, retention: u32) -> FlatStateConfig {
+        let mut c = FlatStateConfig::new(dir);
+        c.sync = SyncMode::PerLedger;
+        c.retention = retention;
+        c.segment_bytes = 4096;
+        c.checkpoint_every = 0;
+        c
+    }
+
+    #[test]
+    fn dropped_pending_compaction_preserves_undo_remap_across_recompaction() {
+        let dir = TestDir::new("drop_pending_undo");
+        let c = cfg(&dir.0, 4);
+        let mut st = FlatState::create(c.clone()).unwrap();
+        let shared = key(1);
+
+        // Apply ledgers 1..=4 modifying a shared key across multiple segments.
+        for seq in 1..=4u32 {
+            let mut blob = vec![seq as u8; 3200];
+            blob[0..4].copy_from_slice(&seq.to_le_bytes());
+            st.apply_ledger(seq, &[], &[(shared, Some(blob))]).unwrap();
+        }
+        assert!(st.log.ids().len() >= 3);
+
+        let job = st
+            .begin_compaction(CompactOptions {
+                force_all: true,
+                ..CompactOptions::default()
+            })
+            .unwrap()
+            .expect("compaction job");
+        let output = job.execute().unwrap();
+        let pending = st.prepare_compaction_commit(output).unwrap();
+        // Drop without finalizing or closing FlatState.
+        drop(pending);
+        assert!(!dir.0.join(CHECKPOINT_TMP).exists());
+
+        // Subsequent compaction rewrites all segments again; pending_undo_remap must compose.
+        st.compact_with(CompactOptions {
+            force_all: true,
+            ..CompactOptions::default()
+        })
+        .unwrap();
+        drop(st);
+
+        std::fs::remove_file(dir.0.join(CHECKPOINT_FILE)).unwrap();
+        let reopened = FlatState::open(c).unwrap();
+        assert_eq!(reopened.recovery_report().restored_ledgers, 3);
+        reopened.verify_all().unwrap();
+    }
+
+    #[test]
+    fn dropped_compaction_output_does_not_resurrect_deleted_key() {
+        let dir = TestDir::new("drop_out_delete");
+        let c = cfg(&dir.0, 1);
+        let mut st = FlatState::create(c.clone()).unwrap();
+        let k1 = key(1);
+        let k2 = key(2);
+
+        st.apply_ledger(1, &[], &[(k1, Some(vec![0x11; 64])), (k2, Some(vec![0x22; 64]))])
+            .unwrap();
+
+        let output = st
+            .begin_compaction(CompactOptions {
+                force_all: true,
+                ..CompactOptions::default()
+            })
+            .unwrap()
+            .expect("compaction job")
+            .execute()
+            .unwrap();
+        drop(output);
+
+        st.apply_ledger(2, &[], &[(k1, None)]).unwrap();
+        st.apply_ledger(3, &[], &[(k2, Some(vec![0x33; 64]))]).unwrap();
+        st.compact_with(CompactOptions {
+            force_all: true,
+            ..CompactOptions::default()
+        })
+        .unwrap();
+        drop(st);
+
+        std::fs::remove_file(dir.0.join(CHECKPOINT_FILE)).unwrap();
+        let reopened = FlatState::open(c).unwrap();
+        assert_eq!(reopened.get(&k1).unwrap(), None);
+        assert_eq!(reopened.get(&k2).unwrap().as_deref(), Some(&[0x33; 64][..]));
+        reopened.verify_all().unwrap();
+    }
+
+    #[test]
+    fn dropped_compaction_output_with_reseed_bulk_load_reopens_to_reseeded_root() {
+        let dir = TestDir::new("drop_out_reseed");
+        let c = cfg(&dir.0, 2);
+        let mut st = FlatState::create(c.clone()).unwrap();
+        let k1 = key(1);
+        let k2 = key(2);
+        let k3 = key(3);
+
+        st.apply_ledger(1, &[], &[(k1, Some(vec![0xAA; 64])), (k2, Some(vec![0xBB; 64]))])
+            .unwrap();
+
+        let output = st
+            .begin_compaction(CompactOptions {
+                force_all: true,
+                ..CompactOptions::default()
+            })
+            .unwrap()
+            .expect("compaction job")
+            .execute()
+            .unwrap();
+        drop(output);
+
+        let reseeded_root = st
+            .reseed_bulk_load(10, &[], std::iter::once((k3, vec![0xCC; 64])))
+            .unwrap();
+        drop(st);
+
+        let _ = std::fs::remove_file(dir.0.join(CHECKPOINT_FILE));
+        let reopened = FlatState::open(c).unwrap();
+        assert_eq!(reopened.root_hash(), reseeded_root);
+        assert_eq!(reopened.get(&k1).unwrap(), None);
+        assert_eq!(reopened.get(&k3).unwrap().as_deref(), Some(&[0xCC; 64][..]));
+        reopened.verify_all().unwrap();
+    }
+
+    #[test]
+    fn begin_compaction_rejects_when_commit_in_flight() {
+        let dir = TestDir::new("begin_in_flight");
+        let c = cfg(&dir.0, 2);
+        let mut st = FlatState::create(c).unwrap();
+        st.apply_ledger(1, &[], &[(key(1), Some(vec![0x55; 128]))])
+            .unwrap();
+
+        let output = st
+            .begin_compaction(CompactOptions {
+                force_all: true,
+                ..CompactOptions::default()
+            })
+            .unwrap()
+            .expect("compaction job")
+            .execute()
+            .unwrap();
+        let pending = st.prepare_compaction_commit(output).unwrap();
+
+        let active_before = st.log.active;
+        let next_id_before = st.log.next_id;
+        let err = st
+            .begin_compaction(CompactOptions {
+                force_all: true,
+                ..CompactOptions::default()
+            })
+            .err()
+            .expect("second begin_compaction must fail while commit is in flight");
+        assert!(matches!(err, FlatStateError::InvalidInput(_)));
+        assert_eq!(st.log.active, active_before);
+        assert_eq!(st.log.next_id, next_id_before);
+
+        drop(pending);
+    }
+
+    #[test]
+    fn failed_finalize_preserves_pending_ranges_stale_and_source_segments() {
+        let dir = TestDir::new("failed_finalize_ranges_stale");
+        let c = cfg(&dir.0, 4);
+        let mut st = FlatState::create(c.clone()).unwrap();
+        let k1 = key(1);
+
+        for seq in 1..=3u32 {
+            st.apply_ledger(seq, &[], &[(k1, Some(vec![seq as u8; 3200]))])
+                .unwrap();
+        }
+        let output = st
+            .begin_compaction(CompactOptions {
+                force_all: true,
+                ..CompactOptions::default()
+            })
+            .unwrap()
+            .expect("compaction job")
+            .execute()
+            .unwrap();
+        let source_ids = output.source_ids.clone();
+        assert!(!source_ids.is_empty());
+
+        let pending = st.prepare_compaction_commit(output).unwrap();
+        assert!(st.pending_ranges_stale);
+        pending.write_checkpoint_tmp().unwrap();
+
+        // Force `prune_journal` -> `journal.rewrite` to fail by blocking `journal.tmp`.
+        let blocker = dir.0.join("journal.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        let err = st
+            .finalize_compaction_commit(pending)
+            .expect_err("finalize must fail when journal rewrite fails");
+        assert!(matches!(err, FlatStateError::Io(_)));
+        assert!(st.pending_ranges_stale);
+        for id in &source_ids {
+            assert!(
+                segment_path(&dir.0, *id).exists(),
+                "source segment {id} must not be unlinked on failed finalization"
+            );
+        }
+
+        // Remove blocker and run an ordinary checkpoint(); pending_ranges_stale must apply and clear.
+        std::fs::remove_dir(&blocker).unwrap();
+        st.checkpoint().unwrap();
+        assert!(!st.pending_ranges_stale);
+        let entries = st.journal.read_all().unwrap();
+        assert!(!entries.is_empty());
+        assert!(
+            entries
+                .iter()
+                .all(|e| (e.flags & crate::journal::FLAG_RANGE_DROPPED) != 0),
+            "ordinary checkpoint must apply pending_ranges_stale to journal entries"
+        );
+        drop(st);
+
+        let reopened = FlatState::open(c).unwrap();
+        reopened.verify_all().unwrap();
     }
 }

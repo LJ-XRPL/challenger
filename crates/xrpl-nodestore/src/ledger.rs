@@ -301,6 +301,11 @@ pub fn load_shamap_leaf(
                 }
                 cur_hash = next_hash;
             }
+            DecodedNode::InnerV2 { .. } => {
+                return Err(NodeStoreError::DataCorrupt(
+                    "SHAMap v2 (INR\\0) inner node rejected in v1 ledger lookup".to_owned(),
+                ));
+            }
         }
     }
     Ok(None)

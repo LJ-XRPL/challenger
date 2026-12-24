@@ -1150,6 +1150,11 @@ fn parse_numeric_ledger_index(ws_req: &serde_json::Value) -> Option<u32> {
         .and_then(|n| u32::try_from(n).ok())
 }
 
+#[inline]
+fn is_lakehouse_overload_err(err: &str) -> bool {
+    err.contains("concurrency")
+}
+
 /// Dispatches any point-in-time historical state RPC supported by the R2 Lakehouse,
 /// preserving all unsupported-parameter guards and `ledger_data` invalid-marker errors.
 async fn try_lakehouse_state_rpc(
@@ -1182,7 +1187,7 @@ async fn try_lakehouse_state_rpc(
     };
     let map_res = |res: Result<Option<serde_json::Value>, String>| match res {
         Ok(Some(v)) => Some(ok(v)),
-        Err(e) if e.contains("concurrency") => Some(slow_down()),
+        Err(e) if is_lakehouse_overload_err(&e) => Some(slow_down()),
         _ => None,
     };
     let clamped_limit = |default: u64| {
@@ -1224,7 +1229,7 @@ async fn try_lakehouse_state_rpc(
                     build_rpc_error_envelope(id, "invalidParams", "Invalid marker.", None),
                     RpcBackend::Relay,
                 )),
-                Err(e) if e.contains("concurrency") => Some(slow_down()),
+                Err(e) if is_lakehouse_overload_err(&e) => Some(slow_down()),
                 _ => None,
             }
         }
@@ -1242,7 +1247,7 @@ async fn try_lakehouse_state_rpc(
                 ),
                 RpcBackend::Lakehouse,
             )),
-            Err(e) if e.contains("concurrency") => Some(slow_down()),
+            Err(e) if is_lakehouse_overload_err(&e) => Some(slow_down()),
             _ => None,
         },
         "account_objects" => {
@@ -1266,7 +1271,7 @@ async fn try_lakehouse_state_rpc(
                     build_rpc_error_envelope(id, "invalidParams", "Invalid marker.", None),
                     RpcBackend::Relay,
                 )),
-                Err(e) if e.contains("concurrency") => Some(slow_down()),
+                Err(e) if is_lakehouse_overload_err(&e) => Some(slow_down()),
                 _ => None,
             }
         }
@@ -1283,7 +1288,7 @@ async fn try_lakehouse_state_rpc(
                     build_rpc_error_envelope(id, "invalidParams", "Invalid marker.", None),
                     RpcBackend::Relay,
                 )),
-                Err(e) if e.contains("concurrency") => Some(slow_down()),
+                Err(e) if is_lakehouse_overload_err(&e) => Some(slow_down()),
                 _ => None,
             }
         }
@@ -1311,7 +1316,7 @@ async fn try_lakehouse_state_rpc(
                     build_rpc_error_envelope(id, "invalidParams", "Invalid marker.", None),
                     RpcBackend::Relay,
                 )),
-                Err(e) if e.contains("concurrency") => Some(slow_down()),
+                Err(e) if is_lakehouse_overload_err(&e) => Some(slow_down()),
                 _ => None,
             }
         }
@@ -1389,7 +1394,7 @@ async fn try_lakehouse_state_rpc(
                     ),
                     RpcBackend::Lakehouse,
                 )),
-                Err(e) if e.contains("concurrency") => Some(slow_down()),
+                Err(e) if is_lakehouse_overload_err(&e) => Some(slow_down()),
                 _ => None,
             }
         }
@@ -1415,7 +1420,7 @@ async fn try_lakehouse_state_rpc(
                 build_rpc_error_envelope(id, "invalidParams", "Invalid parameters.", None),
                 RpcBackend::Relay,
             )),
-            Err(e) if e.contains("concurrency") => Some(slow_down()),
+            Err(e) if is_lakehouse_overload_err(&e) => Some(slow_down()),
             _ => None,
         },
         "deposit_authorized" => {
@@ -2746,6 +2751,7 @@ async fn proxy_rippled_rpc_inner(
     let mut tried_lakehouse_stage0 = false;
     let mut lakehouse_acct_tx_err: Option<String> = None;
     let mut lakehouse_nft_history_err: Option<String> = None;
+    let mut lakehouse_ledger_err: Option<String> = None;
     if let Some(lh) = &state.lakehouse {
         if cmd == "tx" {
             if let Some(txh) = ws_req
@@ -2983,7 +2989,7 @@ async fn proxy_rippled_rpc_inner(
                                 RpcBackend::Lakehouse,
                             );
                         }
-                        Err(e) if e.contains("concurrency") => {
+                        Err(e) if is_lakehouse_overload_err(&e) => {
                             return (
                                 build_rpc_error_envelope(
                                     id,
@@ -2994,7 +3000,10 @@ async fn proxy_rippled_rpc_inner(
                                 RpcBackend::Relay,
                             );
                         }
-                        Ok(None) | Err(_) => {}
+                        Ok(None) => {}
+                        Err(e) => {
+                            lakehouse_ledger_err = Some(e);
+                        }
                     }
                 }
             }
@@ -3244,6 +3253,17 @@ async fn proxy_rippled_rpc_inner(
                             );
                             }
                             Ok(None) => {}
+                            Err(e) if is_lakehouse_overload_err(&e) => {
+                                return (
+                                    build_rpc_error_envelope(
+                                        id,
+                                        "slowDown",
+                                        &format!("historical archive temporarily unavailable: {e}"),
+                                        None,
+                                    ),
+                                    RpcBackend::Lakehouse,
+                                );
+                            }
                             Err(e) => {
                                 lakehouse_acct_tx_err = Some(e);
                             }
@@ -3311,6 +3331,17 @@ async fn proxy_rippled_rpc_inner(
                             );
                         }
                         Ok(None) => {}
+                        Err(e) if is_lakehouse_overload_err(&e) => {
+                            return (
+                                build_rpc_error_envelope(
+                                    id,
+                                    "slowDown",
+                                    &format!("historical archive temporarily unavailable: {e}"),
+                                    None,
+                                ),
+                                RpcBackend::Lakehouse,
+                            );
+                        }
                         Err(e) => {
                             lakehouse_nft_history_err = Some(e);
                         }
@@ -3664,7 +3695,7 @@ async fn proxy_rippled_rpc_inner(
                             if hub_min.is_none_or(|hm| hm > effective_lo) {
                                 let lh_err = lakehouse_acct_tx_err.take().unwrap();
                                 drop(_hub_inflight_guard);
-                                let err_code = if lh_err.contains("concurrency") {
+                                let err_code = if is_lakehouse_overload_err(&lh_err) {
                                     "slowDown"
                                 } else {
                                     "internal"
@@ -3704,7 +3735,7 @@ async fn proxy_rippled_rpc_inner(
                             if hub_min.is_none_or(|hm| hm > effective_lo) {
                                 let lh_err = lakehouse_nft_history_err.take().unwrap();
                                 drop(_hub_inflight_guard);
-                                let err_code = if lh_err.contains("concurrency") {
+                                let err_code = if is_lakehouse_overload_err(&lh_err) {
                                     "slowDown"
                                 } else {
                                     "internal"
@@ -3793,16 +3824,22 @@ async fn proxy_rippled_rpc_inner(
                         })
                         .and_then(|n| u32::try_from(n).ok())
                     {
-                        if let Ok(Some(res)) = lh.handle_ledger_rpc(seq, ws_req).await {
-                            return (
-                                serde_json::json!({
-                                    "id": id,
-                                    "status": "success",
-                                    "type": "response",
-                                    "result": res,
-                                }),
-                                RpcBackend::Lakehouse,
-                            );
+                        match lh.handle_ledger_rpc(seq, ws_req).await {
+                            Ok(Some(res)) => {
+                                return (
+                                    serde_json::json!({
+                                        "id": id,
+                                        "status": "success",
+                                        "type": "response",
+                                        "result": res,
+                                    }),
+                                    RpcBackend::Lakehouse,
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                lakehouse_ledger_err = Some(e);
+                            }
                         }
                     }
                 }
@@ -3905,6 +3942,17 @@ async fn proxy_rippled_rpc_inner(
                                 );
                             }
                             Ok(None) => {}
+                            Err(e) if is_lakehouse_overload_err(&e) => {
+                                return (
+                                    build_rpc_error_envelope(
+                                        id,
+                                        "slowDown",
+                                        &format!("historical archive temporarily unavailable: {e}"),
+                                        None,
+                                    ),
+                                    RpcBackend::Lakehouse,
+                                );
+                            }
                             Err(e) => {
                                 lakehouse_acct_tx_err = Some(e);
                             }
@@ -3916,7 +3964,7 @@ async fn proxy_rippled_rpc_inner(
                         parse_nft_history_params(ws_req),
                         ws_req.get("nft_id").and_then(|v| v.as_str()),
                     ) {
-                        if let Ok(Some(res)) = lh
+                        match lh
                             .handle_nft_history_rpc(lakehouse::NftHistoryQuery {
                                 nft_id,
                                 ledger_min: p.ledger_min,
@@ -3930,15 +3978,21 @@ async fn proxy_rippled_rpc_inner(
                             })
                             .await
                         {
-                            return (
-                                serde_json::json!({
-                                    "id": id,
-                                    "status": "success",
-                                    "type": "response",
-                                    "result": res,
-                                }),
-                                RpcBackend::Lakehouse,
-                            );
+                            Ok(Some(res)) => {
+                                return (
+                                    serde_json::json!({
+                                        "id": id,
+                                        "status": "success",
+                                        "type": "response",
+                                        "result": res,
+                                    }),
+                                    RpcBackend::Lakehouse,
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                lakehouse_nft_history_err = Some(e);
+                            }
                         }
                     }
                 }
@@ -3974,7 +4028,7 @@ async fn proxy_rippled_rpc_inner(
         // fail closed with a retryable error instead.
         if let Some(lh_err) = lakehouse_acct_tx_err {
             drop(_hub_inflight_guard);
-            let err_code = if lh_err.contains("concurrency") {
+            let err_code = if is_lakehouse_overload_err(&lh_err) {
                 "slowDown"
             } else {
                 "internal"
@@ -4008,6 +4062,28 @@ async fn proxy_rippled_rpc_inner(
     }
 
     drop(_hub_inflight_guard);
+
+    if allow_lakehouse_fallback {
+        if let Some(lh_err) = lakehouse_acct_tx_err
+            .or(lakehouse_nft_history_err)
+            .or(lakehouse_ledger_err)
+        {
+            let err_code = if is_lakehouse_overload_err(&lh_err) {
+                "slowDown"
+            } else {
+                "internal"
+            };
+            return (
+                build_rpc_error_envelope(
+                    id,
+                    err_code,
+                    &format!("historical archive temporarily unavailable: {lh_err}"),
+                    None,
+                ),
+                RpcBackend::Lakehouse,
+            );
+        }
+    }
 
     if let Some(err_resp) = hub_error_resp {
         return (err_resp, RpcBackend::Hub);
@@ -5892,6 +5968,92 @@ mod tests {
         assert_eq!(lresp["status"], "error");
         assert_eq!(lresp["error"], "slowDown");
         assert_eq!(hits.load(Ordering::Relaxed), 0);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn stage0_and_stage2_lakehouse_saturation_returns_slowdown_not_lgr_not_found() {
+        let (url, hits, handle) = spawn_mock_hub(
+            "200 OK",
+            r#"{"result":{"status":"error","error":"lgrNotFound"}}"#,
+        )
+        .await;
+        let lh = lakehouse::LakehouseReader::new_for_test(90_000_000);
+        let state = make_test_rpc_state(vec![url], Some(lh), None).await;
+        state.latest_ledger_seq.store(100_000_500, Ordering::Relaxed);
+        let lh_ref = state.lakehouse.as_ref().unwrap();
+        let _lh_held = lh_ref
+            .op_sem
+            .acquire_many(lh_ref.op_sem.available_permits() as u32)
+            .await
+            .unwrap();
+
+        // Stage 0 archived-range account_tx and nft_history fail fast with slowDown and 0 Hub hits.
+        let s0_acct = serde_json::json!({
+            "id": 51,
+            "command": "account_tx",
+            "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+            "ledger_index_min": 50_000_000,
+            "ledger_index_max": 90_000_000,
+            "limit": 10,
+        });
+        let (r1, _) =
+            proxy_rippled_rpc(&state, "account_tx", &s0_acct, &serde_json::json!(51)).await;
+        assert_eq!(r1["status"], "error");
+        assert_eq!(r1["error"], "slowDown");
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        let s0_nft = serde_json::json!({
+            "id": 52,
+            "command": "nft_history",
+            "nft_id": "0008000000000000000000000000000000000000000000000000000000000001",
+            "ledger_index_min": 80_000_000,
+            "ledger_index_max": 90_000_000,
+            "limit": 10,
+        });
+        let (r2, _) =
+            proxy_rippled_rpc(&state, "nft_history", &s0_nft, &serde_json::json!(52)).await;
+        assert_eq!(r2["status"], "error");
+        assert_eq!(r2["error"], "slowDown");
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        // Stage 2 account_tx, nft_history, and ledger return slowDown instead of Hub's lgrNotFound.
+        let s2_acct = serde_json::json!({
+            "id": 53,
+            "command": "account_tx",
+            "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+            "ledger_index_min": 50_000_000,
+            "ledger_index_max": 100_000_500,
+            "limit": 10,
+        });
+        let (r3, _) =
+            proxy_rippled_rpc(&state, "account_tx", &s2_acct, &serde_json::json!(53)).await;
+        assert_eq!(r3["status"], "error");
+        assert_eq!(r3["error"], "slowDown");
+
+        let s2_nft = serde_json::json!({
+            "id": 54,
+            "command": "nft_history",
+            "nft_id": "0008000000000000000000000000000000000000000000000000000000000001",
+            "ledger_index_min": 80_000_000,
+            "ledger_index_max": 100_000_500,
+            "limit": 10,
+        });
+        let (r4, _) =
+            proxy_rippled_rpc(&state, "nft_history", &s2_nft, &serde_json::json!(54)).await;
+        assert_eq!(r4["status"], "error");
+        assert_eq!(r4["error"], "slowDown");
+
+        let s2_lgr = serde_json::json!({
+            "id": 55,
+            "command": "ledger",
+            "ledger_index": 100_000_000,
+        });
+        let (r5, _) =
+            proxy_rippled_rpc(&state, "ledger", &s2_lgr, &serde_json::json!(55)).await;
+        assert_eq!(r5["status"], "error");
+        assert_eq!(r5["error"], "slowDown");
+
         handle.abort();
     }
 }

@@ -162,6 +162,11 @@ impl SparseSHAMap {
                     let branch = usize::from(select_branch(depth as u8, key));
                     cur = &mut existing[branch];
                 }
+                DecodedNode::InnerV2 { .. } => {
+                    return Err(SHAMapError::InvalidProof(
+                        "v2 INR\\0 inner node not supported in v1 SparseSHAMap".to_owned(),
+                    ));
+                }
                 DecodedNode::Leaf {
                     key: found_key,
                     data,
@@ -257,6 +262,11 @@ impl SparseSHAMap {
                 }
                 compute_inner_hash(child_hashes)
             }
+            DecodedNode::InnerV2 { .. } => {
+                return Err(SHAMapError::InvalidPrefixedNode(
+                    "v2 INR\\0 inner nodes are not supported in v1 SparseSHAMap".to_owned(),
+                ));
+            }
             DecodedNode::Leaf {
                 kind: leaf_kind,
                 key,
@@ -290,6 +300,7 @@ impl SparseSHAMap {
                         }
                         *target = SparseNode::Inner(children);
                     }
+                    DecodedNode::InnerV2 { .. } => unreachable!("rejected above"),
                     DecodedNode::Leaf { key, data, .. } => {
                         *target = SparseNode::Leaf { key, data };
                         self.ingested_leaves = self.ingested_leaves.saturating_add(1);

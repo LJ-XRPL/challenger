@@ -458,12 +458,17 @@ impl Walk {
             stats.hash_mismatch += 1;
             return Ok(Place::Rejected);
         }
+        if matches!(decoded, DecodedNode::InnerV2 { .. }) {
+            stats.hash_mismatch += 1;
+            return Ok(Place::Rejected);
+        }
         self.resolved.insert(id);
         match decoded {
             DecodedNode::Inner { child_hashes, .. } => {
                 self.enqueue_children(id, &child_hashes)?;
                 Ok(Place::Resolved)
             }
+            DecodedNode::InnerV2 { .. } => Ok(Place::Rejected),
             DecodedNode::Leaf {
                 kind, key, data, ..
             } => {

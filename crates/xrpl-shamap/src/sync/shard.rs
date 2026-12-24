@@ -730,6 +730,7 @@ impl DetachedRoot {
             root: Arc::new(root),
             state: SHAMapState::Immutable,
             expected_root_hash: Some(self.root_hash),
+            root_loaded: true,
         })
     }
 }
@@ -762,7 +763,7 @@ impl SHAMap {
         if self.is_immutable() {
             return Err(SHAMapError::Immutable);
         }
-        if root_hash != [0u8; 32] && self.root.is_empty() {
+        if root_hash != [0u8; 32] && !self.root_loaded {
             return Err(SHAMapError::InvalidState(
                 "detach requires the root to be installed",
             ));
@@ -830,6 +831,7 @@ impl SHAMap {
     /// error if a cached inner hash disagrees with its children or a leaf is
     /// of the wrong kind or in the wrong position.
     pub fn verify_deep(&self) -> Result<[u8; 32], SHAMapError> {
+        self.ensure_root_loaded()?;
         let root_id = SHAMapNodeID::root();
         let mut child_hashes = [[0u8; 32]; BRANCH_FACTOR];
         for (branch, slot) in self.root.branches.iter().enumerate() {
