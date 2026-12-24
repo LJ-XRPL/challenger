@@ -333,7 +333,7 @@ pub(crate) fn account_tx_from_store_with_bounds(
         bounds,
         validated_in_range,
         params,
-        global_tx_store_scan_gate(),
+        cache.scan_gate(),
     )
 }
 
@@ -587,7 +587,11 @@ pub(crate) fn nft_history_from_store(
             (&entry.header, &entry.tx_map)
         } else {
             if scan_permit.is_none() {
-                scan_permit = Some(acquire_tx_store_scan_permit()?);
+                scan_permit = Some(
+                    cache
+                        .scan_gate()
+                        .try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?,
+                );
             }
             let Some(data) =
                 load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
@@ -782,7 +786,7 @@ pub(crate) fn book_changes_from_store(
         cache,
         ledger_hash,
         validated,
-        global_tx_store_scan_gate(),
+        cache.scan_gate(),
     )
 }
 
@@ -1652,15 +1656,6 @@ impl Drop for TxStoreScanPermit<'_> {
     }
 }
 
-fn global_tx_store_scan_gate() -> &'static TxStoreScanGate {
-    static GATE: TxStoreScanGate = TxStoreScanGate::new();
-    &GATE
-}
-
-fn acquire_tx_store_scan_permit() -> Result<TxStoreScanPermit<'static>, RpcError> {
-    global_tx_store_scan_gate().try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)
-}
-
 fn collect_nft_ids_from_page_fields(fields: &STObject, out: &mut HashSet<Hash256>) {
     if let Some(arr) = fields.get_array(&sf::NFTOKENS) {
         for (_f, tok) in arr.iter() {
@@ -1772,6 +1767,7 @@ struct RecentTxCacheInner {
 /// `account_tx`, `nft_history`, and `ledger(transactions: true)` avoid repeated disk scans.
 pub(crate) struct RecentTxCache {
     inner: RwLock<RecentTxCacheInner>,
+    scan_gate: TxStoreScanGate,
 }
 
 impl std::fmt::Debug for RecentTxCache {
@@ -1782,6 +1778,12 @@ impl std::fmt::Debug for RecentTxCache {
 
 impl Default for RecentTxCache {
     fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RecentTxCache {
+    pub(crate) fn new() -> Self {
         Self {
             inner: RwLock::new(RecentTxCacheInner {
                 ledgers: HashMap::new(),
@@ -1797,11 +1799,14 @@ impl Default for RecentTxCache {
                 nft_ledgers: HashMap::new(),
                 max_validated_seq: 0,
             }),
+            scan_gate: TxStoreScanGate::new(),
         }
     }
-}
 
-impl RecentTxCache {
+    pub(super) fn scan_gate(&self) -> &TxStoreScanGate {
+        &self.scan_gate
+    }
+
     fn get_ledger(&self, ledger_hash: &Hash256) -> Option<Arc<CachedTxLedger>> {
         self.inner.read().ok()?.ledgers.get(ledger_hash).cloned()
     }
@@ -2090,7 +2095,7 @@ pub(crate) fn tx_lookup_from_store(
         recent_validated,
         cache,
         params,
-        global_tx_store_scan_gate(),
+        cache.scan_gate(),
     )
 }
 
@@ -2184,6 +2189,10 @@ pub(super) fn tx_lookup_from_store_with_gate(
                                 }
                                 continue;
                             }
+                            if scan_permit.is_none() {
+                                scan_permit =
+                                    Some(gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?);
+                            }
                             let Some((header, tx_map)) =
                                 load_ledger_header_and_tx_map(store, &ledger_hash.0)
                                     .map_err(syntax)?
@@ -2255,6 +2264,7 @@ pub(super) fn tx_lookup_from_store_with_gate(
             // O(1) hit in the 1,024-ledger tx index when the ledger was evicted from the 128-ledger SHAMap cache.
             if let Some(lgr_hash) = cache.get_ledger_hash_for_tx(&tx_hash.0) {
                 if recent_validated.iter().any(|&(_, h)| h == lgr_hash) {
+                    let _scan_permit = gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?;
                     if let Some((header, tx_map)) =
                         load_ledger_header_and_tx_map(store, &lgr_hash.0).map_err(syntax)?
                     {
@@ -2288,6 +2298,10 @@ pub(super) fn tx_lookup_from_store_with_gate(
                             }
                             continue;
                         }
+                        if scan_permit.is_none() {
+                            scan_permit =
+                                Some(gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?);
+                        }
                         if let Some((header, tx_map)) =
                             load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
                         {
@@ -2319,7 +2333,7 @@ pub(super) fn tx_lookup_from_store_with_gate(
                     continue;
                 }
                 if scan_permit.is_none() {
-                    scan_permit = Some(acquire_tx_store_scan_permit()?);
+                    scan_permit = Some(gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?);
                 }
                 let Some((header, tx_map)) =
                     load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
@@ -2667,7 +2681,7 @@ pub(crate) fn ledger_with_txs_from_store(
         validated,
         network_id,
         params,
-        global_tx_store_scan_gate(),
+        cache.scan_gate(),
     )
 }
 
@@ -2810,7 +2824,7 @@ pub(crate) fn transaction_entry_from_store(
         tx_hash,
         validated,
         params,
-        global_tx_store_scan_gate(),
+        cache.scan_gate(),
     )
 }
 

@@ -938,10 +938,25 @@ impl LightVerifier {
 
         let mut counts: HashMap<[u8; 32], usize> = HashMap::new();
         let mut total_proposers = 0usize;
+        let mut round_close_time = close_time;
         if let Some(round) = self.proposals_by_prev.get(&previous_ledger) {
             total_proposers = round.len();
-            for &(_, tx_hash, _) in round.values() {
+            let mut close_times: Vec<u32> = Vec::with_capacity(round.len());
+            for &(_, tx_hash, ct) in round.values() {
                 *counts.entry(tx_hash).or_default() += 1;
+                close_times.push(ct);
+            }
+            if !close_times.is_empty() {
+                // Use the median across UNL proposers (rather than a monotonic max) so a single
+                // skewed or Byzantine proposer cannot pin the round's close_time high; as honest
+                // proposers arrive, the median converges to the honest majority close_time.
+                close_times.sort_unstable();
+                let mid = close_times.len() / 2;
+                round_close_time = if close_times.len() % 2 == 1 {
+                    close_times[mid]
+                } else {
+                    ((u64::from(close_times[mid - 1]) + u64::from(close_times[mid])) / 2) as u32
+                };
             }
         }
         let (leading_hash, leading_proposers) = counts
@@ -972,22 +987,17 @@ impl LightVerifier {
             converged,
             total_verified_proposals: self.total_verified_proposals,
         };
-        if in_unl
-            && round_updated
-            && should_replace_latest_proposal_round(
+        if in_unl && round_updated {
+            let mut next_round = res.clone();
+            next_round.close_time = round_close_time;
+            if should_replace_latest_proposal_round(
                 self.latest_proposal_round.as_ref(),
-                &res,
+                &next_round,
                 previous_ledger,
                 self.latest_quorum_hash,
-            )
-        {
-            let mut next_round = res.clone();
-            if let Some(cur) = self.latest_proposal_round.as_ref() {
-                if cur.previous_ledger == next_round.previous_ledger {
-                    next_round.close_time = cur.close_time.max(next_round.close_time);
-                }
+            ) {
+                self.latest_proposal_round = Some(next_round);
             }
-            self.latest_proposal_round = Some(next_round);
         }
         Ok(res)
     }
@@ -1907,11 +1917,11 @@ fn should_replace_latest_proposal_round(
     if cur_matches_quorum && !candidate_matches_quorum {
         return false;
     }
-    if candidate.close_time < cur.close_time {
-        return false;
-    }
     if candidate_matches_quorum {
         return true;
+    }
+    if candidate.close_time < cur.close_time {
+        return false;
     }
     if candidate.converged {
         return !cur.converged || candidate.close_time > cur.close_time;
@@ -4412,5 +4422,78 @@ mod tests {
             verifier.latest_proposal_round().unwrap().previous_ledger,
             hex::encode(prev_a).to_uppercase()
         );
+    }
+
+    #[test]
+    fn skewed_proposal_close_time_does_not_block_advancing_to_quorum_round() {
+        let pub_m = make_keypair(220);
+        let pub_e = make_keypair(221);
+        let vals: Vec<_> = (0..5)
+            .map(|i| (make_keypair(222 + i * 2), make_keypair(223 + i * 2)))
+            .collect();
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+        let entries: Vec<_> = vals
+            .iter()
+            .map(|(m, e)| {
+                let man = make_manifest_bytes(&m.0, &m.1, Some((&e.0, &e.1)), 1);
+                (&m.1, Some(man))
+            })
+            .collect();
+        let unl = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            1,
+            1,
+            5000,
+            &entries,
+        );
+        verifier.ingest_unl(&unl, 200).unwrap();
+        assert_eq!(verifier.quorum_required(), 4);
+
+        let sign_proposal = |sk: &NodePrivateKey,
+                             pk: &NodePublicKey,
+                             seq: u32,
+                             close_time: u32,
+                             prev: [u8; 32],
+                             tx_set: [u8; 32]| {
+            let mut body = [0u8; 72];
+            body[0..4].copy_from_slice(&seq.to_be_bytes());
+            body[4..8].copy_from_slice(&close_time.to_be_bytes());
+            body[8..40].copy_from_slice(&prev);
+            body[40..72].copy_from_slice(&tx_set);
+            let sig = sk
+                .sign_prefixed(KeyType::Ed25519, HashPrefix::Proposal, &[&body])
+                .unwrap();
+            try_pack_proposal_wire(seq, close_time, &prev, &tx_set, pk.as_bytes(), &sig.0).unwrap()
+        };
+
+        // Converge round `prev_1` at close_time = 200 (now = 200).
+        let prev_1 = [0x60u8; 32];
+        let tx_1 = [0x61u8; 32];
+        for (_, e) in vals.iter().take(4) {
+            let w = sign_proposal(&e.0, &e.1, 1, 200, prev_1, tx_1);
+            verifier.verify_proposal_bytes_at(&w, Some(200)).unwrap();
+        }
+        assert!(verifier.latest_proposal_round().unwrap().converged);
+        assert_eq!(verifier.latest_proposal_round().unwrap().close_time, 200);
+
+        // Ingest one valid UNL proposal on `prev_1` with skewed close_time = 500.
+        let skewed = sign_proposal(&vals[4].1 .0, &vals[4].1 .1, 1, 500, prev_1, tx_1);
+        verifier.verify_proposal_bytes_at(&skewed, Some(200)).unwrap();
+        assert_eq!(verifier.latest_proposal_round().unwrap().close_time, 200);
+
+        // Reach 4/5 validation quorum on `prev_2` at now = 205.
+        let prev_2 = [0x70u8; 32];
+        for (_, e) in vals.iter().take(4) {
+            let v = make_validation_bytes(&e.0, &e.1, prev_2, 20, VF_FULL_VALIDATION, 205);
+            verifier.verify_validation_bytes_at(&v, 205).unwrap();
+        }
+
+        // Ingest a proposal on `prev_2` with close_time = 205 and assert advance.
+        let p2 = sign_proposal(&vals[0].1 .0, &vals[0].1 .1, 1, 205, prev_2, [0x71u8; 32]);
+        verifier.verify_proposal_bytes_at(&p2, Some(205)).unwrap();
+        let latest = verifier.latest_proposal_round().unwrap();
+        assert_eq!(latest.previous_ledger, hex::encode(prev_2).to_uppercase());
+        assert_eq!(latest.close_time, 205);
     }
 }

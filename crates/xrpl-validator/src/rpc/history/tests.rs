@@ -2657,3 +2657,150 @@ fn account_tx_historical_range_does_not_evict_hot_tip_cache() {
         "historical ledger 227 must not be inserted into RecentTxCache when tip is 500"
     );
 }
+
+#[test]
+fn recent_tx_cache_scan_gates_are_isolated_per_instance() {
+    use xrpl_nodestore::{save_ledger_header_and_tx_map, MemoryNodeStore};
+    use xrpl_shamap::{compute_ledger_header_hash, LedgerHeader, SHAMap, SHAMapKind};
+
+    let store = MemoryNodeStore::new();
+    let acct = AccountId::from_bytes([0x71; 20]);
+    let mut tx_map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+    let (key, payload) = make_tx_with_meta(acct, 0, 1);
+    tx_map.put(key, payload).unwrap();
+    tx_map.set_immutable();
+    let mut hdr = LedgerHeader {
+        ledger_seq: 10,
+        tx_hash: tx_map.root_hash(),
+        close_time: 100,
+        accepted: true,
+        validated: true,
+        ..Default::default()
+    };
+    hdr.hash = compute_ledger_header_hash(&hdr);
+    let lgr_hash = Hash256(hdr.hash);
+    save_ledger_header_and_tx_map(&store, &hdr, &tx_map).unwrap();
+
+    let cache_a = RecentTxCache::new();
+    let cache_b = RecentTxCache::new();
+    let _permits_a: Vec<_> = (0..super::tx::MAX_CONCURRENT_UNINDEXED_TX_SCANS)
+        .map(|_| {
+            cache_a
+                .scan_gate()
+                .try_acquire(super::tx::MAX_CONCURRENT_UNINDEXED_TX_SCANS)
+                .unwrap()
+        })
+        .collect();
+
+    let params = json!({ "transaction": hex::encode_upper(key) });
+    let err_a = tx_lookup_from_store(0, &store, &[(10, lgr_hash)], &cache_a, &params)
+        .expect_err("saturated cache_a scan gate must reject uncached tx lookup");
+    assert_eq!(err_a.error, "tooBusy");
+
+    let ok_b = tx_lookup_from_store(0, &store, &[(10, lgr_hash)], &cache_b, &params)
+        .expect("independent cache_b must not be starved by saturated cache_a");
+    assert_eq!(ok_b["hash"], hex::encode_upper(key));
+}
+
+#[test]
+fn tx_lookup_tx_index_hit_on_evicted_ledger_respects_scan_gate() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use xrpl_nodestore::{save_ledger_header_and_tx_map, MemoryNodeStore, NodeStore, NodeStoreError};
+    use xrpl_shamap::{compute_ledger_header_hash, LedgerHeader, SHAMap, SHAMapKind};
+
+    struct CountingStore {
+        inner: MemoryNodeStore,
+        fetches: AtomicUsize,
+    }
+    impl NodeStore for CountingStore {
+        fn store(&self, obj: xrpl_nodestore::NodeObject) -> Result<(), NodeStoreError> {
+            self.inner.store(obj)
+        }
+        fn fetch(
+            &self,
+            hash: &[u8; 32],
+        ) -> Result<Option<xrpl_nodestore::NodeObject>, NodeStoreError> {
+            self.fetches.fetch_add(1, Ordering::Relaxed);
+            self.inner.fetch(hash)
+        }
+        fn store_batch(
+            &self,
+            objs: &[xrpl_nodestore::NodeObject],
+        ) -> Result<(), NodeStoreError> {
+            self.inner.store_batch(objs)
+        }
+    }
+
+    let store = CountingStore {
+        inner: MemoryNodeStore::new(),
+        fetches: AtomicUsize::new(0),
+    };
+    let acct = AccountId::from_bytes([0x72; 20]);
+    let mut tx_map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+    let (key, payload) = make_tx_with_meta(acct, 0, 1);
+    tx_map.put(key, payload).unwrap();
+    tx_map.set_immutable();
+    let mut hdr = LedgerHeader {
+        ledger_seq: 42,
+        tx_hash: tx_map.root_hash(),
+        close_time: 420,
+        accepted: true,
+        validated: true,
+        ..Default::default()
+    };
+    hdr.hash = compute_ledger_header_hash(&hdr);
+    let lgr_hash = Hash256(hdr.hash);
+    save_ledger_header_and_tx_map(&store, &hdr, &tx_map).unwrap();
+
+    // Populate tx_index without keeping the ledger's SHAMap in RecentTxCache (simulating SHAMap eviction).
+    let cache = RecentTxCache::new();
+    cache.insert_tx_index(lgr_hash, vec![key]);
+    let permits: Vec<_> = (0..super::tx::MAX_CONCURRENT_UNINDEXED_TX_SCANS)
+        .map(|_| {
+            cache
+                .scan_gate()
+                .try_acquire(super::tx::MAX_CONCURRENT_UNINDEXED_TX_SCANS)
+                .unwrap()
+        })
+        .collect();
+
+    // Both plain tx lookup (O(1) tx_index hit) and ranged tx lookup must fail fast with tooBusy and 0 store fetches.
+    let err_plain = tx_lookup_from_store(
+        0,
+        &store,
+        &[(42, lgr_hash)],
+        &cache,
+        &json!({ "transaction": hex::encode_upper(key) }),
+    )
+    .expect_err("saturated scan gate must reject tx_index hit on evicted ledger");
+    assert_eq!(err_plain.error, "tooBusy");
+    assert_eq!(store.fetches.load(Ordering::Relaxed), 0);
+
+    let err_ranged = tx_lookup_from_store(
+        0,
+        &store,
+        &[(42, lgr_hash)],
+        &cache,
+        &json!({
+            "transaction": hex::encode_upper(key),
+            "min_ledger": 42,
+            "max_ledger": 42,
+        }),
+    )
+    .expect_err("saturated scan gate must reject ranged tx_index hit on evicted ledger");
+    assert_eq!(err_ranged.error, "tooBusy");
+    assert_eq!(store.fetches.load(Ordering::Relaxed), 0);
+
+    // Releasing permits allows the lookup to succeed.
+    drop(permits);
+    let ok = tx_lookup_from_store(
+        0,
+        &store,
+        &[(42, lgr_hash)],
+        &cache,
+        &json!({ "transaction": hex::encode_upper(key) }),
+    )
+    .expect("tx_index hit must succeed once scan gate permits are released");
+    assert_eq!(ok["hash"], hex::encode_upper(key));
+    assert!(store.fetches.load(Ordering::Relaxed) > 0);
+}

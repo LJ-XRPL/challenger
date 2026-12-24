@@ -50,9 +50,12 @@ pub struct CliArgs {
     pub telemetry_url: Option<String>,
     /// Optional public node label for fleet telemetry (`--telemetry-name <NAME>`).
     pub telemetry_name: Option<String>,
-    /// Optional `CHSNAP01` snapshot file path or HTTP(S) URL (`.chsnap` or `.chsnap.zst`)
+    /// Optional `CHSNAP01` snapshot file path or HTTPS URL (`.chsnap` or `.chsnap.zst`)
     /// used to fast-bootstrap an empty database before joining live consensus.
     pub bootstrap_snapshot: Option<String>,
+    /// Expected 64-hex ledger hash trust anchor for `--bootstrap-snapshot`
+    /// (`--bootstrap-snapshot-hash <64-HEX>`).
+    pub bootstrap_snapshot_hash: Option<Hash256>,
     /// Print help (`--help` / `-h`).
     pub help: bool,
     /// Print version (`--version`).
@@ -171,6 +174,32 @@ impl CliArgs {
                 s if s.starts_with("--bootstrap-snapshot=") => {
                     parsed.bootstrap_snapshot = Some(s["--bootstrap-snapshot=".len()..].to_owned());
                 }
+                "--bootstrap-snapshot-hash" => {
+                    let val = iter.next().ok_or_else(|| {
+                        ValidatorError::Config(
+                            "missing 64-hex ledger hash after --bootstrap-snapshot-hash".to_owned(),
+                        )
+                    })?;
+                    let hash = val.parse::<Hash256>().ok().filter(|h| !h.is_zero()).ok_or_else(
+                        || {
+                            ValidatorError::Config(format!(
+                                "invalid --bootstrap-snapshot-hash `{val}` (expected non-zero 64 hex chars)"
+                            ))
+                        },
+                    )?;
+                    parsed.bootstrap_snapshot_hash = Some(hash);
+                }
+                s if s.starts_with("--bootstrap-snapshot-hash=") => {
+                    let val = &s["--bootstrap-snapshot-hash=".len()..];
+                    let hash = val.parse::<Hash256>().ok().filter(|h| !h.is_zero()).ok_or_else(
+                        || {
+                            ValidatorError::Config(format!(
+                                "invalid --bootstrap-snapshot-hash `{val}` (expected non-zero 64 hex chars)"
+                            ))
+                        },
+                    )?;
+                    parsed.bootstrap_snapshot_hash = Some(hash);
+                }
                 "--help" | "-h" => parsed.help = true,
                 "--version" => parsed.version = true,
                 other => {
@@ -206,7 +235,8 @@ impl CliArgs {
          \x20 --telemetry       Opt-in anonymous performance telemetry to Challenger Fleet\n\
          \x20 --telemetry-url U Custom fleet telemetry endpoint URL (implies --telemetry)\n\
          \x20 --telemetry-name  Optional public label on the Challenger Fleet timing sheet\n\
-         \x20 --bootstrap-snapshot S  Fast-bootstrap empty DB from a verified CHSNAP01 file/URL\n\
+         \x20 --bootstrap-snapshot S  Fast-bootstrap empty DB from a verified CHSNAP01 file/HTTPS URL\n\
+         \x20 --bootstrap-snapshot-hash H  Expected 64-hex ledger hash trust anchor for --bootstrap-snapshot\n\
          \x20 --init [DIR]      Alias for `xrpl-validator init --dir <DIR>`\n\
          \x20 -h, --help        Show this help\n\
          \x20 --version         Show version\n"

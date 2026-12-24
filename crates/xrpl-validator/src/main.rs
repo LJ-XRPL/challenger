@@ -153,9 +153,16 @@ async fn main() -> ExitCode {
     }
 
     if let Some(ref snapshot_src) = cli.bootstrap_snapshot {
+        let Some(expected_hash) = cli.bootstrap_snapshot_hash.or(cfg.bootstrap_ledger) else {
+            let msg = "--bootstrap-snapshot requires an explicit ledger hash trust anchor via --bootstrap-snapshot-hash <64-HEX> or [bootstrap_ledger]";
+            eprintln!("xrpl-validator bootstrap-snapshot failed: {msg}");
+            error!("{msg}");
+            return ExitCode::from(1);
+        };
         match xrpl_validator::ops::snapshot::bootstrap_snapshot_into_db(
             snapshot_src,
             &cfg.resolved_node_db_path,
+            expected_hash,
         ) {
             Ok(Some((seq, hash, count))) => {
                 eprintln!(

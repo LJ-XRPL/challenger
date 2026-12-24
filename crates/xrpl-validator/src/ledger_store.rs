@@ -2366,6 +2366,76 @@ impl LedgerManager {
         self.store_acquired_ledger_with_base(header, state_map, tx_map, None)
     }
 
+    /// Persists a verified state-only `CHSNAP01` snapshot (`header` + `state_map`) into
+    /// Bonneville `FlatState` and `NodeStore` without requiring historical `tx_map` nodes
+    /// when `header.tx_hash` is non-zero.
+    pub fn import_state_snapshot(
+        &mut self,
+        mut header: LedgerHeader,
+        mut state_map: SHAMap,
+    ) -> Result<(), ValidatorError> {
+        state_map.set_immutable();
+        let recomputed = state_map.root_hash();
+        if recomputed != header.account_hash {
+            return Err(ValidatorError::Database(format!(
+                "snapshot state_map root mismatch: got {}, expected {}",
+                hex::encode_upper(recomputed),
+                hex::encode_upper(header.account_hash),
+            )));
+        }
+        let hash = header.hash256();
+        let seq = header.ledger_seq;
+        header.accepted = true;
+        let mut empty_tx_map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        empty_tx_map.set_immutable();
+
+        let flat_retained = if let Some(flat_lock) = &self.flat {
+            commit_flat_locked(
+                flat_lock,
+                &header,
+                None,
+                &state_map,
+                &self.store_metrics,
+                true,
+            )?
+        } else {
+            false
+        };
+        if header.tx_hash == [0u8; 32] {
+            if flat_retained {
+                save_ledger_header_and_tx_map(self.store.as_ref(), &header, &empty_tx_map)?;
+            } else {
+                save_ledger(self.store.as_ref(), &header, &state_map, &empty_tx_map)?;
+            }
+        } else {
+            if !flat_retained {
+                return Err(ValidatorError::Database(
+                    "state-only snapshot with non-zero tx_hash requires Bonneville FlatState"
+                        .to_owned(),
+                ));
+            }
+            self.store
+                .store_batch(&[xrpl_nodestore::NodeObject::from_ledger_header(&header)])?;
+            self.store.record_ledger_seq(seq, header.hash)?;
+        }
+        self.store.sync()?;
+
+        self.seq_to_hash.insert(seq, hash);
+        if flat_retained {
+            self.cache_flat_tx(hash, header, empty_tx_map);
+        } else {
+            self.cache_snapshot(
+                hash,
+                LedgerSnapshot {
+                    header,
+                    state_map,
+                    tx_map: empty_tx_map,
+                },
+            );
+        }
+        Ok(())
+    }
+
     /// Persists an acquired ledger whose state tree shares nodes with `base`.
     ///
     /// `base` is the state tree of a resident ledger, which is already in the

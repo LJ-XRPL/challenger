@@ -5,6 +5,7 @@ services:
       dockerfile: crates/xrpl-light-relay/Dockerfile
     container_name: challenger-light-relay
     restart: unless-stopped
+    user: "65534:65534"
     read_only: true
     security_opt:
       - no-new-privileges:true
@@ -24,7 +25,7 @@ services:
     tmpfs:
       - /tmp:noexec,nosuid,size=16m
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${CHALLENGER_RELAY_PORT:-8080}:8080"
     volumes:
       - ../../light:/srv/light:ro
     command:
@@ -38,7 +39,7 @@ services:
       - "${MAX_CLIENTS:-15000}"
       - "--max-proofs-per-min"
       - "${MAX_PROOFS_PER_MIN:-120}"
-      - "--trust-cf-headers"
+      # Operators behind Cloudflare Tunnel may opt in by adding "--trust-cf-headers".
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
       interval: 30s
