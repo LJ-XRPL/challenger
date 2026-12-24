@@ -4998,4 +4998,84 @@ mod tests {
         rt.overlay.shutdown().await;
         let _ = std::fs::remove_dir_all(db_dir);
     }
+
+    #[tokio::test]
+    async fn bonneville_account_info_does_not_block_consensus_loop_while_flat_lock_held() {
+        let mut rt = build_test_runtime(true).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+        let flat = rt
+            .ledger_mgr
+            .flat_state()
+            .expect("standalone test runtime must have Bonneville FlatState");
+
+        // Hold flat_lock on a background thread until we signal release.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = flat.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        let genesis_addr = crate::ledger_store::genesis_account_id().to_base58();
+        let (ai_tx, ai_rx) = tokio::sync::oneshot::channel();
+        rt.handle_command(NodeCommand::AccountInfo {
+            params: json!({ "account": genesis_addr, "ledger_index": 1 }),
+            reply: ai_tx,
+        })
+        .await;
+
+        // Consensus loop must remain immediately responsive to subsequent commands.
+        let (lc_tx, lc_rx) = tokio::sync::oneshot::channel();
+        rt.handle_command(NodeCommand::LedgerCurrent(lc_tx)).await;
+        let lc_res = lc_rx.await.unwrap().unwrap();
+        assert_eq!(lc_res["status"], "success");
+
+        // Release flat_lock and verify the off-loop AccountInfo completes cleanly.
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        let ai_res = ai_rx.await.unwrap().unwrap();
+        assert_eq!(ai_res["status"], "success");
+        assert_eq!(ai_res["ledger_index"], 1);
+
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn open_ledger_rpc_dispatches_off_loop_with_exact_parity() {
+        let mut rt = build_test_runtime(true).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+
+        // Populate open_view with a signed payment so expand: true exercises formatting.
+        let dest = xrpl_crypto::AccountId::from_bytes([0x22; 20]);
+        let (_, raw) = make_signed_payment("masterpassphrase", dest, 10_000_000, 1);
+        let sub = rt
+            .handle_submit_rpc(&json!({ "tx_blob": hex::encode_upper(&raw) }))
+            .await
+            .unwrap();
+        assert_eq!(sub["engine_result"], "tesSUCCESS");
+
+        let params = json!({
+            "ledger_index": "current",
+            "transactions": true,
+            "expand": true
+        });
+        let expected = rt.handle_ledger_rpc(&params).unwrap();
+
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        rt.handle_command(NodeCommand::Ledger {
+            params,
+            reply: reply_tx,
+        })
+        .await;
+        let actual = reply_rx.await.unwrap().unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(actual["ledger"]["closed"], Value::Bool(false));
+        assert_eq!(actual["ledger"]["transactions"].as_array().unwrap().len(), 1);
+
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
 }

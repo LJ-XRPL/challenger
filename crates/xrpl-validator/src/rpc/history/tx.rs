@@ -779,17 +779,50 @@ pub(crate) fn book_changes_from_store(
     ledger_hash: Hash256,
     validated: bool,
 ) -> Result<Option<Value>, RpcError> {
+    book_changes_from_store_with_gate(
+        store,
+        cache,
+        ledger_hash,
+        validated,
+        global_tx_store_scan_gate(),
+    )
+}
+
+pub(super) fn book_changes_from_store_with_gate(
+    store: &dyn NodeStore,
+    cache: &RecentTxCache,
+    ledger_hash: Hash256,
+    validated: bool,
+    gate: &TxStoreScanGate,
+) -> Result<Option<Value>, RpcError> {
     let cached = cache.get_ledger(&ledger_hash);
     let loaded;
+    let inserted;
+    let _scan_permit;
     let (header, tx_map) = if let Some(entry) = &cached {
         (&entry.header, &entry.tx_map)
     } else {
-        let Some(data) = load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
+        _scan_permit = gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?;
+        let Some((hdr, map)) =
+            load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
         else {
             return Ok(None);
         };
-        loaded = data;
-        (&loaded.0, &loaded.1)
+        if validated {
+            match cache.insert_if_recent_validated(ledger_hash, hdr, map) {
+                Ok(entry) => {
+                    inserted = entry;
+                    (&inserted.header, &inserted.tx_map)
+                }
+                Err(pair) => {
+                    loaded = pair;
+                    (&loaded.0, &loaded.1)
+                }
+            }
+        } else {
+            loaded = (hdr, map);
+            (&loaded.0, &loaded.1)
+        }
     };
 
     // Decode metadata and sort by TransactionIndex so `open` and `close` match rippled order.
@@ -1732,6 +1765,7 @@ struct RecentTxCacheInner {
     nft_indexed_ledgers: HashSet<Hash256>,
     nft_indexed_order: VecDeque<(Hash256, Vec<Hash256>)>,
     nft_ledgers: HashMap<Hash256, HashSet<Hash256>>,
+    max_validated_seq: u32,
 }
 
 /// Bounded read-through cache of recent validated `(LedgerHeader, tx_map)` pairs, an
@@ -1763,6 +1797,7 @@ impl Default for RecentTxCache {
                 nft_indexed_ledgers: HashSet::new(),
                 nft_indexed_order: VecDeque::new(),
                 nft_ledgers: HashMap::new(),
+                max_validated_seq: 0,
             }),
         }
     }
@@ -1931,6 +1966,41 @@ impl RecentTxCache {
         }
     }
 
+    /// Inserts a validated ledger into the cache only if its sequence is within
+    /// `RECENT_TX_CACHE_CAP` of `max_validated_seq` under the write lock, avoiding
+    /// TOCTOU eviction when the validated tip advances concurrently.
+    pub(super) fn insert_if_recent_validated(
+        &self,
+        ledger_hash: Hash256,
+        header: LedgerHeader,
+        tx_map: SHAMap,
+    ) -> Result<Arc<CachedTxLedger>, (LedgerHeader, SHAMap)> {
+        let seq = header.ledger_seq;
+        let Ok(mut guard) = self.inner.write() else {
+            return Err((header, tx_map));
+        };
+        if let Some(existing) = guard.ledgers.get(&ledger_hash) {
+            return Ok(Arc::clone(existing));
+        }
+        if guard.max_validated_seq != 0
+            && guard.max_validated_seq.saturating_sub(seq) >= RECENT_TX_CACHE_CAP as u32
+        {
+            return Err((header, tx_map));
+        }
+        let tx_hashes: Vec<[u8; 32]> = tx_map.iter().map(|(k, _)| *k).collect();
+        let entry = Arc::new(CachedTxLedger { header, tx_map });
+        guard.max_validated_seq = guard.max_validated_seq.max(seq);
+        if guard.order.len() >= RECENT_TX_CACHE_CAP {
+            if let Some(old_hash) = guard.order.pop_front() {
+                guard.ledgers.remove(&old_hash);
+            }
+        }
+        Self::insert_tx_index_locked(&mut guard, ledger_hash, tx_hashes);
+        guard.order.push_back(ledger_hash);
+        guard.ledgers.insert(ledger_hash, Arc::clone(&entry));
+        Ok(entry)
+    }
+
     pub(super) fn insert(
         &self,
         ledger_hash: Hash256,
@@ -1938,8 +2008,10 @@ impl RecentTxCache {
         tx_map: SHAMap,
     ) -> Arc<CachedTxLedger> {
         let tx_hashes: Vec<[u8; 32]> = tx_map.iter().map(|(k, _)| *k).collect();
+        let seq = header.ledger_seq;
         let entry = Arc::new(CachedTxLedger { header, tx_map });
         if let Ok(mut guard) = self.inner.write() {
+            guard.max_validated_seq = guard.max_validated_seq.max(seq);
             if let Some(existing) = guard.ledgers.get(&ledger_hash) {
                 return Arc::clone(existing);
             }
@@ -2402,6 +2474,28 @@ pub(crate) fn format_ledger_with_txs(
     network_id: u32,
     params: &Value,
 ) -> Result<Value, RpcError> {
+    format_ledger_with_txs_inner(header, tx_map, false, validated, network_id, params)
+}
+
+/// Off-loop `ledger(ledger_index: "current")` formatter for the open ledger
+/// (omitting closed-only header fields and returning `ledger_current_index`).
+pub(crate) fn format_open_ledger_with_txs(
+    header: &LedgerHeader,
+    tx_map: &SHAMap,
+    network_id: u32,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    format_ledger_with_txs_inner(header, tx_map, true, false, network_id, params)
+}
+
+fn format_ledger_with_txs_inner(
+    header: &LedgerHeader,
+    tx_map: &SHAMap,
+    is_open: bool,
+    validated: bool,
+    network_id: u32,
+    params: &Value,
+) -> Result<Value, RpcError> {
     let api_version = parse_api_version(params)?;
     let transactions = params
         .get("transactions")
@@ -2420,32 +2514,15 @@ pub(crate) fn format_ledger_with_txs(
     let hash_hex = hex::encode_upper(header.hash);
     let mut ledger_map = serde_json::Map::new();
     if binary {
-        ledger_map.insert("closed".to_owned(), Value::Bool(true));
-        ledger_map.insert(
-            "ledger_data".to_owned(),
-            Value::String(hex::encode_upper(header.encode_raw(false))),
-        );
+        ledger_map.insert("closed".to_owned(), Value::Bool(!is_open));
+        if !is_open {
+            ledger_map.insert(
+                "ledger_data".to_owned(),
+                Value::String(hex::encode_upper(header.encode_raw(false))),
+            );
+        }
     } else {
-        ledger_map.insert(
-            "account_hash".to_owned(),
-            Value::String(hex::encode_upper(header.account_hash)),
-        );
-        ledger_map.insert("close_flags".to_owned(), json!(header.close_flags));
-        ledger_map.insert("close_time".to_owned(), json!(header.close_time));
-        ledger_map.insert(
-            "close_time_human".to_owned(),
-            Value::String(ripple_epoch_to_human(header.close_time)),
-        );
-        ledger_map.insert(
-            "close_time_iso".to_owned(),
-            Value::String(ripple_epoch_to_iso(header.close_time)),
-        );
-        ledger_map.insert(
-            "close_time_resolution".to_owned(),
-            json!(header.close_time_resolution),
-        );
-        ledger_map.insert("closed".to_owned(), Value::Bool(true));
-        ledger_map.insert("ledger_hash".to_owned(), Value::String(hash_hex.clone()));
+        ledger_map.insert("closed".to_owned(), Value::Bool(!is_open));
         ledger_map.insert(
             "ledger_index".to_owned(),
             if api_version >= 2 {
@@ -2455,21 +2532,42 @@ pub(crate) fn format_ledger_with_txs(
             },
         );
         ledger_map.insert(
-            "parent_close_time".to_owned(),
-            json!(header.parent_close_time),
-        );
-        ledger_map.insert(
             "parent_hash".to_owned(),
             Value::String(hex::encode_upper(header.parent_hash)),
         );
-        ledger_map.insert(
-            "total_coins".to_owned(),
-            Value::String(header.drops.to_string()),
-        );
-        ledger_map.insert(
-            "transaction_hash".to_owned(),
-            Value::String(hex::encode_upper(header.tx_hash)),
-        );
+        if !is_open {
+            ledger_map.insert(
+                "account_hash".to_owned(),
+                Value::String(hex::encode_upper(header.account_hash)),
+            );
+            ledger_map.insert("close_flags".to_owned(), json!(header.close_flags));
+            ledger_map.insert("close_time".to_owned(), json!(header.close_time));
+            ledger_map.insert(
+                "close_time_human".to_owned(),
+                Value::String(ripple_epoch_to_human(header.close_time)),
+            );
+            ledger_map.insert(
+                "close_time_iso".to_owned(),
+                Value::String(ripple_epoch_to_iso(header.close_time)),
+            );
+            ledger_map.insert(
+                "close_time_resolution".to_owned(),
+                json!(header.close_time_resolution),
+            );
+            ledger_map.insert("ledger_hash".to_owned(), Value::String(hash_hex.clone()));
+            ledger_map.insert(
+                "parent_close_time".to_owned(),
+                json!(header.parent_close_time),
+            );
+            ledger_map.insert(
+                "total_coins".to_owned(),
+                Value::String(header.drops.to_string()),
+            );
+            ledger_map.insert(
+                "transaction_hash".to_owned(),
+                Value::String(hex::encode_upper(header.tx_hash)),
+            );
+        }
     }
 
     const MAX_LEDGER_INLINE_TXS: usize = 4096;
@@ -2497,13 +2595,17 @@ pub(crate) fn format_ledger_with_txs(
         ledger_map.insert("transactions".to_owned(), Value::Array(txs_json));
     }
 
-    Ok(json!({
-        "status": "success",
-        "ledger": Value::Object(ledger_map),
-        "ledger_hash": hash_hex,
-        "ledger_index": seq,
-        "validated": validated,
-    }))
+    let mut res = serde_json::Map::new();
+    res.insert("status".to_owned(), Value::String("success".to_owned()));
+    res.insert("validated".to_owned(), Value::Bool(validated));
+    if is_open {
+        res.insert("ledger_current_index".to_owned(), json!(seq));
+    } else {
+        res.insert("ledger_index".to_owned(), json!(seq));
+        res.insert("ledger_hash".to_owned(), Value::String(hash_hex));
+    }
+    res.insert("ledger".to_owned(), Value::Object(ledger_map));
+    Ok(Value::Object(res))
 }
 
 /// Pure-RAM `ledger(transactions: true)` served from [`RecentTxCache`]. Returns `None` on miss.
@@ -2534,6 +2636,26 @@ pub(crate) fn ledger_with_txs_from_store(
     network_id: u32,
     params: &Value,
 ) -> Result<Option<Value>, RpcError> {
+    ledger_with_txs_from_store_with_gate(
+        store,
+        ledger_hash,
+        cache,
+        validated,
+        network_id,
+        params,
+        global_tx_store_scan_gate(),
+    )
+}
+
+pub(super) fn ledger_with_txs_from_store_with_gate(
+    store: &dyn NodeStore,
+    ledger_hash: Hash256,
+    cache: &RecentTxCache,
+    validated: bool,
+    network_id: u32,
+    params: &Value,
+    gate: &TxStoreScanGate,
+) -> Result<Option<Value>, RpcError> {
     if let Some(cached) = cache.get_ledger(&ledger_hash) {
         return format_ledger_with_txs(
             &cached.header,
@@ -2544,21 +2666,26 @@ pub(crate) fn ledger_with_txs_from_store(
         )
         .map(Some);
     }
+    let _scan_permit = gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?;
     let Some((header, tx_map)) =
         load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
     else {
         return Ok(None);
     };
     if validated {
-        let cached = cache.insert(ledger_hash, header, tx_map);
-        format_ledger_with_txs(
-            &cached.header,
-            &cached.tx_map,
-            validated,
-            network_id,
-            params,
-        )
-        .map(Some)
+        match cache.insert_if_recent_validated(ledger_hash, header, tx_map) {
+            Ok(cached) => format_ledger_with_txs(
+                &cached.header,
+                &cached.tx_map,
+                true,
+                network_id,
+                params,
+            )
+            .map(Some),
+            Err((header, tx_map)) => {
+                format_ledger_with_txs(&header, &tx_map, true, network_id, params).map(Some)
+            }
+        }
     } else {
         format_ledger_with_txs(&header, &tx_map, false, network_id, params).map(Some)
     }
@@ -2652,6 +2779,26 @@ pub(crate) fn transaction_entry_from_store(
     validated: bool,
     params: &Value,
 ) -> Result<Value, RpcError> {
+    transaction_entry_from_store_with_gate(
+        store,
+        cache,
+        ledger_hash,
+        tx_hash,
+        validated,
+        params,
+        global_tx_store_scan_gate(),
+    )
+}
+
+pub(super) fn transaction_entry_from_store_with_gate(
+    store: &dyn NodeStore,
+    cache: &RecentTxCache,
+    ledger_hash: Hash256,
+    tx_hash: Hash256,
+    validated: bool,
+    params: &Value,
+    gate: &TxStoreScanGate,
+) -> Result<Value, RpcError> {
     let api_version = parse_api_version(params)?;
     if let Some(cached) = cache.get_ledger(&ledger_hash) {
         return format_transaction_entry(
@@ -2662,20 +2809,25 @@ pub(crate) fn transaction_entry_from_store(
             api_version,
         );
     }
+    let _scan_permit = gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?;
     let Some((header, tx_map)) =
         load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
     else {
         return Err(RpcError::lgr_not_found("Ledger not found."));
     };
     if validated {
-        let cached = cache.insert(ledger_hash, header, tx_map);
-        format_transaction_entry(
-            &cached.header,
-            &cached.tx_map,
-            &tx_hash,
-            validated,
-            api_version,
-        )
+        match cache.insert_if_recent_validated(ledger_hash, header, tx_map) {
+            Ok(cached) => format_transaction_entry(
+                &cached.header,
+                &cached.tx_map,
+                &tx_hash,
+                true,
+                api_version,
+            ),
+            Err((header, tx_map)) => {
+                format_transaction_entry(&header, &tx_map, &tx_hash, true, api_version)
+            }
+        }
     } else {
         format_transaction_entry(&header, &tx_map, &tx_hash, false, api_version)
     }

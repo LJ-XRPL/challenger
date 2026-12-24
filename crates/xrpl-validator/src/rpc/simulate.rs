@@ -23,8 +23,9 @@ use crate::error::RpcError;
 use crate::ledger_store::open_view_from_bonneville;
 
 /// Runs `simulate` directly against an immutable Bonneville [`StateSnapshot`]
-/// (zero consensus event-loop hop, zero mutation of live state).
-pub(crate) fn simulate_from_snapshot(
+/// using a pre-acquired [`SimulatePermit`] (zero consensus event-loop hop, zero mutation).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn simulate_from_snapshot_with_permit(
     header: &LedgerHeader,
     snap: Arc<StateSnapshot>,
     rules: Rules,
@@ -32,12 +33,14 @@ pub(crate) fn simulate_from_snapshot(
     network_id: Option<u32>,
     validated: bool,
     params: &Value,
+    permit: &SimulatePermit<'_>,
 ) -> Result<Value, RpcError> {
     let mut view = open_view_from_bonneville(header, snap, rules, fees);
-    simulate_on_view(&mut view, header, false, validated, network_id, params)
+    simulate_on_view_with_permit(&mut view, header, false, validated, network_id, params, permit)
 }
 
 /// Runs `simulate` against a resolved [`LedgerSnapshot`] (open, closed, or historical).
+#[cfg(test)]
 pub(crate) fn simulate_from_ledger_snapshot(
     snap: &LedgerSnapshot,
     is_open: bool,
@@ -47,6 +50,25 @@ pub(crate) fn simulate_from_ledger_snapshot(
     network_id: Option<u32>,
     params: &Value,
 ) -> Result<Value, RpcError> {
+    validate_simulate_tx_blob_cap(params)?;
+    let permit = acquire_simulate_permit()?;
+    simulate_from_ledger_snapshot_with_permit(
+        snap, is_open, validated, rules, fees, network_id, params, &permit,
+    )
+}
+
+/// Runs `simulate` against a resolved [`LedgerSnapshot`] using a pre-acquired [`SimulatePermit`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn simulate_from_ledger_snapshot_with_permit(
+    snap: &LedgerSnapshot,
+    is_open: bool,
+    validated: bool,
+    rules: Rules,
+    fees: FeeSettings,
+    network_id: Option<u32>,
+    params: &Value,
+    permit: &SimulatePermit<'_>,
+) -> Result<Value, RpcError> {
     let mut view = OpenView::from_maps(
         snap.header.clone(),
         snap.state_map.clone(),
@@ -55,17 +77,90 @@ pub(crate) fn simulate_from_ledger_snapshot(
         fees,
         true,
     );
-    simulate_on_view(
+    simulate_on_view_with_permit(
         &mut view,
         &snap.header,
         is_open,
         validated,
         network_id,
         params,
+        permit,
     )
 }
 
+/// Maximum concurrent `simulate` dry-run executions before returning `tooBusy`.
+const MAX_CONCURRENT_SIMULATES: usize = 16;
+/// Maximum binary size of a `tx_blob` accepted by `simulate` (1 MiB binary / 2 MiB hex).
+const MAX_SIMULATE_TX_BLOB_BYTES: usize = 1024 * 1024;
+
+struct SimulateGate {
+    in_flight: std::sync::atomic::AtomicUsize,
+}
+
+impl SimulateGate {
+    const fn new() -> Self {
+        Self {
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn try_acquire(&self, max_concurrent: usize) -> Result<SimulatePermit<'_>, RpcError> {
+        use std::sync::atomic::Ordering;
+        let mut current = self.in_flight.load(Ordering::Acquire);
+        loop {
+            if current >= max_concurrent {
+                return Err(RpcError::too_busy(
+                    "Simulation concurrency limit reached; try again shortly.",
+                ));
+            }
+            match self.in_flight.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(SimulatePermit(self)),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+pub(crate) struct SimulatePermit<'a>(&'a SimulateGate);
+
+impl Drop for SimulatePermit<'_> {
+    fn drop(&mut self) {
+        self.0
+            .in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn global_simulate_gate() -> &'static SimulateGate {
+    static GATE: SimulateGate = SimulateGate::new();
+    &GATE
+}
+
+/// Acquires a permit from the global `simulate` concurrency gate before snapshot
+/// preparation or blocking dispatch.
+pub(crate) fn acquire_simulate_permit() -> Result<SimulatePermit<'static>, RpcError> {
+    global_simulate_gate().try_acquire(MAX_CONCURRENT_SIMULATES)
+}
+
+/// Rejects oversized `tx_blob` hex strings before snapshot preparation or decoding.
+pub(crate) fn validate_simulate_tx_blob_cap(params: &Value) -> Result<(), RpcError> {
+    if let Some(blob_hex) = params.get("tx_blob").and_then(Value::as_str) {
+        if blob_hex.len() > MAX_SIMULATE_TX_BLOB_BYTES * 2 {
+            return Err(RpcError::invalid_params(
+                "Field 'tx_blob' exceeds maximum allowed size.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Core XLS-69 dry-run executor operating on a throwaway [`OpenView`].
+#[cfg(test)]
 pub(crate) fn simulate_on_view(
     view: &mut OpenView,
     header: &LedgerHeader,
@@ -74,6 +169,44 @@ pub(crate) fn simulate_on_view(
     network_id: Option<u32>,
     params: &Value,
 ) -> Result<Value, RpcError> {
+    simulate_on_view_with_gate(
+        view,
+        header,
+        is_open,
+        validated,
+        network_id,
+        params,
+        global_simulate_gate(),
+    )
+}
+
+#[cfg(test)]
+fn simulate_on_view_with_gate(
+    view: &mut OpenView,
+    header: &LedgerHeader,
+    is_open: bool,
+    validated: bool,
+    network_id: Option<u32>,
+    params: &Value,
+    gate: &SimulateGate,
+) -> Result<Value, RpcError> {
+    validate_simulate_tx_blob_cap(params)?;
+    let permit = gate.try_acquire(MAX_CONCURRENT_SIMULATES)?;
+    simulate_on_view_with_permit(view, header, is_open, validated, network_id, params, &permit)
+}
+
+/// Core XLS-69 dry-run executor operating on a throwaway [`OpenView`] while holding
+/// a pre-acquired [`SimulatePermit`].
+pub(crate) fn simulate_on_view_with_permit(
+    view: &mut OpenView,
+    header: &LedgerHeader,
+    is_open: bool,
+    validated: bool,
+    network_id: Option<u32>,
+    params: &Value,
+    _permit: &SimulatePermit<'_>,
+) -> Result<Value, RpcError> {
+    validate_simulate_tx_blob_cap(params)?;
     let has_tx_json = params.get("tx_json").is_some_and(|v| !v.is_null());
     let has_tx_blob = params.get("tx_blob").is_some_and(|v| !v.is_null());
 
@@ -93,6 +226,11 @@ pub(crate) fn simulate_on_view(
             .get("tx_blob")
             .and_then(Value::as_str)
             .ok_or_else(|| RpcError::invalid_params("Field 'tx_blob' must be a hex string."))?;
+        if blob_hex.len() > MAX_SIMULATE_TX_BLOB_BYTES * 2 {
+            return Err(RpcError::invalid_params(
+                "Field 'tx_blob' exceeds maximum allowed size.",
+            ));
+        }
         if blob_hex.is_empty() || !blob_hex.len().is_multiple_of(2) {
             return Err(RpcError::invalid_params("Invalid tx_blob hex."));
         }
@@ -198,24 +336,41 @@ pub(crate) fn simulate_on_view(
     Ok(Value::Object(res))
 }
 
-/// Returns true if the transaction carries a non-empty `TxnSignature` or any
-/// multisigner carries a non-empty `TxnSignature` (XLS-69).
-fn is_signed_tx(tx: &STObject) -> bool {
-    if let Some(sig) = tx.get_vl(&sf::TXN_SIGNATURE) {
-        if !sig.is_empty() {
+fn has_sig_or_signers(obj: &STObject) -> bool {
+    if obj
+        .get_vl(&sf::TXN_SIGNATURE)
+        .is_some_and(|sig| !sig.is_empty())
+    {
+        return true;
+    }
+    if let Some(signers) = obj.get_array(&sf::SIGNERS) {
+        if signers
+            .iter()
+            .any(|(_, s)| s.get_vl(&sf::TXN_SIGNATURE).is_some_and(|sig| !sig.is_empty()))
+        {
             return true;
         }
     }
-    if let Some(signers) = tx.get_array(&sf::SIGNERS) {
-        for (_field, signer) in signers.iter() {
-            if let Some(sig) = signer.get_vl(&sf::TXN_SIGNATURE) {
-                if !sig.is_empty() {
-                    return true;
-                }
-            }
+    false
+}
+
+/// Returns true if the transaction carries any non-empty signature across top-level
+/// `TxnSignature`/`Signers`, `BatchSigners` (including nested `Signers`),
+/// `SponsorSignature`, or `CounterpartySignature` (XLS-69).
+fn is_signed_tx(tx: &STObject) -> bool {
+    if has_sig_or_signers(tx) {
+        return true;
+    }
+    if let Some(batch_signers) = tx.get_array(&sf::BATCH_SIGNERS) {
+        if batch_signers.iter().any(|(_, s)| has_sig_or_signers(s)) {
+            return true;
         }
     }
-    false
+    tx.get_object(&sf::SPONSOR_SIGNATURE)
+        .is_some_and(has_sig_or_signers)
+        || tx
+            .get_object(&sf::COUNTERPARTY_SIGNATURE)
+            .is_some_and(has_sig_or_signers)
 }
 
 /// Auto-fills omitted `SigningPubKey`, `Sequence`, `Fee`, and `NetworkID` fields
@@ -588,6 +743,127 @@ mod tests {
                     assert_eq!(val["applied"], false);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn simulate_gate_caps_concurrency_and_tx_blob_size() {
+        let (mut view, header, alice, bob) = test_view_with_accounts();
+        let valid_params = json!({
+            "tx_json": {
+                "TransactionType": "Payment",
+                "Account": alice.to_base58(),
+                "Destination": bob.to_base58(),
+                "Amount": "1000"
+            }
+        });
+
+        let gate = SimulateGate::new();
+        let permits: Vec<_> = (0..MAX_CONCURRENT_SIMULATES)
+            .map(|_| gate.try_acquire(MAX_CONCURRENT_SIMULATES).unwrap())
+            .collect();
+        let busy = simulate_on_view_with_gate(
+            &mut view,
+            &header,
+            false,
+            true,
+            None,
+            &valid_params,
+            &gate,
+        )
+        .expect_err("saturated SimulateGate must reject with tooBusy");
+        assert_eq!(busy.error, "tooBusy");
+        drop(permits);
+
+        let oversized_blob = "AA".repeat(MAX_SIMULATE_TX_BLOB_BYTES + 1);
+        let err = simulate_on_view_with_gate(
+            &mut view,
+            &header,
+            false,
+            true,
+            None,
+            &json!({ "tx_blob": oversized_blob }),
+            &gate,
+        )
+        .expect_err("oversized tx_blob must be rejected before hex decode");
+        assert_eq!(err.error, "invalidParams");
+    }
+
+    #[test]
+    fn simulate_rejects_signed_batch_sponsor_and_counterparty_payloads() {
+        let (mut view, header, alice, bob) = test_view_with_accounts();
+        let signed_cases = [
+            // BatchSigners with direct TxnSignature
+            json!({
+                "tx_json": {
+                    "TransactionType": "Payment",
+                    "Account": alice.to_base58(),
+                    "Destination": bob.to_base58(),
+                    "Amount": "1000",
+                    "BatchSigners": [{
+                        "BatchSigner": {
+                            "Account": bob.to_base58(),
+                            "SigningPubKey": "03AABB",
+                            "TxnSignature": "30440220CCDD"
+                        }
+                    }]
+                }
+            }),
+            // BatchSigners with nested multisign Signers
+            json!({
+                "tx_json": {
+                    "TransactionType": "Payment",
+                    "Account": alice.to_base58(),
+                    "Destination": bob.to_base58(),
+                    "Amount": "1000",
+                    "BatchSigners": [{
+                        "BatchSigner": {
+                            "Account": bob.to_base58(),
+                            "SigningPubKey": "",
+                            "Signers": [{
+                                "Signer": {
+                                    "Account": alice.to_base58(),
+                                    "SigningPubKey": "03AABB",
+                                    "TxnSignature": "30440220CCDD"
+                                }
+                            }]
+                        }
+                    }]
+                }
+            }),
+            // SponsorSignature with TxnSignature
+            json!({
+                "tx_json": {
+                    "TransactionType": "Payment",
+                    "Account": alice.to_base58(),
+                    "Destination": bob.to_base58(),
+                    "Amount": "1000",
+                    "SponsorSignature": {
+                        "SigningPubKey": "03AABB",
+                        "TxnSignature": "30440220CCDD"
+                    }
+                }
+            }),
+            // CounterpartySignature with TxnSignature
+            json!({
+                "tx_json": {
+                    "TransactionType": "Payment",
+                    "Account": alice.to_base58(),
+                    "Destination": bob.to_base58(),
+                    "Amount": "1000",
+                    "CounterpartySignature": {
+                        "SigningPubKey": "03AABB",
+                        "TxnSignature": "30440220CCDD"
+                    }
+                }
+            }),
+        ];
+
+        for (idx, params) in signed_cases.into_iter().enumerate() {
+            let err = simulate_on_view(&mut view, &header, false, true, None, &params)
+                .expect_err(&format!("signed case {idx} must fail with transactionSigned"));
+            assert_eq!(err.error, "transactionSigned", "case {idx}");
+            assert_eq!(err.code, Some(96), "case {idx}");
         }
     }
 }

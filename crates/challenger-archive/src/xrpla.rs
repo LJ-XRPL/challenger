@@ -19,6 +19,12 @@ const SEGMENT_DECOMPRESSED_MAX: usize = 512 << 20;
 const ATOM_MEMO_MAX: usize = 128 << 20;
 const SEGMENT_OUTPUT_MAX: usize = 512 << 20;
 const VIEW_CACHE_MAX: usize = 64 << 20;
+const VIEW_CACHE_ENTRY_OVERHEAD: usize = std::mem::size_of::<(usize, Vec<usize>)>() + 16;
+const PAGE_OUTPUT_OVERHEAD: usize = std::mem::size_of::<TxPageOwned>();
+const LEDGER_OUTPUT_OVERHEAD: usize =
+    std::mem::size_of::<TxRowOwned>() + std::mem::size_of::<Vec<Vec<u8>>>();
+const TX_OUTPUT_OVERHEAD: usize =
+    2 * std::mem::size_of::<Vec<u8>>() + std::mem::size_of::<(usize, usize)>();
 const CATALOG_POINTER_MAX: usize = 64 << 10;
 const CATALOG_MAX: usize = 64 << 20;
 const DIRECTORY_MAX: usize = 64 << 20;
@@ -704,7 +710,10 @@ impl ViewCache {
 
     fn remove(&mut self, key: &usize) {
         if let Some(v) = self.entries.remove(key) {
-            let sz = v.len().saturating_mul(std::mem::size_of::<usize>());
+            let sz = v
+                .len()
+                .saturating_mul(std::mem::size_of::<usize>())
+                .saturating_add(VIEW_CACHE_ENTRY_OVERHEAD);
             self.bytes = self.bytes.saturating_sub(sz);
         }
     }
@@ -713,6 +722,7 @@ impl ViewCache {
         if !self.entries.contains_key(&key) {
             let entry_bytes = hlen
                 .checked_mul(std::mem::size_of::<usize>())
+                .and_then(|v| v.checked_add(VIEW_CACHE_ENTRY_OVERHEAD))
                 .ok_or_else(|| "XRPH view cache size overflow".to_string())?;
             let next_bytes = self
                 .bytes
@@ -892,7 +902,8 @@ fn decode_xrph_segment_with_limits(
             return Err("tx page ledger count mismatch".into());
         }
         let mut rows = Vec::with_capacity((p.count as usize).min(256));
-        let mut flat_refs = Vec::with_capacity((p.tx_count as usize).min(4096));
+        let mut flat_refs = Vec::new();
+        charge_output(&mut remaining_output, PAGE_OUTPUT_OVERHEAD)?;
         let end_seq = p
             .first
             .checked_add(p.count)
@@ -902,13 +913,19 @@ fn decode_xrph_segment_with_limits(
                 return Err("tx page seq mismatch".into());
             }
             let hdr_slice = tr.bytes()?;
-            charge_output(&mut remaining_output, hdr_slice.len())?;
+            charge_output(
+                &mut remaining_output,
+                hdr_slice.len().saturating_add(LEDGER_OUTPUT_OVERHEAD),
+            )?;
             let hdr = hdr_slice.to_vec();
             let tc = tr.var(1_000_000)?;
             let mut txs = Vec::with_capacity(tc.min(4096));
             for tx_idx in 0..tc {
                 let tx_slice = tr.bytes()?;
-                charge_output(&mut remaining_output, tx_slice.len())?;
+                charge_output(
+                    &mut remaining_output,
+                    tx_slice.len().saturating_add(TX_OUTPUT_OVERHEAD),
+                )?;
                 txs.push(tx_slice.to_vec());
                 flat_refs.push((row_idx, tx_idx));
             }
@@ -919,6 +936,9 @@ fn decode_xrph_segment_with_limits(
             });
         }
         tr.end()?;
+        if flat_refs.len() != p.tx_count as usize {
+            return Err("tx page tx_count mismatch".into());
+        }
         tx_pages.push(TxPageOwned { rows, flat_refs });
     }
 
@@ -1908,38 +1928,162 @@ mod tests {
         ];
         let (seg, digest) = build_synthetic_xrph_segment(2, 1, 1, 1, &[(1, 1, 0, 1)], &sections);
 
-        let one_entry_bytes = 16 * std::mem::size_of::<usize>();
+        let one_entry_bytes = 16 * std::mem::size_of::<usize>() + VIEW_CACHE_ENTRY_OVERHEAD;
         let two_entry_bytes = 2 * one_entry_bytes;
+        let total_output = 30 + PAGE_OUTPUT_OVERHEAD + LEDGER_OUTPUT_OVERHEAD + TX_OUTPUT_OVERHEAD;
+        let tx_stage_output =
+            20 + PAGE_OUTPUT_OVERHEAD + LEDGER_OUTPUT_OVERHEAD + TX_OUTPUT_OVERHEAD;
 
-        // Exact unified budget (30 bytes) and exact view cache budget (2 entries) succeeds.
-        let ok = decode_xrph_segment_with_limits(&seg, &digest, 30, two_entry_bytes).unwrap();
+        // Exact unified budget and exact view cache budget (2 entries) succeeds.
+        let ok =
+            decode_xrph_segment_with_limits(&seg, &digest, total_output, two_entry_bytes).unwrap();
         assert_eq!(ok.len(), 1);
         assert_eq!(ok[0].header.len(), 10);
         assert_eq!(ok[0].txs[0].0.len(), 10);
         assert_eq!(ok[0].txs[0].1.len(), 10);
 
-        // Unified budget 29 bytes fails because header(10) + tx(10) + meta(10) = 30 > 29.
-        let err_out = decode_xrph_segment_with_limits(&seg, &digest, 29, two_entry_bytes)
-            .unwrap_err();
+        // Unified budget 1 byte short fails on metadata output.
+        let err_out =
+            decode_xrph_segment_with_limits(&seg, &digest, total_output - 1, two_entry_bytes)
+                .unwrap_err();
         assert!(
             err_out.contains("SEGMENT_OUTPUT_MAX"),
             "expected unified output cap error, got: {err_out}"
         );
 
-        // Unified budget 15 bytes fails during tx page decoding (header 10 + tx 10 = 20 > 15).
-        let err_tx = decode_xrph_segment_with_limits(&seg, &digest, 15, two_entry_bytes)
-            .unwrap_err();
+        // Unified budget below tx-stage cost fails during tx page decoding.
+        let err_tx =
+            decode_xrph_segment_with_limits(&seg, &digest, tx_stage_output - 1, two_entry_bytes)
+                .unwrap_err();
         assert!(
             err_tx.contains("SEGMENT_OUTPUT_MAX"),
             "expected tx-stage unified output cap error, got: {err_tx}"
         );
 
         // View cache budget allowing only 1 entry fails on the 2nd cached key.
-        let err_vc = decode_xrph_segment_with_limits(&seg, &digest, 30, one_entry_bytes)
-            .unwrap_err();
+        let err_vc =
+            decode_xrph_segment_with_limits(&seg, &digest, total_output, one_entry_bytes)
+                .unwrap_err();
         assert!(
             err_vc.contains("VIEW_CACHE_MAX"),
             "expected VIEW_CACHE_MAX error, got: {err_vc}"
         );
+    }
+
+    #[test]
+    fn decode_xrph_segment_charges_zero_header_view_cache_and_zero_byte_tx_overhead() {
+        // (1) hc = 0, empty shape, 256 distinct patch keys must trip VIEW_CACHE_MAX (1024).
+        {
+            let mut tx_raw = Vec::new();
+            push_var(&mut tx_raw, 1);
+            tx_raw.extend_from_slice(&1u32.to_le_bytes());
+            push_blob(&mut tx_raw, b"");
+            push_var(&mut tx_raw, 0);
+
+            let mut dict_raw = Vec::new();
+            dict_raw.extend_from_slice(b"XHD2");
+            push_var(&mut dict_raw, 0); // hc = 0
+            push_var(&mut dict_raw, 0); // vc = 0
+            push_var(&mut dict_raw, 256); // idc = 256
+            for _ in 0..256 {
+                dict_raw.push(0);
+                dict_raw.extend_from_slice(&[0u8; 32]);
+            }
+            push_var(&mut dict_raw, 0); // ac = 0
+            push_var(&mut dict_raw, 1); // sc = 1
+            push_var(&mut dict_raw, 0); // empty shape
+
+            let mut hist_raw = Vec::new();
+            push_var(&mut hist_raw, 1);
+            push_var(&mut hist_raw, 0); // mc = 0
+            push_var(&mut hist_raw, 256); // pc = 256
+            for kid in 0..256u64 {
+                push_var(&mut hist_raw, kid);
+                push_var(&mut hist_raw, 1); // len > 0
+                hist_raw.push(1); // skip_view
+                push_var(&mut hist_raw, 0); // sh_idx = 0 (empty shape, 0 mask bytes)
+            }
+
+            let sections = vec![
+                (dict_raw.len() as u32, zstd_compress(&dict_raw)),
+                (tx_raw.len() as u32, zstd_compress(&tx_raw)),
+                (hist_raw.len() as u32, zstd_compress(&hist_raw)),
+            ];
+            let (seg, digest) =
+                build_synthetic_xrph_segment(2, 1, 1, 1, &[(1, 1, 0, 0)], &sections);
+            let err = decode_xrph_segment_with_limits(&seg, &digest, 65_536, 1024).unwrap_err();
+            assert!(err.contains("VIEW_CACHE_MAX"), "unexpected error: {err}");
+        }
+
+        // (2) 1 ledger with 1,000 empty 0-byte txs and 0-byte metadata must trip SEGMENT_OUTPUT_MAX (4096).
+        {
+            const TXS: usize = 1_000;
+            let mut tx_raw = Vec::new();
+            push_var(&mut tx_raw, 1);
+            tx_raw.extend_from_slice(&1u32.to_le_bytes());
+            push_blob(&mut tx_raw, b"");
+            push_var(&mut tx_raw, TXS as u64);
+            for _ in 0..TXS {
+                push_blob(&mut tx_raw, b"");
+            }
+
+            let mut dict_raw = Vec::new();
+            dict_raw.extend_from_slice(b"XHD2");
+            for _ in 0..5 {
+                push_var(&mut dict_raw, 0);
+            }
+
+            let mut hist_raw = Vec::new();
+            push_var(&mut hist_raw, 1);
+            push_var(&mut hist_raw, TXS as u64);
+            for i in 0..TXS {
+                push_var(&mut hist_raw, i as u64);
+                push_var(&mut hist_raw, 0); // len = 0
+                hist_raw.push(0); // tag 0 raw
+                push_blob(&mut hist_raw, b"");
+            }
+            push_var(&mut hist_raw, 0); // pc = 0
+
+            let sections = vec![
+                (dict_raw.len() as u32, zstd_compress(&dict_raw)),
+                (tx_raw.len() as u32, zstd_compress(&tx_raw)),
+                (hist_raw.len() as u32, zstd_compress(&hist_raw)),
+            ];
+            let (seg, digest) =
+                build_synthetic_xrph_segment(2, 1, 1, 1, &[(1, 1, 0, TXS as u32)], &sections);
+            let err = decode_xrph_segment_with_limits(&seg, &digest, 4096, 65_536).unwrap_err();
+            assert!(err.contains("SEGMENT_OUTPUT_MAX"), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn decode_xrph_segment_rejects_tx_count_mismatch() {
+        let mut tx_raw = Vec::new();
+        push_var(&mut tx_raw, 1);
+        tx_raw.extend_from_slice(&1u32.to_le_bytes());
+        push_blob(&mut tx_raw, b"H");
+        push_var(&mut tx_raw, 0); // decoded 0 txs
+
+        let mut dict_raw = Vec::new();
+        dict_raw.extend_from_slice(b"XHD2");
+        for _ in 0..5 {
+            push_var(&mut dict_raw, 0);
+        }
+
+        let mut hist_raw = Vec::new();
+        push_var(&mut hist_raw, 1);
+        push_var(&mut hist_raw, 0);
+        push_var(&mut hist_raw, 0);
+
+        let sections = vec![
+            (dict_raw.len() as u32, zstd_compress(&dict_raw)),
+            (tx_raw.len() as u32, zstd_compress(&tx_raw)),
+            (hist_raw.len() as u32, zstd_compress(&hist_raw)),
+        ];
+        // Declare p.tx_count = 4096 while actual decoded tx count is 0.
+        let (seg, digest) =
+            build_synthetic_xrph_segment(2, 1, 1, 1, &[(1, 1, 0, 4096)], &sections);
+        let err = decode_xrph_segment(&seg, &digest).unwrap_err();
+        assert!(err.contains("tx_count mismatch"), "unexpected error: {err}");
     }
 }

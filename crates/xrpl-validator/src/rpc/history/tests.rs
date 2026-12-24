@@ -2247,6 +2247,146 @@ fn account_tx_from_store_enforces_tx_store_scan_gate() {
 }
 
 #[test]
+fn book_changes_ledger_and_transaction_entry_respect_scan_gate_and_do_not_thrash_cache() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use xrpl_nodestore::{
+        save_ledger_header_and_tx_map, MemoryNodeStore, NodeObject, NodeStore, NodeStoreError,
+    };
+    use xrpl_shamap::{compute_ledger_header_hash, LedgerHeader, SHAMap, SHAMapKind};
+
+    struct CountingStore {
+        inner: MemoryNodeStore,
+        fetches: AtomicUsize,
+    }
+    impl NodeStore for CountingStore {
+        fn store(&self, obj: NodeObject) -> Result<(), NodeStoreError> {
+            self.inner.store(obj)
+        }
+        fn fetch(&self, hash: &[u8; 32]) -> Result<Option<NodeObject>, NodeStoreError> {
+            self.fetches.fetch_add(1, Ordering::Relaxed);
+            self.inner.fetch(hash)
+        }
+        fn store_batch(&self, objs: &[NodeObject]) -> Result<(), NodeStoreError> {
+            self.inner.store_batch(objs)
+        }
+    }
+
+    let store = CountingStore {
+        inner: MemoryNodeStore::new(),
+        fetches: AtomicUsize::new(0),
+    };
+    let make_ledger = |seq: u32| -> (Hash256, LedgerHeader, SHAMap, Hash256) {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, 0).unwrap();
+        tx.set_account(sf::ACCOUNT, AccountId::from_bytes([0x51; 20]))
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        let tx_bytes = serialize(&tx).unwrap();
+        let tx_hash = xrpl_codec::transaction_id(&tx).unwrap();
+        let mut meta = STObject::new();
+        meta.set_u8(sf::TRANSACTION_RESULT, 0).unwrap();
+        meta.set_u32(sf::TRANSACTION_INDEX, 0).unwrap();
+        let meta_bytes = serialize(&meta).unwrap();
+        let mut payload = Vec::new();
+        write_vl(&tx_bytes, &mut payload).unwrap();
+        write_vl(&meta_bytes, &mut payload).unwrap();
+        let mut tx_map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        tx_map.put(tx_hash.0, payload).unwrap();
+        let mut hdr = LedgerHeader {
+            ledger_seq: seq,
+            tx_hash: tx_map.root_hash(),
+            ..LedgerHeader::default()
+        };
+        hdr.hash = compute_ledger_header_hash(&hdr);
+        save_ledger_header_and_tx_map(&store.inner, &hdr, &tx_map).unwrap();
+        (Hash256(hdr.hash), hdr, tx_map, tx_hash)
+    };
+
+    let (old_hash, _, _, old_tx_hash) = make_ledger(10);
+
+    // 1. Saturating TxStoreScanGate rejects uncached book_changes, ledger, and transaction_entry.
+    let gate = super::tx::TxStoreScanGate::new();
+    let permits: Vec<_> = (0..super::tx::MAX_CONCURRENT_UNINDEXED_TX_SCANS)
+        .map(|_| {
+            gate.try_acquire(super::tx::MAX_CONCURRENT_UNINDEXED_TX_SCANS)
+                .unwrap()
+        })
+        .collect();
+    let cold_cache = RecentTxCache::default();
+
+    let e1 = super::tx::book_changes_from_store_with_gate(&store, &cold_cache, old_hash, true, &gate)
+        .expect_err("saturated gate must reject uncached book_changes");
+    let e2 = super::tx::ledger_with_txs_from_store_with_gate(
+        &store,
+        old_hash,
+        &cold_cache,
+        true,
+        0,
+        &json!({ "transactions": true }),
+        &gate,
+    )
+    .expect_err("saturated gate must reject uncached ledger");
+    let e3 = super::tx::transaction_entry_from_store_with_gate(
+        &store,
+        &cold_cache,
+        old_hash,
+        old_tx_hash,
+        true,
+        &json!({}),
+        &gate,
+    )
+    .expect_err("saturated gate must reject uncached transaction_entry");
+    assert_eq!(e1.error, "tooBusy");
+    assert_eq!(e2.error, "tooBusy");
+    assert_eq!(e3.error, "tooBusy");
+    assert_eq!(store.fetches.load(Ordering::Relaxed), 0);
+    drop(permits);
+
+    // 2. Historical lookups >128 ledgers behind tip must not evict hot tip entries from RecentTxCache.
+    let hot_cache = RecentTxCache::default();
+    let mut oldest_hot_hash = Hash256([0u8; 32]);
+    for seq in 150u32..278u32 {
+        let (h, hdr, map, _) = make_ledger(seq);
+        if seq == 150 {
+            oldest_hot_hash = h;
+        }
+        hot_cache.insert_if_absent(h, hdr, map);
+    }
+
+    let _ = ledger_with_txs_from_store(
+        &store,
+        old_hash,
+        &hot_cache,
+        true,
+        0,
+        &json!({ "transactions": true }),
+    )
+    .unwrap()
+    .unwrap();
+    let _ = transaction_entry_from_store(
+        &store,
+        &hot_cache,
+        old_hash,
+        old_tx_hash,
+        true,
+        &json!({}),
+    )
+    .unwrap();
+    let _ = book_changes_from_store(&store, &hot_cache, old_hash, true)
+        .unwrap()
+        .unwrap();
+
+    assert!(
+        try_ledger_with_txs_cached(&hot_cache, &oldest_hot_hash, true, 0, &json!({})).is_some(),
+        "historical lookups >128 ledgers behind tip must not evict hot tip entries"
+    );
+    assert!(
+        try_ledger_with_txs_cached(&hot_cache, &old_hash, true, 0, &json!({})).is_none(),
+        "historical ledger >128 ledgers behind tip must not be inserted into RecentTxCache"
+    );
+}
+
+#[test]
 fn tx_lookup_hash_to_ctid_roundtrip_on_non_mainnet_cold_and_warm() {
     use xrpl_nodestore::{save_ledger_header_and_tx_map, MemoryNodeStore};
     use xrpl_shamap::{compute_ledger_header_hash, LedgerHeader, SHAMap, SHAMapKind};

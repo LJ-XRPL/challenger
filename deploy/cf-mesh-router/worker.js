@@ -1222,7 +1222,7 @@ function sanitizeWsErrorResponse(resp) {
             signal: AbortSignal.timeout(3500),
           });
           const rtt = Date.now() - t0;
-          if (resp.status === 101 || resp.webSocket) {
+          if (resp.status === 101 && Boolean(resp.webSocket)) {
             const reward = clamp(1.0 - rtt / 1000, 0.05, 1.0);
             updateBandit(cand.node.id, cand.x, reward, rtt, true);
             return trustedCore ? resp : sanitizeWsUpgradeResponse(resp, request);
@@ -1512,6 +1512,7 @@ function sanitizeWsErrorResponse(resp) {
           out.headers.set("Access-Control-Allow-Origin", "*");
           return out;
         }
+        try { await resp.body?.cancel(); } catch {}
         updateBandit(cand.node.id, cand.x, -1.0, rtt, false);
       } catch {
         updateBandit(cand.node.id, cand.x, -1.0, Date.now() - t0, false);
@@ -1520,7 +1521,13 @@ function sanitizeWsErrorResponse(resp) {
 
     return new Response(JSON.stringify({ error: "all_relays_unreachable" }), {
       status: 503,
-      headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+      headers: {
+        "Content-Type": "application/json",
+        "Access-Control-Allow-Origin": "*",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'",
+      },
     });
   },
 };

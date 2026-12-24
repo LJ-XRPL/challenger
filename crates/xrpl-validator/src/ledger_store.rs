@@ -196,6 +196,55 @@ pub(crate) enum StoreJobKind {
     Closed,
 }
 
+/// Off-loop handle that resolves a Bonneville [`xrpl_bonneville::StateSnapshot`]
+/// without performing synchronous `TxLedgerStore` disk I/O or locking `Mutex<FlatState>`
+/// on the consensus event loop.
+pub(crate) struct DeferredBonnevilleSnapshot {
+    hash: Hash256,
+    expected_seq: Option<u32>,
+    cached_header: Option<LedgerHeader>,
+    validated: bool,
+    store: Arc<dyn NodeStore>,
+    flat: Arc<Mutex<FlatState>>,
+}
+
+impl DeferredBonnevilleSnapshot {
+    #[must_use]
+    pub(crate) fn hash(&self) -> Hash256 {
+        self.hash
+    }
+
+    #[must_use]
+    pub(crate) fn resolve(
+        self,
+    ) -> Option<(LedgerHeader, Arc<xrpl_bonneville::StateSnapshot>, bool)> {
+        let mut header = if let Some(h) = self.cached_header {
+            h
+        } else {
+            let obj = self.store.fetch(&self.hash.0).ok().flatten()?;
+            if obj.object_type != NodeObjectType::HotLedger {
+                return None;
+            }
+            let h = LedgerHeader::decode_prefixed(&obj.data, false).ok()?;
+            if h.hash != self.hash.0 {
+                return None;
+            }
+            h
+        };
+        if self.expected_seq.is_some_and(|seq| header.ledger_seq != seq) {
+            return None;
+        }
+        header.accepted = true;
+        header.validated = self.validated;
+        let guard = self.flat.lock().ok()?;
+        let snap = guard.snapshot_at(header.ledger_seq)?;
+        if snap.root_hash() != header.account_hash {
+            return None;
+        }
+        Some((header, snap, self.validated))
+    }
+}
+
 /// Self-contained ledger ready to be persisted off the node event loop.
 pub(crate) struct PreparedLedgerStore {
     pub kind: StoreJobKind,
@@ -1437,6 +1486,32 @@ impl LedgerManager {
                 Some((header, snap))
             })
             .collect()
+    }
+
+    /// Returns a lazy off-loop handle that resolves the ledger header (from RAM cache or
+    /// `TxLedgerStore`) and acquires `Mutex<FlatState>` strictly off the consensus event loop.
+    #[must_use]
+    pub(crate) fn deferred_state_snapshot_for_hash(
+        &self,
+        hash: Hash256,
+        expected_seq: Option<u32>,
+        validated: bool,
+    ) -> Option<DeferredBonnevilleSnapshot> {
+        let flat = self.flat.as_ref().map(Arc::clone)?;
+        let cached_header = self
+            .snapshots_by_hash
+            .get(&hash)
+            .or_else(|| self.pending_persist.get(&hash))
+            .map(|s| s.header.clone())
+            .or_else(|| self.flat_tx_cache.get(&hash).map(|(h, _)| h.clone()));
+        Some(DeferredBonnevilleSnapshot {
+            hash,
+            expected_seq,
+            cached_header,
+            validated,
+            store: Arc::clone(&self.store),
+            flat,
+        })
     }
 
     /// Captures an immutable, lock-free Bonneville [`xrpl_bonneville::StateSnapshot`] for the

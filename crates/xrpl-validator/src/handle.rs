@@ -976,6 +976,12 @@ impl ValidatorHandle {
                     if let Some(res) = inline_hit {
                         return res;
                     }
+                    let sim_permit = if method == "simulate" {
+                        crate::rpc::simulate::validate_simulate_tx_blob_cap(&params)?;
+                        Some(crate::rpc::simulate::acquire_simulate_permit()?)
+                    } else {
+                        None
+                    };
                     let method_owned = method.to_owned();
                     let params_owned = params;
                     let rules = tip.rules.clone();
@@ -1008,7 +1014,7 @@ impl ValidatorHandle {
                             true,
                             &params_owned,
                         ),
-                        "simulate" => crate::rpc::simulate::simulate_from_snapshot(
+                        "simulate" => crate::rpc::simulate::simulate_from_snapshot_with_permit(
                             &header,
                             snap,
                             rules,
@@ -1016,6 +1022,7 @@ impl ValidatorHandle {
                             network_id,
                             true,
                             &params_owned,
+                            sim_permit.as_ref().expect("simulate permit acquired"),
                         ),
                         "ledger_entry" => history_rpc::ledger_entry_from_snapshot(
                             &header,

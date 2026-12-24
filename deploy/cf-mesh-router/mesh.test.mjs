@@ -841,3 +841,33 @@ test('R2 /archive/ledgers_v3 and /archive/state_v3 return 502 upstream_storage_e
   }
 })
 
+test('WS 101 without resp.webSocket fails over to core relay and penalizes community relay', async () => {
+  let cancelled = 0
+  const { send, calls } = await fixture([community], n => {
+    if (n === 1) {
+      return { status: 101, headers: new Headers(), body: { cancel: async () => { cancelled++ } } }
+    }
+    return upgrade
+  })
+  const resp = await send('/ws', { headers: { Upgrade: 'websocket' } })
+  assert.equal(resp.status, 101)
+  assert.equal(resp.webSocket, upgrade.webSocket)
+  assert.equal(cancelled, 1)
+  assert.match(calls[1].url.hostname, /\.lukejudges\.com$/)
+})
+
+test('HTTP failover cancels 5xx response bodies and sets security headers on 503', async () => {
+  let cancelled = 0
+  const { send } = await fixture([community], () => ({
+    status: 503,
+    headers: new Headers({ 'Content-Type': 'application/json' }),
+    body: { cancel: async () => { cancelled++ } },
+  }))
+  const resp = await send('/health')
+  assert.equal(resp.status, 503)
+  assert.ok(cancelled >= 2, 'every 5xx upstream body must be cancelled')
+  assert.equal(resp.headers.get('Cache-Control'), 'no-store')
+  assert.equal(resp.headers.get('X-Content-Type-Options'), 'nosniff')
+  assert.equal(resp.headers.get('Content-Security-Policy'), "default-src 'none'")
+})
+

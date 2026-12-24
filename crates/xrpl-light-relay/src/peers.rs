@@ -510,6 +510,21 @@ pub(super) async fn run_peer_connector(state: Arc<AppState>) {
     }
 }
 
+fn record_consensus_dedup(
+    queue: &mut VecDeque<Hash256>,
+    set: &mut HashSet<Hash256>,
+    key: Hash256,
+) {
+    if set.insert(key) {
+        if queue.len() >= DEDUP_CAPACITY {
+            if let Some(old) = queue.pop_front() {
+                set.remove(&old);
+            }
+        }
+        queue.push_back(key);
+    }
+}
+
 fn check_proof_response_bounds(resp: &TMProofPathResponse) -> bool {
     if resp.path.len() > MAX_PROOF_NODES {
         return false;
@@ -571,7 +586,9 @@ pub(super) async fn run_overlay_loop(
     mut event_rx: xrpl_overlay::OverlayEventReceiver,
 ) {
     let mut seen_validations: VecDeque<Hash256> = VecDeque::with_capacity(DEDUP_CAPACITY);
-    let mut seen_set: HashSet<Hash256> = HashSet::with_capacity(DEDUP_CAPACITY);
+    let mut seen_validation_set: HashSet<Hash256> = HashSet::with_capacity(DEDUP_CAPACITY);
+    let mut seen_proposals: VecDeque<Hash256> = VecDeque::with_capacity(DEDUP_CAPACITY);
+    let mut seen_proposal_set: HashSet<Hash256> = HashSet::with_capacity(DEDUP_CAPACITY);
     let mut requested_headers: HashMap<Hash256, Instant> = HashMap::new();
     let mut received_headers: VecDeque<Hash256> = VecDeque::with_capacity(256);
     let mut received_header_set: HashSet<Hash256> = HashSet::with_capacity(256);
@@ -627,6 +644,10 @@ pub(super) async fn run_overlay_loop(
                         if total_len > 1024 {
                             continue;
                         }
+                        let dedup_key = prop.suppression_id();
+                        if seen_proposal_set.contains(&dedup_key) {
+                            continue;
+                        }
                         let mut payload = Vec::with_capacity(total_len);
                         payload.extend_from_slice(&prop.propose_seq.to_be_bytes());
                         payload.extend_from_slice(&prop.close_time.to_be_bytes());
@@ -636,33 +657,29 @@ pub(super) async fn run_overlay_loop(
                         payload.extend_from_slice(&prop.node_pub_key);
                         payload.extend_from_slice(&(prop.signature.len() as u16).to_be_bytes());
                         payload.extend_from_slice(&prop.signature);
-                        let dedup_key = Hash256(xrpl_crypto::sha512_half(&payload));
-                        if seen_set.insert(dedup_key) {
-                            if seen_validations.len() >= DEDUP_CAPACITY {
-                                if let Some(old) = seen_validations.pop_front() {
-                                    seen_set.remove(&old);
-                                }
-                            }
-                            seen_validations.push_back(dedup_key);
-                            let allow_prop = {
-                                let mut ev = state.edge_verifier.write().await;
-                                if ev.unl_count() == 0 {
-                                    false
-                                } else {
-                                    match ev.verify_proposal_bytes(&payload) {
-                                        Ok(r) => r.valid_sig && r.in_unl,
-                                        Err(_) => false,
-                                    }
-                                }
-                            };
-                            if !allow_prop {
-                                state.non_unl_filtered.fetch_add(1, Ordering::Relaxed);
+                        let allow_prop = {
+                            let mut ev = state.edge_verifier.write().await;
+                            if ev.unl_count() == 0 {
+                                false
                             } else {
-                                state.proposals_relayed.fetch_add(1, Ordering::Relaxed);
-                                let _ = state.broadcast_tx.send(BroadcastItem::Proposal(
-                                    pack_binary_frame(0x04, &payload),
-                                ));
+                                match ev.verify_proposal_bytes(&payload) {
+                                    Ok(r) => r.valid_sig && r.in_unl,
+                                    Err(_) => false,
+                                }
                             }
+                        };
+                        if !allow_prop {
+                            state.non_unl_filtered.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            record_consensus_dedup(
+                                &mut seen_proposals,
+                                &mut seen_proposal_set,
+                                dedup_key,
+                            );
+                            state.proposals_relayed.fetch_add(1, Ordering::Relaxed);
+                            let _ = state.broadcast_tx.send(BroadcastItem::Proposal(
+                                pack_binary_frame(0x04, &payload),
+                            ));
                         }
                     }
                 }
@@ -671,63 +688,64 @@ pub(super) async fn run_overlay_loop(
                         state.non_unl_filtered.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
-                    let key = val.key();
-                    if seen_set.insert(key) {
-                        if seen_validations.len() >= DEDUP_CAPACITY {
-                            if let Some(old) = seen_validations.pop_front() {
-                                seen_set.remove(&old);
-                            }
-                        }
-                        seen_validations.push_back(key);
-
-                        let verdict = {
-                            let mut ev = state.edge_verifier.write().await;
-                            if ev.unl_count() == 0 {
-                                None
-                            } else {
-                                match ev.verify_validation_bytes(&val.validation) {
-                                    Ok(r) if r.valid_sig && r.on_unl => {
-                                        let is_surplus = r.quorum_required > 0
-                                            && r.quorum_count > r.quorum_required + 2;
-                                        let verified_hdr_seq = if r.quorum_met {
-                                            let mut lh_arr = [0u8; 32];
-                                            if hex::decode_to_slice(&r.ledger_hash, &mut lh_arr)
-                                                .is_ok()
-                                            {
-                                                ev.header_by_hash(&lh_arr)
-                                                    .map(|h| h.ledger_seq)
-                                                    .or_else(|| {
-                                                        ev.latest_quorum_tip()
-                                                            .filter(|(h, seq)| {
-                                                                *h == lh_arr && *seq > 0
-                                                            })
-                                                            .map(|(_, seq)| seq)
-                                                    })
-                                            } else {
-                                                None
-                                            }
+                    let key = val.signing_key().unwrap_or_else(|_| val.key());
+                    if seen_validation_set.contains(&key) {
+                        continue;
+                    }
+                    let verdict = {
+                        let mut ev = state.edge_verifier.write().await;
+                        if ev.unl_count() == 0 {
+                            None
+                        } else {
+                            match ev.verify_validation_bytes(&val.validation) {
+                                Ok(r) if r.valid_sig && r.on_unl => {
+                                    let is_surplus = r.quorum_required > 0
+                                        && r.quorum_count > r.quorum_required + 2;
+                                    let verified_hdr_seq = if r.quorum_met {
+                                        let mut lh_arr = [0u8; 32];
+                                        if hex::decode_to_slice(&r.ledger_hash, &mut lh_arr)
+                                            .is_ok()
+                                        {
+                                            ev.header_by_hash(&lh_arr)
+                                                .map(|h| h.ledger_seq)
+                                                .or_else(|| {
+                                                    ev.latest_quorum_tip()
+                                                        .filter(|(h, seq)| {
+                                                            *h == lh_arr && *seq > 0
+                                                        })
+                                                        .map(|(_, seq)| seq)
+                                                })
                                         } else {
                                             None
-                                        };
-                                        Some((
-                                            r.ledger_hash,
-                                            r.signing_key,
-                                            r.quorum_met,
-                                            is_surplus,
-                                            verified_hdr_seq,
-                                        ))
-                                    }
-                                    _ => None,
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    Some((
+                                        r.ledger_hash,
+                                        r.signing_key,
+                                        r.quorum_met,
+                                        is_surplus,
+                                        verified_hdr_seq,
+                                    ))
                                 }
+                                _ => None,
                             }
-                        };
+                        }
+                    };
 
-                        let Some((lh_hex, signing_key_hex, quorum_met, surplus, verified_hdr_seq)) =
-                            verdict
-                        else {
-                            state.non_unl_filtered.fetch_add(1, Ordering::Relaxed);
-                            continue;
-                        };
+                    let Some((lh_hex, signing_key_hex, quorum_met, surplus, verified_hdr_seq)) =
+                        verdict
+                    else {
+                        state.non_unl_filtered.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    };
+
+                    record_consensus_dedup(
+                        &mut seen_validations,
+                        &mut seen_validation_set,
+                        key,
+                    );
 
                         let mut lh_bytes = [0u8; 32];
                         if hex::decode_to_slice(&lh_hex, &mut lh_bytes).is_err() {
@@ -815,7 +833,6 @@ pub(super) async fn run_overlay_loop(
                             bytes: frame,
                             surplus,
                         });
-                    }
                 }
                 PeerMessage::Manifests(manifests) => {
                     let mut accepted_frames = Vec::new();
@@ -1137,6 +1154,7 @@ async fn handle_proof_ledger_data_with_verdict(
         TMLedgerMapType::LmTransaction => TMLedgerInfoType::LiTxNode,
     };
     if data.info_type != expected_info_type || data.ledger_hash != proof_key.0 {
+        penalize_bad_proof_peer(state, cookie, peer_id, sent_at);
         return;
     }
     let pending_matches_gen = state
@@ -2263,5 +2281,127 @@ mod tests {
             state.pending_proofs.lock().unwrap().contains_key(&proof_key),
             "gen=2 pending_proofs entry must remain intact"
         );
+    }
+
+    #[tokio::test]
+    async fn r9_mismatched_info_type_or_ledger_hash_penalizes_peer_and_wakes_waiter() {
+        let (state, _rx) = make_test_relay_state(vec![], 4).await;
+        let ledger_hash = Hash256([0x41; 32]);
+        let wrong_hash = Hash256([0x42; 32]);
+        let key = Hash256([0x43; 32]);
+        let proof_key: ProofKey = (ledger_hash, key, TMLedgerMapType::LmAccountState);
+        let peer = PeerId(77);
+
+        for (cookie, info_type, resp_hash) in [
+            (9301u32, TMLedgerInfoType::LiBase, ledger_hash),
+            (9302u32, TMLedgerInfoType::LiAsNode, wrong_hash),
+        ] {
+            let (tx, mut rx) = oneshot::channel();
+            state
+                .pending_proofs
+                .lock()
+                .unwrap()
+                .insert(proof_key, (cookie as u64, vec![tx]));
+            let mut queried = HashMap::new();
+            queried.insert(peer, Instant::now());
+            state.cookie_to_proof.lock().unwrap().insert(
+                cookie,
+                CookieProofEntry {
+                    proof_key,
+                    generation: cookie as u64,
+                    queried_peers: queried,
+                    fallback_pending: false,
+                    last_error_resp: None,
+                    unverified_resp: None,
+                },
+            );
+            handle_proof_ledger_data_with_verdict(
+                &state,
+                peer,
+                xrpl_overlay::messages::TMLedgerData {
+                    ledger_hash: resp_hash,
+                    ledger_seq: 95_000_000,
+                    info_type,
+                    nodes: vec![],
+                    request_cookie: Some(cookie),
+                    error: None,
+                },
+                None,
+            )
+            .await;
+            assert!(
+                !state.cookie_to_proof.lock().unwrap().contains_key(&cookie),
+                "mismatched reply must complete and remove cookie {cookie}"
+            );
+            assert!(
+                rx.try_recv().is_ok(),
+                "mismatched reply must immediately wake pending waiter"
+            );
+        }
+        let sk = NodePrivateKey::from_secret_key(SecretKey::random());
+        let pk = sk.derive_public_key(KeyType::Secp256k1).unwrap();
+        let info = xrpl_overlay::PeerInfo {
+            id: peer,
+            addr: "203.0.113.8:51235".parse().unwrap(),
+            direction: xrpl_overlay::PeerDirection::Outbound,
+            tls: true,
+            tls_version: Some("TLSv1.3".to_owned()),
+            user_agent: None,
+            state: xrpl_overlay::PeerState::Active,
+            protocol_version: xrpl_overlay::ProtocolVersion { major: 2, minor: 1 },
+            public_key: pk,
+            closed_ledger: None,
+            previous_ledger: None,
+            ledger_seq: None,
+            node_status: None,
+            tracking: xrpl_overlay::TrackingState::Diverged,
+            latency: None,
+        };
+        let evicted = state
+            .peer_model
+            .lock()
+            .unwrap()
+            .worst_eviction_candidate(&[info], 110.0, |_| false);
+        assert!(
+            matches!(evicted, Some((id, _)) if id == peer),
+            "peer must be marked toxic/evictable after 2 mismatched proof replies, got {evicted:?}"
+        );
+    }
+
+    #[test]
+    fn r9_propose_set_suppression_id_normalizes_and_dedup_bounds() {
+        // Low-S (r=1, s=1) and high-S twin (r=1, s=n-1) for secp256k1 order n.
+        let low_s = vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01];
+        let mut high_s = vec![0x30, 0x26, 0x02, 0x01, 0x01, 0x02, 0x21, 0x00];
+        high_s.extend_from_slice(&[
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFE, 0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C,
+            0xD0, 0x36, 0x41, 0x40,
+        ]);
+        let mut prop = xrpl_overlay::messages::TMProposeSet {
+            propose_seq: 1,
+            current_tx_hash: Hash256([0x11; 32]),
+            node_pub_key: vec![0x02; 33],
+            close_time: 100,
+            signature: low_s,
+            previous_ledger: Hash256([0x22; 32]),
+            added_transactions: vec![],
+            removed_transactions: vec![],
+            checked_signature: Some(false),
+            sig_preverified: false,
+            hops: Some(0),
+        };
+        let id1 = prop.suppression_id();
+        prop.signature = high_s;
+        assert_eq!(
+            id1,
+            prop.suppression_id(),
+            "suppression_id must normalize high-S ECDSA twin to identical dedup key"
+        );
+        let mut q = VecDeque::new();
+        let mut s = HashSet::new();
+        record_consensus_dedup(&mut q, &mut s, id1);
+        assert!(s.contains(&id1));
+        assert_eq!(q.len(), 1);
     }
 }

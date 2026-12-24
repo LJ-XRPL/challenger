@@ -762,6 +762,10 @@ fn sanitize_forwarded_rpc_params(
     ws_req: &serde_json::Value,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut param_obj = serde_json::Map::new();
+    let max_limit: u64 = match ws_req.get("command").and_then(|v| v.as_str()) {
+        Some("nft_buy_offers" | "nft_sell_offers") => 500,
+        _ => 400,
+    };
     if let Some(obj) = ws_req.as_object() {
         for (k, v) in obj {
             if matches!(
@@ -789,7 +793,7 @@ fn sanitize_forwarded_rpc_params(
             }
             if k == "limit" {
                 if let Some(n) = v.as_u64() {
-                    param_obj.insert(k.clone(), serde_json::json!(n.min(400)));
+                    param_obj.insert(k.clone(), serde_json::json!(n.min(max_limit)));
                 }
                 continue;
             }
@@ -865,7 +869,12 @@ fn is_heavy_hub_rpc(cmd: &str, ws_req: &serde_json::Value) -> bool {
         || ((cmd == "gateway_balances"
             || cmd == "account_currencies"
             || cmd == "noripple_check"
-            || cmd == "book_offers")
+            || cmd == "book_offers"
+            || cmd == "get_aggregate_price"
+            || cmd == "nft_buy_offers"
+            || cmd == "nft_sell_offers"
+            || cmd == "account_offers"
+            || cmd == "account_channels")
             && is_historical)
         || (cmd == "account_objects"
             && is_historical
@@ -938,10 +947,14 @@ fn rewrite_synthetic_open_pack_marker_for_hub(
     tip_seq: u32,
     param_obj: &mut serde_json::Map<String, serde_json::Value>,
 ) {
-    if cmd != "account_tx" || tip_seq == 0 {
+    if !matches!(cmd, "account_tx" | "nft_history") || tip_seq == 0 {
         return;
     }
-    let Ok(p) = parse_account_tx_params(ws_req) else {
+    let Ok(p) = (if cmd == "nft_history" {
+        parse_nft_history_params(ws_req)
+    } else {
+        parse_account_tx_params(ws_req)
+    }) else {
         return;
     };
     let open_pack_base = (tip_seq / 1_000) * 1_000;
@@ -1161,6 +1174,24 @@ async fn try_lakehouse_state_rpc(
             RpcBackend::Lakehouse,
         )
     };
+    let slow_down = || {
+        (
+            build_rpc_error_envelope(id, "slowDown", "relay busy; try again shortly", None),
+            RpcBackend::Relay,
+        )
+    };
+    let map_res = |res: Result<Option<serde_json::Value>, String>| match res {
+        Ok(Some(v)) => Some(ok(v)),
+        Err(e) if e.contains("concurrency") => Some(slow_down()),
+        _ => None,
+    };
+    let clamped_limit = |default: u64| {
+        ws_req
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(default)
+            .min(400) as usize
+    };
     match cmd {
         "account_info" => {
             let unsupported = ws_req
@@ -1175,18 +1206,14 @@ async fn try_lakehouse_state_rpc(
                 return None;
             }
             let acct = ws_req.get("account").and_then(|v| v.as_str())?;
-            lh.handle_account_info_rpc(acct, seq, tip_seq)
-                .await
-                .ok()
-                .flatten()
-                .map(ok)
+            map_res(lh.handle_account_info_rpc(acct, seq, tip_seq).await)
         }
         "account_lines" => {
             if ws_req.get("peer").is_some() {
                 return None;
             }
             let acct = ws_req.get("account").and_then(|v| v.as_str())?;
-            let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+            let limit = clamped_limit(200);
             let marker = ws_req.get("marker");
             match lh
                 .handle_account_lines_rpc(acct, seq, limit, marker, tip_seq)
@@ -1197,6 +1224,7 @@ async fn try_lakehouse_state_rpc(
                     build_rpc_error_envelope(id, "invalidParams", "Invalid marker.", None),
                     RpcBackend::Relay,
                 )),
+                Err(e) if e.contains("concurrency") => Some(slow_down()),
                 _ => None,
             }
         }
@@ -1214,6 +1242,7 @@ async fn try_lakehouse_state_rpc(
                 ),
                 RpcBackend::Lakehouse,
             )),
+            Err(e) if e.contains("concurrency") => Some(slow_down()),
             _ => None,
         },
         "account_objects" => {
@@ -1225,7 +1254,7 @@ async fn try_lakehouse_state_rpc(
                 return None;
             }
             let acct = ws_req.get("account").and_then(|v| v.as_str())?;
-            let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+            let limit = clamped_limit(200);
             let obj_type = ws_req.get("type").and_then(|v| v.as_str());
             let marker = ws_req.get("marker");
             match lh
@@ -1237,12 +1266,13 @@ async fn try_lakehouse_state_rpc(
                     build_rpc_error_envelope(id, "invalidParams", "Invalid marker.", None),
                     RpcBackend::Relay,
                 )),
+                Err(e) if e.contains("concurrency") => Some(slow_down()),
                 _ => None,
             }
         }
         "account_offers" => {
             let acct = ws_req.get("account").and_then(|v| v.as_str())?;
-            let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+            let limit = clamped_limit(200);
             let marker = ws_req.get("marker");
             match lh
                 .handle_account_offers_rpc(acct, seq, limit, marker, tip_seq)
@@ -1253,6 +1283,7 @@ async fn try_lakehouse_state_rpc(
                     build_rpc_error_envelope(id, "invalidParams", "Invalid marker.", None),
                     RpcBackend::Relay,
                 )),
+                Err(e) if e.contains("concurrency") => Some(slow_down()),
                 _ => None,
             }
         }
@@ -1262,14 +1293,10 @@ async fn try_lakehouse_state_rpc(
             }
             let a1 = ws_req.get("asset")?;
             let a2 = ws_req.get("asset2")?;
-            lh.handle_amm_info_rpc(a1, a2, seq, tip_seq)
-                .await
-                .ok()
-                .flatten()
-                .map(ok)
+            map_res(lh.handle_amm_info_rpc(a1, a2, seq, tip_seq).await)
         }
         "ledger_data" => {
-            let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(64) as usize;
+            let limit = clamped_limit(64);
             let marker = ws_req.get("marker");
             let binary = ws_req
                 .get("binary")
@@ -1284,6 +1311,7 @@ async fn try_lakehouse_state_rpc(
                     build_rpc_error_envelope(id, "invalidParams", "Invalid marker.", None),
                     RpcBackend::Relay,
                 )),
+                Err(e) if e.contains("concurrency") => Some(slow_down()),
                 _ => None,
             }
         }
@@ -1293,32 +1321,23 @@ async fn try_lakehouse_state_rpc(
             }
             let acct = ws_req.get("account").and_then(|v| v.as_str())?;
             let dest = ws_req.get("destination_account").and_then(|v| v.as_str());
-            let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
-            lh.handle_account_channels_rpc(acct, dest, seq, limit, tip_seq)
-                .await
-                .ok()
-                .flatten()
-                .map(ok)
+            let limit = clamped_limit(200);
+            map_res(
+                lh.handle_account_channels_rpc(acct, dest, seq, limit, tip_seq)
+                    .await,
+            )
         }
         "account_currencies" => {
             let acct = ws_req.get("account").and_then(|v| v.as_str())?;
-            lh.handle_account_currencies_rpc(acct, seq, tip_seq)
-                .await
-                .ok()
-                .flatten()
-                .map(ok)
+            map_res(lh.handle_account_currencies_rpc(acct, seq, tip_seq).await)
         }
         "account_nfts" => {
             if ws_req.get("marker").is_some() {
                 return None;
             }
             let acct = ws_req.get("account").and_then(|v| v.as_str())?;
-            let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
-            lh.handle_account_nfts_rpc(acct, seq, limit, tip_seq)
-                .await
-                .ok()
-                .flatten()
-                .map(ok)
+            let limit = clamped_limit(200);
+            map_res(lh.handle_account_nfts_rpc(acct, seq, limit, tip_seq).await)
         }
         "gateway_balances" => {
             let acct = ws_req.get("account").and_then(|v| v.as_str())?;
@@ -1331,11 +1350,10 @@ async fn try_lakehouse_state_rpc(
                     ));
                 }
             };
-            lh.handle_gateway_balances_rpc(acct, &hws, seq, tip_seq)
-                .await
-                .ok()
-                .flatten()
-                .map(ok)
+            map_res(
+                lh.handle_gateway_balances_rpc(acct, &hws, seq, tip_seq)
+                    .await,
+            )
         }
         "book_offers" => {
             if ws_req.get("taker").is_some() {
@@ -1343,19 +1361,13 @@ async fn try_lakehouse_state_rpc(
             }
             let tg = ws_req.get("taker_gets")?;
             let tp = ws_req.get("taker_pays")?;
-            let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(60) as usize;
-            lh.handle_book_offers_rpc(tg, tp, seq, limit, tip_seq)
-                .await
-                .ok()
-                .flatten()
-                .map(ok)
+            let limit = clamped_limit(60);
+            map_res(
+                lh.handle_book_offers_rpc(tg, tp, seq, limit, tip_seq)
+                    .await,
+            )
         }
-        "book_changes" => lh
-            .handle_book_changes_rpc(seq, tip_seq)
-            .await
-            .ok()
-            .flatten()
-            .map(ok),
+        "book_changes" => map_res(lh.handle_book_changes_rpc(seq, tip_seq).await),
         "transaction_entry" => {
             let tx_hash = ws_req.get("tx_hash").and_then(|v| v.as_str())?;
             let api_ver = parse_api_version(ws_req);
@@ -1377,6 +1389,7 @@ async fn try_lakehouse_state_rpc(
                     ),
                     RpcBackend::Lakehouse,
                 )),
+                Err(e) if e.contains("concurrency") => Some(slow_down()),
                 _ => None,
             }
         }
@@ -1389,18 +1402,9 @@ async fn try_lakehouse_state_rpc(
                         .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
                 })
                 .and_then(|n| u32::try_from(n).ok())?;
-            lh.handle_oracle_get_rpc(acct, doc_id, seq, tip_seq)
-                .await
-                .ok()
-                .flatten()
-                .map(ok)
+            map_res(lh.handle_oracle_get_rpc(acct, doc_id, seq, tip_seq).await)
         }
-        "get_aggregate_price" => lh
-            .handle_get_aggregate_price_rpc(ws_req, seq, tip_seq)
-            .await
-            .ok()
-            .flatten()
-            .map(ok),
+        "get_aggregate_price" => map_res(lh.handle_get_aggregate_price_rpc(ws_req, seq, tip_seq).await),
         "vault_info" => match lh.handle_vault_info_rpc(ws_req, seq, tip_seq).await {
             Ok(Some(res)) => Some(ok(res)),
             Err(e) if e == "entryNotFound" => Some((
@@ -1411,6 +1415,7 @@ async fn try_lakehouse_state_rpc(
                 build_rpc_error_envelope(id, "invalidParams", "Invalid parameters.", None),
                 RpcBackend::Relay,
             )),
+            Err(e) if e.contains("concurrency") => Some(slow_down()),
             _ => None,
         },
         "deposit_authorized" => {
@@ -1419,33 +1424,31 @@ async fn try_lakehouse_state_rpc(
             }
             let src = ws_req.get("source_account").and_then(|v| v.as_str())?;
             let dst = ws_req.get("destination_account").and_then(|v| v.as_str())?;
-            lh.handle_deposit_authorized_rpc(src, dst, seq, tip_seq)
-                .await
-                .ok()
-                .flatten()
-                .map(ok)
+            map_res(
+                lh.handle_deposit_authorized_rpc(src, dst, seq, tip_seq)
+                    .await,
+            )
         }
         "nft_info" => {
             let nft_id = ws_req.get("nft_id").and_then(|v| v.as_str())?;
             let owner_hint = ws_req.get("owner").and_then(|v| v.as_str());
-            lh.handle_nft_info_rpc(nft_id, owner_hint, seq, tip_seq)
-                .await
-                .ok()
-                .flatten()
-                .map(ok)
+            map_res(lh.handle_nft_info_rpc(nft_id, owner_hint, seq, tip_seq).await)
         }
         "nft_buy_offers" | "nft_sell_offers" => {
             if ws_req.get("marker").is_some() {
                 return None;
             }
             let nft_id = ws_req.get("nft_id").and_then(|v| v.as_str())?;
-            let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(250) as usize;
+            let limit = ws_req
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(250)
+                .min(500) as usize;
             let is_buy = cmd == "nft_buy_offers";
-            lh.handle_nft_offers_rpc(nft_id, is_buy, limit, seq, tip_seq)
-                .await
-                .ok()
-                .flatten()
-                .map(ok)
+            map_res(
+                lh.handle_nft_offers_rpc(nft_id, is_buy, limit, seq, tip_seq)
+                    .await,
+            )
         }
         "noripple_check" => {
             let acct = ws_req.get("account").and_then(|v| v.as_str())?;
@@ -1454,12 +1457,11 @@ async fn try_lakehouse_state_rpc(
                 .get("transactions")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(300) as usize;
-            lh.handle_noripple_check_rpc(acct, role, include_txs, limit, seq, tip_seq)
-                .await
-                .ok()
-                .flatten()
-                .map(ok)
+            let limit = clamped_limit(300);
+            map_res(
+                lh.handle_noripple_check_rpc(acct, role, include_txs, limit, seq, tip_seq)
+                    .await,
+            )
         }
         _ => None,
     }
@@ -1597,6 +1599,15 @@ fn allowed_cache_param_keys(cmd: &str) -> Option<&'static [&'static str]> {
             "api_version",
         ]),
         "oracle_get" => Some(&["account", "oracle_document_id", "ledger_index", "api_version"]),
+        "get_aggregate_price" => Some(&[
+            "base_asset",
+            "quote_asset",
+            "oracles",
+            "trim",
+            "time_threshold",
+            "ledger_index",
+            "api_version",
+        ]),
         "vault_info" => Some(&["vault_id", "owner", "seq", "ledger_index", "api_version"]),
         "transaction_entry" => Some(&["tx_hash", "ledger_index", "api_version"]),
         "channel_verify" => Some(&[
@@ -2732,6 +2743,9 @@ async fn proxy_rippled_rpc_inner(
 
     // 0) Fast-path Lakehouse RAM cache & clearly-historical ledgers BEFORE touching the live hub.
     // Avoids a wasted ~90ms hub `txnNotFound` / `lgrNotFound` round-trip on cached or old history.
+    let mut tried_lakehouse_stage0 = false;
+    let mut lakehouse_acct_tx_err: Option<String> = None;
+    let mut lakehouse_nft_history_err: Option<String> = None;
     if let Some(lh) = &state.lakehouse {
         if cmd == "tx" {
             if let Some(txh) = ws_req
@@ -2942,30 +2956,45 @@ async fn proxy_rippled_rpc_inner(
                 .and_then(|n| u32::try_from(n).ok())
             {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
-                    if let Ok(Some(res)) = lh.handle_ledger_rpc(seq, ws_req).await {
-                        if is_singleflight_leader {
-                            if let Some(ref key) = hub_cache_key {
-                                if is_cacheable_hub_result(cmd, &res) {
-                                    store_hub_read_cache(
-                                        state,
-                                        key,
-                                        tip_seq,
-                                        RpcBackend::Lakehouse,
-                                        &res,
-                                    )
-                                    .await;
+                    tried_lakehouse_stage0 = true;
+                    match lh.handle_ledger_rpc(seq, ws_req).await {
+                        Ok(Some(res)) => {
+                            if is_singleflight_leader {
+                                if let Some(ref key) = hub_cache_key {
+                                    if is_cacheable_hub_result(cmd, &res) {
+                                        store_hub_read_cache(
+                                            state,
+                                            key,
+                                            tip_seq,
+                                            RpcBackend::Lakehouse,
+                                            &res,
+                                        )
+                                        .await;
+                                    }
                                 }
                             }
+                            return (
+                                serde_json::json!({
+                                    "id": id,
+                                    "status": "success",
+                                    "type": "response",
+                                    "result": res,
+                                }),
+                                RpcBackend::Lakehouse,
+                            );
                         }
-                        return (
-                            serde_json::json!({
-                                "id": id,
-                                "status": "success",
-                                "type": "response",
-                                "result": res,
-                            }),
-                            RpcBackend::Lakehouse,
-                        );
+                        Err(e) if e.contains("concurrency") => {
+                            return (
+                                build_rpc_error_envelope(
+                                    id,
+                                    "slowDown",
+                                    "relay busy; try again shortly",
+                                    None,
+                                ),
+                                RpcBackend::Relay,
+                            );
+                        }
+                        Ok(None) | Err(_) => {}
                     }
                 }
             }
@@ -2987,7 +3016,8 @@ async fn proxy_rippled_rpc_inner(
                 };
                 if route_to_lakehouse {
                     if let Some(acct) = ws_req.get("account").and_then(|v| v.as_str()) {
-                        if let Ok(Some(mut res)) = lh
+                        tried_lakehouse_stage0 = true;
+                        match lh
                             .handle_account_tx_rpc(lakehouse::AccountTxQuery {
                                 account: acct,
                                 ledger_min: p.ledger_min,
@@ -3001,6 +3031,7 @@ async fn proxy_rippled_rpc_inner(
                             })
                             .await
                         {
+                            Ok(Some(mut res)) => {
                             // When `forward: true` exhausts archived Lakehouse packs without hitting
                             // `limit` or returning a marker, stitch the un-archived tail
                             // `[open_pack_base, effective_hi]` from the live hub so recent txs are
@@ -3211,6 +3242,11 @@ async fn proxy_rippled_rpc_inner(
                                 }),
                                 RpcBackend::Lakehouse,
                             );
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                lakehouse_acct_tx_err = Some(e);
+                            }
                         }
                     }
                 }
@@ -3234,7 +3270,8 @@ async fn proxy_rippled_rpc_inner(
                         || p.marker.is_some_and(|(l, _)| l < open_pack_base)
                 };
                 if route_to_lakehouse {
-                    if let Ok(Some(res)) = lh
+                    tried_lakehouse_stage0 = true;
+                    match lh
                         .handle_nft_history_rpc(lakehouse::NftHistoryQuery {
                             nft_id,
                             ledger_min: p.ledger_min,
@@ -3248,34 +3285,41 @@ async fn proxy_rippled_rpc_inner(
                         })
                         .await
                     {
-                        if is_singleflight_leader {
-                            if let Some(ref key) = hub_cache_key {
-                                if is_cacheable_hub_result(cmd, &res) {
-                                    store_hub_read_cache(
-                                        state,
-                                        key,
-                                        tip_seq,
-                                        RpcBackend::Lakehouse,
-                                        &res,
-                                    )
-                                    .await;
+                        Ok(Some(res)) => {
+                            if is_singleflight_leader {
+                                if let Some(ref key) = hub_cache_key {
+                                    if is_cacheable_hub_result(cmd, &res) {
+                                        store_hub_read_cache(
+                                            state,
+                                            key,
+                                            tip_seq,
+                                            RpcBackend::Lakehouse,
+                                            &res,
+                                        )
+                                        .await;
+                                    }
                                 }
                             }
+                            return (
+                                serde_json::json!({
+                                    "id": id,
+                                    "status": "success",
+                                    "type": "response",
+                                    "result": res,
+                                }),
+                                RpcBackend::Lakehouse,
+                            );
                         }
-                        return (
-                            serde_json::json!({
-                                "id": id,
-                                "status": "success",
-                                "type": "response",
-                                "result": res,
-                            }),
-                            RpcBackend::Lakehouse,
-                        );
+                        Ok(None) => {}
+                        Err(e) => {
+                            lakehouse_nft_history_err = Some(e);
+                        }
                     }
                 }
             }
         } else if let Some(seq) = parse_numeric_ledger_index(ws_req) {
             if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
+                tried_lakehouse_stage0 = true;
                 if let Some((resp_env, backend)) =
                     try_lakehouse_state_rpc(lh, cmd, ws_req, seq, tip_seq, id).await
                 {
@@ -3300,7 +3344,6 @@ async fn proxy_rippled_rpc_inner(
     let mut saw_503 = false;
     let mut hub_error_resp: Option<serde_json::Value> = None;
     let mut retained_empty_acct_tx: Option<serde_json::Value> = None;
-    let mut lakehouse_acct_tx_err: Option<String> = None;
     for url in &state.config.rpc_fallbacks {
         let _hub_permit = if already_holds_hub_permit {
             None
@@ -3543,7 +3586,7 @@ async fn proxy_rippled_rpc_inner(
                                                 .unwrap_or(lakehouse::XLS20_ACTIVATION_LEDGER)
                                                 .max(lakehouse::XLS20_ACTIVATION_LEDGER);
                                             if hm > effective_min {
-                                                if let Ok(Some(lh_res)) = lh
+                                                match lh
                                                     .handle_nft_history_rpc(
                                                         lakehouse::NftHistoryQuery {
                                                             nft_id,
@@ -3559,18 +3602,41 @@ async fn proxy_rippled_rpc_inner(
                                                     )
                                                     .await
                                                 {
-                                                    let stitched = stitch_reverse_history_results(
-                                                        result, &lh_res,
-                                                    );
-                                                    return (
-                                                        serde_json::json!({
-                                                            "id": id,
-                                                            "status": "success",
-                                                            "type": "response",
-                                                            "result": stitched,
-                                                        }),
-                                                        RpcBackend::Hub,
-                                                    );
+                                                    Ok(Some(lh_res)) => {
+                                                        let stitched =
+                                                            stitch_reverse_history_results(
+                                                                result, &lh_res,
+                                                            );
+                                                        if is_singleflight_leader {
+                                                            if let Some(ref key) = hub_cache_key {
+                                                                if is_cacheable_hub_result(
+                                                                    cmd, &stitched,
+                                                                ) {
+                                                                    store_hub_read_cache(
+                                                                        state,
+                                                                        key,
+                                                                        tip_seq,
+                                                                        RpcBackend::Hub,
+                                                                        &stitched,
+                                                                    )
+                                                                    .await;
+                                                                }
+                                                            }
+                                                        }
+                                                        return (
+                                                            serde_json::json!({
+                                                                "id": id,
+                                                                "status": "success",
+                                                                "type": "response",
+                                                                "result": stitched,
+                                                            }),
+                                                            RpcBackend::Hub,
+                                                        );
+                                                    }
+                                                    Ok(None) => {}
+                                                    Err(e) => {
+                                                        lakehouse_nft_history_err = Some(e);
+                                                    }
                                                 }
                                             }
                                         }
@@ -3578,24 +3644,83 @@ async fn proxy_rippled_rpc_inner(
                                 }
                             }
                         }
-                        // Never return or cache a retention-truncated hub `account_tx` response
-                        // (empty OR nonempty) when Lakehouse stitching failed with `Err`.
-                        if let Some(lh_err) = lakehouse_acct_tx_err.take() {
-                            drop(_hub_inflight_guard);
-                            let err_code = if lh_err.contains("concurrency") {
-                                "slowDown"
-                            } else {
-                                "internal"
-                            };
-                            return (
-                                build_rpc_error_envelope(
-                                    id,
-                                    err_code,
-                                    &format!("historical archive temporarily unavailable: {lh_err}"),
-                                    None,
-                                ),
-                                RpcBackend::Lakehouse,
+                        // Never return or cache a retention-truncated hub `account_tx` or
+                        // `nft_history` response (forward or reverse, empty or nonempty) when
+                        // Lakehouse errored.
+                        if cmd == "account_tx" && lakehouse_acct_tx_err.is_some() {
+                            let hub_min = result
+                                .get("ledger_index_min")
+                                .and_then(|v| v.as_u64())
+                                .and_then(|v| u32::try_from(v).ok());
+                            let effective_lo =
+                                parse_account_tx_params(ws_req).ok().map_or(32_570, |p| {
+                                    let requested_min = p.ledger_min.unwrap_or(32_570);
+                                    if p.forward {
+                                        requested_min.max(p.marker.map_or(0, |(l, _)| l))
+                                    } else {
+                                        requested_min
+                                    }
+                                });
+                            if hub_min.is_none_or(|hm| hm > effective_lo) {
+                                let lh_err = lakehouse_acct_tx_err.take().unwrap();
+                                drop(_hub_inflight_guard);
+                                let err_code = if lh_err.contains("concurrency") {
+                                    "slowDown"
+                                } else {
+                                    "internal"
+                                };
+                                return (
+                                    build_rpc_error_envelope(
+                                        id,
+                                        err_code,
+                                        &format!(
+                                            "historical archive temporarily unavailable: {lh_err}"
+                                        ),
+                                        None,
+                                    ),
+                                    RpcBackend::Lakehouse,
+                                );
+                            }
+                        }
+                        if cmd == "nft_history" && lakehouse_nft_history_err.is_some() {
+                            let hub_min = result
+                                .get("ledger_index_min")
+                                .and_then(|v| v.as_u64())
+                                .and_then(|v| u32::try_from(v).ok());
+                            let effective_lo = parse_nft_history_params(ws_req).ok().map_or(
+                                lakehouse::XLS20_ACTIVATION_LEDGER,
+                                |p| {
+                                    let requested_min = p
+                                        .ledger_min
+                                        .unwrap_or(lakehouse::XLS20_ACTIVATION_LEDGER)
+                                        .max(lakehouse::XLS20_ACTIVATION_LEDGER);
+                                    if p.forward {
+                                        requested_min.max(p.marker.map_or(0, |(l, _)| l))
+                                    } else {
+                                        requested_min
+                                    }
+                                },
                             );
+                            if hub_min.is_none_or(|hm| hm > effective_lo) {
+                                let lh_err = lakehouse_nft_history_err.take().unwrap();
+                                drop(_hub_inflight_guard);
+                                let err_code = if lh_err.contains("concurrency") {
+                                    "slowDown"
+                                } else {
+                                    "internal"
+                                };
+                                return (
+                                    build_rpc_error_envelope(
+                                        id,
+                                        err_code,
+                                        &format!(
+                                            "historical archive temporarily unavailable: {lh_err}"
+                                        ),
+                                        None,
+                                    ),
+                                    RpcBackend::Lakehouse,
+                                );
+                            }
                         }
                         // If hub returned empty `account_tx` and the requested range overlaps
                         // archived packs (< open_pack_base), retain the valid hub result and
@@ -3656,7 +3781,7 @@ async fn proxy_rippled_rpc_inner(
             !is_client_validation_rpc_error(err_env) && is_history_availability_rpc_error(err_env)
         }
     };
-    if allow_lakehouse_fallback {
+    if allow_lakehouse_fallback && !tried_lakehouse_stage0 {
         if let Some(lh) = &state.lakehouse {
             match cmd {
                 "ledger" => {
@@ -5571,5 +5696,202 @@ mod tests {
         assert_eq!(env["status"], "error");
         assert_eq!(env["error"], "unexpectedLedgerType");
         assert_eq!(env["error_code"], 99);
+    }
+
+    #[test]
+    fn r9_heavy_hub_and_cache_key_and_open_pack_marker() {
+        for cmd in [
+            "get_aggregate_price",
+            "nft_buy_offers",
+            "nft_sell_offers",
+            "account_offers",
+            "account_channels",
+        ] {
+            let req = serde_json::json!({ "command": cmd, "ledger_index": 90_000_000 });
+            assert!(is_heavy_hub_rpc(cmd, &req), "{cmd} must be heavy");
+        }
+        let agg = serde_json::json!({
+            "command": "get_aggregate_price",
+            "base_asset": "XRP",
+            "quote_asset": "USD",
+            "oracles": [],
+            "ledger_index": 90_000_000,
+        });
+        assert!(
+            hub_read_cache_key(
+                "get_aggregate_price",
+                &sanitize_forwarded_rpc_params(&agg),
+                100_000_500
+            )
+            .is_some()
+        );
+
+        let nft_syn = serde_json::json!({
+            "command": "nft_history",
+            "nft_id": "0008000000000000000000000000000000000000000000000000000000000001",
+            "forward": true,
+            "ledger_index_min": 80_000_000,
+            "marker": { "ledger": 100_000_000, "seq": 0 },
+        });
+        let mut p1 = sanitize_forwarded_rpc_params(&nft_syn);
+        rewrite_synthetic_open_pack_marker_for_hub("nft_history", &nft_syn, 100_000_500, &mut p1);
+        assert!(!p1.contains_key("marker"));
+        assert_eq!(p1["ledger_index_min"], 100_000_000);
+
+        let nft_real = serde_json::json!({
+            "command": "nft_history",
+            "nft_id": "0008000000000000000000000000000000000000000000000000000000000001",
+            "forward": true,
+            "ledger_index_min": 80_000_000,
+            "marker": { "ledger": 100_000_000, "seq": 3 },
+        });
+        let mut p2 = sanitize_forwarded_rpc_params(&nft_real);
+        rewrite_synthetic_open_pack_marker_for_hub("nft_history", &nft_real, 100_000_500, &mut p2);
+        assert_eq!(p2["marker"]["seq"], 3);
+    }
+
+    #[tokio::test]
+    async fn r9_forward_account_tx_and_nft_history_fail_closed_on_lakehouse_error() {
+        let (acct_url, _h1, h_acct) = spawn_mock_hub(
+            "200 OK",
+            r#"{"result":{"account":"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh","ledger_index_min":99990000,"ledger_index_max":100000500,"status":"success","transactions":[{"tx":{"hash":"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"},"validated":true}],"validated":true}}"#,
+        )
+        .await;
+        let lh = lakehouse::LakehouseReader::new_for_test(90_000_000);
+        let state = make_test_rpc_state(vec![acct_url], Some(lh), None).await;
+        state.latest_ledger_seq.store(100_000_500, Ordering::Relaxed);
+        let lh_ref = state.lakehouse.as_ref().unwrap();
+        let _lh_held = lh_ref
+            .op_sem
+            .acquire_many(lh_ref.op_sem.available_permits() as u32)
+            .await
+            .unwrap();
+
+        let fwd_req = serde_json::json!({
+            "id": 31,
+            "command": "account_tx",
+            "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+            "ledger_index_min": 50_000_000,
+            "ledger_index_max": 100_000_500,
+            "forward": true,
+            "limit": 20,
+        });
+        let (resp, backend) =
+            proxy_rippled_rpc(&state, "account_tx", &fwd_req, &serde_json::json!(31)).await;
+        assert_eq!(backend, RpcBackend::Lakehouse);
+        assert_eq!(resp["status"], "error");
+        assert_eq!(resp["error"], "slowDown");
+        let fwd_key = hub_read_cache_key(
+            "account_tx",
+            &sanitize_forwarded_rpc_params(&fwd_req),
+            100_000_500,
+        )
+        .unwrap();
+        assert!(state.hub_read_cache.read().await.entries.get(&fwd_key).is_none());
+        h_acct.abort();
+
+        let (nft_url, _h2, h_nft) = spawn_mock_hub(
+            "200 OK",
+            r#"{"result":{"nft_id":"0008000000000000000000000000000000000000000000000000000000000001","ledger_index_min":99999000,"ledger_index_max":100000400,"status":"success","transactions":[{"tx":{"hash":"DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"},"validated":true}],"validated":true}}"#,
+        )
+        .await;
+        let lh2 = lakehouse::LakehouseReader::new_for_test(90_000_000);
+        let state2 = make_test_rpc_state(vec![nft_url], Some(lh2), None).await;
+        state2.latest_ledger_seq.store(100_000_500, Ordering::Relaxed);
+        let lh2_ref = state2.lakehouse.as_ref().unwrap();
+        let _lh2_held = lh2_ref
+            .op_sem
+            .acquire_many(lh2_ref.op_sem.available_permits() as u32)
+            .await
+            .unwrap();
+
+        let nft_req = serde_json::json!({
+            "id": 32,
+            "command": "nft_history",
+            "nft_id": "0008000000000000000000000000000000000000000000000000000000000001",
+            "ledger_index_min": 80_000_000,
+            "ledger_index_max": 100_000_400,
+            "limit": 20,
+        });
+        let (nresp, nbackend) =
+            proxy_rippled_rpc(&state2, "nft_history", &nft_req, &serde_json::json!(32)).await;
+        assert_eq!(nbackend, RpcBackend::Lakehouse);
+        assert_eq!(nresp["status"], "error");
+        assert_eq!(nresp["error"], "slowDown");
+        let nft_key = hub_read_cache_key(
+            "nft_history",
+            &sanitize_forwarded_rpc_params(&nft_req),
+            100_000_500,
+        )
+        .unwrap();
+        assert!(state2.hub_read_cache.read().await.entries.get(&nft_key).is_none());
+
+        // Reverse marker is an upper bound, not a lower bound: must still fail closed on LH error
+        let rev_marker_req = serde_json::json!({
+            "id": 33,
+            "command": "nft_history",
+            "nft_id": "0008000000000000000000000000000000000000000000000000000000000001",
+            "ledger_index_min": 80_000_000,
+            "ledger_index_max": 100_000_400,
+            "marker": { "ledger": 100_000_200, "seq": 1 },
+            "limit": 20,
+        });
+        let (rresp, rbackend) =
+            proxy_rippled_rpc(&state2, "nft_history", &rev_marker_req, &serde_json::json!(33))
+                .await;
+        assert_eq!(rbackend, RpcBackend::Lakehouse);
+        assert_eq!(rresp["status"], "error");
+        assert_eq!(rresp["error"], "slowDown");
+        let rev_key = hub_read_cache_key(
+            "nft_history",
+            &sanitize_forwarded_rpc_params(&rev_marker_req),
+            100_000_500,
+        )
+        .unwrap();
+        assert!(state2.hub_read_cache.read().await.entries.get(&rev_key).is_none());
+        h_nft.abort();
+    }
+
+    #[tokio::test]
+    async fn r9_stage0_lakehouse_saturation_fails_fast_without_hub_hit() {
+        let (url, hits, handle) = spawn_mock_hub(
+            "200 OK",
+            r#"{"result":{"status":"error","error":"lgrNotFound"}}"#,
+        )
+        .await;
+        let lh = lakehouse::LakehouseReader::new_for_test(90_000_000);
+        let state = make_test_rpc_state(vec![url], Some(lh), None).await;
+        state.latest_ledger_seq.store(100_000_500, Ordering::Relaxed);
+        let lh_ref = state.lakehouse.as_ref().unwrap();
+        let _lh_held = lh_ref
+            .op_sem
+            .acquire_many(lh_ref.op_sem.available_permits() as u32)
+            .await
+            .unwrap();
+
+        let cur_req = serde_json::json!({
+            "id": 41,
+            "command": "account_currencies",
+            "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+            "ledger_index": 90_000_000,
+        });
+        let (resp, _) =
+            proxy_rippled_rpc(&state, "account_currencies", &cur_req, &serde_json::json!(41))
+                .await;
+        assert_eq!(resp["status"], "error");
+        assert_eq!(resp["error"], "slowDown");
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        let lgr_req = serde_json::json!({
+            "id": 42,
+            "command": "ledger",
+            "ledger_index": 90_000_000,
+        });
+        let (lresp, _) =
+            proxy_rippled_rpc(&state, "ledger", &lgr_req, &serde_json::json!(42)).await;
+        assert_eq!(lresp["status"], "error");
+        assert_eq!(lresp["error"], "slowDown");
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        handle.abort();
     }
 }

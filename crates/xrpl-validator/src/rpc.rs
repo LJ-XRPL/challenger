@@ -1396,8 +1396,9 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
     let mut subscribed_ledger = false;
     let mut subscribed_proposed = false;
     let mut active_path_find: Option<Value> = None;
-    let path_find_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (pf_tx, mut pf_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    let mut path_find_gen: u64 = 0;
+    let mut path_find_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (pf_tx, mut pf_rx) = tokio::sync::mpsc::channel::<(u64, Vec<u8>)>(4);
     let mut last_pushed_seq: u32 = tip_rx.borrow().validated_seq;
     // Track client-frame idle timeout independently so outbound server pushes
     // (ledgerClosed, transactions_proposed, path_find) cannot reset it indefinitely.
@@ -1418,6 +1419,7 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                     .reset(tokio::time::Instant::now() + WS_READ_IDLE_TIMEOUT);
                 match opcode {
                     0x01 => {
+                        let prev_pf_gen = path_find_gen;
                         let resp = process_ws_rpc_frame(
                             &payload,
                             handle,
@@ -1425,8 +1427,13 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                             &mut subscribed_ledger,
                             &mut subscribed_proposed,
                             &mut active_path_find,
+                            &mut path_find_gen,
                         )
                         .await;
+                        if path_find_gen != prev_pf_gen {
+                            while pf_rx.try_recv().is_ok() {}
+                            path_find_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        }
                         let bytes = serde_json::to_vec(&resp).unwrap_or_default();
                         if write_ws_frame(stream, 0x01, &bytes).await.is_err() {
                             break;
@@ -1483,6 +1490,7 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                             let pf_handle = handle.clone();
                             let pf_busy = Arc::clone(&path_find_busy);
                             let pf_reply = pf_tx.clone();
+                            let pf_gen = path_find_gen;
                             tokio::spawn(async move {
                                 struct ResetBusy(Arc<std::sync::atomic::AtomicBool>);
                                 impl Drop for ResetBusy {
@@ -1500,7 +1508,7 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                                         map.insert("full_reply".to_owned(), json!(true));
                                     }
                                     if let Ok(bytes) = serde_json::to_vec(&result) {
-                                        let _ = pf_reply.try_send(bytes);
+                                        let _ = pf_reply.try_send((pf_gen, bytes));
                                     }
                                 }
                             });
@@ -1508,8 +1516,9 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                     }
                 }
             }
-            Some(pf_bytes) = pf_rx.recv() => {
+            Some((pf_gen, pf_bytes)) = pf_rx.recv() => {
                 if active_path_find.is_some()
+                    && pf_gen == path_find_gen
                     && write_ws_frame(stream, 0x01, &pf_bytes).await.is_err()
                 {
                     break;
@@ -1537,6 +1546,7 @@ async fn process_ws_rpc_frame(
     subscribed_ledger: &mut bool,
     subscribed_proposed: &mut bool,
     active_path_find: &mut Option<Value>,
+    path_find_gen: &mut u64,
 ) -> Value {
     let parsed: Value = match serde_json::from_slice(payload) {
         Ok(v) => v,
@@ -1669,6 +1679,7 @@ async fn process_ws_rpc_frame(
                 return match handle.call_rpc("ripple_path_find", pf_val.clone()).await {
                     Ok(mut result) => {
                         *active_path_find = Some(pf_val);
+                        *path_find_gen = path_find_gen.wrapping_add(1);
                         if let Some(res_obj) = result.as_object_mut() {
                             res_obj.remove("status");
                             res_obj.insert("full_reply".to_owned(), json!(true));
@@ -1699,6 +1710,7 @@ async fn process_ws_rpc_frame(
             }
             Some("close") => {
                 if active_path_find.take().is_some() {
+                    *path_find_gen = path_find_gen.wrapping_add(1);
                     return wrap_ok(json!({
                         "closed": true,
                         "status": "success",
@@ -3089,6 +3101,114 @@ mod tests {
         assert!(body.contains("too_many_streams"), "body={body}");
 
         drop(open_streams);
+        running.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn ws_path_find_generation_invalidates_stale_frames_on_close_and_create() {
+        let dir = temp_dir("rpc_ws_pf_gen");
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.peer_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.rpc_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg.start_fresh = true;
+        let running = ValidatorNode::start(cfg).await.unwrap();
+        let handle = running.handle().clone();
+
+        let genesis = crate::ledger_store::genesis_account_id().to_base58();
+        let dest_a = xrpl_crypto::AccountId::from_bytes([0x11; 20]).to_base58();
+        let dest_b = xrpl_crypto::AccountId::from_bytes([0x22; 20]).to_base58();
+
+        let mut sub_lgr = false;
+        let mut sub_prop = false;
+        let mut active_pf: Option<Value> = None;
+        let mut pf_gen: u64 = 0;
+
+        // Create subscription A -> generation advances to 1.
+        let create_a = serde_json::to_vec(&json!({
+            "id": 1,
+            "command": "path_find",
+            "subcommand": "create",
+            "source_account": genesis,
+            "destination_account": dest_a,
+            "destination_amount": "1000000"
+        }))
+        .unwrap();
+        let resp_a = process_ws_rpc_frame(
+            &create_a,
+            &handle,
+            true,
+            &mut sub_lgr,
+            &mut sub_prop,
+            &mut active_pf,
+            &mut pf_gen,
+        )
+        .await;
+        assert_eq!(resp_a["status"], "success");
+        assert_eq!(pf_gen, 1);
+
+        // Simulate a delayed/buffered frame from generation 1 in pf_rx.
+        let (pf_tx, mut pf_rx) = tokio::sync::mpsc::channel::<(u64, Vec<u8>)>(4);
+        pf_tx
+            .try_send((pf_gen, br#"{"destination_account":"A"}"#.to_vec()))
+            .unwrap();
+
+        // Close A -> generation advances to 2, draining pf_rx drops stale gen-1 frame.
+        let prev = pf_gen;
+        let close = serde_json::to_vec(&json!({
+            "id": 2,
+            "command": "path_find",
+            "subcommand": "close"
+        }))
+        .unwrap();
+        let resp_close = process_ws_rpc_frame(
+            &close,
+            &handle,
+            true,
+            &mut sub_lgr,
+            &mut sub_prop,
+            &mut active_pf,
+            &mut pf_gen,
+        )
+        .await;
+        assert_eq!(resp_close["status"], "success");
+        assert_eq!(pf_gen, 2);
+        assert_ne!(pf_gen, prev);
+        while pf_rx.try_recv().is_ok() {}
+        assert!(pf_rx.try_recv().is_err());
+
+        // Create subscription B -> generation advances to 3; a late gen-1 frame must be ignored.
+        let create_b = serde_json::to_vec(&json!({
+            "id": 3,
+            "command": "path_find",
+            "subcommand": "create",
+            "source_account": genesis,
+            "destination_account": dest_b,
+            "destination_amount": "2000000"
+        }))
+        .unwrap();
+        let resp_b = process_ws_rpc_frame(
+            &create_b,
+            &handle,
+            true,
+            &mut sub_lgr,
+            &mut sub_prop,
+            &mut active_pf,
+            &mut pf_gen,
+        )
+        .await;
+        assert_eq!(resp_b["status"], "success");
+        assert_eq!(pf_gen, 3);
+        pf_tx
+            .try_send((1, br#"{"destination_account":"A"}"#.to_vec()))
+            .unwrap();
+        let (rx_gen, _) = pf_rx.recv().await.unwrap();
+        assert_ne!(
+            rx_gen, pf_gen,
+            "stale generation-1 frame must not match active generation-3 subscription"
+        );
+
         running.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -15,12 +15,8 @@ use crate::handle::NodeCommand;
 use crate::node::{tx_account_seq, NodeRuntime, MAX_OPEN_TXS};
 
 enum ResolvedStateTarget {
-    /// Lock-free Bonneville `StateSnapshot` (closed/historical ledger).
-    Bonneville {
-        header: xrpl_shamap::LedgerHeader,
-        snap: std::sync::Arc<xrpl_bonneville::StateSnapshot>,
-        validated: bool,
-    },
+    /// Lazy off-loop Bonneville `StateSnapshot` handle (no consensus-loop disk I/O or mutex lock).
+    Bonneville(crate::ledger_store::DeferredBonnevilleSnapshot),
     /// Shallow-cloned open ledger `OpenView` (Bonneville backing + dirty overlay).
     OpenView {
         view: OpenView,
@@ -67,15 +63,17 @@ impl NodeRuntime {
             }
             NodeCommand::LedgerData { params, reply } => {
                 match self.resolve_state_target(&params, "validated") {
-                    Ok(ResolvedStateTarget::Bonneville {
-                        header,
-                        snap,
-                        validated,
-                    }) => {
+                    Ok(ResolvedStateTarget::Bonneville(deferred)) => {
                         tokio::task::spawn_blocking(move || {
-                            let _ = reply.send(crate::rpc::history::ledger_data_from_snapshot(
-                                &header, &snap, validated, &params,
-                            ));
+                            let res = match deferred.resolve() {
+                                Some((header, snap, validated)) => {
+                                    crate::rpc::history::ledger_data_from_snapshot(
+                                        &header, &snap, validated, &params,
+                                    )
+                                }
+                                None => Err(RpcError::lgr_not_found("ledgerNotFound")),
+                            };
+                            let _ = reply.send(res);
                         });
                     }
                     Ok(ResolvedStateTarget::OpenView { .. }) => {
@@ -106,15 +104,17 @@ impl NodeRuntime {
             }
             NodeCommand::LedgerEntry { params, reply } => {
                 match self.resolve_state_target(&params, "validated") {
-                    Ok(ResolvedStateTarget::Bonneville {
-                        header,
-                        snap,
-                        validated,
-                    }) => {
+                    Ok(ResolvedStateTarget::Bonneville(deferred)) => {
                         tokio::task::spawn_blocking(move || {
-                            let _ = reply.send(crate::rpc::history::ledger_entry_from_snapshot(
-                                &header, &snap, validated, &params,
-                            ));
+                            let res = match deferred.resolve() {
+                                Some((header, snap, validated)) => {
+                                    crate::rpc::history::ledger_entry_from_snapshot(
+                                        &header, &snap, validated, &params,
+                                    )
+                                }
+                                None => Err(RpcError::lgr_not_found("ledgerNotFound")),
+                            };
+                            let _ = reply.send(res);
                         });
                     }
                     Ok(ResolvedStateTarget::OpenView { view, .. }) => {
@@ -184,15 +184,17 @@ impl NodeRuntime {
                     "validated"
                 };
                 match self.resolve_state_target(&params, default_label) {
-                    Ok(ResolvedStateTarget::Bonneville {
-                        header,
-                        snap,
-                        validated,
-                    }) => {
+                    Ok(ResolvedStateTarget::Bonneville(deferred)) => {
                         tokio::task::spawn_blocking(move || {
-                            let _ = reply.send(crate::rpc::history::account_info_from_snapshot(
-                                &header, &snap, validated, &params,
-                            ));
+                            let res = match deferred.resolve() {
+                                Some((header, snap, validated)) => {
+                                    crate::rpc::history::account_info_from_snapshot(
+                                        &header, &snap, validated, &params,
+                                    )
+                                }
+                                None => Err(RpcError::lgr_not_found("ledgerNotFound")),
+                            };
+                            let _ = reply.send(res);
                         });
                     }
                     Ok(ResolvedStateTarget::OpenView { view, .. }) => {
@@ -222,16 +224,17 @@ impl NodeRuntime {
             }
             NodeCommand::AccountObjects { params, reply } => {
                 match self.resolve_state_target(&params, "validated") {
-                    Ok(ResolvedStateTarget::Bonneville {
-                        header,
-                        snap,
-                        validated,
-                    }) => {
+                    Ok(ResolvedStateTarget::Bonneville(deferred)) => {
                         tokio::task::spawn_blocking(move || {
-                            let _ =
-                                reply.send(crate::rpc::history::account_objects_from_snapshot(
-                                    &header, &snap, validated, &params,
-                                ));
+                            let res = match deferred.resolve() {
+                                Some((header, snap, validated)) => {
+                                    crate::rpc::history::account_objects_from_snapshot(
+                                        &header, &snap, validated, &params,
+                                    )
+                                }
+                                None => Err(RpcError::lgr_not_found("ledgerNotFound")),
+                            };
+                            let _ = reply.send(res);
                         });
                     }
                     Ok(ResolvedStateTarget::OpenView { view, .. }) => {
@@ -254,15 +257,17 @@ impl NodeRuntime {
             }
             NodeCommand::AccountLines { params, reply } => {
                 match self.resolve_state_target(&params, "validated") {
-                    Ok(ResolvedStateTarget::Bonneville {
-                        header,
-                        snap,
-                        validated,
-                    }) => {
+                    Ok(ResolvedStateTarget::Bonneville(deferred)) => {
                         tokio::task::spawn_blocking(move || {
-                            let _ = reply.send(crate::rpc::history::account_lines_from_snapshot(
-                                &header, &snap, validated, &params,
-                            ));
+                            let res = match deferred.resolve() {
+                                Some((header, snap, validated)) => {
+                                    crate::rpc::history::account_lines_from_snapshot(
+                                        &header, &snap, validated, &params,
+                                    )
+                                }
+                                None => Err(RpcError::lgr_not_found("ledgerNotFound")),
+                            };
+                            let _ = reply.send(res);
                         });
                     }
                     Ok(ResolvedStateTarget::OpenView { view, .. }) => {
@@ -284,15 +289,17 @@ impl NodeRuntime {
             }
             NodeCommand::BookOffers { params, reply } => {
                 match self.resolve_state_target(&params, "validated") {
-                    Ok(ResolvedStateTarget::Bonneville {
-                        header,
-                        snap,
-                        validated,
-                    }) => {
+                    Ok(ResolvedStateTarget::Bonneville(deferred)) => {
                         tokio::task::spawn_blocking(move || {
-                            let _ = reply.send(crate::rpc::history::book_offers_from_snapshot(
-                                &header, &snap, validated, &params,
-                            ));
+                            let res = match deferred.resolve() {
+                                Some((header, snap, validated)) => {
+                                    crate::rpc::history::book_offers_from_snapshot(
+                                        &header, &snap, validated, &params,
+                                    )
+                                }
+                                None => Err(RpcError::lgr_not_found("ledgerNotFound")),
+                            };
+                            let _ = reply.send(res);
                         });
                     }
                     Ok(ResolvedStateTarget::OpenView { view, .. }) => {
@@ -312,30 +319,57 @@ impl NodeRuntime {
                 }
             }
             NodeCommand::Simulate { params, reply } => {
+                if let Err(e) = crate::rpc::simulate::validate_simulate_tx_blob_cap(&params) {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+                let sim_permit = match crate::rpc::simulate::acquire_simulate_permit() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                        return;
+                    }
+                };
                 match self.resolve_state_target(&params, "validated") {
-                    Ok(ResolvedStateTarget::Bonneville {
-                        header,
-                        snap,
-                        validated,
-                    }) => {
+                    Ok(ResolvedStateTarget::Bonneville(deferred)) => {
                         let fallback_rules = self.ledger_mgr.rules();
                         let fees = self.ledger_mgr.fees();
                         let network_id = self.cfg.network_id;
                         tokio::task::spawn_blocking(move || {
-                            let rules =
-                                crate::ledger_store::LedgerManager::rules_for_state_snapshot(&snap)
-                                    .unwrap_or(fallback_rules);
-                            let result = crate::rpc::simulate::simulate_from_snapshot(
-                                &header, snap, rules, fees, network_id, validated, &params,
-                            );
+                            let result = match deferred.resolve() {
+                                Some((header, snap, validated)) => {
+                                    let rules =
+                                        crate::ledger_store::LedgerManager::rules_for_state_snapshot(
+                                            &snap,
+                                        )
+                                        .unwrap_or(fallback_rules);
+                                    crate::rpc::simulate::simulate_from_snapshot_with_permit(
+                                        &header,
+                                        snap,
+                                        rules,
+                                        fees,
+                                        network_id,
+                                        validated,
+                                        &params,
+                                        &sim_permit,
+                                    )
+                                }
+                                None => Err(RpcError::lgr_not_found("ledgerNotFound")),
+                            };
                             let _ = reply.send(result);
                         });
                     }
                     Ok(ResolvedStateTarget::OpenView { mut view, header }) => {
                         let network_id = self.cfg.network_id;
                         tokio::task::spawn_blocking(move || {
-                            let result = crate::rpc::simulate::simulate_on_view(
-                                &mut view, &header, true, false, network_id, &params,
+                            let result = crate::rpc::simulate::simulate_on_view_with_permit(
+                                &mut view,
+                                &header,
+                                true,
+                                false,
+                                network_id,
+                                &params,
+                                &sim_permit,
                             );
                             let _ = reply.send(result);
                         });
@@ -352,9 +386,17 @@ impl NodeRuntime {
                         let fees = self.ledger_mgr.fees();
                         let network_id = self.cfg.network_id;
                         tokio::task::spawn_blocking(move || {
-                            let result = crate::rpc::simulate::simulate_from_ledger_snapshot(
-                                &snap, is_open, validated, rules, fees, network_id, &params,
-                            );
+                            let result =
+                                crate::rpc::simulate::simulate_from_ledger_snapshot_with_permit(
+                                    &snap,
+                                    is_open,
+                                    validated,
+                                    rules,
+                                    fees,
+                                    network_id,
+                                    &params,
+                                    &sim_permit,
+                                );
                             let _ = reply.send(result);
                         });
                     }
@@ -365,20 +407,23 @@ impl NodeRuntime {
             }
             NodeCommand::RipplePathFind { params, reply } => {
                 match self.resolve_state_target(&params, "validated") {
-                    Ok(ResolvedStateTarget::Bonneville {
-                        header,
-                        snap,
-                        validated,
-                    }) => {
+                    Ok(ResolvedStateTarget::Bonneville(deferred)) => {
                         let fallback_rules = self.ledger_mgr.rules();
                         let fees = self.ledger_mgr.fees();
                         tokio::task::spawn_blocking(move || {
-                            let rules =
-                                crate::ledger_store::LedgerManager::rules_for_state_snapshot(&snap)
-                                    .unwrap_or(fallback_rules);
-                            let result = crate::rpc::pathfind::ripple_path_find_from_snapshot(
-                                &header, snap, rules, fees, validated, &params,
-                            );
+                            let result = match deferred.resolve() {
+                                Some((header, snap, validated)) => {
+                                    let rules =
+                                        crate::ledger_store::LedgerManager::rules_for_state_snapshot(
+                                            &snap,
+                                        )
+                                        .unwrap_or(fallback_rules);
+                                    crate::rpc::pathfind::ripple_path_find_from_snapshot(
+                                        &header, snap, rules, fees, validated, &params,
+                                    )
+                                }
+                                None => Err(RpcError::lgr_not_found("ledgerNotFound")),
+                            };
                             let _ = reply.send(result);
                         });
                     }
@@ -418,20 +463,23 @@ impl NodeRuntime {
                 params,
                 reply,
             } => match self.resolve_state_target(&params, "validated") {
-                Ok(ResolvedStateTarget::Bonneville {
-                    header,
-                    snap,
-                    validated,
-                }) => {
+                Ok(ResolvedStateTarget::Bonneville(deferred)) => {
                     let fallback_rules = self.ledger_mgr.rules();
                     let fees = self.ledger_mgr.fees();
                     tokio::task::spawn_blocking(move || {
-                        let rules =
-                            crate::ledger_store::LedgerManager::rules_for_state_snapshot(&snap)
-                                .unwrap_or(fallback_rules);
-                        let result = crate::rpc::niche::run_niche_from_snapshot(
-                            &method, &header, snap, rules, fees, validated, &params,
-                        );
+                        let result = match deferred.resolve() {
+                            Some((header, snap, validated)) => {
+                                let rules =
+                                    crate::ledger_store::LedgerManager::rules_for_state_snapshot(
+                                        &snap,
+                                    )
+                                    .unwrap_or(fallback_rules);
+                                crate::rpc::niche::run_niche_from_snapshot(
+                                    &method, &header, snap, rules, fees, validated, &params,
+                                )
+                            }
+                            None => Err(RpcError::lgr_not_found("ledgerNotFound")),
+                        };
                         let _ = reply.send(result);
                     });
                 }
@@ -831,41 +879,46 @@ impl NodeRuntime {
         &self,
         params: &Value,
         default_label: &str,
-    ) -> Option<(
-        xrpl_shamap::LedgerHeader,
-        std::sync::Arc<xrpl_bonneville::StateSnapshot>,
-        bool,
-    )> {
+    ) -> Option<crate::ledger_store::DeferredBonnevilleSnapshot> {
         let has_hash = params.get("ledger_hash").is_some();
         let has_index = params.get("ledger_index").is_some();
         if has_hash && has_index {
             return None;
         }
-        let (header, snap) = if let Some(hash_val) = params.get("ledger_hash") {
+        let (hash, expected_seq, validated) = if let Some(hash_val) = params.get("ledger_hash") {
             let hash_str = hash_val.as_str()?;
             let hash: Hash256 = hash_str.parse().ok()?;
-            self.ledger_mgr.state_snapshot_for_hash(&hash)?
+            (hash, None, self.ledger_mgr.is_known_validated_hash(&hash))
         } else {
+            let resolve_seq = |seq: u32| {
+                let hash = self.ledger_mgr.hash_for_seq(seq)?;
+                Some((hash, Some(seq), self.ledger_mgr.is_seq_validated(seq)))
+            };
             match params.get("ledger_index") {
                 None | Some(Value::Null) => match default_label {
-                    "validated" => self.ledger_mgr.validated_state_snapshot()?,
-                    "closed" => self
-                        .ledger_mgr
-                        .state_snapshot_for_hash(&self.ledger_mgr.lcl().1)?,
+                    "validated" => {
+                        let (seq, hash) = self.ledger_mgr.validated();
+                        (hash, Some(seq), true)
+                    }
+                    "closed" => {
+                        let (seq, hash) = self.ledger_mgr.lcl();
+                        (hash, Some(seq), self.ledger_mgr.is_seq_validated(seq))
+                    }
                     _ => return None,
                 },
                 Some(Value::Number(num)) => {
                     let seq = u32::try_from(num.as_u64()?).ok()?;
-                    self.ledger_mgr.state_snapshot_for_seq(seq)?
+                    resolve_seq(seq)?
                 }
                 Some(Value::String(s)) => {
                     if let Ok(seq) = s.parse::<u32>() {
-                        self.ledger_mgr.state_snapshot_for_seq(seq)?
+                        resolve_seq(seq)?
                     } else if s == "validated" {
-                        self.ledger_mgr.validated_state_snapshot()?
+                        let (seq, hash) = self.ledger_mgr.validated();
+                        (hash, Some(seq), true)
                     } else if s == "closed" {
-                        self.ledger_mgr
-                            .state_snapshot_for_hash(&self.ledger_mgr.lcl().1)?
+                        let (seq, hash) = self.ledger_mgr.lcl();
+                        (hash, Some(seq), self.ledger_mgr.is_seq_validated(seq))
                     } else {
                         return None;
                     }
@@ -873,8 +926,8 @@ impl NodeRuntime {
                 Some(_) => return None,
             }
         };
-        let validated = header.validated;
-        Some((header, snap, validated))
+        self.ledger_mgr
+            .deferred_state_snapshot_for_hash(hash, expected_seq, validated)
     }
 
     /// Resolves a state-backed RPC target without synchronous consensus-loop disk I/O or
@@ -948,14 +1001,8 @@ impl NodeRuntime {
             });
         }
 
-        if let Some((header, snap, validated)) =
-            self.try_resolve_bonneville_snapshot(params, default_label)
-        {
-            return Ok(ResolvedStateTarget::Bonneville {
-                header,
-                snap,
-                validated,
-            });
+        if let Some(deferred) = self.try_resolve_bonneville_snapshot(params, default_label) {
+            return Ok(ResolvedStateTarget::Bonneville(deferred));
         }
 
         if self.ledger_mgr.uses_bonneville_only_state() {
@@ -1070,6 +1117,7 @@ impl NodeRuntime {
         Ok((snap, false, validated))
     }
 
+    #[cfg(test)]
     fn resolve_target_ledger_header_and_tx(
         &self,
         params: &Value,
@@ -1204,14 +1252,10 @@ impl NodeRuntime {
                 Err(e) => {
                     let _ = reply.send(Err(e));
                 }
-                Ok(ResolvedStateTarget::Bonneville {
-                    header,
-                    snap,
-                    validated,
-                }) => {
+                Ok(ResolvedStateTarget::Bonneville(deferred)) => {
                     let cached_tx_map = if transactions {
                         self.ledger_mgr
-                            .get_cached_header_and_tx_map(&Hash256(header.hash))
+                            .get_cached_header_and_tx_map(&deferred.hash())
                             .map(|(_, m)| m)
                     } else {
                         None
@@ -1219,6 +1263,9 @@ impl NodeRuntime {
                     let store = self.ledger_mgr.tx_store();
                     tokio::task::spawn_blocking(move || {
                         let res = (|| -> Result<Value, RpcError> {
+                            let (header, snap, validated) = deferred
+                                .resolve()
+                                .ok_or_else(|| RpcError::lgr_not_found("ledgerNotFound"))?;
                             let (leaves, has_more) = snap
                                 .iter_leaves_after(None, MAX_LEDGER_INLINE_ACCOUNTS)
                                 .map_err(|e| RpcError::internal(format!("state read failed: {e}")))?;
@@ -1401,8 +1448,15 @@ impl NodeRuntime {
                 let _ = reply.send(Err(e));
             }
             Ok(None) => {
-                // Open ("current") ledger is purely in-memory on `self.open_view`.
-                let _ = reply.send(self.handle_ledger_rpc(&params));
+                // Clone open ledger header + tx_map and format off the consensus event loop.
+                let header = self.open_view.header().clone();
+                let tx_map = self.open_view.tx_map().clone();
+                let net_id = self.cfg.network_id.unwrap_or(0);
+                tokio::task::spawn_blocking(move || {
+                    let _ = reply.send(crate::rpc::history::format_open_ledger_with_txs(
+                        &header, &tx_map, net_id, &params,
+                    ));
+                });
             }
             Ok(Some((hash, validated))) => {
                 let net_id = self.cfg.network_id.unwrap_or(0);
@@ -1435,7 +1489,8 @@ impl NodeRuntime {
         }
     }
 
-    fn handle_ledger_rpc(&mut self, params: &Value) -> Result<Value, RpcError> {
+    #[cfg(test)]
+    pub(crate) fn handle_ledger_rpc(&mut self, params: &Value) -> Result<Value, RpcError> {
         let api_version = crate::rpc::history::parse_api_version(params)?;
         let net_id = self.cfg.network_id.unwrap_or(0);
         let full = params.get("full").and_then(Value::as_bool).unwrap_or(false);
@@ -1671,11 +1726,10 @@ impl NodeRuntime {
             (self.open_view.header().clone(), true, false, sle, sl_sle)
         } else {
             match self.resolve_state_target(params, "validated")? {
-                ResolvedStateTarget::Bonneville {
-                    header,
-                    snap,
-                    validated,
-                } => {
+                ResolvedStateTarget::Bonneville(deferred) => {
+                    let (header, snap, validated) = deferred
+                        .resolve()
+                        .ok_or_else(|| RpcError::lgr_not_found("ledgerNotFound"))?;
                     let sle = snap
                         .get(&keylet.key.0)
                         .map_err(|e| RpcError::act_not_found(e.to_string()))?

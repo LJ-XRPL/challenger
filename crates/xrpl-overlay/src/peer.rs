@@ -815,6 +815,7 @@ struct PeerControlLimiter {
     validation_window: Option<(Instant, u32)>,
     have_tx_set_window: Option<(Instant, u32)>,
     have_short_txs_window: Option<(Instant, u32)>,
+    get_short_txs_window: Option<(Instant, u32)>,
     get_ledger_window: Option<(Instant, u32)>,
     have_transactions_window: Option<(Instant, u32)>,
     misc_control_window: Option<(Instant, u32)>,
@@ -822,6 +823,9 @@ struct PeerControlLimiter {
     get_object_by_hash_window: Option<(Instant, u32, usize)>,
     proof_path_response_window: Option<(Instant, u32, usize)>,
     replay_delta_response_window: Option<(Instant, u32, usize)>,
+    transaction_window: Option<(Instant, u32, usize)>,
+    transactions_window: Option<(Instant, u32, usize)>,
+    tx_admit_window: Option<(Instant, u32)>,
     consensus_dedup: ConsensusDedupCache,
 }
 
@@ -906,6 +910,10 @@ impl PeerControlLimiter {
         Self::check(&mut self.have_short_txs_window, 64, Duration::from_secs(1))
     }
 
+    fn allow_get_short_txs(&mut self) -> bool {
+        Self::check(&mut self.get_short_txs_window, 64, Duration::from_secs(1))
+    }
+
     fn allow_get_ledger(&mut self) -> bool {
         Self::check(&mut self.get_ledger_window, 256, Duration::from_secs(1))
     }
@@ -962,6 +970,38 @@ impl PeerControlLimiter {
         )
     }
 
+    fn allow_transaction(&mut self, bytes: usize) -> bool {
+        Self::check_frames_and_bytes(
+            &mut self.transaction_window,
+            bytes,
+            1_024,
+            16 * 1024 * 1024,
+            Duration::from_secs(1),
+        )
+    }
+
+    fn allow_transactions(&mut self, bytes: usize) -> bool {
+        Self::check_frames_and_bytes(
+            &mut self.transactions_window,
+            bytes,
+            128,
+            16 * 1024 * 1024,
+            Duration::from_secs(1),
+        )
+    }
+
+    fn take_tx_admit_budget(&mut self, requested: usize) -> usize {
+        const MAX_TX_ADMIT_PER_SEC: u32 = 2_048;
+        let now = Instant::now();
+        let (start, count) = match self.tx_admit_window {
+            Some((s, c)) if now.duration_since(s) < Duration::from_secs(1) => (s, c),
+            _ => (now, 0),
+        };
+        let granted = requested.min(MAX_TX_ADMIT_PER_SEC.saturating_sub(count) as usize);
+        self.tx_admit_window = Some((start, count.saturating_add(granted as u32)));
+        granted
+    }
+
     fn has_seen_consensus(&self, key: &[u8; 32]) -> bool {
         self.consensus_dedup.contains(key)
     }
@@ -992,8 +1032,8 @@ const TXRR2_KNOWN_SHORT_IDS_CAP: usize = 4_096;
 const TXRR2_SHORT_ID_BATCH_MAX: usize = 64;
 /// Linger interval for flushing outbound `TMHaveShortTxs` announcements.
 const TXRR2_SHORT_ID_LINGER: Duration = Duration::from_millis(20);
-/// Per-peer `TMGetShortTxs` -> `TMTransactions` pull response burst cap (`256 KiB`).
-const TXRR2_PULL_BUCKET_BURST_BYTES: f64 = (256 * 1024) as f64;
+/// Per-peer `TMGetShortTxs` -> `TMTransactions` pull response burst cap (`1 MiB`).
+const TXRR2_PULL_BUCKET_BURST_BYTES: f64 = TXRR2_RECENT_TX_MAX_ENTRY_BYTES as f64;
 /// Per-peer `TMGetShortTxs` -> `TMTransactions` pull response sustained rate (`1 MiB/s`).
 const TXRR2_PULL_BUCKET_RATE_BYTES_PER_SEC: f64 = (1024 * 1024) as f64;
 /// Per-peer inbound `TMHaveShortTxs` short-ID pull burst cap (`1024` IDs = at most 4 pull frames).
@@ -1212,11 +1252,22 @@ impl Txrr2PeerState {
         }
     }
 
-    pub(crate) fn take_announced(&self, short_id: u64) -> Option<Hash256> {
-        self.announced
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take(short_id)
+    pub(crate) fn lookup_announced_batch(&self, short_ids: &[u64]) -> Vec<(u64, Hash256)> {
+        let announced = self.announced.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = HashSet::with_capacity(short_ids.len());
+        short_ids
+            .iter()
+            .copied()
+            .filter(|sid| seen.insert(*sid))
+            .filter_map(|sid| announced.by_short_id.get(&sid).copied().map(|h| (sid, h)))
+            .collect()
+    }
+
+    pub(crate) fn remove_announced_batch(&self, short_ids: &[u64]) {
+        let mut announced = self.announced.lock().unwrap_or_else(|e| e.into_inner());
+        for &sid in short_ids {
+            announced.take(sid);
+        }
     }
 
     pub(crate) fn mark_known_tx_hashes(&self, tx_hashes: &[Hash256]) {
@@ -2775,7 +2826,6 @@ async fn run_peer_session<S>(
             &info,
             &table,
             &event_tx,
-            &mut shutdown_rx,
             &mut manager_shutdown_rx,
             writer_task,
         )
@@ -2890,7 +2940,6 @@ async fn run_peer_session<S>(
         &info,
         &table,
         &event_tx,
-        &mut shutdown_rx,
         &mut manager_shutdown_rx,
         writer_task,
     )
@@ -2905,7 +2954,6 @@ async fn finish_peer_session(
     info: &Arc<RwLock<PeerInfo>>,
     table: &Arc<RwLock<PeerTable>>,
     event_tx: &OverlayEventSender,
-    shutdown_rx: &mut watch::Receiver<bool>,
     manager_shutdown_rx: &mut watch::Receiver<bool>,
     mut writer_task: JoinHandle<()>,
 ) {
@@ -2936,7 +2984,7 @@ async fn finish_peer_session(
             public_key: Some(public_key),
             reason,
         },
-        Some(shutdown_rx),
+        None,
         manager_shutdown_rx,
         true,
     )
@@ -3347,6 +3395,32 @@ async fn process_buffered_frames(
                     continue;
                 }
             }
+            MessageType::MtTransaction => {
+                if !control_limiter.allow_transaction(payload.len()) {
+                    tracing::trace!(
+                        %peer_id,
+                        wire_bytes = payload.len(),
+                        "rate-limiting excess TMTransaction at peer edge"
+                    );
+                    continue;
+                }
+            }
+            MessageType::MtTransactions => {
+                if !control_limiter.allow_transactions(payload.len()) {
+                    tracing::trace!(
+                        %peer_id,
+                        wire_bytes = payload.len(),
+                        "rate-limiting excess TMTransactions at peer edge"
+                    );
+                    continue;
+                }
+            }
+            MessageType::MtGetShortTxs => {
+                if !control_limiter.allow_get_short_txs() {
+                    tracing::trace!(%peer_id, "rate-limiting excess TMGetShortTxs at peer edge");
+                    continue;
+                }
+            }
             _ => {}
         }
 
@@ -3454,6 +3528,10 @@ async fn process_buffered_frames(
                 }
             }
             PeerMessage::Transaction(tx) => {
+                if control_limiter.take_tx_admit_budget(1) == 0 {
+                    tracing::trace!(%peer_id, "rate-limiting excess tx admission at peer edge");
+                    continue;
+                }
                 let raw_bytes = tx.raw_transaction.len() as u64;
                 let tx_id = tx.transaction_id();
                 if let Some(dedup) = tx_dedup {
@@ -3476,6 +3554,12 @@ async fn process_buffered_frames(
                 if batch.transactions.is_empty() {
                     continue;
                 }
+                let admit_budget = control_limiter.take_tx_admit_budget(batch.transactions.len());
+                if admit_budget == 0 {
+                    tracing::trace!(%peer_id, "rate-limiting excess tx batch admission at peer edge");
+                    continue;
+                }
+                batch.transactions.truncate(admit_budget);
                 if let Some(dedup) = tx_dedup {
                     let before = batch.transactions.len();
                     let mut seen_in_batch = HashSet::with_capacity(before);
@@ -3577,17 +3661,25 @@ async fn process_buffered_frames(
             PeerMessage::GetShortTxs(req) => {
                 if let (Some(reader), Some(cache)) = (txrr2_reader.as_deref_mut(), recent_tx_cache)
                 {
-                    let mut txs = Vec::new();
-                    for &sid in &req.short_ids {
-                        let Some(tx_hash) = reader.shared.take_announced(sid) else {
-                            continue;
-                        };
+                    let min_headroom = (bulk_write_tx.max_capacity() / 4).max(1);
+                    if bulk_write_tx.capacity() <= min_headroom {
+                        tracing::trace!(
+                            %peer_id,
+                            "deferring TMGetShortTxs reply to preserve bulk_write_tx headroom"
+                        );
+                        continue;
+                    }
+                    let candidates = reader.shared.lookup_announced_batch(&req.short_ids);
+                    let mut served_sids = Vec::with_capacity(candidates.len());
+                    let mut txs = Vec::with_capacity(candidates.len());
+                    for (sid, tx_hash) in candidates {
                         let Some(raw) = cache.get(&tx_hash) else {
                             continue;
                         };
                         if !reader.pull_bucket.try_consume(raw.len()) {
                             break;
                         }
+                        served_sids.push(sid);
                         txs.push(TMTransaction {
                             raw_transaction: raw.to_vec(),
                             status: TransactionStatus::TsNew,
@@ -3598,8 +3690,10 @@ async fn process_buffered_frames(
                     if !txs.is_empty() {
                         let reply = PeerMessage::Transactions(TMTransactions { transactions: txs });
                         let mut frame = BytesMut::new();
-                        if reply.encode_frame(&mut frame).is_ok() {
-                            let _ = bulk_write_tx.try_send(frame.freeze());
+                        if reply.encode_frame(&mut frame).is_ok()
+                            && bulk_write_tx.try_send(frame.freeze()).is_ok()
+                        {
+                            reader.shared.remove_announced_batch(&served_sids);
                         }
                     }
                 }
@@ -6923,5 +7017,346 @@ mod tests {
             large_forwarded, 4,
             "per-peer TMProofPathResponse byte cap must allow at most 4 MiB/sec (4 x ~900 KiB)"
         );
+    }
+
+    fn test_peer_info(id: PeerId, pk: NodePublicKey) -> Arc<RwLock<PeerInfo>> {
+        Arc::new(RwLock::new(PeerInfo {
+            id,
+            addr: "127.0.0.1:51235".parse().unwrap(),
+            direction: PeerDirection::Inbound,
+            tls: false,
+            tls_version: None,
+            user_agent: None,
+            state: PeerState::Active,
+            protocol_version: ProtocolVersion::V2_3,
+            public_key: pk,
+            closed_ledger: None,
+            previous_ledger: None,
+            ledger_seq: None,
+            node_status: None,
+            tracking: TrackingState::Unknown,
+            latency: None,
+        }))
+    }
+
+    #[tokio::test]
+    async fn finish_peer_session_delivers_peer_disconnected_when_priority_lane_full() {
+        let pk = test_pubkey();
+        let peer_id = PeerId(41);
+        let (event_tx, mut event_rx) = OverlayEventSender::channel(2, 2);
+        let (mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
+        let (peer_sd_tx, _peer_sd_rx) = watch::channel(false);
+        let info = test_peer_info(peer_id, pk);
+        let (pw_tx, _pw_rx) = mpsc::channel::<Bytes>(1);
+        let (bw_tx, _bw_rx) = mpsc::channel::<Bytes>(1);
+        let (tb_tx, _tb_rx) = mpsc::channel::<TMTransaction>(1);
+        let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
+        {
+            let mut tbl = table.write().unwrap();
+            tbl.by_id.insert(
+                peer_id,
+                PeerHandle {
+                    info: Arc::clone(&info),
+                    priority_write_tx: pw_tx,
+                    bulk_write_tx: bw_tx,
+                    tx_batch_tx: tb_tx,
+                    txrr2: None,
+                    shutdown_tx: peer_sd_tx,
+                },
+            );
+            tbl.by_pubkey.insert(pk, peer_id);
+        }
+
+        // Fill priority_tx to capacity (2 slots).
+        for seq in 0..2u32 {
+            assert!(
+                send_event_or_shutdown(
+                    &event_tx,
+                    OverlayEvent::Message {
+                        peer_id: PeerId(99),
+                        public_key: pk,
+                        message: PeerMessage::Ping(TMPing {
+                            ping_type: PingType::PtPing,
+                            seq: Some(seq),
+                            ping_time: None,
+                            net_time: None,
+                        }),
+                    },
+                    None,
+                    &mut mgr_sd_rx,
+                    false,
+                )
+                .await
+            );
+        }
+
+        let writer_task = tokio::spawn(async {});
+        let finish_tx = event_tx.clone();
+        let finish_info = Arc::clone(&info);
+        let finish_table = Arc::clone(&table);
+        let mut finish_mgr_rx = mgr_sd_rx.clone();
+        let handle = tokio::spawn(async move {
+            finish_peer_session(
+                peer_id,
+                pk,
+                "eof".to_owned(),
+                &finish_info,
+                &finish_table,
+                &finish_tx,
+                &mut finish_mgr_rx,
+                writer_task,
+            )
+            .await;
+        });
+
+        // Drain the 2 priority pings; PeerDisconnected must then be delivered rather than dropped.
+        assert!(matches!(event_rx.recv().await, Some(OverlayEvent::Message { .. })));
+        assert!(matches!(event_rx.recv().await, Some(OverlayEvent::Message { .. })));
+        let disconnected = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+            .await
+            .expect("PeerDisconnected must not stall")
+            .expect("expected PeerDisconnected");
+        assert!(matches!(
+            disconnected,
+            OverlayEvent::PeerDisconnected { peer_id: id, .. } if id == peer_id
+        ));
+        handle.await.unwrap();
+        drop(mgr_sd_tx);
+    }
+
+    #[tokio::test]
+    async fn inbound_tx_and_tx_batch_rate_limited_pre_and_post_decode() {
+        let pk = test_pubkey();
+        let peer_id = PeerId(42);
+        let (event_tx, mut event_rx) = OverlayEventSender::channel(64, 4096);
+        let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
+        let (write_tx, _write_rx) = mpsc::channel::<Bytes>(16);
+        let (bulk_write_tx, _bulk_write_rx) = mpsc::channel::<Bytes>(16);
+        let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
+        let (_peer_sd_tx, mut peer_sd_rx) = watch::channel(false);
+        let pings_sent = AtomicU64::new(0);
+        let gossip_stats = GossipStats::default();
+        let trusted = RwLock::new(None);
+        let info = test_peer_info(peer_id, pk);
+        let dedup = TxDedupFilter::new(8192);
+
+        // 1. Pre-decode MtTransaction frame cap (1,024/sec): frame #1,025 has invalid protobuf
+        // and must be dropped pre-decode without returning an error.
+        let mut buf = BytesMut::new();
+        for i in 0..1_024u32 {
+            PeerMessage::Transaction(TMTransaction {
+                raw_transaction: i.to_le_bytes().to_vec(),
+                status: TransactionStatus::TsNew,
+                receive_timestamp: None,
+                deferred: None,
+            })
+            .encode_frame(&mut buf)
+            .unwrap();
+        }
+        crate::framing::encode_frame(MessageType::MtTransaction, &[0xFF, 0xFF], &mut buf).unwrap();
+        let mut pending_ping = None;
+        let mut limiter = PeerControlLimiter::default();
+        let mut oversized = false;
+        process_buffered_frames(
+            peer_id,
+            pk,
+            &mut buf,
+            &mut oversized,
+            &mut pending_ping,
+            &mut limiter,
+            &info,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            false,
+            Some(&dedup),
+            None,
+            None,
+            &trusted,
+        )
+        .await
+        .expect("excess MtTransaction must be dropped pre-decode");
+        while event_rx.try_recv().is_ok() {}
+
+        // 2. Post-decode per-peer tx-count admission cap (2,048/sec) prevents TxDedupFilter
+        // eviction via large MtTransactions batches.
+        let mut batch_limiter = PeerControlLimiter::default();
+        let dedup2 = TxDedupFilter::new(8192);
+        let make_tx = |i: u32| TMTransaction {
+            raw_transaction: format!("tx-{i:06}").into_bytes(),
+            status: TransactionStatus::TsNew,
+            receive_timestamp: None,
+            deferred: None,
+        };
+        let mut batch_buf = BytesMut::new();
+        for b in 0..4u32 {
+            let txs = (0..1_000u32).map(|j| make_tx(b * 1_000 + j)).collect();
+            PeerMessage::Transactions(TMTransactions { transactions: txs })
+                .encode_frame(&mut batch_buf)
+                .unwrap();
+        }
+        process_buffered_frames(
+            peer_id,
+            pk,
+            &mut batch_buf,
+            &mut oversized,
+            &mut pending_ping,
+            &mut batch_limiter,
+            &info,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            false,
+            Some(&dedup2),
+            None,
+            None,
+            &trusted,
+        )
+        .await
+        .expect("tx batches should be processed and capped cleanly");
+        let mut admitted_txs = 0usize;
+        while let Ok(ev) = event_rx.try_recv() {
+            if let OverlayEvent::Message {
+                message: PeerMessage::Transactions(b),
+                ..
+            } = ev
+            {
+                admitted_txs += b.transactions.len();
+            }
+        }
+        assert_eq!(admitted_txs, 2_048);
+        assert!(dedup2.check_seen_from(&make_tx(2_047).transaction_id().0, PeerId(99)));
+        assert!(!dedup2.check_seen_from(&make_tx(2_048).transaction_id().0, PeerId(99)));
+    }
+
+    #[tokio::test]
+    async fn get_short_txs_throttled_supports_300kib_pull_and_preserves_unserved_entries() {
+        let pk = test_pubkey();
+        let peer_id = PeerId(43);
+        let (event_tx, _event_rx) = OverlayEventSender::channel(16, 16);
+        let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
+        let (write_tx, _write_rx) = mpsc::channel::<Bytes>(16);
+        let (bulk_write_tx, mut bulk_write_rx) = mpsc::channel::<Bytes>(16);
+        let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
+        let (_peer_sd_tx, mut peer_sd_rx) = watch::channel(false);
+        let pings_sent = AtomicU64::new(0);
+        let gossip_stats = GossipStats::default();
+        let trusted = RwLock::new(None);
+        let info = test_peer_info(peer_id, pk);
+        let (short_id_tx, _short_id_rx) = mpsc::channel::<u64>(64);
+        let key = [0x5Au8; 16];
+        let shared = Arc::new(Txrr2PeerState::new(key, short_id_tx, &[]));
+        let mut reader = Txrr2ReaderState::new(Arc::clone(&shared));
+        let cache = RecentTxCache::new(64);
+        let mut pending_ping = None;
+        let mut limiter = PeerControlLimiter::default();
+        let mut oversized = false;
+
+        // 1. Valid 300 KiB tx announced via txrr2=1 can be pulled without pull_bucket drop.
+        let raw_300k = Bytes::from(vec![0xAA; 300 * 1024]);
+        let hash_300k = Hash256([0x11; 32]);
+        let sid_300k = short_tx_id(&key, &hash_300k);
+        assert!(cache.insert(hash_300k, raw_300k));
+        assert!(shared.enqueue_announcement(hash_300k));
+
+        // 2. Two 600 KiB txs: first fits in remaining 724 KiB bucket, second exceeds bucket
+        // and must stay intact in `announced` for retry.
+        let raw_a = Bytes::from(vec![0xBB; 600 * 1024]);
+        let hash_a = Hash256([0x22; 32]);
+        let sid_a = short_tx_id(&key, &hash_a);
+        let raw_b = Bytes::from(vec![0xCC; 600 * 1024]);
+        let hash_b = Hash256([0x33; 32]);
+        let sid_b = short_tx_id(&key, &hash_b);
+        assert!(cache.insert(hash_a, raw_a));
+        assert!(cache.insert(hash_b, raw_b));
+        assert!(shared.enqueue_announcement(hash_a));
+        assert!(shared.enqueue_announcement(hash_b));
+
+        let mut buf = BytesMut::new();
+        PeerMessage::GetShortTxs(TMGetShortTxs {
+            short_ids: vec![sid_300k, sid_a, sid_b],
+        })
+        .encode_frame(&mut buf)
+        .unwrap();
+        process_buffered_frames(
+            peer_id,
+            pk,
+            &mut buf,
+            &mut oversized,
+            &mut pending_ping,
+            &mut limiter,
+            &info,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            false,
+            None,
+            Some(&cache),
+            Some(&mut reader),
+            &trusted,
+        )
+        .await
+        .expect("TMGetShortTxs pull should succeed");
+
+        let mut reply_buf = BytesMut::from(&bulk_write_rx.try_recv().expect("expected reply")[..]);
+        let (mt, payload) = try_decode_frame(&mut reply_buf).unwrap().unwrap();
+        let PeerMessage::Transactions(reply) = PeerMessage::decode(mt, &payload).unwrap() else {
+            panic!("expected TMTransactions reply");
+        };
+        assert_eq!(reply.transactions.len(), 2);
+        assert_eq!(reply.transactions[0].raw_transaction.len(), 300 * 1024);
+        assert_eq!(reply.transactions[1].raw_transaction.len(), 600 * 1024);
+        assert!(shared.lookup_announced_batch(&[sid_300k, sid_a]).is_empty());
+        assert_eq!(shared.lookup_announced_batch(&[sid_b]), vec![(sid_b, hash_b)]);
+
+        // 3. Flooding >64 TMGetShortTxs frames triggers PeerControlLimiter pre-decode drop
+        // (65th frame has malformed protobuf and must not error).
+        let mut flood_buf = BytesMut::new();
+        for _ in 0..63 {
+            PeerMessage::GetShortTxs(TMGetShortTxs { short_ids: vec![] })
+                .encode_frame(&mut flood_buf)
+                .unwrap();
+        }
+        crate::framing::encode_frame(MessageType::MtGetShortTxs, &[0xFF, 0xFF], &mut flood_buf)
+            .unwrap();
+        process_buffered_frames(
+            peer_id,
+            pk,
+            &mut flood_buf,
+            &mut oversized,
+            &mut pending_ping,
+            &mut limiter,
+            &info,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            false,
+            None,
+            Some(&cache),
+            Some(&mut reader),
+            &trusted,
+        )
+        .await
+        .expect("65th TMGetShortTxs must be dropped pre-decode by PeerControlLimiter");
     }
 }

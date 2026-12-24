@@ -177,7 +177,9 @@ pub struct LakehouseReader {
     nft_bloom_cache: RwLock<BoundedLru<u32, Arc<Vec<u8>>>>,
     nft_idx_cache: RwLock<BoundedLru<u32, Arc<Vec<u8>>>>,
     nft_idx_neg_cache: RwLock<HashMap<u32, Instant>>,
-    nft_idx_inflight: std::sync::Mutex<HashMap<u32, Vec<oneshot::Sender<Option<Arc<Vec<u8>>>>>>>,
+    nft_idx_inflight: std::sync::Mutex<
+        HashMap<u32, Vec<oneshot::Sender<Result<Option<Arc<Vec<u8>>>, String>>>>,
+    >,
     pub(crate) op_sem: Arc<Semaphore>,
     tx_global_headers: RwLock<HashMap<u8, Arc<Vec<u32>>>>,
     disk_cache_dir: Option<std::path::PathBuf>,
@@ -630,11 +632,7 @@ impl LakehouseReader {
         };
         let dict = self.get_dict().await?.to_vec();
         let decoded = tokio::task::spawn_blocking(move || {
-            let mut dec = zstd::bulk::Decompressor::with_dictionary(&dict)
-                .map_err(|e| format!("zstd dict init: {e}"))?;
-            // Max single XRPL ledger binary size: 32 MiB
-            let raw = dec
-                .decompress(&comp, 32 * 1024 * 1024)
+            let raw = zstd_decode_bounded_with_dict(&comp, &dict, MAX_LAKEHOUSE_DECOMPRESSED_BYTES)
                 .map_err(|e| format!("zstd decompress {seq}: {e}"))?;
             decode_binary_ledger(&raw).map(Arc::new).map(Some)
         })
@@ -1690,7 +1688,7 @@ impl LakehouseReader {
         let key = format!("state_v3/{win_base:09}.bloom.zst");
         let comp = self.r2_get(&key, None).await.ok().flatten()?;
         let raw = tokio::task::spawn_blocking(move || {
-            zstd::bulk::decompress(&comp, 4 * 1024 * 1024).ok()
+            zstd_decode_bounded(&comp, 4 * 1024 * 1024).ok()
         })
         .await
         .ok()
@@ -1916,7 +1914,7 @@ impl LakehouseReader {
             };
             let dec_res =
                 tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, String> {
-                    let raw = zstd::bulk::decompress(&comp, 32 * 1024 * 1024)
+                    let raw = zstd_decode_bounded(&comp, MAX_LAKEHOUSE_DECOMPRESSED_BYTES)
                         .map_err(|e| format!("zstd state block: {e}"))?;
                     let mut p = 0usize;
                     let mut broke_early = false;
@@ -2020,7 +2018,7 @@ impl LakehouseReader {
             let need = max_entries.saturating_sub(out.len());
             let (mut batch, reached_end_of_range, marker) = tokio::task::spawn_blocking(
                 move || -> Result<(Vec<([u8; 32], Vec<u8>)>, bool, Option<[u8; 32]>), String> {
-                    let raw = zstd::bulk::decompress(&comp, 32 * 1024 * 1024)
+                    let raw = zstd_decode_bounded(&comp, MAX_LAKEHOUSE_DECOMPRESSED_BYTES)
                         .map_err(|e| format!("zstd state block: {e}"))?;
                     let mut items = Vec::new();
                     let mut p = 0usize;
@@ -4474,15 +4472,24 @@ impl LakehouseReader {
             return Ok(None);
         }
 
-        let mut raw_prices: Vec<(u32, LhOraclePrice)> = Vec::with_capacity(parsed_oracles.len());
+        let mut oracle_keylets: Vec<[u8; 32]> = parsed_oracles
+            .iter()
+            .map(|&(acct, doc_id)| keylet_oracle(&acct, doc_id))
+            .collect();
+        oracle_keylets.sort_unstable();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+
+        let mut raw_prices: Vec<(u32, LhOraclePrice)> = Vec::with_capacity(oracle_keylets.len());
         let mut max_time: u32 = 0;
 
-        for chunk in parsed_oracles.chunks(32) {
-            let futs = chunk.iter().map(|&(acct, doc_id)| async move {
-                let keylet = keylet_oracle(&acct, doc_id);
-                self.get_checkpoint_entry(cp_seq, keylet).await
-            });
-            for sle_res in futures_util::future::join_all(futs).await {
+        for chunk in oracle_keylets.chunks(8) {
+            let futs = chunk
+                .iter()
+                .map(|&keylet| self.get_checkpoint_entry(cp_seq, keylet));
+            let batch = tokio::time::timeout_at(deadline, futures_util::future::join_all(futs))
+                .await
+                .map_err(|_| "get_aggregate_price scan timed out".to_owned())?;
+            for sle_res in batch {
                 let Some(sle_bytes) = sle_res? else {
                     continue;
                 };
@@ -4822,12 +4829,17 @@ impl LakehouseReader {
         }
 
         let cap = limit.clamp(50, 500);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         let dir_root = if is_buy {
             keylet_nft_buys(&nft_bytes)
         } else {
             keylet_nft_sells(&nft_bytes)
         };
-        let Some(first_dir_bytes) = self.get_checkpoint_entry(cp_seq, dir_root).await? else {
+        let Some(first_dir_bytes) =
+            tokio::time::timeout_at(deadline, self.get_checkpoint_entry(cp_seq, dir_root))
+                .await
+                .map_err(|_| "nft_offers scan timed out".to_owned())??
+        else {
             return Ok(None);
         };
 
@@ -4846,7 +4858,10 @@ impl LakehouseReader {
                 Some(b) => b,
                 None => {
                     let dk = keylet_dir_page(&dir_root, page_num);
-                    match self.get_checkpoint_entry(cp_seq, dk).await? {
+                    match tokio::time::timeout_at(deadline, self.get_checkpoint_entry(cp_seq, dk))
+                        .await
+                        .map_err(|_| "nft_offers scan timed out".to_owned())??
+                    {
                         Some(b) => b,
                         None => {
                             return Err(format!(
@@ -4892,9 +4907,15 @@ impl LakehouseReader {
             None
         };
 
-        let mut offers: Vec<Value> = Vec::with_capacity(offer_keys.len());
-        for chunk in offer_keys.chunks(32) {
-            let futs = chunk.iter().map(|&k| async move {
+        let mut indexed_keys: Vec<([u8; 32], usize)> = offer_keys
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| (k, i))
+            .collect();
+        indexed_keys.sort_unstable_by_key(|&(k, _)| k);
+        let mut ordered_offers: Vec<Option<Value>> = vec![None; offer_keys.len()];
+        for chunk in indexed_keys.chunks(8) {
+            let futs = chunk.iter().map(|&(k, idx)| async move {
                 let raw = self.get_checkpoint_entry(cp_seq, k).await?.ok_or_else(|| {
                     format!(
                         "missing nft offer SLE {} in checkpoint {cp_seq}",
@@ -4924,12 +4945,17 @@ impl LakehouseReader {
                 if let Some(exp) = sle.get_u32(&xrpl_codec::sf::EXPIRATION) {
                     o.insert("expiration".to_owned(), json!(exp));
                 }
-                Ok::<Value, String>(Value::Object(o))
+                Ok::<(usize, Value), String>((idx, Value::Object(o)))
             });
-            for item in futures_util::future::join_all(futs).await {
-                offers.push(item?);
+            let batch = tokio::time::timeout_at(deadline, futures_util::future::join_all(futs))
+                .await
+                .map_err(|_| "nft_offers scan timed out".to_owned())?;
+            for item in batch {
+                let (idx, val) = item?;
+                ordered_offers[idx] = Some(val);
             }
         }
+        let offers: Vec<Value> = ordered_offers.into_iter().flatten().collect();
 
         let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
         let mut resp = json!({
@@ -5164,7 +5190,7 @@ impl LakehouseReader {
         let raw_or_comp = self.r2_get(&key, None).await.ok().flatten()?;
         let bits = if raw_or_comp.len() >= 4 && raw_or_comp[0..4] == [0x28, 0xB5, 0x2F, 0xFD] {
             tokio::task::spawn_blocking(move || {
-                zstd::bulk::decompress(&raw_or_comp, 4 * 1024 * 1024).ok()
+                zstd_decode_bounded(&raw_or_comp, 4 * 1024 * 1024).ok()
             })
             .await
             .ok()
@@ -5182,18 +5208,18 @@ impl LakehouseReader {
 
     /// Fetches, decompresses, and caches an immutable `nft_idx_v1/{base:09}.roar.zst` shard
     /// with singleflight coalescing.
-    async fn get_nft_idx_shard(&self, base: u32) -> Option<Arc<Vec<u8>>> {
+    async fn get_nft_idx_shard(&self, base: u32) -> Result<Option<Arc<Vec<u8>>>, String> {
         {
             let mut cache = self.nft_idx_cache.write().await;
             if let Some(hit) = cache.get(&base) {
-                return Some(hit);
+                return Ok(Some(hit));
             }
         }
         {
             let neg = self.nft_idx_neg_cache.read().await;
             if let Some(ts) = neg.get(&base) {
                 if ts.elapsed().as_secs() < ACCT_IDX_NEG_CACHE_TTL_SECS {
-                    return None;
+                    return Ok(None);
                 }
             }
         }
@@ -5212,11 +5238,14 @@ impl LakehouseReader {
             }
         };
         if let Some(rx) = waiter_rx {
-            return rx.await.ok().flatten();
+            return rx
+                .await
+                .map_err(|_| "nft index singleflight leader cancelled".to_owned())?;
         }
         struct NftShardGuard<'a> {
-            inflight:
-                &'a std::sync::Mutex<HashMap<u32, Vec<oneshot::Sender<Option<Arc<Vec<u8>>>>>>>,
+            inflight: &'a std::sync::Mutex<
+                HashMap<u32, Vec<oneshot::Sender<Result<Option<Arc<Vec<u8>>>, String>>>>,
+            >,
             base: u32,
             armed: bool,
         }
@@ -5237,36 +5266,37 @@ impl LakehouseReader {
         };
 
         let key = format!("nft_idx_v1/{base:09}.roar.zst");
-        let mut is_not_found = false;
-        let decoded = match self.r2_get(&key, None).await {
-            Ok(Some(comp)) => tokio::task::spawn_blocking(move || {
-                zstd_decode_bounded(&comp, MAX_LAKEHOUSE_DECOMPRESSED_BYTES)
-                    .ok()
-                    .map(Arc::new)
+        let outcome: Result<Option<Arc<Vec<u8>>>, String> = match self.r2_get(&key, None).await {
+            Ok(Some(comp)) => match tokio::task::spawn_blocking(move || {
+                zstd_decode_bounded(&comp, MAX_LAKEHOUSE_DECOMPRESSED_BYTES).map(Arc::new)
             })
             .await
-            .ok()
-            .flatten(),
-            Ok(None) => {
-                is_not_found = true;
-                None
-            }
-            Err(_) => None,
+            {
+                Ok(Ok(arc)) => Ok(Some(arc)),
+                Ok(Err(e)) => Err(e),
+                Err(e) => Err(e.to_string()),
+            },
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
         };
-        if let Some(ref raw) = decoded {
-            self.nft_idx_cache
-                .write()
-                .await
-                .insert(base, Arc::clone(raw));
-        } else if is_not_found {
-            let mut neg = self.nft_idx_neg_cache.write().await;
-            if neg.len() >= MAX_CACHED_ACCT_IDX_NEG {
-                neg.retain(|_, ts| ts.elapsed().as_secs() < ACCT_IDX_NEG_CACHE_TTL_SECS);
-                if neg.len() >= MAX_CACHED_ACCT_IDX_NEG {
-                    neg.clear();
-                }
+        match &outcome {
+            Ok(Some(raw)) => {
+                self.nft_idx_cache
+                    .write()
+                    .await
+                    .insert(base, Arc::clone(raw));
             }
-            neg.insert(base, Instant::now());
+            Ok(None) => {
+                let mut neg = self.nft_idx_neg_cache.write().await;
+                if neg.len() >= MAX_CACHED_ACCT_IDX_NEG {
+                    neg.retain(|_, ts| ts.elapsed().as_secs() < ACCT_IDX_NEG_CACHE_TTL_SECS);
+                    if neg.len() >= MAX_CACHED_ACCT_IDX_NEG {
+                        neg.clear();
+                    }
+                }
+                neg.insert(base, Instant::now());
+            }
+            Err(_) => {}
         }
         guard.armed = false;
         if let Some(waiters) = self
@@ -5276,10 +5306,10 @@ impl LakehouseReader {
             .and_then(|mut m| m.remove(&base))
         {
             for tx in waiters {
-                let _ = tx.send(decoded.clone());
+                let _ = tx.send(outcome.clone());
             }
         }
-        decoded
+        outcome
     }
 
     /// Serves a historical XRPL `nft_history` RPC request from R2 `nft_idx_v1/` + `ledgers_v3/`
@@ -5446,8 +5476,10 @@ impl LakehouseReader {
 
             let forward = q.forward;
             let shard_futs = batch_bases.iter().map(|&b| async move {
-                let raw = self.get_nft_idx_shard(b).await?;
-                let bm_opt = find_nft_bitmap_in_raw(&raw, nft_bytes).ok()?;
+                let Some(raw) = self.get_nft_idx_shard(b).await? else {
+                    return Ok::<Option<Vec<u32>>, String>(None);
+                };
+                let bm_opt = find_nft_bitmap_in_raw(&raw, nft_bytes)?;
                 let seqs = match bm_opt {
                     Some(bm) => {
                         let mut s: Vec<u32> = bm.iter().filter(|&x| x >= lo && x <= hi).collect();
@@ -5460,16 +5492,15 @@ impl LakehouseReader {
                     }
                     None => Vec::new(),
                 };
-                Some(seqs)
+                Ok(Some(seqs))
             });
             let shard_results = futures_util::future::join_all(shard_futs).await;
 
-            // Fail closed if ANY requested `nft_idx_v1` shard is missing or corrupt: the archiver
-            // emits every pack `>= 75_443_458` (even empty ones), so a missing shard indicates
-            // incomplete index coverage and we must let `rpc.rs` fall back to the Hub cleanly.
+            // Fail closed if ANY requested `nft_idx_v1` shard errors (propagate Err) or is missing
+            // (return Ok(None) so `rpc.rs` can fall back cleanly when not yet uploaded).
             let mut cand_seqs: Vec<u32> = Vec::new();
             for res_opt in shard_results {
-                let Some(seqs) = res_opt else {
+                let Some(seqs) = res_opt? else {
                     return Ok(None);
                 };
                 any_index_present = true;
@@ -5480,7 +5511,7 @@ impl LakehouseReader {
                 let l_futs = seq_chunk.iter().map(|&s| self.get_ledger(s));
                 let ledgers = futures_util::future::join_all(l_futs).await;
                 for l_res in ledgers {
-                    let Ok(Some(bl)) = l_res else {
+                    let Some(bl) = l_res? else {
                         return Ok(None);
                     };
                     let mut matched = extract_nft_txs_from_ledger(
@@ -7502,6 +7533,27 @@ fn zstd_decode_bounded(comp: &[u8], max_bytes: usize) -> Result<Vec<u8>, String>
     Ok(out)
 }
 
+fn zstd_decode_bounded_with_dict(
+    comp: &[u8],
+    dict: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let decoder = zstd::stream::Decoder::with_dictionary(Cursor::new(comp), dict)
+        .map_err(|e| format!("zstd dict decoder init: {e}"))?;
+    let mut out = Vec::new();
+    decoder
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| format!("zstd dict decode: {e}"))?;
+    if out.len() > max_bytes {
+        return Err(format!(
+            "zstd decompressed payload exceeds limit ({max_bytes} bytes)"
+        ));
+    }
+    Ok(out)
+}
+
 async fn read_response_bounded(
     mut resp: reqwest::Response,
     max_bytes: usize,
@@ -8450,12 +8502,17 @@ mod local_tests {
             raw_empty.extend_from_slice(b"CHALNFT1");
             raw_empty.extend_from_slice(&0u32.to_le_bytes());
             let lh_partial = make_test_reader_with_checkpoint(80_000_000);
-            // Populate shard 89_999_000, leave 89_998_000 missing -> must return Ok(None)
+            // Populate shard 89_999_000, mark 89_998_000 as 404 (neg-cached) -> must return Ok(None)
             lh_partial
                 .nft_idx_cache
                 .write()
                 .await
                 .insert(89_999_000, Arc::new(raw_empty));
+            lh_partial
+                .nft_idx_neg_cache
+                .write()
+                .await
+                .insert(89_998_000, Instant::now());
             let partial_res = lh_partial
                 .handle_nft_history_rpc(NftHistoryQuery {
                     nft_id: &nft_hex,
@@ -8471,6 +8528,24 @@ mod local_tests {
                 .await
                 .unwrap();
             assert_eq!(partial_res, None);
+            // Transport/config error on uncached shard must propagate Err rather than Ok(None)
+            lh_partial.nft_idx_neg_cache.write().await.remove(&89_998_000);
+            assert!(
+                lh_partial
+                    .handle_nft_history_rpc(NftHistoryQuery {
+                        nft_id: &nft_hex,
+                        ledger_min: Some(89_998_000),
+                        ledger_max: Some(89_999_999),
+                        limit: 20,
+                        tip_seq: 90_000_500,
+                        binary: false,
+                        forward: false,
+                        api_version: 2,
+                        marker: None,
+                    })
+                    .await
+                    .is_err()
+            );
         }
 
         // 2) Structural tx extraction (direct NFTokenID reference)
@@ -8501,12 +8576,16 @@ mod local_tests {
         assert_eq!(extracted[0].1["validated"], true);
         assert_eq!(extracted[0].1["tx_json"]["NFTokenID"], nft_hex);
 
-        // 3) Missing nft_idx_v1 shards return Ok(None) gracefully
+        // 3) Missing (404 / neg-cached) nft_idx_v1 shards return Ok(None) gracefully
         let lh = make_test_reader_with_checkpoint(80_000_000);
+        lh.nft_idx_neg_cache
+            .write()
+            .await
+            .insert(80_000_000, Instant::now());
         let res = lh
             .handle_nft_history_rpc(NftHistoryQuery {
                 nft_id: &nft_hex,
-                ledger_min: Some(XLS20_ACTIVATION_LEDGER),
+                ledger_min: Some(80_000_000),
                 ledger_max: Some(80_000_999),
                 limit: 20,
                 tip_seq: 90_000_000,
@@ -10058,10 +10137,10 @@ mod local_tests {
         let (started_tx, started_rx) = oneshot::channel::<()>();
         let (done_tx, done_rx) = oneshot::channel::<()>();
 
-        // Pre-seed a waiter hook by letting get_nft_idx_shard run; once it completes with None
+        // Pre-seed a waiter hook by letting get_nft_idx_shard run; once it completes with Err
         // it disarms NftShardGuard before dropping so no post-return removal occurs.
         let res = lh.get_nft_idx_shard(base).await;
-        assert!(res.is_none());
+        assert!(res.is_err());
         assert!(
             !lh.nft_idx_inflight.lock().unwrap().contains_key(&base),
             "inflight entry must be cleaned up after leader finishes"
@@ -10084,6 +10163,26 @@ mod local_tests {
         assert!(rx.try_recv().is_err(), "new leader waiter must not be dropped");
         let _ = done_tx.send(());
         let _ = done_rx.await;
+    }
+
+    #[test]
+    fn r9_zstd_streaming_bounded_avoids_32mib_alloc_and_enforces_cap() {
+        let payload = vec![0xABu8; 1024];
+        let comp = zstd::bulk::compress(&payload, 1).unwrap();
+        let out = zstd_decode_bounded(&comp, MAX_LAKEHOUSE_DECOMPRESSED_BYTES).unwrap();
+        assert_eq!(out, payload);
+        assert!(out.capacity() < 1024 * 1024);
+        assert!(zstd_decode_bounded(&comp, 512).is_err());
+
+        let dict = vec![0xCDu8; 4096];
+        let mut enc = zstd::bulk::Compressor::with_dictionary(1, &dict).unwrap();
+        let comp_d = enc.compress(&payload).unwrap();
+        let out_d =
+            zstd_decode_bounded_with_dict(&comp_d, &dict, MAX_LAKEHOUSE_DECOMPRESSED_BYTES)
+                .unwrap();
+        assert_eq!(out_d, payload);
+        assert!(out_d.capacity() < 1024 * 1024);
+        assert!(zstd_decode_bounded_with_dict(&comp_d, &dict, 512).is_err());
     }
 
     #[tokio::test]

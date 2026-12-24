@@ -9,6 +9,9 @@ use tokio::net::TcpStream;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INFLIGHT_DNS_THREADS: usize = 16;
+static INFLIGHT_DNS_THREADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// Errors returned by the JSON-RPC client.
 #[derive(Debug, Error)]
@@ -281,14 +284,39 @@ fn resolve_addrs_with_deadline(
     if rem.is_zero() {
         return Err(RpcClientError::Timeout);
     }
+    #[allow(deprecated)] // Keep MSRV 1.89 compatibility (`try_update` is 1.95+).
+    if INFLIGHT_DNS_THREADS
+        .fetch_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |cur| (cur < MAX_INFLIGHT_DNS_THREADS).then_some(cur + 1),
+        )
+        .is_err()
+    {
+        return Err(RpcClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "too many concurrent DNS resolutions in flight",
+        )));
+    }
+    struct DnsThreadGuard;
+    impl Drop for DnsThreadGuard {
+        fn drop(&mut self) {
+            INFLIGHT_DNS_THREADS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+    let guard = DnsThreadGuard;
     let host_owned = host.to_owned();
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let res = (host_owned.as_str(), port)
-            .to_socket_addrs()
-            .map(|iter| iter.collect::<Vec<_>>());
-        let _ = tx.send(res);
-    });
+    std::thread::Builder::new()
+        .name("xrpl-mcp-dns".into())
+        .spawn(move || {
+            let _guard = guard;
+            let res = (host_owned.as_str(), port)
+                .to_socket_addrs()
+                .map(|iter| iter.collect::<Vec<_>>());
+            let _ = tx.send(res);
+        })
+        .map_err(RpcClientError::Io)?;
     match rx.recv_timeout(rem) {
         Ok(Ok(addrs)) => Ok(addrs),
         Ok(Err(e)) => Err(RpcClientError::Io(e)),
@@ -516,5 +544,39 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "write deadline was not enforced promptly: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn resolve_addrs_with_deadline_fails_cleanly_when_dns_threads_saturated() {
+        use std::sync::atomic::Ordering;
+        use std::time::Instant;
+
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                INFLIGHT_DNS_THREADS.fetch_sub(MAX_INFLIGHT_DNS_THREADS, Ordering::AcqRel);
+            }
+        }
+        INFLIGHT_DNS_THREADS.fetch_add(MAX_INFLIGHT_DNS_THREADS, Ordering::AcqRel);
+        let _restore = Restore;
+
+        let err = resolve_addrs_with_deadline(
+            "example.invalid",
+            5005,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, RpcClientError::Io(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "expected WouldBlock Io error when DNS threads saturated, got: {err:?}"
+        );
+        // IP literals bypass the thread pool and still succeed.
+        let addrs = resolve_addrs_with_deadline(
+            "127.0.0.1",
+            5005,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(addrs.len(), 1);
     }
 }
