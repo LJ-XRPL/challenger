@@ -1728,4 +1728,42 @@ mod tests {
             !check_require_auth_iou(&v_new, &Issue::iou(lpt_cur, amm_acct).unwrap(), &dst).unwrap()
         );
     }
+
+    #[test]
+    fn amm_swap_pre_vs_post_fix_amm_v1_1_rounding_parity() {
+        use crate::tx::amm_math::{MantissaScale, NumberScaleGuard};
+
+        let _guard = NumberScaleGuard::set_scale(MantissaScale::Small);
+        let issuer = AccountId([0xAA; 20]);
+        let usd = Currency::from_iso("USD").unwrap();
+
+        // 1. Cross-currency Payment through AMM (`diff-fuzz-rippled#16/tx000/Payment/D93EAD909FEC`):
+        //    pool_in = 76_500_000 drops, pool_out = 73.58322275268194 USD,
+        //    asset_in = 50_000_000 drops, tfee = 500.
+        let p_in = STAmount::xrp(76_500_000).unwrap();
+        let p_out = STAmount::iou(7_358_322_275_268_194, -14, usd, issuer).unwrap();
+        let a_in = STAmount::xrp(50_000_000).unwrap();
+
+        let pre_out = book::swap_asset_in(&p_in, &p_out, &a_in, 500, false).unwrap();
+        assert_eq!(pre_out.mantissa(), 2_899_616_104_511_625);
+        assert_eq!(pre_out.exponent(), -14);
+        assert_eq!(p_out.sub(&pre_out).unwrap().mantissa(), 4_458_706_170_756_569);
+
+        let post_out = book::swap_asset_in(&p_in, &p_out, &a_in, 500, true).unwrap();
+        assert_eq!(post_out.mantissa(), 2_899_616_104_511_624);
+        assert_eq!(post_out.exponent(), -14);
+
+        // 2. OfferCreate crossing AMM (`diff-fuzz-rippled#88/tx005/OfferCreate/C4AB8774371A`):
+        //    pool_in = 32.84500509228617 USD, pool_out = 249_101_657 drops,
+        //    asset_out = 1 drop, tfee = 98.
+        let p_in2 = STAmount::iou(3_284_500_509_228_617, -14, usd, issuer).unwrap();
+        let p_out2 = STAmount::xrp(249_101_657).unwrap();
+        let a_out2 = STAmount::xrp(1).unwrap();
+
+        let pre_in = book::swap_asset_out(&p_in2, &p_out2, &a_out2, 98, false).unwrap();
+        assert_eq!(p_in2.add(&pre_in).unwrap().mantissa(), 3_284_500_522_426_933);
+
+        let post_in = book::swap_asset_out(&p_in2, &p_out2, &a_out2, 98, true).unwrap();
+        assert_eq!(p_in2.add(&post_in).unwrap().mantissa(), 3_284_500_522_426_934);
+    }
 }

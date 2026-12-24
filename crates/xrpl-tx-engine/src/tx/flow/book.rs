@@ -17,9 +17,10 @@ use crate::helpers::{
 use crate::keylet::Keylet;
 use crate::ter::TER;
 use crate::tx::amm::{amm_pool_holds, is_issue_frozen_for_acct};
-use crate::tx::amm_math::{
-    amm_swap_asset_in, amm_swap_asset_out, change_spot_price_quality, fee_mult, Number,
+pub(super) use crate::tx::amm_math::{
+    amm_swap_asset_in_with_fix as swap_asset_in, amm_swap_asset_out_with_fix as swap_asset_out,
 };
+use crate::tx::amm_math::{change_spot_price_quality, fee_mult, Number};
 use crate::view::{ApplyView, PaymentSandbox, ReadView};
 
 use super::{
@@ -220,6 +221,7 @@ impl QualityFunction {
 pub(super) struct AmmOffer {
     amm_account: AccountId,
     trading_fee: u16,
+    fix_amm_v1_1: bool,
     bal_in: STAmount,
     bal_out: STAmount,
     in_amt: STAmount,
@@ -238,7 +240,13 @@ impl AmmOffer {
             self.quality
                 .ceil_out_strict(&self.in_amt, &self.out_amt, limit, round_up)
         } else {
-            let new_in = amm_swap_asset_out(&self.bal_in, &self.bal_out, limit, self.trading_fee)?;
+            let new_in = swap_asset_out(
+                &self.bal_in,
+                &self.bal_out,
+                limit,
+                self.trading_fee,
+                self.fix_amm_v1_1,
+            )?;
             Ok((new_in, *limit))
         }
     }
@@ -257,7 +265,13 @@ impl AmmOffer {
                 fix_reduced_v2,
             )
         } else {
-            let new_out = amm_swap_asset_in(&self.bal_in, &self.bal_out, limit, self.trading_fee)?;
+            let new_out = swap_asset_in(
+                &self.bal_in,
+                &self.bal_out,
+                limit,
+                self.trading_fee,
+                self.fix_amm_v1_1,
+            )?;
             Ok((*limit, new_out))
         }
     }
@@ -300,6 +314,7 @@ impl AmmOffer {
 pub(super) struct AmmLiquidity {
     amm_account: AccountId,
     trading_fee: u16,
+    fix_amm_v1_1: bool,
     pub(super) book_in: Issue,
     pub(super) book_out: Issue,
     initial_balances: (STAmount, STAmount),
@@ -316,9 +331,11 @@ impl AmmLiquidity {
         amm_ctx: AmmContext,
     ) -> Result<Self, TxEngineError> {
         let initial_balances = Self::fetch_balances_for(view, &amm_account, &book_in, &book_out)?;
+        let fix_amm_v1_1 = view.rules().enabled(&feature_ids::FIX_AM_MV1_1);
         Ok(Self {
             amm_account,
             trading_fee,
+            fix_amm_v1_1,
             book_in,
             book_out,
             initial_balances,
@@ -355,13 +372,20 @@ impl AmmLiquidity {
         if out_amt.is_zero() || out_amt.is_negative() || &out_amt >= bal_out {
             return Ok(None);
         }
-        let in_amt = amm_swap_asset_out(bal_in, bal_out, &out_amt, self.trading_fee)?;
+        let in_amt = swap_asset_out(
+            bal_in,
+            bal_out,
+            &out_amt,
+            self.trading_fee,
+            self.fix_amm_v1_1,
+        )?;
         if in_amt.is_zero() || in_amt.is_negative() {
             return Ok(None);
         }
         Ok(Some(AmmOffer {
             amm_account: self.amm_account,
             trading_fee: self.trading_fee,
+            fix_amm_v1_1: self.fix_amm_v1_1,
             bal_in: *bal_in,
             bal_out: *bal_out,
             in_amt,
@@ -383,11 +407,12 @@ impl AmmLiquidity {
                 RoundingMode::ToNearest,
             )?
             .to_stamount(self.book_in, RoundingMode::Upward)?;
-        let init_out = amm_swap_asset_in(
+        let init_out = swap_asset_in(
             &self.initial_balances.0,
             &self.initial_balances.1,
             &init_in,
             self.trading_fee,
+            self.fix_amm_v1_1,
         )?;
         let iters = self.amm_ctx.cur_iters();
         if iters == 0 {
@@ -407,7 +432,13 @@ impl AmmLiquidity {
         if cur_out.is_zero() || &cur_out >= bal_out {
             return Ok(None);
         }
-        let cur_in = amm_swap_asset_out(bal_in, bal_out, &cur_out, self.trading_fee)?;
+        let cur_in = swap_asset_out(
+            bal_in,
+            bal_out,
+            &cur_out,
+            self.trading_fee,
+            self.fix_amm_v1_1,
+        )?;
         if cur_in.is_zero() || cur_in.is_negative() {
             return Ok(None);
         }
@@ -447,6 +478,7 @@ impl AmmLiquidity {
             return Ok(Some(AmmOffer {
                 amm_account: self.amm_account,
                 trading_fee: self.trading_fee,
+                fix_amm_v1_1: self.fix_amm_v1_1,
                 bal_in,
                 bal_out,
                 in_amt,
@@ -459,12 +491,18 @@ impl AmmLiquidity {
             return self.max_offer(&bal_in, &bal_out);
         };
         let cq_rate = cq.rate()?;
-        if let Some((in_amt, out_amt)) =
-            change_spot_price_quality(&bal_in, &bal_out, cq.0, &cq_rate, self.trading_fee)?
-        {
+        if let Some((in_amt, out_amt)) = change_spot_price_quality(
+            &bal_in,
+            &bal_out,
+            cq.0,
+            &cq_rate,
+            self.trading_fee,
+            self.fix_amm_v1_1,
+        )? {
             return Ok(Some(AmmOffer {
                 amm_account: self.amm_account,
                 trading_fee: self.trading_fee,
+                fix_amm_v1_1: self.fix_amm_v1_1,
                 bal_in,
                 bal_out,
                 in_amt,

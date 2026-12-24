@@ -1643,7 +1643,13 @@ pub fn adjust_single_amount_by_lp_tokens(
     if lp_tokens_actual < *lp_tokens {
         let amount_actual = match is_deposit {
             IsDeposit::Yes => {
-                amm_asset_in(amount_balance, lpt_amm_balance, &lp_tokens_actual, tfee, rules)?
+                let recomputed =
+                    amm_asset_in(amount_balance, lpt_amm_balance, &lp_tokens_actual, tfee, rules)?;
+                if !rules.enabled(&feature_ids::FIX_AM_MV1_1) && recomputed > *amount {
+                    *amount
+                } else {
+                    recomputed
+                }
             }
             IsDeposit::No => {
                 amm_asset_out(amount_balance, lpt_amm_balance, &lp_tokens_actual, tfee, rules)?
@@ -2010,6 +2016,75 @@ pub fn amm_swap_asset_out(
     swap_in.to_stamount(pool_in.issue(), RoundingMode::Upward)
 }
 
+/// AMM swap-in matching `rippled` `AMMHelpers.h::swapAssetIn`, gating directional
+/// pool-favoring rounding on `fixAMMv1_1`.
+pub fn amm_swap_asset_in_with_fix(
+    pool_in: &STAmount,
+    pool_out: &STAmount,
+    asset_in: &STAmount,
+    tfee: u16,
+    fix_amm_v1_1: bool,
+) -> Result<STAmount, TxEngineError> {
+    if fix_amm_v1_1 {
+        return amm_swap_asset_in(pool_in, pool_out, asset_in, tfee);
+    }
+    if asset_in.is_zero() || asset_in.is_negative() {
+        return Ok(STAmount::zero_for_issue(pool_out.issue()));
+    }
+    let p_in = Number::from_amount(pool_in);
+    let p_out = Number::from_amount(pool_out);
+    let a_in = Number::from_amount(asset_in);
+    let denom = p_in + a_in * fee_mult(tfee);
+    if denom <= Number::ZERO {
+        return Ok(STAmount::zero_for_issue(pool_out.issue()));
+    }
+    let swap_out = p_out - (p_in * p_out).div_round(denom, RoundingMode::ToNearest)?;
+    if swap_out <= Number::ZERO {
+        return Ok(STAmount::zero_for_issue(pool_out.issue()));
+    }
+    let out_mode = if pool_out.is_integral() {
+        RoundingMode::Downward
+    } else {
+        RoundingMode::ToNearest
+    };
+    swap_out.to_stamount(pool_out.issue(), out_mode)
+}
+
+/// AMM swap-out matching `rippled` `AMMHelpers.h::swapAssetOut`, gating directional
+/// pool-favoring rounding on `fixAMMv1_1`.
+pub fn amm_swap_asset_out_with_fix(
+    pool_in: &STAmount,
+    pool_out: &STAmount,
+    asset_out: &STAmount,
+    tfee: u16,
+    fix_amm_v1_1: bool,
+) -> Result<STAmount, TxEngineError> {
+    if fix_amm_v1_1 {
+        return amm_swap_asset_out(pool_in, pool_out, asset_out, tfee);
+    }
+    if asset_out.is_zero() || asset_out.is_negative() {
+        return Ok(STAmount::zero_for_issue(pool_in.issue()));
+    }
+    let p_in = Number::from_amount(pool_in);
+    let p_out = Number::from_amount(pool_out);
+    let a_out = Number::from_amount(asset_out);
+    let denom = p_out - a_out;
+    if denom <= Number::ZERO {
+        return amm_swap_asset_out(pool_in, pool_out, asset_out, tfee);
+    }
+    let ratio = (p_in * p_out).div_round(denom, RoundingMode::ToNearest)?;
+    let swap_in = (ratio - p_in).div_round(fee_mult(tfee), RoundingMode::ToNearest)?;
+    if swap_in <= Number::ZERO {
+        return Ok(STAmount::zero_for_issue(pool_in.issue()));
+    }
+    let in_mode = if pool_in.is_integral() {
+        RoundingMode::Upward
+    } else {
+        RoundingMode::ToNearest
+    };
+    swap_in.to_stamount(pool_in.issue(), in_mode)
+}
+
 /// Citardauq quadratic solver matching `rippled`'s `AMMHelpers.cpp:247-260`:
 /// when `b > 0`, returns `2c / (-b - sqrt(b^2 - 4ac))` (positive root if `c < 0`);
 /// when `b <= 0`, returns `2c / (-b + sqrt(b^2 - 4ac))` (smaller positive root if `c > 0`).
@@ -2051,6 +2126,7 @@ pub fn change_spot_price_quality(
     target_quality_key: u64,
     target_rate: &STAmount,
     tfee: u16,
+    fix_amm_v1_1: bool,
 ) -> Result<Option<(STAmount, STAmount)>, TxEngineError> {
     if target_rate.is_zero() {
         return Ok(None);
@@ -2088,7 +2164,7 @@ pub fn change_spot_price_quality(
                     STAmount::zero_for_issue(pool_out.issue()),
                 ));
             }
-            let tp = amm_swap_asset_out(pool_in, pool_out, &tg, tfee)?;
+            let tp = amm_swap_asset_out_with_fix(pool_in, pool_out, &tg, tfee, fix_amm_v1_1)?;
             Ok((tp, tg))
         };
         let mut amts = make_gets(n_gets)?;
@@ -2120,7 +2196,7 @@ pub fn change_spot_price_quality(
         }
         let make_pays = |n: Number| -> Result<(STAmount, STAmount), TxEngineError> {
             let tp = n.to_stamount(pool_in.issue(), RoundingMode::Downward)?;
-            let tg = amm_swap_asset_in(pool_in, pool_out, &tp, tfee)?;
+            let tg = amm_swap_asset_in_with_fix(pool_in, pool_out, &tp, tfee, fix_amm_v1_1)?;
             Ok((tp, tg))
         };
         let mut amts = make_pays(n_pays)?;

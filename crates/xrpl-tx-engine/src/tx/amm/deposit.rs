@@ -489,6 +489,15 @@ impl Transactor for AMMDeposit {
                 }
                 let (tokens_adj, amt_adj) =
                     adjust_asset_in_by_tokens(&rules, &bal, &amt, &lpt_bal, &tokens, tfee)?;
+                let (amt_adj, tokens_adj) = adjust_single_amount_by_lp_tokens(
+                    &bal,
+                    &amt_adj,
+                    &lpt_bal,
+                    &tokens_adj,
+                    tfee,
+                    IsDeposit::Yes,
+                    &rules,
+                )?;
                 if tokens_adj.is_zero() || tokens_adj.is_negative() {
                     return Ok(TER::TecAmmInvalidTokens);
                 }
@@ -528,9 +537,19 @@ impl Transactor for AMMDeposit {
                     if dep_amt > amt || dep_amt.is_zero() {
                         return Ok(TER::TecAmmFailed);
                     }
-                    let (tokens_adj, amt_adj) =
-                        adjust_asset_in_by_tokens(&rules, &bal, &amt, &lpt_bal, &lp_out, tfee)?;
-                    if tokens_adj.is_zero() || tokens_adj.is_negative() || amt_adj > amt {
+                    let (amt_adj, tokens_adj) = adjust_single_amount_by_lp_tokens(
+                        &bal,
+                        &dep_amt,
+                        &lpt_bal,
+                        &lp_out,
+                        tfee,
+                        IsDeposit::Yes,
+                        &rules,
+                    )?;
+                    if tokens_adj.is_zero() || tokens_adj.is_negative() {
+                        return Ok(TER::TecAmmInvalidTokens);
+                    }
+                    if amt_adj > amt || amt_adj.is_zero() {
                         return Ok(TER::TecAmmFailed);
                     }
                     (amt_adj, None, tokens_adj, false)
@@ -575,23 +594,35 @@ impl Transactor for AMMDeposit {
                     }
                     let ep = Number::from_amount(&amt_adj) / Number::from_amount(&tokens_adj);
                     if ep <= Number::from_amount(&ep_max) {
+                        let (amt_adj, tokens_adj) = adjust_single_amount_by_lp_tokens(
+                            &bal,
+                            &amt_adj,
+                            &lpt_bal,
+                            &tokens_adj,
+                            tfee,
+                            IsDeposit::Yes,
+                            &rules,
+                        )?;
+                        if tokens_adj.is_zero() || tokens_adj.is_negative() {
+                            return Ok(TER::TecAmmInvalidTokens);
+                        }
                         (amt_adj, None, tokens_adj, false)
                     } else {
                         // Solve quadratic for max deposit satisfying assetIn / lpTokensOut <= ePrice
-                        let Some((a, t)) =
-                            solve_deposit_eprice(&bal, &lpt_bal, &ep_max, tfee, &rules)?
-                        else {
-                            return Ok(TER::TecAmmFailed);
-                        };
+                        let (a, t) =
+                            match solve_deposit_eprice(&bal, &lpt_bal, &ep_max, tfee, &rules)? {
+                                Ok(pair) => pair,
+                                Err(ter) => return Ok(ter),
+                            };
                         if a > amt {
                             return Ok(TER::TecAmmFailed);
                         }
                         (a, None, t, false)
                     }
                 } else {
-                    let Some((a, t)) = solve_deposit_eprice(&bal, &lpt_bal, &ep_max, tfee, &rules)?
-                    else {
-                        return Ok(TER::TecAmmFailed);
+                    let (a, t) = match solve_deposit_eprice(&bal, &lpt_bal, &ep_max, tfee, &rules)? {
+                        Ok(pair) => pair,
+                        Err(ter) => return Ok(ter),
                     };
                     (a, None, t, false)
                 }
@@ -695,7 +726,7 @@ fn solve_deposit_eprice(
     ep_max: &STAmount,
     tfee: u16,
     rules: &Rules,
-) -> Result<Option<(STAmount, STAmount)>, TxEngineError> {
+) -> Result<Result<(STAmount, STAmount), TER>, TxEngineError> {
     let f1 = fee_mult(tfee);
     let f2 = fee_mult_half(tfee) / f1;
     let b_num = Number::from_amount(bal);
@@ -717,16 +748,90 @@ fn solve_deposit_eprice(
         IsDeposit::Yes,
     )?;
     if amt_dep.is_zero() || amt_dep.is_negative() {
-        return Ok(None);
+        return Ok(Err(TER::TecAmmFailed));
     }
     let tokens = lp_tokens_out(bal, &amt_dep, lpt_bal, tfee, rules)?;
     if tokens.is_zero() {
-        return Ok(None);
+        return Ok(Err(TER::TecAmmFailed));
     }
     let (tokens_adj, amt_adj) =
         adjust_asset_in_by_tokens(rules, bal, &amt_dep, lpt_bal, &tokens, tfee)?;
     if tokens_adj.is_zero() || tokens_adj.is_negative() {
-        return Ok(None);
+        return Ok(Err(TER::TecAmmInvalidTokens));
     }
-    Ok(Some((amt_adj, tokens_adj)))
+    let (amt_adj, tokens_adj) = adjust_single_amount_by_lp_tokens(
+        bal,
+        &amt_adj,
+        lpt_bal,
+        &tokens_adj,
+        tfee,
+        IsDeposit::Yes,
+        rules,
+    )?;
+    if tokens_adj.is_zero() || tokens_adj.is_negative() {
+        return Ok(Err(TER::TecAmmInvalidTokens));
+    }
+    Ok(Ok((amt_adj, tokens_adj)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tx::amm_math::{MantissaScale, NumberScaleGuard};
+    use xrpl_codec::Currency;
+
+    #[test]
+    fn single_asset_deposit_pre_ammv1_3_adjusts_lp_tokens_downward() {
+        // Reproduces diff-fuzz-rippled#13/tx000/AMMDeposit/30F0F5C1E22B:
+        // Pre-fixAMMv1_3 (`MantissaScale::Small`), `AMMDeposit::deposit` calls
+        // `adjustAmountsByLPTokens(..., IsDeposit::Yes)` which calls
+        // `adjustLPTokens(..., IsDeposit::Yes)` with Downward rounding,
+        // preventing a 3-ULP LP token over-mint on the depositor trustline.
+        let _guard = NumberScaleGuard::set_scale(MantissaScale::Small);
+        let rules = Rules::from_ids([feature_ids::AMM, feature_ids::FIX_UNIVERSAL_NUMBER]);
+        let amm_acct = AccountId::from_bytes([0x4Au8; 20]);
+        let lpt_cur = Currency::from_bytes([0x03u8; 20]);
+        let bal = STAmount::xrp(72_000_000).unwrap();
+        let amt = STAmount::xrp(5_000_000).unwrap();
+        let lpt_bal = STAmount::iou(7_273_098_320_775_917, -11, lpt_cur, amm_acct).unwrap();
+        let tfee = 500;
+
+        let raw_tokens = lp_tokens_out(&bal, &amt, &lpt_bal, tfee, &rules).unwrap();
+        assert_eq!(raw_tokens.mantissa(), 2_476_774_461_631_983);
+        assert_eq!(raw_tokens.exponent(), -12);
+
+        let (amt_adj, tokens_adj) = adjust_single_amount_by_lp_tokens(
+            &bal,
+            &amt,
+            &lpt_bal,
+            &raw_tokens,
+            tfee,
+            IsDeposit::Yes,
+            &rules,
+        )
+        .unwrap();
+
+        assert_eq!(amt_adj, amt);
+        assert_eq!(tokens_adj.mantissa(), 2_476_774_461_631_980);
+        assert_eq!(tokens_adj.exponent(), -12);
+
+        // With fixAMMv1_3 enabled, adjust_single_amount_by_lp_tokens is a no-op.
+        let rules_v13 = Rules::from_ids([
+            feature_ids::AMM,
+            feature_ids::FIX_UNIVERSAL_NUMBER,
+            feature_ids::FIX_AM_MV1_3,
+        ]);
+        let (amt_v13, tok_v13) = adjust_single_amount_by_lp_tokens(
+            &bal,
+            &amt,
+            &lpt_bal,
+            &raw_tokens,
+            tfee,
+            IsDeposit::Yes,
+            &rules_v13,
+        )
+        .unwrap();
+        assert_eq!(amt_v13, amt);
+        assert_eq!(tok_v13, raw_tokens);
+    }
 }
