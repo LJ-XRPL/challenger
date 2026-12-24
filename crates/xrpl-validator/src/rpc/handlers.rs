@@ -1278,12 +1278,10 @@ impl NodeRuntime {
                                 if let Some(m) = cached_tx_map {
                                     Some(m)
                                 } else {
-                                    match xrpl_nodestore::load_ledger_header_and_tx_map(
+                                    match crate::rpc::history::load_tx_map_if_available(
                                         store.as_ref(),
                                         &header.hash,
-                                    )
-                                    .map_err(|e| RpcError::bad_syntax(e.to_string()))?
-                                    {
+                                    )? {
                                         Some((_, m)) => Some(m),
                                         None if header.tx_hash == [0u8; 32] => None,
                                         None => {

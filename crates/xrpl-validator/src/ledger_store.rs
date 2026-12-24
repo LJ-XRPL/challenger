@@ -1298,6 +1298,9 @@ impl LedgerManager {
     }
 
     fn cache_flat_tx(&mut self, hash: Hash256, header: LedgerHeader, tx_map: SHAMap) {
+        if tx_map.root_hash() != header.tx_hash {
+            return;
+        }
         if !self.flat_tx_cache.contains_key(&hash) {
             let limit = flat_tx_cache_limit();
             while self.flat_tx_order.len() >= limit {
@@ -1947,7 +1950,11 @@ impl LedgerManager {
         } else if let Some((hdr, tx_map)) = self.flat_tx_cache.get(hash) {
             (hdr.clone(), tx_map.clone())
         } else {
-            let Some(loaded) = load_ledger_header_and_tx_map(self.store.as_ref(), &hash.0)? else {
+            let Some(loaded) = (match load_ledger_header_and_tx_map(self.store.as_ref(), &hash.0) {
+                Ok(v) => v,
+                Err(xrpl_nodestore::NodeStoreError::MissingNode { .. }) => None,
+                Err(e) => return Err(e.into()),
+            }) else {
                 return Ok(None);
             };
             loaded
@@ -2422,7 +2429,9 @@ impl LedgerManager {
 
         self.seq_to_hash.insert(seq, hash);
         if flat_retained {
-            self.cache_flat_tx(hash, header, empty_tx_map);
+            if header.tx_hash == [0u8; 32] {
+                self.cache_flat_tx(hash, header, empty_tx_map);
+            }
         } else {
             self.cache_snapshot(
                 hash,

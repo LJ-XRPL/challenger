@@ -95,6 +95,12 @@ pub fn run(args: &[String]) -> Result<ExitCode, ValidatorError> {
                     ));
                 }
             };
+            if has_existing_db_state(&db)? {
+                return Err(ValidatorError::Database(format!(
+                    "refusing to import snapshot into non-empty database directory `{}`: clear existing Bonneville/NodeStore files first",
+                    db.display()
+                )));
+            }
             let (mut snap, count) = load_and_verify_snapshot(&file)?;
             let seq = snap.header.ledger_seq;
             let hash = snap.header.hash256();
@@ -232,6 +238,123 @@ fn create_unique_temp_file(
     )))
 }
 
+const DOWNLOAD_MAX_RETRIES: usize = 3;
+
+fn curl_download_command(source: &str, max_filesize: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args([
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-redirs",
+        "5",
+        "--max-time",
+        "300",
+        "--max-filesize",
+        max_filesize,
+        "--",
+    ])
+    .arg(source)
+    .stdout(std::process::Stdio::piped());
+    cmd
+}
+
+fn download_with_retries<F>(
+    dl_path: &Path,
+    max_retries: usize,
+    mut attempt_fn: F,
+) -> Result<(), ValidatorError>
+where
+    F: FnMut(&mut File) -> Result<(), ValidatorError>,
+{
+    let mut last_err = None;
+    for attempt in 0..=max_retries {
+        let mut out_file = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(dl_path)?;
+        match attempt_fn(&mut out_file) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                drop(out_file);
+                let _ = fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(dl_path);
+                last_err = Some(e);
+                if attempt < max_retries {
+                    continue;
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        ValidatorError::Config("snapshot download failed".to_owned())
+    }))
+}
+
+fn zstd_decompress_command(raw_path: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("zstd");
+    cmd.args(["-d", "-c", "-q", "--"])
+        .arg(raw_path)
+        .stdout(std::process::Stdio::piped());
+    cmd
+}
+
+fn copy_capped<R: Read, W: Write>(
+    reader: R,
+    writer: &mut W,
+    max_bytes: u64,
+    label: &str,
+) -> Result<u64, ValidatorError> {
+    let written = std::io::copy(&mut reader.take(max_bytes + 1), writer)?;
+    if written > max_bytes {
+        return Err(ValidatorError::Database(format!(
+            "{label} exceeds maximum allowed size ({max_bytes} bytes)"
+        )));
+    }
+    Ok(written)
+}
+
+fn has_existing_db_state(db_dir: &Path) -> std::io::Result<bool> {
+    let entries = match fs::read_dir(db_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    for fname in [
+        "validated.dat",
+        "validated.dat.tmp",
+        "journal.log",
+        "checkpoint.bin",
+        "checkpoint.bin.tmp",
+        "nodes.log",
+        "nodes.idx",
+    ] {
+        match fs::symlink_metadata(db_dir.join(fname)) {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if crate::tx_store::TxLedgerStore::has_files(db_dir) {
+        return Ok(true);
+    }
+    for entry in entries {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with("objects-") && n.ends_with(".log"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Fast-bootstraps an empty `db_dir` from a local `CHSNAP01` file or HTTPS URL
 /// (optionally `.zst`-compressed, decompressed via `zstd -d -c`), verifying the file checksum,
 /// `LWR\0` header hash against `expected_hash`, and full 16-way SHAMap `account_hash` before
@@ -244,8 +367,16 @@ pub fn bootstrap_snapshot_into_db(
     expected_hash: xrpl_crypto::Hash256,
 ) -> Result<Option<(u32, xrpl_crypto::Hash256, usize)>, ValidatorError> {
     let validated_dat = db_dir.join("validated.dat");
-    if validated_dat.exists() {
-        return Ok(None);
+    match fs::symlink_metadata(&validated_dat) {
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(ValidatorError::Io(e)),
+    }
+    if has_existing_db_state(db_dir)? {
+        return Err(ValidatorError::Database(format!(
+            "refusing to bootstrap snapshot into non-empty database directory `{}`: clear existing Bonneville/NodeStore files first",
+            db_dir.display()
+        )));
     }
 
     let lower = source.to_ascii_lowercase();
@@ -261,39 +392,35 @@ pub fn bootstrap_snapshot_into_db(
 
     let mut _dl_guard: Option<TempFileGuard> = None;
     let raw_path = if is_url {
-        let (file, dl_guard) = create_unique_temp_file(
+        let (out_file, dl_guard) = create_unique_temp_file(
             db_dir,
             ".bootstrap.chsnap",
             if is_zst { ".zst.tmp" } else { ".tmp" },
         )?;
-        drop(file);
+        drop(out_file);
         let dl_path = dl_guard.0.clone();
         _dl_guard = Some(dl_guard);
         let max_filesize = MAX_SNAPSHOT_BYTES.to_string();
-        let status = std::process::Command::new("curl")
-            .args([
-                "-fsSL",
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--max-time",
-                "300",
-                "--max-filesize",
-                &max_filesize,
-                "--retry",
-                "3",
-                "-o",
-            ])
-            .arg(&dl_path)
-            .arg(source)
-            .status()
-            .map_err(|e| ValidatorError::Config(format!("failed to launch curl: {e}")))?;
-        if !status.success() {
-            return Err(ValidatorError::Config(format!(
-                "failed to download bootstrap snapshot from {source} (curl exit {status})"
-            )));
-        }
+        download_with_retries(&dl_path, DOWNLOAD_MAX_RETRIES, |out_file| {
+            let mut child = ChildGuard::new(
+                curl_download_command(source, &max_filesize)
+                    .spawn()
+                    .map_err(|e| ValidatorError::Config(format!("failed to launch curl: {e}")))?,
+            );
+            let stdout = child.take_stdout().ok_or_else(|| {
+                ValidatorError::Config("failed to capture curl stdout".to_owned())
+            })?;
+            copy_capped(stdout, out_file, MAX_SNAPSHOT_BYTES, "downloaded snapshot")?;
+            let status = child
+                .wait()
+                .map_err(|e| ValidatorError::Config(format!("failed to wait on curl: {e}")))?;
+            if !status.success() {
+                return Err(ValidatorError::Config(format!(
+                    "failed to download bootstrap snapshot from {source} (curl exit {status})"
+                )));
+            }
+            Ok(())
+        })?;
         dl_path
     } else {
         PathBuf::from(source)
@@ -306,23 +433,16 @@ pub fn bootstrap_snapshot_into_db(
         let dec_path = dec_guard.0.clone();
         _dec_guard = Some(dec_guard);
         let mut child = ChildGuard::new(
-            std::process::Command::new("zstd")
-                .args(["-d", "-c", "-q"])
-                .arg(&raw_path)
-                .stdout(std::process::Stdio::piped())
+            zstd_decompress_command(&raw_path)
                 .spawn()
                 .map_err(|e| ValidatorError::Config(format!("failed to launch zstd: {e}")))?,
         );
         let stdout = child
             .take_stdout()
             .ok_or_else(|| ValidatorError::Config("failed to capture zstd stdout".to_owned()))?;
-        let written = std::io::copy(&mut stdout.take(MAX_SNAPSHOT_BYTES + 1), &mut out_file)?;
+        let copy_res = copy_capped(stdout, &mut out_file, MAX_SNAPSHOT_BYTES, "decompressed snapshot");
         drop(out_file);
-        if written > MAX_SNAPSHOT_BYTES {
-            return Err(ValidatorError::Database(format!(
-                "decompressed snapshot exceeds maximum allowed size ({MAX_SNAPSHOT_BYTES} bytes)"
-            )));
-        }
+        copy_res?;
         let status = child
             .wait()
             .map_err(|e| ValidatorError::Config(format!("failed to wait on zstd: {e}")))?;
@@ -679,8 +799,115 @@ mod tests {
         reopen_cfg.start_fresh = false;
         let reopened = LedgerManager::open_or_init(&reopen_cfg).unwrap();
         assert_eq!(reopened.validated(), (42, expected_hash));
+        assert!(reopened.get_header(&expected_hash).is_some());
+        // State-only snapshot with non-zero tx_hash must NOT fabricate an empty tx_map in
+        // flat_tx_cache, and off-loop history loaders must report unavailable (None), not badSyntax.
+        assert!(reopened.get_resident_tx_map(&expected_hash).is_none());
+        assert!(reopened.get_cached_header_and_tx_map(&expected_hash).is_none());
+        assert!(reopened.get_header_and_tx_map(&expected_hash).unwrap().is_none());
+        assert!(
+            crate::rpc::history::load_tx_map_if_available(
+                reopened.tx_store().as_ref(),
+                &expected_hash.0,
+            )
+            .unwrap()
+            .is_none()
+        );
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn snapshot_import_and_bootstrap_refuse_non_empty_bonneville_db() {
+        let dir = std::env::temp_dir().join(format!(
+            "challenger_snap_nonempty_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src_db = dir.join("src");
+        let stale_db = dir.join("stale");
+        let snap_file = dir.join("ledger.chsnap");
+
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.resolved_node_db_path = src_db;
+        cfg.start_fresh = true;
+        let mut mgr = LedgerManager::open_or_init(&cfg).unwrap();
+        let snap = mgr.validated_snapshot().unwrap();
+        let orig_hash = snap.header.hash256();
+        export_snapshot(&snap, &snap_file).unwrap();
+
+        // Populate stale_db with a Bonneville journal.log (no validated.dat).
+        fs::create_dir_all(&stale_db).unwrap();
+        fs::write(stale_db.join("journal.log"), b"stale").unwrap();
+
+        let boot_err = bootstrap_snapshot_into_db(snap_file.to_str().unwrap(), &stale_db, orig_hash)
+            .expect_err("bootstrap_snapshot_into_db must refuse non-empty Bonneville DB");
+        assert!(
+            boot_err.to_string().contains("non-empty"),
+            "unexpected error: {boot_err}"
+        );
+
+        let import_args = vec![
+            "import".to_owned(),
+            "--file".to_owned(),
+            snap_file.to_string_lossy().into_owned(),
+            "--db".to_owned(),
+            stale_db.to_string_lossy().into_owned(),
+            "--allow-unverified-snapshot".to_owned(),
+        ];
+        let import_err =
+            run(&import_args).expect_err("snapshot import must refuse non-empty Bonneville DB");
+        assert!(
+            import_err.to_string().contains("non-empty"),
+            "unexpected error: {import_err}"
+        );
+
+        // Also detect Bonneville objects-*.log segments.
+        let seg_db = dir.join("seg");
+        fs::create_dir_all(&seg_db).unwrap();
+        fs::write(seg_db.join("objects-000001.log"), b"stale").unwrap();
+        assert!(has_existing_db_state(&seg_db).unwrap());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn curl_and_zstd_commands_use_option_separator_and_streaming_cap() {
+        let curl = curl_download_command("https://example.invalid/snap.zst", "1024");
+        let curl_args: Vec<&str> = curl
+            .get_args()
+            .map(|a| a.to_str().unwrap())
+            .collect();
+        assert!(!curl_args.contains(&"-o"), "curl must stream to stdout, not -o");
+        assert!(
+            !curl_args.contains(&"--retry"),
+            "curl must not use --retry on piped stdout; retries are handled in Rust"
+        );
+        assert!(curl_args.windows(2).any(|w| w == ["--max-redirs", "5"]));
+        assert_eq!(
+            curl_args.get(curl_args.len().saturating_sub(2)..),
+            Some(["--", "https://example.invalid/snap.zst"].as_slice())
+        );
+
+        let zstd = zstd_decompress_command(Path::new("-leading-dash.chsnap.zst"));
+        let zstd_args: Vec<&str> = zstd
+            .get_args()
+            .map(|a| a.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            zstd_args.get(zstd_args.len().saturating_sub(2)..),
+            Some(["--", "-leading-dash.chsnap.zst"].as_slice())
+        );
+
+        let mut sink = Vec::new();
+        assert_eq!(copy_capped(&[0x55u8; 8][..], &mut sink, 8, "test").unwrap(), 8);
+        sink.clear();
+        let err = copy_capped(&[0x55u8; 9][..], &mut sink, 8, "downloaded snapshot")
+            .expect_err("stream exceeding cap must fail");
+        assert!(err.to_string().contains("exceeds maximum allowed size"));
     }
 
     #[test]
@@ -695,5 +922,74 @@ mod tests {
                 .is_err(),
             "all-zero --bootstrap-snapshot-hash= must be rejected"
         );
+    }
+
+    #[test]
+    fn download_with_retries_truncates_partial_output_and_caps_attempts() {
+        let dir = std::env::temp_dir().join(format!(
+            "challenger_snap_retry_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let (f, guard) = create_unique_temp_file(&dir, ".retry", ".tmp").unwrap();
+        drop(f);
+        let dl_path = guard.0.clone();
+
+        // Fail twice with partial writes, succeed on attempt 3 -> file must contain only attempt 3's bytes.
+        let mut attempts = 0usize;
+        download_with_retries(&dl_path, DOWNLOAD_MAX_RETRIES, |out| {
+            attempts += 1;
+            if attempts < 3 {
+                out.write_all(b"PARTIAL_GARBAGE")?;
+                return Err(ValidatorError::Config(format!("transient failure {attempts}")));
+            }
+            out.write_all(b"CLEAN_PAYLOAD")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(attempts, 3);
+        assert_eq!(fs::read(&dl_path).unwrap(), b"CLEAN_PAYLOAD");
+
+        // Always failing must run 1 + DOWNLOAD_MAX_RETRIES attempts and return the error.
+        let mut fail_attempts = 0usize;
+        let err = download_with_retries(&dl_path, DOWNLOAD_MAX_RETRIES, |out| {
+            fail_attempts += 1;
+            out.write_all(b"STALE")?;
+            Err(ValidatorError::Config("always fails".to_owned()))
+        })
+        .expect_err("exhausted retries must return error");
+        assert_eq!(fail_attempts, DOWNLOAD_MAX_RETRIES + 1);
+        assert!(err.to_string().contains("always fails"));
+        assert!(fs::read(&dl_path).unwrap().is_empty());
+
+        drop(guard);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn has_existing_db_state_treats_not_found_as_false_and_propagates_io_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "challenger_db_state_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(!has_existing_db_state(&dir.join("missing")).unwrap());
+
+        fs::create_dir_all(&dir).unwrap();
+        let not_a_dir = dir.join("regular_file");
+        fs::write(&not_a_dir, b"x").unwrap();
+        assert!(
+            has_existing_db_state(&not_a_dir).is_err(),
+            "non-NotFound filesystem errors must propagate instead of returning false"
+        );
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

@@ -65,20 +65,46 @@ const MIN_NUM_MANTISSA: u128 = 1_000_000_000_000_000_000; // 10^18
 const MAX_NUM_MANTISSA: u128 = 9_999_999_999_999_999_999; // 10^19 - 1
 const TEN_TO_19: u128 = 10_000_000_000_000_000_000;
 
+/// Mantissa scale and cusp-rounding mode for `STAmount`'s internal `DecimalNumber`
+/// arithmetic, matching `rippled::MantissaRange::MantissaScale`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumberMantissaScale {
+    /// 16-digit mantissa (`[10^15, 10^16 - 1]`), `CuspRoundingFix::Disabled`.
+    Small,
+    /// 19-digit mantissa (`[10^18, 10^19 - 1]`), `CuspRoundingFix::Disabled`.
+    LargeLegacy,
+    /// 19-digit mantissa (`[10^18, 10^19 - 1]`), `CuspRoundingFix::Enabled320`.
+    Large320,
+    /// 19-digit mantissa (`[10^18, 10^19 - 1]`), `CuspRoundingFix::Enabled330`.
+    Large330,
+}
+
 std::thread_local! {
-    static SMALL_NUMBER_MANTISSA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NUMBER_MANTISSA_SCALE: std::cell::Cell<NumberMantissaScale> =
+        const { std::cell::Cell::new(NumberMantissaScale::LargeLegacy) };
 }
 
 /// Switches `STAmount` internal `DecimalNumber` arithmetic between `rippled`'s
-/// 16-digit `MantissaScale::Small` (`true`) and 19-digit `Large` (`false`),
-/// returning the previous setting.
+/// `MantissaScale` modes, returning the previous setting.
+pub fn set_number_mantissa_scale(scale: NumberMantissaScale) -> NumberMantissaScale {
+    NUMBER_MANTISSA_SCALE.with(|c| c.replace(scale))
+}
+
+/// Switches `STAmount` internal `DecimalNumber` arithmetic between `rippled`'s
+/// 16-digit `MantissaScale::Small` (`true`) and 19-digit `LargeLegacy` (`false`),
+/// returning whether `Small` was previously active.
 pub fn set_small_number_mantissa(small: bool) -> bool {
-    SMALL_NUMBER_MANTISSA.with(|c| c.replace(small))
+    let next = if small {
+        NumberMantissaScale::Small
+    } else {
+        NumberMantissaScale::LargeLegacy
+    };
+    set_number_mantissa_scale(next) == NumberMantissaScale::Small
 }
 
 #[inline]
 fn num_mantissa_bounds() -> (u128, u128, i64, u128) {
-    if SMALL_NUMBER_MANTISSA.with(std::cell::Cell::get) {
+    if NUMBER_MANTISSA_SCALE.with(std::cell::Cell::get) == NumberMantissaScale::Small {
         (
             SMALL_MIN_NUM_MANTISSA,
             SMALL_MAX_NUM_MANTISSA,
@@ -464,7 +490,15 @@ impl DecimalNumber {
         if mantissa == 0 && last_dropped == 0 && !sticky {
             return Ok(Self::ZERO);
         }
+        let scale = NUMBER_MANTISSA_SCALE.with(std::cell::Cell::get);
         let (min_m, max_m, log_m, _) = num_mantissa_bounds();
+        const K_MAX_REP: u128 = i64::MAX as u128;
+        const K_MAX_REP_UP: u128 = ((K_MAX_REP / 10) + 1) * 10;
+        let rep_limit = if scale == NumberMantissaScale::Large330 {
+            K_MAX_REP_UP
+        } else {
+            K_MAX_REP
+        };
 
         if mantissa > 0 {
             while mantissa < min_m {
@@ -481,22 +515,71 @@ impl DecimalNumber {
                 mantissa /= 10;
                 exponent = exponent.checked_add(1).ok_or(CodecError::AmountOverflow)?;
             }
+            // Match `rippled::doNormalize` (`Number.cpp:794-821`): under `Large`,
+            // values above `repLimit` (`kMaxRep` for `LargeLegacy`/`Large320`,
+            // `kMaxRepUp` for `Large330`) drop one digit before rounding so the
+            // intermediate mantissa fits, then scale back into `[min_m, max_m]`.
+            if mantissa > rep_limit {
+                sticky |= last_dropped != 0;
+                last_dropped = (mantissa % 10) as u8;
+                mantissa /= 10;
+                exponent = exponent.checked_add(1).ok_or(CodecError::AmountOverflow)?;
+            }
         }
 
-        let round_away = should_round_away(negative, mantissa, last_dropped, sticky, mode);
-        if round_away {
-            if mantissa == 0 {
-                mantissa = min_m;
-                exponent = exponent
-                    .checked_sub(log_m)
-                    .ok_or(CodecError::AmountOverflow)?;
-            } else {
-                mantissa += 1;
-                if mantissa > max_m {
+        if scale == NumberMantissaScale::Large330
+            && (K_MAX_REP..K_MAX_REP_UP).contains(&mantissa)
+            && !(mantissa == K_MAX_REP && last_dropped == 0 && !sticky)
+        {
+            // Match `rippled::Number::Guard::pushOverflow` + `doRoundUp` for
+            // `Enabled330` (`Number.cpp:447-500, 567-633`): values in
+            // `(kMaxRep, kMaxRepUp)` (and `kMaxRep` with non-empty guard) round
+            // directly to `kMaxRep` or `kMaxRepUp`.
+            let round_up = match mode {
+                RoundingMode::ToNearest => {
+                    mantissa == K_MAX_REP + 2 || (mantissa == K_MAX_REP + 1 && last_dropped >= 5)
+                }
+                RoundingMode::Upward => !negative,
+                RoundingMode::Downward => negative,
+                RoundingMode::TowardsZero => false,
+            };
+            mantissa = if round_up { K_MAX_REP_UP } else { K_MAX_REP };
+        } else {
+            let round_away = should_round_away(negative, mantissa, last_dropped, sticky, mode);
+            if round_away {
+                if mantissa == 0 {
+                    mantissa = min_m;
+                    exponent = exponent
+                        .checked_sub(log_m)
+                        .ok_or(CodecError::AmountOverflow)?;
+                } else if matches!(
+                    scale,
+                    NumberMantissaScale::Large320 | NumberMantissaScale::Large330
+                ) && (mantissa >= max_m || mantissa >= K_MAX_REP)
+                {
+                    // Match `doRoundUp` (`Number.cpp:587-612`): when incrementing
+                    // would exceed `maxMantissa` or `kMaxRep`, drop a digit and
+                    // re-round once instead of incrementing and truncating.
+                    sticky |= last_dropped != 0;
+                    last_dropped = (mantissa % 10) as u8;
                     mantissa /= 10;
                     exponent = exponent.checked_add(1).ok_or(CodecError::AmountOverflow)?;
+                    if should_round_away(negative, mantissa, last_dropped, sticky, mode) {
+                        mantissa += 1;
+                    }
+                } else {
+                    mantissa += 1;
+                    if mantissa > max_m || mantissa > K_MAX_REP {
+                        mantissa /= 10;
+                        exponent = exponent.checked_add(1).ok_or(CodecError::AmountOverflow)?;
+                    }
                 }
             }
+        }
+
+        if mantissa > 0 && mantissa < min_m {
+            mantissa *= 10;
+            exponent = exponent.checked_sub(1).ok_or(CodecError::AmountOverflow)?;
         }
 
         if mantissa == 0 {
@@ -576,7 +659,7 @@ impl DecimalNumber {
             return Ok(Self::ZERO);
         }
 
-        if SMALL_NUMBER_MANTISSA.with(std::cell::Cell::get) {
+        if NUMBER_MANTISSA_SCALE.with(std::cell::Cell::get) == NumberMantissaScale::Small {
             return self.add_small_guard(other, mode);
         }
 
@@ -2751,5 +2834,87 @@ mod tests {
         // Exact cancellation returns zero.
         let zero = a.sub(&a).unwrap();
         assert!(zero.is_zero());
+    }
+
+    #[test]
+    fn large_mantissa_sub_drops_digit_above_i64_max_before_rounding() {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_small_number_mantissa(self.0);
+            }
+        }
+        let _guard = Reset(set_small_number_mantissa(false));
+
+        let cur = Currency::from_iso("USD").unwrap();
+        let iss = AccountId([2u8; 20]);
+        // Reproduces diff-fuzz-rippled#89/tx001/AMMDeposit/462CB678DABD:
+        // 971.6948648627710 - 0.1575760805178501 = 9_715_372_887_822_531_499e-16.
+        // Because the 19-digit mantissa exceeds `i64::MAX` (`Number::kMaxRep`),
+        // `rippled::doNormalize` drops the 19th digit (`9`) and rounds to
+        // `971_537_288_782_253_150e-15` before converting to 16-digit `IOUAmount`,
+        // where banker's rounding on the exact `.50` midpoint yields `...2532`.
+        let a = STAmount::iou(9_716_948_648_627_710, -13, cur, iss).unwrap();
+        let b = STAmount::iou(1_575_760_805_178_501, -16, cur, iss).unwrap();
+        let diff = a.sub(&b).unwrap();
+        assert_eq!(diff.mantissa(), 9_715_372_887_822_532);
+        assert_eq!(diff.exponent(), -13);
+    }
+
+    #[test]
+    fn kmaxrep_plus_one_rounding_parity_large330_and_large_legacy() {
+        struct Reset(NumberMantissaScale);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_number_mantissa_scale(self.0);
+            }
+        }
+
+        const K_MAX_REP: u128 = i64::MAX as u128; // 9_223_372_036_854_775_807
+        const K_MAX_REP_P1: u128 = K_MAX_REP + 1; // 9_223_372_036_854_775_808
+        const K_MAX_REP_UP: u128 = 9_223_372_036_854_775_810;
+        const K_MAX_REP_DOWN: u128 = 9_223_372_036_854_775_800;
+
+        let _guard = Reset(set_number_mantissa_scale(NumberMantissaScale::Large330));
+        let large330_cases = [
+            (false, RoundingMode::ToNearest, K_MAX_REP),
+            (true, RoundingMode::ToNearest, K_MAX_REP),
+            (false, RoundingMode::TowardsZero, K_MAX_REP),
+            (true, RoundingMode::TowardsZero, K_MAX_REP),
+            (false, RoundingMode::Upward, K_MAX_REP_UP),
+            (true, RoundingMode::Upward, K_MAX_REP),
+            (false, RoundingMode::Downward, K_MAX_REP),
+            (true, RoundingMode::Downward, K_MAX_REP_UP),
+        ];
+        for (neg, mode, expected) in large330_cases {
+            let n = DecimalNumber::from_parts_with_round(neg, K_MAX_REP_P1, 0, 0, false, mode)
+                .unwrap();
+            assert_eq!(
+                (n.negative, n.mantissa, n.exponent),
+                (neg, expected, 0),
+                "Large330 mismatch for neg={neg}, mode={mode:?}"
+            );
+        }
+
+        set_number_mantissa_scale(NumberMantissaScale::LargeLegacy);
+        let large_legacy_cases = [
+            (false, RoundingMode::ToNearest, K_MAX_REP_UP),
+            (true, RoundingMode::ToNearest, K_MAX_REP_UP),
+            (false, RoundingMode::TowardsZero, K_MAX_REP_DOWN),
+            (true, RoundingMode::TowardsZero, K_MAX_REP_DOWN),
+            (false, RoundingMode::Upward, K_MAX_REP_UP),
+            (true, RoundingMode::Upward, K_MAX_REP_DOWN),
+            (false, RoundingMode::Downward, K_MAX_REP_DOWN),
+            (true, RoundingMode::Downward, K_MAX_REP_UP),
+        ];
+        for (neg, mode, expected) in large_legacy_cases {
+            let n = DecimalNumber::from_parts_with_round(neg, K_MAX_REP_P1, 0, 0, false, mode)
+                .unwrap();
+            assert_eq!(
+                (n.negative, n.mantissa, n.exponent),
+                (neg, expected, 0),
+                "LargeLegacy mismatch for neg={neg}, mode={mode:?}"
+            );
+        }
     }
 }

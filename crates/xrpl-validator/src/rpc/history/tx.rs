@@ -372,8 +372,7 @@ pub(super) fn account_tx_from_store_with_bounds_and_gate(
             if scan_permit.is_none() {
                 scan_permit = Some(gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?);
             }
-            let (header, tx_map) = load_ledger_header_and_tx_map(store, &ledger_hash.0)
-                .map_err(syntax)?
+            let (header, tx_map) = load_tx_map_if_available(store, &ledger_hash.0)?
                 .ok_or_else(|| RpcError::lgr_not_found("validated ledger is not available"))?;
             visit(&header, &tx_map, accounts.as_mut())?;
             let _ = cache.insert_if_recent_validated(ledger_hash, header, tx_map);
@@ -593,10 +592,8 @@ pub(crate) fn nft_history_from_store(
                         .try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?,
                 );
             }
-            let Some(data) =
-                load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
-            else {
-                continue;
+            let Some(data) = load_tx_map_if_available(store, &ledger_hash.0)? else {
+                return Err(RpcError::lgr_not_found("Ledger not found."));
             };
             loaded = data;
             if !cache.is_tx_indexed(&ledger_hash) {
@@ -805,9 +802,7 @@ pub(super) fn book_changes_from_store_with_gate(
         (&entry.header, &entry.tx_map)
     } else {
         _scan_permit = gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?;
-        let Some((hdr, map)) =
-            load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
-        else {
+        let Some((hdr, map)) = load_tx_map_if_available(store, &ledger_hash.0)? else {
             return Ok(None);
         };
         if validated {
@@ -1461,10 +1456,12 @@ pub(crate) fn tx_lookup(manager: &mut LedgerManager, params: &Value) -> Result<V
                     ),
                 });
             }
+            let mut target_tx_map_loaded = false;
             if let Some((header, tx_map)) = manager
                 .get_header_and_tx_map_by_seq(ledger_seq)
                 .map_err(syntax)?
             {
+                target_tx_map_loaded = true;
                 if let Some((tx_hash, bytes)) = find_tx_by_index_in_map(&tx_map, tx_index)? {
                     return format_tx_entry_versioned(
                         &header,
@@ -1477,7 +1474,8 @@ pub(crate) fn tx_lookup(manager: &mut LedgerManager, params: &Value) -> Result<V
                 }
             }
             if let Some((min_l, max_l)) = parsed.ledger_range {
-                let searched_all = (min_l..=max_l).all(|seq| manager.is_seq_validated(seq));
+                let searched_all = target_tx_map_loaded
+                    && (min_l..=max_l).all(|seq| manager.is_seq_validated(seq));
                 return Ok(txn_not_found_with_searched_all(searched_all));
             }
             Err(RpcError::txn_not_found("Transaction not found."))
@@ -2124,6 +2122,7 @@ pub(super) fn tx_lookup_from_store_with_gate(
                     ),
                 });
             }
+            let mut target_tx_map_loaded = false;
             if let Some(&(_, ledger_hash)) =
                 recent_validated.iter().find(|&&(seq, _)| seq == ledger_seq)
             {
@@ -2131,8 +2130,7 @@ pub(super) fn tx_lookup_from_store_with_gate(
                     Some(entry)
                 } else {
                     let _scan_permit = gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?;
-                    load_ledger_header_and_tx_map(store, &ledger_hash.0)
-                        .map_err(syntax)?
+                    load_tx_map_if_available(store, &ledger_hash.0)?
                         .map(|(header, tx_map)| {
                             match cache.insert_if_recent_validated(ledger_hash, header, tx_map) {
                                 Ok(entry) => entry,
@@ -2143,6 +2141,7 @@ pub(super) fn tx_lookup_from_store_with_gate(
                         })
                 };
                 if let Some(entry) = cached {
+                    target_tx_map_loaded = true;
                     if let Some((tx_hash, bytes)) =
                         find_tx_by_index_in_map(&entry.tx_map, tx_index)?
                     {
@@ -2159,7 +2158,8 @@ pub(super) fn tx_lookup_from_store_with_gate(
             }
             if let Some((min_l, max_l)) = parsed.ledger_range {
                 let seqs: HashSet<u32> = recent_validated.iter().map(|&(s, _)| s).collect();
-                let searched_all = (min_l..=max_l).all(|s| seqs.contains(&s));
+                let searched_all =
+                    target_tx_map_loaded && (min_l..=max_l).all(|s| seqs.contains(&s));
                 return Ok(txn_not_found_with_searched_all(searched_all));
             }
             Err(RpcError::txn_not_found("Transaction not found."))
@@ -2194,8 +2194,7 @@ pub(super) fn tx_lookup_from_store_with_gate(
                                     Some(gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?);
                             }
                             let Some((header, tx_map)) =
-                                load_ledger_header_and_tx_map(store, &ledger_hash.0)
-                                    .map_err(syntax)?
+                                load_tx_map_if_available(store, &ledger_hash.0)?
                             else {
                                 searched_all = false;
                                 continue;
@@ -2230,7 +2229,7 @@ pub(super) fn tx_lookup_from_store_with_gate(
                         scan_permit = Some(gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?);
                     }
                     let Some((header, tx_map)) =
-                        load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
+                        load_tx_map_if_available(store, &ledger_hash.0)?
                     else {
                         searched_all = false;
                         continue;
@@ -2265,9 +2264,7 @@ pub(super) fn tx_lookup_from_store_with_gate(
             if let Some(lgr_hash) = cache.get_ledger_hash_for_tx(&tx_hash.0) {
                 if recent_validated.iter().any(|&(_, h)| h == lgr_hash) {
                     let _scan_permit = gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?;
-                    if let Some((header, tx_map)) =
-                        load_ledger_header_and_tx_map(store, &lgr_hash.0).map_err(syntax)?
-                    {
+                    if let Some((header, tx_map)) = load_tx_map_if_available(store, &lgr_hash.0)? {
                         let tmp = CachedTxLedger { header, tx_map };
                         if let Some(val) = format_tx_from_cached(
                             &tmp,
@@ -2303,7 +2300,7 @@ pub(super) fn tx_lookup_from_store_with_gate(
                                 Some(gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?);
                         }
                         if let Some((header, tx_map)) =
-                            load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
+                            load_tx_map_if_available(store, &ledger_hash.0)?
                         {
                             let tmp = CachedTxLedger { header, tx_map };
                             if let Some(val) = format_tx_from_cached(
@@ -2335,8 +2332,7 @@ pub(super) fn tx_lookup_from_store_with_gate(
                 if scan_permit.is_none() {
                     scan_permit = Some(gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?);
                 }
-                let Some((header, tx_map)) =
-                    load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
+                let Some((header, tx_map)) = load_tx_map_if_available(store, &ledger_hash.0)?
                 else {
                     continue;
                 };
@@ -2705,9 +2701,7 @@ pub(super) fn ledger_with_txs_from_store_with_gate(
         .map(Some);
     }
     let _scan_permit = gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?;
-    let Some((header, tx_map)) =
-        load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
-    else {
+    let Some((header, tx_map)) = load_tx_map_if_available(store, &ledger_hash.0)? else {
         return Ok(None);
     };
     if validated {
@@ -2848,9 +2842,7 @@ pub(super) fn transaction_entry_from_store_with_gate(
         );
     }
     let _scan_permit = gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?;
-    let Some((header, tx_map)) =
-        load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
-    else {
+    let Some((header, tx_map)) = load_tx_map_if_available(store, &ledger_hash.0)? else {
         return Err(RpcError::lgr_not_found("Ledger not found."));
     };
     if validated {

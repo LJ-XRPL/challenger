@@ -222,6 +222,18 @@ impl MantissaScale {
         }
     }
 
+    /// Converts this scale to `xrpl_codec::NumberMantissaScale`.
+    #[inline]
+    #[must_use]
+    pub const fn to_codec_scale(self) -> xrpl_codec::NumberMantissaScale {
+        match self {
+            Self::Small => xrpl_codec::NumberMantissaScale::Small,
+            Self::LargeLegacy => xrpl_codec::NumberMantissaScale::LargeLegacy,
+            Self::Large320 => xrpl_codec::NumberMantissaScale::Large320,
+            Self::Large330 => xrpl_codec::NumberMantissaScale::Large330,
+        }
+    }
+
     /// Selects the active `MantissaScale` for `rules`, matching `Rules.cpp:46-70`.
     #[must_use]
     pub fn for_rules(rules: &Rules) -> Self {
@@ -271,7 +283,7 @@ impl NumberScaleGuard {
     /// Sets an explicit [`MantissaScale`] until this guard drops.
     #[must_use]
     pub fn set_scale(scale: MantissaScale) -> Self {
-        xrpl_codec::set_small_number_mantissa(scale == MantissaScale::Small);
+        xrpl_codec::set_number_mantissa_scale(scale.to_codec_scale());
         Self {
             prev: MANTISSA_SCALE.with(|c| c.replace(scale)),
         }
@@ -292,7 +304,7 @@ impl Drop for NumberScaleGuard {
     fn drop(&mut self) {
         let prev = self.prev;
         MANTISSA_SCALE.with(|c| c.set(prev));
-        xrpl_codec::set_small_number_mantissa(prev == MantissaScale::Small);
+        xrpl_codec::set_number_mantissa_scale(prev.to_codec_scale());
     }
 }
 

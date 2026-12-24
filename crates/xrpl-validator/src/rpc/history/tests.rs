@@ -2804,3 +2804,78 @@ fn tx_lookup_tx_index_hit_on_evicted_ledger_respects_scan_gate() {
     assert_eq!(ok["hash"], hex::encode_upper(key));
     assert!(store.fetches.load(Ordering::Relaxed) > 0);
 }
+
+#[test]
+fn state_only_snapshot_ctid_sets_searched_all_false_and_nft_history_returns_lgr_not_found() {
+    use xrpl_nodestore::{MemoryNodeStore, NodeObject, NodeObjectType, NodeStore};
+    use xrpl_shamap::{compute_ledger_header_hash, LedgerHeader, SHAMap, SHAMapKind};
+
+    let mut hdr = LedgerHeader {
+        ledger_seq: 42,
+        tx_hash: [0xAB; 32],
+        close_time: 420,
+        accepted: true,
+        validated: true,
+        ..Default::default()
+    };
+    hdr.hash = compute_ledger_header_hash(&hdr);
+    let lgr_hash = Hash256(hdr.hash);
+
+    // 1. Store-backed path: header is persisted, but tx_map nodes are absent (state-only snapshot).
+    let store = MemoryNodeStore::new();
+    let mut raw_hdr = Vec::with_capacity(122);
+    raw_hdr.extend_from_slice(b"LWR\0");
+    raw_hdr.extend_from_slice(&hdr.encode_raw(false));
+    store
+        .store(NodeObject::new(NodeObjectType::HotLedger, hdr.hash, raw_hdr))
+        .unwrap();
+    let cache = RecentTxCache::new();
+    let ctid = format!("{:016X}", (0xCu64 << 60) | (42u64 << 32));
+    let ctid_params = json!({
+        "ctid": ctid,
+        "min_ledger": 42,
+        "max_ledger": 42,
+    });
+
+    let store_res =
+        tx_lookup_from_store(0, &store, &[(42, lgr_hash)], &cache, &ctid_params).unwrap();
+    assert_eq!(store_res["error"], "txnNotFound");
+    assert_eq!(store_res["searched_all"], false);
+
+    // 2. LedgerManager path: state-only snapshot imported & marked validated.
+    let dir = std::env::temp_dir().join(format!(
+        "challenger_ctid_state_only_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut cfg = crate::config::ValidatorConfig::default_for_standalone();
+    cfg.resolved_node_db_path = dir.clone();
+    cfg.start_fresh = true;
+    let mut mgr = crate::ledger_store::LedgerManager::open_or_init(&cfg).unwrap();
+    mgr.import_state_snapshot(hdr, SHAMap::new(SHAMapKind::State))
+        .unwrap();
+    mgr.mark_validated(lgr_hash, 42).unwrap();
+
+    let mgr_res = tx_lookup(&mut mgr, &ctid_params).unwrap();
+    assert_eq!(mgr_res["error"], "txnNotFound");
+    assert_eq!(mgr_res["searched_all"], false);
+
+    // 3. nft_history_from_store must return lgrNotFound when a ledger's tx_map is unavailable.
+    let nft_err = nft_history_from_store(
+        &store,
+        &cache,
+        &[(42, lgr_hash)],
+        &json!({
+            "nft_id": hex::encode_upper([0x11u8; 32]),
+            "ledger_index_min": 42,
+            "ledger_index_max": 42,
+        }),
+    )
+    .expect_err("nft_history must fail with lgrNotFound for state-only ledger");
+    assert_eq!(nft_err.error, "lgrNotFound");
+
+    let _ = std::fs::remove_dir_all(dir);
+}

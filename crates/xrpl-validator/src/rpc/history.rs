@@ -31,6 +31,19 @@ fn syntax(e: impl std::fmt::Display) -> RpcError {
     RpcError::bad_syntax(e.to_string())
 }
 
+/// Loads `(header, tx_map)` from `store`, treating missing `tx_map` nodes (e.g., on a
+/// state-only `CHSNAP01` snapshot ledger with non-zero `tx_hash`) as unavailable (`Ok(None)`).
+pub(crate) fn load_tx_map_if_available(
+    store: &dyn NodeStore,
+    ledger_hash: &[u8; 32],
+) -> Result<Option<(LedgerHeader, SHAMap)>, RpcError> {
+    match load_ledger_header_and_tx_map(store, ledger_hash) {
+        Ok(v) => Ok(v),
+        Err(xrpl_nodestore::NodeStoreError::MissingNode { .. }) => Ok(None),
+        Err(e) => Err(syntax(e)),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Unified state read abstraction across LedgerSnapshot & Bonneville snapshots
 // ---------------------------------------------------------------------------
