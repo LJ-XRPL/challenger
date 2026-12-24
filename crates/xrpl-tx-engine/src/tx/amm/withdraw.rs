@@ -671,7 +671,7 @@ impl Transactor for AMMWithdraw {
                 if missing {
                     let acct_sle = read_account(view, &account)?
                         .ok_or(TxEngineError::MissingField("Account"))?;
-                    let owner_count = acct_sle.get_u32(&sf::OWNER_COUNT).unwrap_or(0);
+                    let owner_count = crate::tx::sponsor::effective_owner_count(&acct_sle);
                     let reserve = if owner_count < 2 {
                         0
                     } else {

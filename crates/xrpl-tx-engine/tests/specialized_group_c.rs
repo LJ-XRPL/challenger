@@ -3592,3 +3592,123 @@ fn amm_deposit_single_asset_pre_ammv1_3_zero_adjusted_amount_rejected() {
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn amm_withdraw_uses_effective_owner_count_for_reserve_waiver() {
+    let (gw_pk, gw_sk, gw) = keypair(0xB1);
+    let (alice_pk, alice_sk, alice) = keypair(0xB2);
+    let (bob_pk, bob_sk, bob) = keypair(0xB3);
+    let usd = Currency::from_iso("USD").unwrap();
+    let usd_issue = Issue::Iou {
+        currency: usd,
+        issuer: gw,
+    };
+
+    let rules = Rules::from_ids([
+        feature_ids::AMM,
+        feature_ids::FIX_UNIVERSAL_NUMBER,
+        feature_ids::FIX_AM_MV1_2,
+        feature_ids::FIX_AM_MV1_3,
+    ]);
+    let mut view = setup_ledger(
+        &[
+            (gw, 1000 * XRP, 1),
+            (alice, 1000 * XRP, 1),
+            (bob, 1000 * XRP, 1),
+        ],
+        rules,
+    );
+    set_account_flags(&mut view, gw, ASF_DEFAULT_RIPPLE, &gw_pk, &gw_sk, 1);
+
+    let mut ts = base_tx(TransactionType::TrustSet, alice, 1, 10);
+    ts.set_amount(sf::LIMIT_AMOUNT, STAmount::iou(100_000, 0, usd, gw).unwrap())
+        .unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(ts, &alice_pk, &alice_sk)).ter,
+        TER::TesSuccess
+    );
+
+    let mut pay = base_tx(TransactionType::Payment, gw, 2, 10);
+    pay.set_account(sf::DESTINATION, alice).unwrap();
+    pay.set_amount(sf::AMOUNT, STAmount::iou(10_000, 0, usd, gw).unwrap())
+        .unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(pay, &gw_pk, &gw_sk)).ter,
+        TER::TesSuccess
+    );
+
+    let mut create = base_tx(TransactionType::AMMCreate, alice, 2, 2_000_000);
+    create
+        .set_amount(sf::AMOUNT, STAmount::xrp(100 * XRP).unwrap())
+        .unwrap();
+    create
+        .set_amount(sf::AMOUNT2, STAmount::iou(10_000, 0, usd, gw).unwrap())
+        .unwrap();
+    create.set_u16(sf::TRADING_FEE, 500).unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(create, &alice_pk, &alice_sk)).ter,
+        TER::TesSuccess
+    );
+
+    // Bob deposits XRP only -> receives LP tokens, has NO USD trustline yet (OwnerCount = 1).
+    let mut dep = base_tx(TransactionType::AMMDeposit, bob, 1, 10);
+    dep.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_SINGLE_ASSET)
+        .unwrap();
+    dep.set_issue(sf::ASSET, Issue::Xrp).unwrap();
+    dep.set_issue(sf::ASSET2, usd_issue).unwrap();
+    dep.set_amount(sf::AMOUNT, STAmount::xrp(10 * XRP).unwrap())
+        .unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(dep, &bob_pk, &bob_sk)).ter,
+        TER::TesSuccess
+    );
+    assert!(view
+        .read(&Keylet::ripple_state(&bob, &gw, &usd))
+        .unwrap()
+        .is_none());
+
+    // Case 1: OwnerCount = 1, SponsoringOwnerCount = 1 -> effective_owner_count = 2 >= 2.
+    // With low XRP balance (below reserve), creating a USD trustline must fail with TecInsufficientReserve.
+    let bob_kl = Keylet::account(&bob);
+    let mut bob_sle = view.read(&bob_kl).unwrap().unwrap();
+    bob_sle.set_amount(sf::BALANCE, STAmount::xrp(XRP).unwrap()).unwrap();
+    bob_sle.set_u32(sf::OWNER_COUNT, 1).unwrap();
+    bob_sle.set_u32(sf::SPONSORING_OWNER_COUNT, 1).unwrap();
+    view.raw_replace(bob_kl.key, &bob_sle).unwrap();
+
+    let mut wd1 = base_tx(TransactionType::AMMWithdraw, bob, next_seq(&view, &bob), 10);
+    wd1.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_SINGLE_ASSET)
+        .unwrap();
+    wd1.set_issue(sf::ASSET, Issue::Xrp).unwrap();
+    wd1.set_issue(sf::ASSET2, usd_issue).unwrap();
+    wd1.set_amount(sf::AMOUNT, STAmount::iou(10, 0, usd, gw).unwrap())
+        .unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(wd1, &bob_pk, &bob_sk)).ter,
+        TER::TecInsufficientReserve
+    );
+
+    // Case 2: OwnerCount = 2, SponsoredOwnerCount = 1 -> effective_owner_count = 1 < 2.
+    // Reserve is waived (< 2), so withdrawing USD and creating the trustline succeeds.
+    let mut bob_sle = view.read(&bob_kl).unwrap().unwrap();
+    bob_sle.set_u32(sf::OWNER_COUNT, 2).unwrap();
+    bob_sle.set_u32(sf::SPONSORING_OWNER_COUNT, 0).unwrap();
+    bob_sle.set_u32(sf::SPONSORED_OWNER_COUNT, 1).unwrap();
+    view.raw_replace(bob_kl.key, &bob_sle).unwrap();
+
+    let mut wd2 = base_tx(TransactionType::AMMWithdraw, bob, next_seq(&view, &bob), 10);
+    wd2.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_SINGLE_ASSET)
+        .unwrap();
+    wd2.set_issue(sf::ASSET, Issue::Xrp).unwrap();
+    wd2.set_issue(sf::ASSET2, usd_issue).unwrap();
+    wd2.set_amount(sf::AMOUNT, STAmount::iou(10, 0, usd, gw).unwrap())
+        .unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(wd2, &bob_pk, &bob_sk)).ter,
+        TER::TesSuccess
+    );
+    assert!(view
+        .read(&Keylet::ripple_state(&bob, &gw, &usd))
+        .unwrap()
+        .is_some());
+}

@@ -26,7 +26,7 @@ use crate::ter::TER;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
 use crate::tx::sponsor::{
     adjust_owner_count_sponsored, check_new_object_reserve, decrease_owner_count_for_object,
-    effective_tx_reserve_sponsor,
+    effective_owner_count, effective_tx_reserve_sponsor,
 };
 use crate::view::{ApplyView, ReadView};
 
@@ -906,7 +906,7 @@ impl Transactor for MPTokenAuthorize {
             let sponsor = effective_tx_reserve_sponsor(ctx.tx, &sle_acct);
             // Free-tier shortcut for first two owned objects (`MPTokenHelpers.cpp:258`);
             // bypassed when a reserve sponsor is present on the transaction.
-            let owner_count = sle_acct.get_u32(&sf::OWNER_COUNT).unwrap_or(0);
+            let owner_count = effective_owner_count(&sle_acct);
             if sponsor.is_some() || owner_count >= 2 {
                 let ter = check_new_object_reserve(ctx, &sle_acct, sponsor.as_ref())?;
                 if !ter.is_tes_success() {
@@ -1181,6 +1181,106 @@ mod tests {
         assert_eq!(
             crate::tx::ConfidentialMPTSend.preclaim(&send_ctx),
             TER::TecNoPermission
+        );
+    }
+
+    #[test]
+    fn mptoken_authorize_uses_effective_owner_count_for_free_tier_reserve() {
+        let (issuer_pk, issuer_sk) = Seed::from_bytes([31u8; 16])
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (sponsored_pk, sponsored_sk) = Seed::from_bytes([32u8; 16])
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (sponsoring_pk, sponsoring_sk) = Seed::from_bytes([33u8; 16])
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let issuer = issuer_pk.account_id();
+        let sponsored = sponsored_pk.account_id();
+        let sponsoring = sponsoring_pk.account_id();
+        let mpt_id = Keylet::make_mpt_id(1, &issuer);
+
+        let rules = Rules::from_ids([feature_ids::MP_TOKENS_V1]);
+        let mut view = OpenView::genesis(rules, FeeSettings::default(), true);
+        let sle_issuer = create_account_root(issuer, 100_000_000, 1).unwrap();
+        view.raw_insert(Keylet::account(&issuer).key, &sle_issuer)
+            .unwrap();
+
+        // OwnerCount = 2, SponsoredOwnerCount = 1 -> effective_owner_count = 1 < 2 (waived).
+        let mut sle_sponsored = create_account_root(sponsored, 1_000_000, 1).unwrap();
+        sle_sponsored.set_u32(sf::OWNER_COUNT, 2).unwrap();
+        sle_sponsored.set_u32(sf::SPONSORED_OWNER_COUNT, 1).unwrap();
+        view.raw_insert(Keylet::account(&sponsored).key, &sle_sponsored)
+            .unwrap();
+
+        // OwnerCount = 1, SponsoringOwnerCount = 1 -> effective_owner_count = 2 >= 2 (enforced).
+        let mut sle_sponsoring = create_account_root(sponsoring, 1_000_000, 1).unwrap();
+        sle_sponsoring.set_u32(sf::OWNER_COUNT, 1).unwrap();
+        sle_sponsoring
+            .set_u32(sf::SPONSORING_OWNER_COUNT, 1)
+            .unwrap();
+        view.raw_insert(Keylet::account(&sponsoring).key, &sle_sponsoring)
+            .unwrap();
+
+        let mut create_tx = STObject::new();
+        create_tx
+            .set_u16(
+                sf::TRANSACTION_TYPE,
+                TransactionType::MPTokenIssuanceCreate.as_u16(),
+            )
+            .unwrap();
+        create_tx
+            .set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG)
+            .unwrap();
+        create_tx.set_account(sf::ACCOUNT, issuer).unwrap();
+        create_tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        create_tx
+            .set_amount(sf::FEE, STAmount::xrp(10).unwrap())
+            .unwrap();
+        sign_transaction(&mut create_tx, &issuer_pk.0, issuer_sk.as_secret_key()).unwrap();
+
+        let engine = TransactionEngine::new();
+        assert_eq!(
+            engine
+                .apply(&mut view, &create_tx, ApplyFlags::NONE)
+                .unwrap()
+                .ter,
+            TER::TesSuccess
+        );
+
+        let build_auth = |acct, pk, sk| {
+            let mut tx = STObject::new();
+            tx.set_u16(
+                sf::TRANSACTION_TYPE,
+                TransactionType::MPTokenAuthorize.as_u16(),
+            )
+            .unwrap();
+            tx.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG).unwrap();
+            tx.set_account(sf::ACCOUNT, acct).unwrap();
+            tx.set_u32(sf::SEQUENCE, 1).unwrap();
+            tx.set_amount(sf::FEE, STAmount::xrp(10).unwrap()).unwrap();
+            tx.set_h192(sf::MPTOKEN_ISSUANCE_ID, Hash192(mpt_id))
+                .unwrap();
+            sign_transaction(&mut tx, pk, sk).unwrap();
+            tx
+        };
+
+        let tx_sponsored = build_auth(sponsored, &sponsored_pk.0, sponsored_sk.as_secret_key());
+        assert_eq!(
+            engine
+                .apply(&mut view, &tx_sponsored, ApplyFlags::NONE)
+                .unwrap()
+                .ter,
+            TER::TesSuccess
+        );
+
+        let tx_sponsoring = build_auth(sponsoring, &sponsoring_pk.0, sponsoring_sk.as_secret_key());
+        assert_eq!(
+            engine
+                .apply(&mut view, &tx_sponsoring, ApplyFlags::NONE)
+                .unwrap()
+                .ter,
+            TER::TecInsufficientReserve
         );
     }
 }
