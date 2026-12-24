@@ -794,4 +794,100 @@ mod tests {
         let cosigner_sle = view.read(&Keylet::account(&cosigner.0)).unwrap().unwrap();
         assert_eq!(cosigner_sle.get_u32(&sf::OWNER_COUNT).unwrap_or(0), 0);
     }
+
+    #[test]
+    fn multi_account_batch_proposal_succeeds_without_batch_signers_and_rejects_with_them() {
+        let (mut view, alice, bob, dest) = cosign_view();
+
+        let make_inner_payment = |src: AccountId, seq: u32| {
+            let mut inner = STObject::new();
+            inner
+                .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+                .unwrap();
+            inner.set_u32(sf::FLAGS, TF_INNER_BATCH_TXN).unwrap();
+            inner.set_account(sf::ACCOUNT, src).unwrap();
+            inner.set_account(sf::DESTINATION, dest).unwrap();
+            inner
+                .set_amount(sf::AMOUNT, STAmount::xrp(1_000_000).unwrap())
+                .unwrap();
+            inner.set_u32(sf::SEQUENCE, seq).unwrap();
+            inner.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+            inner
+                .set_amount(sf::FEE, STAmount::xrp(0).unwrap())
+                .unwrap();
+            inner
+        };
+
+        let mut raw = STArray::new();
+        raw.push(sf::RAW_TRANSACTION, make_inner_payment(alice.0, 10))
+            .unwrap();
+        raw.push(sf::RAW_TRANSACTION, make_inner_payment(bob.0, 2))
+            .unwrap();
+
+        let mut proposed = STObject::new();
+        proposed
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Batch.as_u16())
+            .unwrap();
+        proposed
+            .set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_ALL_OR_NOTHING)
+            .unwrap();
+        proposed.set_account(sf::ACCOUNT, alice.0).unwrap();
+        proposed.set_u32(sf::SEQUENCE, 0).unwrap();
+        proposed.set_u32(sf::TICKET_SEQUENCE, 3).unwrap();
+        proposed.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+        proposed
+            .set_amount(sf::FEE, STAmount::xrp(10_000).unwrap())
+            .unwrap();
+        proposed.set_array(sf::RAW_TRANSACTIONS, raw).unwrap();
+
+        // Reject if BatchSigners is present on a proposed Batch (both direct proposal preflight and TransactionProposalCreate).
+        let mut with_signers = proposed.clone();
+        let mut bs = STArray::new();
+        let mut signer = STObject::new();
+        signer.set_account(sf::ACCOUNT, bob.0).unwrap();
+        signer.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+        bs.push(sf::BATCH_SIGNER, signer).unwrap();
+        with_signers.set_array(sf::BATCH_SIGNERS, bs).unwrap();
+        assert_eq!(
+            preflight_tx(
+                view.rules(),
+                &with_signers,
+                ApplyFlags::DRY_RUN | ApplyFlags::PROPOSAL,
+                None,
+                None,
+            ),
+            TER::TemBadSigner
+        );
+        let mut bad_create = STObject::new();
+        bad_create
+            .set_u16(
+                sf::TRANSACTION_TYPE,
+                TransactionType::TransactionProposalCreate.as_u16(),
+            )
+            .unwrap();
+        bad_create
+            .set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG)
+            .unwrap();
+        bad_create.set_account(sf::ACCOUNT, bob.0).unwrap();
+        bad_create.set_u32(sf::SEQUENCE, 1).unwrap();
+        bad_create.set_u32(sf::EXPIRATION, 2_000).unwrap();
+        bad_create
+            .set_object(sf::PROPOSED_TRANSACTION, with_signers)
+            .unwrap();
+        bad_create
+            .set_amount(sf::FEE, STAmount::xrp(1_000).unwrap())
+            .unwrap();
+        sign_transaction(&mut bad_create, &bob.1, &bob.2).unwrap();
+        assert_eq!(
+            TransactionEngine::new()
+                .apply(&mut view, &bad_create, ApplyFlags::NONE)
+                .unwrap()
+                .ter,
+            TER::TemBadSigner
+        );
+
+        // Unsigned multi-account Batch proposal without BatchSigners succeeds.
+        create_proposal(&mut view, &bob, 1, proposed);
+        assert!(view.exists(&Keylet::tx_proposal(&alice.0, 3)).unwrap());
+    }
 }

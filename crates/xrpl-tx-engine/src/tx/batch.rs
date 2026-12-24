@@ -331,6 +331,16 @@ impl Transactor for Batch {
     }
 
     fn preflight_sig_validated(&self, ctx: &PreflightContext<'_>) -> TER {
+        // A proposed Batch is stored unsigned; BatchSigners are collected on-ledger
+        // afterward (`Batch.cpp::preflightSigValidated`).
+        if ctx.flags.contains(ApplyFlags::PROPOSAL) {
+            return if ctx.tx.contains(&sf::BATCH_SIGNERS) {
+                TER::TemBadSigner
+            } else {
+                TER::TesSuccess
+            };
+        }
+
         let Some(outer_account) = ctx.tx.get_account(&sf::ACCOUNT) else {
             return TER::TemBadSrcAccount;
         };

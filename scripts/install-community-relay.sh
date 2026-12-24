@@ -68,6 +68,9 @@ RELAY_CTR="challenger-community-relay"
 TUNNEL_CTR="challenger-community-tunnel"
 HB_CTR="challenger-community-heartbeat"
 IMAGE="${CHALLENGER_RELAY_IMAGE:-ghcr.io/lj-xrpl/challenger-light:latest}"
+CLOUDFLARED_IMAGE="${CHALLENGER_CLOUDFLARED_IMAGE:-cloudflare/cloudflared:2025.4.0}"
+CURL_IMAGE="${CHALLENGER_CURL_IMAGE:-curlimages/curl:8.12.1}"
+HB_IMAGE="challenger-community-heartbeat-img:local"
 
 NATIVE_DIR="${HOME}/.challenger-relay"
 NATIVE_BIN_DIR="${HOME}/.local/bin"
@@ -262,7 +265,7 @@ if [ "$STATUS_ONLY" = "1" ]; then
       echo "[Docker mode]"
       docker ps --filter "name=challenger-community" --format "table {{.Names}}\t{{.Status}}\t{{.Image}}"
       echo ""
-      LIVE_HOST=$(docker run --rm --network "$NET" curlimages/curl:8.11.1 -fsS --max-time 4 "http://${TUNNEL_CTR}:2000/quicktunnel" 2>/dev/null | sed -n 's/.*"hostname":"\([^"]*\)".*/\1/p' || true)
+      LIVE_HOST=$(docker run --rm --network "$NET" --read-only --cap-drop ALL --security-opt no-new-privileges:true --user 65532:65532 --memory 128m --pids-limit 64 "$CURL_IMAGE" -fsS --max-time 4 "http://${TUNNEL_CTR}:2000/quicktunnel" 2>/dev/null | sed -n 's/.*"hostname":"\([^"]*\)".*/\1/p' || true)
       if [ -n "$LIVE_HOST" ]; then
         echo "Live tunnel: https://${LIVE_HOST}"
         curl -fsS --max-time 4 "https://${LIVE_HOST}/health" 2>/dev/null || echo "Health check pending..."
@@ -290,8 +293,14 @@ if [ "$STATUS_ONLY" = "1" ]; then
     if command -v pgrep >/dev/null 2>&1; then
       pgrep -lf "[c]hallenger-light .*--join-mesh" 2>/dev/null || true
     fi
-    if [ -f "$NATIVE_LOG_FILE" ]; then
-      NATIVE_URL=$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$NATIVE_LOG_FILE" 2>/dev/null | tail -n 1 || true)
+    STATUS_LOG="$NATIVE_LOG_FILE"
+    if systemd_system_ready && systemctl is-active --quiet challenger-relay.service 2>/dev/null && [ -f "/var/lib/challenger-relay/relay.log" ]; then
+      STATUS_LOG="/var/lib/challenger-relay/relay.log"
+    elif [ ! -s "$STATUS_LOG" ] && [ -f "/var/lib/challenger-relay/relay.log" ]; then
+      STATUS_LOG="/var/lib/challenger-relay/relay.log"
+    fi
+    if [ -f "$STATUS_LOG" ]; then
+      NATIVE_URL=$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$STATUS_LOG" 2>/dev/null | tail -n 1 || true)
       if [ -n "$NATIVE_URL" ]; then
         echo "Live tunnel: ${NATIVE_URL}"
         curl -fsS --max-time 4 "${NATIVE_URL}/health" 2>/dev/null || echo "Health check pending..."
@@ -509,8 +518,43 @@ EOF
       echo "  No macOS GUI launchd session (e.g. headless SSH); falling back to background process..."
     fi
   elif systemd_system_ready; then
-    local cs_flag=""
+    local cs_flag="" svc_user="challenger-relay" svc_data_dir="/var/lib/challenger-relay"
+    local svc_light_bin="$LIGHT_BIN" svc_cf_bin=""
     [ -n "$RAW_LABEL" ] && cs_flag=" --callsign \"${LABEL}\""
+
+    if ! getent group "$svc_user" >/dev/null 2>&1; then
+      groupadd --system "$svc_user" 2>/dev/null || addgroup -S "$svc_user" 2>/dev/null || true
+    fi
+    if ! id -u "$svc_user" >/dev/null 2>&1; then
+      if command -v useradd >/dev/null 2>&1; then
+        useradd --system --no-create-home --home-dir "$svc_data_dir" --gid "$svc_user" --shell /usr/sbin/nologin "$svc_user" 2>/dev/null \
+          || useradd -r -M -d "$svc_data_dir" -g "$svc_user" -s /sbin/nologin "$svc_user" 2>/dev/null || true
+      elif command -v adduser >/dev/null 2>&1; then
+        adduser -S -D -H -h "$svc_data_dir" -G "$svc_user" -s /sbin/nologin "$svc_user" 2>/dev/null || true
+      fi
+    fi
+
+    # Install binaries to /usr/local/bin if under /root or /home (blocked by ProtectHome=yes).
+    case "$svc_light_bin" in
+      /root/*|/home/*)
+        install -m 0755 "$svc_light_bin" /usr/local/bin/challenger-light
+        svc_light_bin="/usr/local/bin/challenger-light"
+        ;;
+    esac
+    svc_cf_bin=$(command -v cloudflared 2>/dev/null || true)
+    case "$svc_cf_bin" in
+      ""|/usr/local/bin/*|/usr/bin/*|/bin/*) ;;
+      *)
+        install -m 0755 "$svc_cf_bin" /usr/local/bin/cloudflared
+        ;;
+    esac
+
+    mkdir -p "$svc_data_dir"
+    NATIVE_LOG_FILE="${svc_data_dir}/relay.log"
+    : > "$NATIVE_LOG_FILE"
+    chown -R "${svc_user}:${svc_user}" "$svc_data_dir"
+    chmod 750 "$svc_data_dir"
+
     cat > "$NATIVE_SYS_UNIT" <<EOF
 [Unit]
 Description=Challenger Mesh Native Community Relay (Zero-Port Cloudflare Tunnel)
@@ -519,10 +563,21 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-Environment="PATH=${NATIVE_BIN_DIR}:${HOME}/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+User=${svc_user}
+Group=${svc_user}
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=${svc_data_dir}
+Environment="HOME=${svc_data_dir}"
+Environment="PATH=/usr/local/bin:/usr/bin:/bin"
 Environment="LAKEHOUSE_PUBLIC_URL=${LAKEHOUSE_URL}"
 Environment="CHALLENGER_MAX_BANDWIDTH_MBPS=${MAX_BANDWIDTH_MBPS}"
-ExecStart="${LIGHT_BIN}" --no-tui --rpc 127.0.0.1:0 --join-mesh --mesh-listen 127.0.0.1:${NATIVE_PORT} --mesh-region "${REGION}"${cs_flag}
+ExecStart="${svc_light_bin}" --no-tui --rpc 127.0.0.1:0 --join-mesh --mesh-listen 127.0.0.1:${NATIVE_PORT} --mesh-region "${REGION}"${cs_flag}
 Restart=always
 RestartSec=5
 StandardOutput=append:${NATIVE_LOG_FILE}
@@ -534,7 +589,7 @@ EOF
     systemctl daemon-reload
     systemctl enable --now challenger-relay.service
     STARTED_PERSISTENT=1
-    echo "  Installed systemd system service: ${NATIVE_SYS_UNIT}"
+    echo "  Installed hardened systemd system service: ${NATIVE_SYS_UNIT} (user: ${svc_user})"
   elif systemd_user_ready; then
     local cs_flag=""
     [ -n "$RAW_LABEL" ] && cs_flag=" --callsign \"${LABEL}\""
@@ -670,6 +725,9 @@ if ! docker run -d \
   --read-only \
   --cap-drop ALL \
   --security-opt no-new-privileges:true \
+  --memory 2g \
+  --pids-limit 256 \
+  --tmpfs /tmp:rw,noexec,nosuid,size=64m \
   -e "LAKEHOUSE_PUBLIC_URL=${LAKEHOUSE_URL}" \
   -e "CHALLENGER_MAX_BANDWIDTH_MBPS=${MAX_BANDWIDTH_MBPS}" \
   "$IMAGE" \
@@ -698,7 +756,14 @@ if ! docker run -d \
   ${RESTART_ARGS[@]+"${RESTART_ARGS[@]}"} \
   --name "$TUNNEL_CTR" \
   --network "$NET" \
-  cloudflare/cloudflared:latest \
+  --read-only \
+  --cap-drop ALL \
+  --security-opt no-new-privileges:true \
+  --user 65532:65532 \
+  --memory 256m \
+  --pids-limit 128 \
+  --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+  "$CLOUDFLARED_IMAGE" \
   tunnel --no-autoupdate --metrics 0.0.0.0:2000 --url "http://${RELAY_CTR}:8080" >/dev/null 2>&1; then
   echo "Docker tunnel container failed to start — automatically falling back to Native (Non-Docker) mode..."
   stop_docker
@@ -729,16 +794,50 @@ for _ in $(seq 1 30); do
   sleep 2
 done
 
+HB_UID=$(id -u)
+HB_GID=$(id -g)
+if [ "$HB_UID" = "0" ]; then
+  HB_UID=65532
+  HB_GID=65532
+fi
+
+build_hb_image() {
+  docker image inspect "$HB_IMAGE" >/dev/null 2>&1 && return 0
+  docker build -q -t "$HB_IMAGE" - <<'EOF' >/dev/null 2>&1
+FROM alpine:3.20
+RUN apk add --no-cache curl openssl
+USER 65532:65532
+EOF
+}
+
 ensure_node_identity() {
   mkdir -p "$NATIVE_DIR"
   chmod 700 "$NATIVE_DIR" 2>/dev/null || true
   if [ ! -f "$IDENTITY_KEY_FILE" ]; then
     if command -v openssl >/dev/null 2>&1 && openssl genpkey -algorithm ED25519 -out "$IDENTITY_KEY_FILE" >/dev/null 2>&1; then
       chmod 600 "$IDENTITY_KEY_FILE" 2>/dev/null || true
-    elif [ "$HAS_DOCKER" = "1" ]; then
-      docker run --rm -v "${NATIVE_DIR}:/keys" alpine:3.20 sh -c \
-        'apk add --no-cache openssl >/dev/null 2>&1 && openssl genpkey -algorithm ED25519 -out /keys/node_identity.pem >/dev/null 2>&1' >/dev/null 2>&1 || true
-      [ -f "$IDENTITY_KEY_FILE" ] && chmod 600 "$IDENTITY_KEY_FILE" 2>/dev/null || true
+    elif [ "$HAS_DOCKER" = "1" ] && build_hb_image; then
+      (umask 077 && : > "$IDENTITY_KEY_FILE")
+      if [ "$(id -u)" = "0" ]; then
+        chown "${HB_UID}:${HB_GID}" "$IDENTITY_KEY_FILE" 2>/dev/null || true
+      fi
+      docker run --rm \
+        --read-only \
+        --cap-drop ALL \
+        --security-opt no-new-privileges:true \
+        --user "${HB_UID}:${HB_GID}" \
+        --memory 128m \
+        --pids-limit 64 \
+        -v "${IDENTITY_KEY_FILE}:/run/node_identity.pem" \
+        "$HB_IMAGE" \
+        openssl genpkey -algorithm ED25519 -out /run/node_identity.pem >/dev/null 2>&1 || true
+      [ -s "$IDENTITY_KEY_FILE" ] || rm -f "$IDENTITY_KEY_FILE"
+    fi
+  fi
+  if [ -f "$IDENTITY_KEY_FILE" ]; then
+    chmod 600 "$IDENTITY_KEY_FILE" 2>/dev/null || true
+    if [ "$(id -u)" = "0" ]; then
+      chown "${HB_UID}:${HB_GID}" "$IDENTITY_KEY_FILE" 2>/dev/null || true
     fi
   fi
 }
@@ -774,8 +873,7 @@ FIRST_RESP=$(curl -sS --max-time 8 -X POST "$REGISTER_URL" \
 echo "  Initial register -> ${FIRST_RESP}"
 
 # Static self-healing signed heartbeat script (all user values passed via -e env vars — zero injection).
-HB_SIGNED_SCRIPT='apk add --no-cache curl openssl >/dev/null 2>&1 || true
-PK=$(openssl pkey -in /run/node_identity.pem -pubout -outform DER 2>/dev/null | tail -c 32 | od -An -v -tx1 | tr -d " \n")
+HB_SIGNED_SCRIPT='PK=$(openssl pkey -in /run/node_identity.pem -pubout -outform DER 2>/dev/null | tail -c 32 | od -An -v -tx1 | tr -d " \n")
 while true; do
   HOST=$(curl -fsS --max-time 4 "http://${TUNNEL_CTR}:2000/quicktunnel" 2>/dev/null | sed -n "s/.*\"hostname\":\"\([^\"]*\)\".*/\1/p")
   if [ -n "$HOST" ]; then
@@ -804,30 +902,44 @@ HB_SCRIPT='while true; do
 done'
 
 if [ "$DAEMON" = "1" ]; then
-  if [ -f "$IDENTITY_KEY_FILE" ]; then
+  if [ -f "$IDENTITY_KEY_FILE" ] && build_hb_image; then
     docker run -d \
       --restart unless-stopped \
       --name "$HB_CTR" \
       --network "$NET" \
+      --read-only \
+      --cap-drop ALL \
+      --security-opt no-new-privileges:true \
+      --user "${HB_UID}:${HB_GID}" \
+      --memory 128m \
+      --pids-limit 64 \
+      --tmpfs /tmp:rw,noexec,nosuid,size=16m \
       -v "${IDENTITY_KEY_FILE}:/run/node_identity.pem:ro" \
       -e "TUNNEL_CTR=${TUNNEL_CTR}" \
       -e "REGISTER_URL=${REGISTER_URL}" \
       -e "REGION=${REGION}" \
       -e "LABEL=${LABEL}" \
       --entrypoint /bin/sh \
-      alpine:3.20 \
+      "$HB_IMAGE" \
       -c "$HB_SIGNED_SCRIPT" >/dev/null 2>&1 || echo "  Warning: Signed heartbeat sidecar unavailable on this arch (initial registration succeeded)."
   else
     docker run -d \
       --restart unless-stopped \
       --name "$HB_CTR" \
       --network "$NET" \
+      --read-only \
+      --cap-drop ALL \
+      --security-opt no-new-privileges:true \
+      --user 65532:65532 \
+      --memory 128m \
+      --pids-limit 64 \
+      --tmpfs /tmp:rw,noexec,nosuid,size=16m \
       -e "TUNNEL_CTR=${TUNNEL_CTR}" \
       -e "REGISTER_URL=${REGISTER_URL}" \
       -e "REGION=${REGION}" \
       -e "LABEL=${LABEL}" \
       --entrypoint /bin/sh \
-      curlimages/curl:8.11.1 \
+      "$CURL_IMAGE" \
       -c "$HB_SCRIPT" >/dev/null 2>&1 || echo "  Warning: Heartbeat sidecar unavailable on this arch (initial registration succeeded)."
   fi
   echo ""
@@ -840,7 +952,7 @@ fi
 echo "  Live! Heartbeating to ${REGISTER_URL} every 45s (Ctrl-C to stop)."
 while true; do
   sleep 45
-  LIVE_HOST=$(docker run --rm --network "$NET" curlimages/curl:8.11.1 -fsS --max-time 4 "http://${TUNNEL_CTR}:2000/quicktunnel" 2>/dev/null | sed -n 's/.*"hostname":"\([^"]*\)".*/\1/p' || true)
+  LIVE_HOST=$(docker run --rm --network "$NET" --read-only --cap-drop ALL --security-opt no-new-privileges:true --user 65532:65532 --memory 128m --pids-limit 64 "$CURL_IMAGE" -fsS --max-time 4 "http://${TUNNEL_CTR}:2000/quicktunnel" 2>/dev/null | sed -n 's/.*"hostname":"\([^"]*\)".*/\1/p' || true)
   CUR_URL="${TUNNEL_URL}"
   [ -n "$LIVE_HOST" ] && CUR_URL="https://${LIVE_HOST}"
   CUR_PAYLOAD=$(build_register_payload "$CUR_URL")
