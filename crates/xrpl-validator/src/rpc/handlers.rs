@@ -134,10 +134,42 @@ impl NodeRuntime {
                 }
             }
             NodeCommand::Tx { params, reply } => {
-                let _ = reply.send(crate::rpc::history::tx_lookup(
-                    &mut self.ledger_mgr,
-                    &params,
-                ));
+                let network_id = self.ledger_mgr.network_id().unwrap_or(0);
+                let validated_in_range =
+                    match crate::rpc::history::tx_lookup_validated_hashes(&self.ledger_mgr, &params)
+                    {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                            return;
+                        }
+                    };
+                let store = self.ledger_mgr.tx_store();
+                let cache = std::sync::Arc::clone(&self.recent_tx_cache);
+                if validated_in_range.is_empty() {
+                    let _ = reply.send(crate::rpc::history::tx_lookup_from_store(
+                        network_id,
+                        store.as_ref(),
+                        &[],
+                        cache.as_ref(),
+                        &params,
+                    ));
+                    return;
+                }
+                for (hash, hdr, tx_map) in self.ledger_mgr.pending_persist_validated_pairs() {
+                    if validated_in_range.iter().any(|&(s, _)| s == hdr.ledger_seq) {
+                        cache.insert_if_absent(hash, hdr, tx_map);
+                    }
+                }
+                tokio::task::spawn_blocking(move || {
+                    let _ = reply.send(crate::rpc::history::tx_lookup_from_store(
+                        network_id,
+                        store.as_ref(),
+                        &validated_in_range,
+                        cache.as_ref(),
+                        &params,
+                    ));
+                });
             }
             NodeCommand::AccountTx { params, reply } => {
                 let bounds = self.ledger_mgr.validated_seq_bounds();

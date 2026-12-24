@@ -2859,7 +2859,7 @@ fn state_only_snapshot_ctid_sets_searched_all_false_and_nft_history_returns_lgr_
         .unwrap();
     mgr.mark_validated(lgr_hash, 42).unwrap();
 
-    let mgr_res = tx_lookup(&mut mgr, &ctid_params).unwrap();
+    let mgr_res = super::tx::tx_lookup(&mut mgr, &ctid_params).unwrap();
     assert_eq!(mgr_res["error"], "txnNotFound");
     assert_eq!(mgr_res["searched_all"], false);
 
@@ -2947,4 +2947,58 @@ fn ledger_header_only_succeeds_on_state_only_snapshot_without_tx_map() {
         .unwrap()
         .is_none()
     );
+}
+
+#[test]
+fn oversized_hex_params_rejected_before_decode_in_history_rpcs() {
+    let big_hex = "AB".repeat(128 * 1024); // 256 KiB valid hex
+    let acct = AccountId::from_bytes([0x11; 20]).to_base58();
+    let issuer = AccountId::from_bytes([0x22; 20]).to_base58();
+
+    let err_mpt = super::parse_mpt_id_str(&json!(big_hex), "mpt_issuance")
+        .expect_err("oversized mpt_id must be rejected");
+    assert_eq!(err_mpt.error, "invalidParams");
+
+    let snap = LedgerSnapshot {
+        header: LedgerHeader {
+            ledger_seq: 1,
+            validated: true,
+            ..Default::default()
+        },
+        state_map: SHAMap::new(SHAMapKind::State),
+        tx_map: SHAMap::new(SHAMapKind::TransactionWithMeta),
+    };
+    let err_cred = super::ledger_entry(
+        &snap,
+        &json!({
+            "credential": {
+                "subject": acct,
+                "issuer": issuer,
+                "credential_type": big_hex,
+            }
+        }),
+    )
+    .expect_err("oversized credential.credential_type must be rejected");
+    assert_eq!(err_cred.error, "invalidParams");
+
+    let err_dp = super::ledger_entry(
+        &snap,
+        &json!({
+            "deposit_preauth": {
+                "owner": acct,
+                "authorized_credentials": [{
+                    "issuer": issuer,
+                    "credential_type": big_hex,
+                }]
+            }
+        }),
+    )
+    .expect_err("oversized deposit_preauth.credential_type must be rejected");
+    assert_eq!(err_dp.error, "invalidParams");
+
+    let store = MemoryNodeStore::new();
+    let cache = RecentTxCache::new();
+    let err_nft = nft_history_from_store(&store, &cache, &[], &json!({ "nft_id": big_hex }))
+        .expect_err("oversized nft_id must be rejected");
+    assert_eq!(err_nft.error, "invalidParams");
 }

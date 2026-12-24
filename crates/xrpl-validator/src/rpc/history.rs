@@ -653,6 +653,7 @@ fn parse_hash256_str(val: &Value, name: &str) -> Result<Hash256, RpcError> {
 fn parse_mpt_id_str(val: &Value, name: &str) -> Result<[u8; 24], RpcError> {
     let s = val
         .as_str()
+        .filter(|s| s.len() == 48)
         .ok_or_else(|| RpcError::invalid_params(format!("{name} must be a 192-bit hex string")))?;
     let bytes = hex::decode(s)
         .map_err(|_| RpcError::invalid_params(format!("{name} must be a 192-bit hex string")))?;
@@ -887,14 +888,19 @@ fn resolve_ledger_entry_key(
                 .ok_or_else(|| {
                     RpcError::invalid_params("authorized_credentials.credential_type is required")
                 })?;
-            let ct_bytes = hex::decode(ct_hex).map_err(|_| {
-                RpcError::invalid_params("authorized_credentials.credential_type must be hex")
-            })?;
-            if ct_bytes.is_empty() || ct_bytes.len() > 64 {
+            if ct_hex.len() < 2 || ct_hex.len() > 128 {
                 return Err(RpcError::invalid_params(
                     "authorized_credentials.credential_type length out of range",
                 ));
             }
+            if ct_hex.len() % 2 != 0 {
+                return Err(RpcError::invalid_params(
+                    "authorized_credentials.credential_type must be hex",
+                ));
+            }
+            let ct_bytes = hex::decode(ct_hex).map_err(|_| {
+                RpcError::invalid_params("authorized_credentials.credential_type must be hex")
+            })?;
             pairs.push((issuer, ct_bytes));
         }
         pairs.sort();
@@ -991,13 +997,18 @@ fn resolve_ledger_entry_key(
             .get("credential_type")
             .and_then(Value::as_str)
             .ok_or_else(|| RpcError::invalid_params("credential.credential_type is required"))?;
-        let ct_bytes = hex::decode(ct_hex)
-            .map_err(|_| RpcError::invalid_params("credential.credential_type must be hex"))?;
-        if ct_bytes.is_empty() || ct_bytes.len() > 64 {
+        if ct_hex.len() < 2 || ct_hex.len() > 128 {
             return Err(RpcError::invalid_params(
                 "credential.credential_type length out of range",
             ));
         }
+        if ct_hex.len() % 2 != 0 {
+            return Err(RpcError::invalid_params(
+                "credential.credential_type must be hex",
+            ));
+        }
+        let ct_bytes = hex::decode(ct_hex)
+            .map_err(|_| RpcError::invalid_params("credential.credential_type must be hex"))?;
         return Ok((
             Keylet::credential(&subject, &issuer, &ct_bytes).key,
             Some(LedgerEntryType::Credential),
@@ -3019,7 +3030,8 @@ pub(crate) use tx::{
     format_open_ledger_with_txs, ledger_with_txs_from_store, nft_history_from_store, parse_account_tx_range, parse_api_version,
     parse_transaction_entry_tx_hash, ripple_epoch_to_human, ripple_epoch_to_iso,
     transaction_entry_from_store, try_ledger_header_from_tip, try_ledger_with_txs_cached,
-    try_tx_lookup_cached, tx_lookup, tx_lookup_from_store, unix_secs_to_iso, RecentTxCache,
+    try_tx_lookup_cached, tx_lookup_from_store, tx_lookup_validated_hashes,
+    unix_secs_to_iso, RecentTxCache,
 };
 #[cfg(test)]
 #[allow(unused_imports)]

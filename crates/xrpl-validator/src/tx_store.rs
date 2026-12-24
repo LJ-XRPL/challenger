@@ -88,6 +88,7 @@ struct TxStoreInner {
     /// Ordered oldest → newest; the back element is the active writable segment.
     segments: VecDeque<TxSegment>,
     next_segment_id: u64,
+    retired_seqs: Vec<u32>,
 }
 
 /// Lightweight segmented append-only [`NodeStore`] for ledger headers and transaction trees.
@@ -99,6 +100,7 @@ pub struct TxLedgerStore {
     dir: PathBuf,
     /// Rotation interval in ledgers (`None` = unpruned, keep all history).
     online_delete: Option<u32>,
+    has_retired_seqs: AtomicBool,
     inner: RwLock<TxStoreInner>,
 }
 
@@ -394,9 +396,11 @@ impl TxLedgerStore {
         Ok(Self {
             dir,
             online_delete,
+            has_retired_seqs: AtomicBool::new(false),
             inner: RwLock::new(TxStoreInner {
                 segments,
                 next_segment_id,
+                retired_seqs: Vec::new(),
             }),
         })
     }
@@ -411,6 +415,19 @@ impl TxLedgerStore {
     #[must_use]
     pub const fn online_delete(&self) -> Option<u32> {
         self.online_delete
+    }
+
+    /// Drains ledger sequences retired by `online_delete` segment rotations since the last call.
+    #[must_use]
+    pub fn drain_retired_seqs(&self) -> Vec<u32> {
+        if !self.has_retired_seqs.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let Ok(mut inner) = self.inner.write() else {
+            return Vec::new();
+        };
+        self.has_retired_seqs.store(false, Ordering::Release);
+        std::mem::take(&mut inner.retired_seqs)
     }
 
     /// Number of active/retained segment files currently open.
@@ -533,9 +550,21 @@ impl TxLedgerStore {
         let mut retired = Vec::new();
         while inner.segments.len() > 2 {
             if let Some(old) = inner.segments.pop_front() {
+                for &seq in old.seq_index.keys() {
+                    if !inner
+                        .segments
+                        .iter()
+                        .any(|s| s.seq_index.contains_key(&seq))
+                    {
+                        inner.retired_seqs.push(seq);
+                    }
+                }
                 old.handle.mark_unlink_on_drop();
                 retired.push(old);
             }
+        }
+        if !inner.retired_seqs.is_empty() {
+            self.has_retired_seqs.store(true, Ordering::Release);
         }
         Ok(retired)
     }

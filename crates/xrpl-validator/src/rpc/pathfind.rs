@@ -275,13 +275,13 @@ fn ripple_path_find_on_view_with_budget(
 
     let domain = match params.get("domain") {
         Some(Value::String(hex_str)) if !hex_str.is_empty() => {
-            let bytes = hex::decode(hex_str)
-                .map_err(|_| RpcError::invalid_params("Invalid hex in 'domain'."))?;
-            if bytes.len() != 32 {
+            if hex_str.len() != 64 {
                 return Err(RpcError::invalid_params(
                     "Field 'domain' must be a 64-character hex string.",
                 ));
             }
+            let bytes = hex::decode(hex_str)
+                .map_err(|_| RpcError::invalid_params("Invalid hex in 'domain'."))?;
             let mut arr = [0u8; 32];
             arr.copy_from_slice(&bytes);
             Some(Hash256::from_bytes(arr))
@@ -1446,5 +1446,20 @@ mod tests {
             alts.iter().any(|a| a["source_amount"] == "1000000"),
             "trailing direct XRP alternative must still be evaluated when eval_budget == 0, got {alts:?}"
         );
+    }
+
+    #[test]
+    fn ripple_path_find_rejects_oversized_domain_hex_before_decode() {
+        let (view, header, alice, bob, _gw, _mm) = setup_dex_view();
+        let big_hex = "CD".repeat(128 * 1024); // 256 KiB valid hex
+        let params = json!({
+            "source_account": alice.to_base58(),
+            "destination_account": bob.to_base58(),
+            "destination_amount": "1000000",
+            "domain": big_hex,
+        });
+        let err = ripple_path_find_on_view(&view, &header, false, true, &params)
+            .expect_err("oversized domain must be rejected");
+        assert_eq!(err.error, "invalidParams");
     }
 }

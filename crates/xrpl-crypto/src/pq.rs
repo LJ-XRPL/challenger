@@ -275,6 +275,7 @@ impl PqVerifyCache {
             .read()
             .ok()
             .and_then(|g| g.get(&key_hash).cloned());
+        let was_cached = cached.is_some();
         let pk = match cached {
             Some(pk) => pk,
             None => {
@@ -283,18 +284,20 @@ impl PqVerifyCache {
                 let Ok(parsed) = FipsPublicKey::try_from_bytes(raw) else {
                     return false;
                 };
-                let arc = Arc::new(parsed);
-                if let Ok(mut g) = self.inner.write() {
-                    if g.len() >= self.max_entries {
-                        g.clear();
-                    }
-                    g.insert(key_hash, Arc::clone(&arc));
-                }
-                arc
+                Arc::new(parsed)
             }
         };
         let msg = concat_prefixed(prefix, chunks);
-        pk.verify(&msg, &sig_arr, ML_DSA_CTX)
+        let valid = pk.verify(&msg, &sig_arr, ML_DSA_CTX);
+        if valid && !was_cached {
+            if let Ok(mut g) = self.inner.write() {
+                if g.len() >= self.max_entries {
+                    g.clear();
+                }
+                g.insert(key_hash, pk);
+            }
+        }
+        valid
     }
 
     /// Verifies a batch of `(wire_pk, prefix, payload, sig)` items in parallel across `threads` OS threads.
@@ -336,4 +339,40 @@ fn concat_prefixed(prefix: HashPrefix, chunks: &[&[u8]]) -> Vec<u8> {
         out.extend_from_slice(c);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_cache_does_not_insert_unverified_keys() {
+        let cache = PqVerifyCache::new(16);
+        let kp = PqKeyPair::from_seed([0x42; 32]).expect("keygen");
+        let msg = b"legitimate-tx";
+        let sig = kp
+            .secret
+            .sign_prefixed(HashPrefix::TxSign, &[msg])
+            .expect("sign");
+        assert!(cache.verify_prefixed(
+            kp.public.as_bytes(),
+            HashPrefix::TxSign,
+            &[msg],
+            sig.as_bytes()
+        ));
+
+        let legit_hash = sha512_half(kp.public.as_bytes());
+        let zero_sig = [0u8; ML_DSA_44_SIG_LEN];
+        let mut fake_pk = [0u8; ML_DSA_44_PK_WIRE_LEN];
+        for i in 0u8..32 {
+            OsRng.fill_bytes(&mut fake_pk[1..]);
+            fake_pk[0] = ML_DSA_44_PREFIX;
+            fake_pk[1] = i;
+            assert!(!cache.verify_prefixed(&fake_pk, HashPrefix::TxSign, &[msg], &zero_sig));
+        }
+
+        let guard = cache.inner.read().expect("cache lock");
+        assert_eq!(guard.len(), 1);
+        assert!(guard.contains_key(&legit_hash));
+    }
 }

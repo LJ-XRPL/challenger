@@ -625,24 +625,27 @@ impl VpnExitState {
         self.check_rate_limit(peer_ip)?;
 
         // Fail-closed admission control: require either --vpn-access-token or explicit --vpn-free-preview.
-        if let Some(ref expected_hash) = self.config.access_token_hash {
+        let is_access_ok = if let Some(ref expected_hash) = self.config.access_token_hash {
             let supplied = bearer_token.unwrap_or("");
             // Compare fixed-length SHA-256 digests in constant time to avoid leaking token length.
-            let is_access_ok = verify_token_hash(supplied, expected_hash);
-            if !is_access_ok && !self.verify_renewal_token(req.client_wg_pubkey.trim(), supplied) {
+            let ok = verify_token_hash(supplied, expected_hash);
+            if !ok && !self.verify_renewal_token(req.client_wg_pubkey.trim(), supplied) {
                 return Err((
                     401,
                     "UNAUTHORIZED",
                     "valid Bearer admission or session management token required".to_string(),
                 ));
             }
+            ok
         } else if !self.config.free_preview {
             return Err((
                 503,
                 "ADMISSION_UNCONFIGURED",
                 "exit node requires --vpn-access-token or explicit --vpn-free-preview".to_string(),
             ));
-        }
+        } else {
+            true
+        };
 
         let client_pubkey = req.client_wg_pubkey.trim().to_string();
         if !is_valid_wg_pubkey_b64(&client_pubkey) {
@@ -788,6 +791,13 @@ impl VpnExitState {
                         "peer session is currently transitioning; retry shortly".to_string(),
                     ));
                 }
+                if !(Instant::now() < existing.expires_at) {
+                    return Err((
+                        401,
+                        "UNAUTHORIZED",
+                        "session expired; valid Bearer admission token required".to_string(),
+                    ));
+                }
                 let supplied = bearer_token.unwrap_or("");
                 if !verify_token_hash(supplied, &existing.mgmt_token_hash) {
                     return Err((
@@ -816,6 +826,13 @@ impl VpnExitState {
                     .insert(client_pubkey.clone(), new_session_id.clone());
                 (ip, Some(existing))
             } else {
+                if self.config.access_token_hash.is_some() && !is_access_ok {
+                    return Err((
+                        401,
+                        "UNAUTHORIZED",
+                        "valid Bearer admission token required to create a new session".to_string(),
+                    ));
+                }
                 if st.sessions.len() >= self.config.max_sessions {
                     return Err((
                         503,
@@ -1030,9 +1047,14 @@ impl VpnExitState {
         let Some(sid) = st.pubkey_index.get(client_pubkey) else {
             return false;
         };
+        let now = Instant::now();
         st.sessions
             .get(sid)
-            .map(|s| verify_token_hash(supplied, &s.mgmt_token_hash))
+            .map(|s| {
+                s.status == SessionStatus::Active
+                    && now < s.expires_at
+                    && verify_token_hash(supplied, &s.mgmt_token_hash)
+            })
             .unwrap_or(false)
     }
 
@@ -2063,5 +2085,83 @@ mod tests {
             json["management_token"].as_str(),
             Some(resp.management_token.as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn expired_and_revoking_sessions_cannot_renew_or_bypass_admission_token() {
+        let secret = "admission-secret-for-renewal-check";
+        let cfg = VpnExitConfig {
+            enabled: true,
+            free_preview: false,
+            access_token_hash: Some(sha256_bytes(secret.as_bytes())),
+            endpoint: Some("1.2.3.4:51820".to_string()),
+            wg_pubkey: Some(random_valid_pubkey()),
+            wg_manage: false,
+            pq_psk: false,
+            ..VpnExitConfig::default()
+        };
+        let state = VpnExitState::new(cfg);
+        let client_ip: IpAddr = "203.0.113.99".parse().unwrap();
+        let client_pk = random_valid_pubkey();
+        let make_req = || CreateSessionRequest {
+            client_wg_pubkey: client_pk.clone(),
+            client_mlkem_ek: None,
+            pq_psk: false,
+            dns_adblock: false,
+            full_tunnel_ipv6: false,
+            split_lan: false,
+        };
+
+        let created = state
+            .create_session(client_ip, Some(secret), make_req())
+            .await
+            .expect("initial session created with admission token");
+        let mgmt_token = created.management_token.as_str().to_string();
+
+        // (1) Backdate expires_at into the past: renewal with only management_token must fail 401.
+        let orig_expiry = {
+            let mut st = state.store.lock().unwrap();
+            let sess = st.sessions.get_mut(&created.session_id).unwrap();
+            let orig = sess.expires_at;
+            sess.expires_at = Instant::now() - Duration::from_secs(1);
+            orig
+        };
+        assert!(!state.verify_renewal_token(&client_pk, &mgmt_token));
+        let err = state
+            .create_session(client_ip, Some(&mgmt_token), make_req())
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, 401);
+        assert_eq!(err.1, "UNAUTHORIZED");
+
+        // (2) Restore expiry, set status = Revoking: verify_renewal_token must return false.
+        {
+            let mut st = state.store.lock().unwrap();
+            let sess = st.sessions.get_mut(&created.session_id).unwrap();
+            sess.expires_at = orig_expiry;
+            sess.status = SessionStatus::Revoking;
+        }
+        assert!(!state.verify_renewal_token(&client_pk, &mgmt_token));
+        let revoking_err = state
+            .create_session(client_ip, Some(&mgmt_token), make_req())
+            .await
+            .unwrap_err();
+        assert_eq!(revoking_err.0, 401);
+        assert_eq!(revoking_err.1, "UNAUTHORIZED");
+
+        // Removing/revoking the session before renewal with only management_token must never
+        // create a new session without --vpn-access-token.
+        {
+            let mut st = state.store.lock().unwrap();
+            st.sessions.remove(&created.session_id);
+            st.pubkey_index.remove(&client_pk);
+        }
+        let removed_err = state
+            .create_session(client_ip, Some(&mgmt_token), make_req())
+            .await
+            .unwrap_err();
+        assert_eq!(removed_err.0, 401);
+        assert_eq!(removed_err.1, "UNAUTHORIZED");
+        assert!(state.store.lock().unwrap().sessions.is_empty());
     }
 }

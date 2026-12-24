@@ -642,6 +642,8 @@ pub struct LedgerManager {
     deferred_validated_tip: Option<(u32, Hash256)>,
     seq_to_hash: BTreeMap<u32, Hash256>,
     validated_seqs: BTreeSet<u32>,
+    validated_ranges: Vec<(u32, u32)>,
+    deferred_retired_seqs: Vec<u32>,
     validated_hashes: HashSet<Hash256>,
     lcl_hash: Hash256,
     lcl_seq: u32,
@@ -751,6 +753,8 @@ impl LedgerManager {
                     deferred_validated_tip: None,
                     seq_to_hash: BTreeMap::new(),
                     validated_seqs: BTreeSet::new(),
+                    validated_ranges: Vec::new(),
+            deferred_retired_seqs: Vec::new(),
                     validated_hashes: HashSet::new(),
                     lcl_hash: Hash256::ZERO,
                     lcl_seq: 0,
@@ -881,6 +885,8 @@ impl LedgerManager {
             deferred_validated_tip: None,
             seq_to_hash: BTreeMap::new(),
             validated_seqs: BTreeSet::new(),
+            validated_ranges: Vec::new(),
+            deferred_retired_seqs: Vec::new(),
             validated_hashes: HashSet::new(),
             lcl_hash,
             lcl_seq: 1,
@@ -898,9 +904,7 @@ impl LedgerManager {
             store_metrics,
             verified_sigs: Arc::new(Mutex::new(VerifiedSigCache::default())),
         };
-        mgr.seq_to_hash.insert(1, lcl_hash);
-        mgr.validated_seqs.insert(1);
-        mgr.validated_hashes.insert(lcl_hash);
+        mgr.record_validated(1, lcl_hash);
         if flat_retained {
             mgr.cache_flat_tx(lcl_hash, header, tx_map);
         } else {
@@ -1235,6 +1239,8 @@ impl LedgerManager {
                 .iter()
                 .filter_map(|seq| seq_to_hash.get(seq).copied())
                 .collect(),
+            validated_ranges: build_validated_ranges(&validated_seqs),
+            deferred_retired_seqs: Vec::new(),
             seq_to_hash,
             validated_seqs,
             lcl_hash: max_hash,
@@ -2273,9 +2279,7 @@ impl LedgerManager {
             }
         }
 
-        self.seq_to_hash.insert(ledger_seq, ledger_hash);
-        self.validated_seqs.insert(ledger_seq);
-        self.validated_hashes.insert(ledger_hash);
+        self.record_validated(ledger_seq, ledger_hash);
         if let Some(snap) = self.snapshots_by_hash.get_mut(&ledger_hash) {
             snap.header.accepted = true;
             snap.header.validated = true;
@@ -2333,12 +2337,12 @@ impl LedgerManager {
                     (hdr.ledger_seq, hdr.parent_hash)
                 };
 
-            self.seq_to_hash.insert(hdr_seq, cur_hash);
-            self.validated_seqs.insert(hdr_seq);
-            self.validated_hashes.insert(cur_hash);
+            self.record_validated(hdr_seq, cur_hash);
             cur_seq = hdr_seq;
             cur_hash = Hash256(parent_hash);
         }
+
+        self.prune_retired_tx_store_seqs();
 
         if is_new_tip {
             self.sync_amendments_and_fees_for(&tip_header)?;
@@ -2426,6 +2430,7 @@ impl LedgerManager {
             self.store.record_ledger_seq(seq, header.hash)?;
         }
         self.store.sync()?;
+        self.prune_retired_tx_store_seqs();
 
         self.seq_to_hash.insert(seq, hash);
         if flat_retained {
@@ -2529,6 +2534,7 @@ impl LedgerManager {
                 self.deferred_validated_tip = None;
             }
         }
+        self.prune_retired_tx_store_seqs();
         Ok(())
     }
 
@@ -2585,6 +2591,7 @@ impl LedgerManager {
                 self.mark_validated(hash, seq)?;
             }
         }
+        self.prune_retired_tx_store_seqs();
         Ok(())
     }
 
@@ -2696,46 +2703,65 @@ impl LedgerManager {
         }
     }
 
+    fn record_validated(&mut self, seq: u32, hash: Hash256) {
+        self.seq_to_hash.insert(seq, hash);
+        if self.validated_seqs.insert(seq) {
+            insert_validated_range(&mut self.validated_ranges, seq);
+        }
+        self.validated_hashes.insert(hash);
+    }
+
+    fn prune_retired_tx_store_seqs(&mut self) {
+        let Some(tx_store) = &self.tx_store else {
+            return;
+        };
+        let mut retired = std::mem::take(&mut self.deferred_retired_seqs);
+        retired.extend(tx_store.drain_retired_seqs());
+        if retired.is_empty() {
+            return;
+        }
+        for seq in retired {
+            if seq == self.validated_seq || seq == self.lcl_seq {
+                if !self.deferred_retired_seqs.contains(&seq) {
+                    self.deferred_retired_seqs.push(seq);
+                }
+                continue;
+            }
+            if self.validated_seqs.remove(&seq) {
+                remove_validated_range(&mut self.validated_ranges, seq);
+            }
+            if let Some(hash) = self.seq_to_hash.remove(&seq) {
+                self.validated_hashes.remove(&hash);
+            }
+        }
+    }
+
     /// Formats `complete_ledgers` in `rippled` range notation (`"1"`, `"1-7"`, `"1-3,5-7"`).
     #[must_use]
     pub fn complete_ledgers(&self) -> String {
-        if self.validated_seqs.is_empty() {
+        if self.validated_ranges.is_empty() {
             return "empty".to_owned();
         }
-        let mut ranges = Vec::new();
-        let mut iter = self.validated_seqs.iter().copied();
-        let mut start = iter.next().expect("non-empty");
-        let mut prev = start;
-
-        for seq in iter {
-            if seq == prev + 1 {
-                prev = seq;
-            } else {
-                ranges.push(format_seq_range(start, prev));
-                start = seq;
-                prev = seq;
-            }
-        }
-        ranges.push(format_seq_range(start, prev));
-        ranges.join(",")
+        self.validated_ranges
+            .iter()
+            .map(|&(start, end)| format_seq_range(start, end))
+            .collect::<Vec<_>>()
+            .join(",")
     }
 
     /// Returns the number of disjoint gaps in `complete_ledgers` (`0` when contiguous or empty).
     #[must_use]
     pub fn complete_ledgers_gaps(&self) -> usize {
-        if self.validated_seqs.len() <= 1 {
-            return 0;
-        }
-        let mut gaps = 0usize;
-        let mut iter = self.validated_seqs.iter().copied();
-        let mut prev = iter.next().expect("non-empty");
-        for seq in iter {
-            if seq != prev.saturating_add(1) {
-                gaps += 1;
-            }
-            prev = seq;
-        }
-        gaps
+        self.validated_ranges.len().saturating_sub(1)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_validated_for_test(&mut self) {
+        self.validated_seqs.clear();
+        self.validated_ranges.clear();
+        self.validated_hashes.clear();
+        self.validated_seq = 0;
+        self.validated_hash = Hash256::ZERO;
     }
 
     /// Wall-clock milliseconds for the most recent off-loop ledger persistence.
@@ -3168,6 +3194,60 @@ fn format_seq_range(start: u32, end: u32) -> String {
     }
 }
 
+fn build_validated_ranges(seqs: &BTreeSet<u32>) -> Vec<(u32, u32)> {
+    let mut ranges = Vec::new();
+    for &seq in seqs {
+        insert_validated_range(&mut ranges, seq);
+    }
+    ranges
+}
+
+fn insert_validated_range(ranges: &mut Vec<(u32, u32)>, seq: u32) {
+    if let Some(last) = ranges.last_mut() {
+        if seq == last.1.saturating_add(1) && seq > last.1 {
+            last.1 = seq;
+            return;
+        }
+        if seq > last.1 {
+            ranges.push((seq, seq));
+            return;
+        }
+    }
+    let idx = ranges.partition_point(|&(_, end)| end < seq);
+    if idx < ranges.len() && ranges[idx].0 <= seq {
+        return;
+    }
+    let merge_prev = idx > 0 && ranges[idx - 1].1.checked_add(1) == Some(seq);
+    let merge_next = idx < ranges.len() && seq.checked_add(1) == Some(ranges[idx].0);
+    match (merge_prev, merge_next) {
+        (true, true) => {
+            ranges[idx - 1].1 = ranges[idx].1;
+            ranges.remove(idx);
+        }
+        (true, false) => ranges[idx - 1].1 = seq,
+        (false, true) => ranges[idx].0 = seq,
+        (false, false) => ranges.insert(idx, (seq, seq)),
+    }
+}
+
+fn remove_validated_range(ranges: &mut Vec<(u32, u32)>, seq: u32) {
+    let idx = ranges.partition_point(|&(_, end)| end < seq);
+    if idx >= ranges.len() || seq < ranges[idx].0 {
+        return;
+    }
+    let (start, end) = ranges[idx];
+    if start == end {
+        ranges.remove(idx);
+    } else if seq == start {
+        ranges[idx].0 = start + 1;
+    } else if seq == end {
+        ranges[idx].1 = end - 1;
+    } else {
+        ranges[idx].1 = seq - 1;
+        ranges.insert(idx + 1, (seq + 1, end));
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -3294,9 +3374,7 @@ mod h8_tests {
             let mut h_bytes = [0u8; 32];
             h_bytes[..4].copy_from_slice(&seq.to_be_bytes());
             let hash = Hash256(h_bytes);
-            mgr.seq_to_hash.insert(seq, hash);
-            mgr.validated_seqs.insert(seq);
-            mgr.validated_hashes.insert(hash);
+            mgr.record_validated(seq, hash);
             if (1_500..=1_510).contains(&seq) {
                 expected.push((seq, hash));
             }
@@ -3312,5 +3390,67 @@ mod h8_tests {
         assert!(mgr.is_known_validated_hash(&expected[0].1));
         assert!(mgr.is_known_validated_hash(&expected[10].1));
         assert!(!mgr.is_known_validated_hash(&Hash256([0xEE; 32])));
+    }
+
+    #[test]
+    fn online_delete_prunes_validated_indexes_and_updates_complete_ledgers() {
+        let dir = std::env::temp_dir().join(format!(
+            "challenger_online_delete_prune_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.start_fresh = true;
+        cfg.node_db.online_delete = Some(4);
+
+        let mut mgr = LedgerManager::open_or_init(&cfg).unwrap();
+        let mut hashes_by_seq = HashMap::new();
+        hashes_by_seq.insert(1u32, mgr.lcl().1);
+
+        let mut parent_header = mgr.get_header(&mgr.lcl().1).unwrap();
+        for seq in 2u32..=12 {
+            let req = CloseLedgerRequest {
+                parent_header: parent_header.clone(),
+                tx_set: TxSet::new(),
+                ordered_txs: Vec::new(),
+                close_time: 100 + seq * 10,
+                close_time_agreed: true,
+                close_time_resolution: 10,
+                consensus_fail: false,
+            };
+            let hdr = mgr.close_ledger(&req).unwrap();
+            let hash = hdr.hash256();
+            mgr.mark_validated(hash, seq).unwrap();
+            hashes_by_seq.insert(seq, hash);
+            parent_header = hdr;
+        }
+
+        // With online_delete=4 and 12 ledgers (1..=12), segments 1 (1..=4) and 2 (5..=8)
+        // have rotated out and only ledgers 9..=12 remain retained.
+        assert_eq!(mgr.validated_seq_bounds(), (9, 12));
+        assert_eq!(mgr.complete_ledgers(), "9-12");
+        assert_eq!(mgr.complete_ledgers_gaps(), 0);
+        assert_eq!(mgr.validated_seqs.len(), 4);
+        assert_eq!(mgr.seq_to_hash.len(), 4);
+        assert_eq!(mgr.validated_hashes.len(), 4);
+
+        for pruned_seq in 1u32..=8 {
+            let hash = hashes_by_seq[&pruned_seq];
+            assert!(!mgr.validated_seqs.contains(&pruned_seq));
+            assert!(!mgr.seq_to_hash.contains_key(&pruned_seq));
+            assert!(!mgr.validated_hashes.contains(&hash));
+        }
+        for retained_seq in 9u32..=12 {
+            let hash = hashes_by_seq[&retained_seq];
+            assert!(mgr.validated_seqs.contains(&retained_seq));
+            assert_eq!(mgr.seq_to_hash.get(&retained_seq), Some(&hash));
+            assert!(mgr.validated_hashes.contains(&hash));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

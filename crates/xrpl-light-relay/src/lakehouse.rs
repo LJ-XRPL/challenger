@@ -3848,6 +3848,21 @@ impl LakehouseReader {
         local_tests::make_test_reader_with_checkpoint(cp_seq)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn seed_ledger_for_test(&self, seq: u32) {
+        let mut header = vec![0u8; 118];
+        header[0..4].copy_from_slice(&seq.to_be_bytes());
+        header[112..116].copy_from_slice(&600_000_000u32.to_be_bytes());
+        self.ledger_cache.write().await.insert(
+            seq,
+            Arc::new(BinaryLedger {
+                seq,
+                header,
+                txs: vec![],
+            }),
+        );
+    }
+
     /// Serves a historical XRPL `gateway_balances` RPC request at `target_seq` from `CHALSTATE v1`.
     pub async fn handle_gateway_balances_rpc(
         &self,

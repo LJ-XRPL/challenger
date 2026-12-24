@@ -484,6 +484,11 @@ pub(crate) fn nft_history_from_store(
         .get("nft_id")
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::invalid_params("Missing field 'nft_id'."))?;
+    if nft_hex.len() != 64 {
+        return Err(RpcError::invalid_params(
+            "Invalid 'nft_id' (expected 64 hex chars).",
+        ));
+    }
     let nft_bytes = hex::decode(nft_hex)
         .map_err(|_| RpcError::invalid_params("Invalid 'nft_id' (expected 64 hex chars)."))?;
     let nft_id = Hash256::from_slice(&nft_bytes)
@@ -1436,6 +1441,7 @@ fn txn_not_found_with_searched_all(searched_all: bool) -> Value {
 }
 
 /// Implements `tx` lookup by transaction hash or CTID across local validated ledger snapshots.
+#[cfg(test)]
 pub(crate) fn tx_lookup(manager: &mut LedgerManager, params: &Value) -> Result<Value, RpcError> {
     let api_version = parse_api_version(params)?;
     let parsed = parse_tx_lookup_params(params)?;
@@ -1457,20 +1463,22 @@ pub(crate) fn tx_lookup(manager: &mut LedgerManager, params: &Value) -> Result<V
                 });
             }
             let mut target_tx_map_loaded = false;
-            if let Some((header, tx_map)) = manager
-                .get_header_and_tx_map_by_seq(ledger_seq)
-                .map_err(syntax)?
-            {
-                target_tx_map_loaded = true;
-                if let Some((tx_hash, bytes)) = find_tx_by_index_in_map(&tx_map, tx_index)? {
-                    return format_tx_entry_versioned(
-                        &header,
-                        &tx_hash,
-                        bytes,
-                        parsed.binary,
-                        api_version,
-                        node_net_id,
-                    );
+            if manager.is_seq_validated(ledger_seq) {
+                if let Some((header, tx_map)) = manager
+                    .get_header_and_tx_map_by_seq(ledger_seq)
+                    .map_err(syntax)?
+                {
+                    target_tx_map_loaded = true;
+                    if let Some((tx_hash, bytes)) = find_tx_by_index_in_map(&tx_map, tx_index)? {
+                        return format_tx_entry_versioned(
+                            &header,
+                            &tx_hash,
+                            bytes,
+                            parsed.binary,
+                            api_version,
+                            node_net_id,
+                        );
+                    }
                 }
             }
             if let Some((min_l, max_l)) = parsed.ledger_range {
@@ -1484,6 +1492,10 @@ pub(crate) fn tx_lookup(manager: &mut LedgerManager, params: &Value) -> Result<V
             if let Some((min_l, max_l)) = parsed.ledger_range {
                 let mut searched_all = true;
                 for seq in (min_l..=max_l).rev() {
+                    if !manager.is_seq_validated(seq) {
+                        searched_all = false;
+                        continue;
+                    }
                     let Some((header, tx_map)) =
                         manager.get_header_and_tx_map_by_seq(seq).map_err(syntax)?
                     else {
@@ -2078,6 +2090,39 @@ pub(crate) fn try_tx_lookup_cached(
     }
 }
 
+/// Snapshots the validated `(seq, hash)` pairs needed for an off-loop `tx` lookup
+/// without touching unvalidated `seq_to_hash` entries or doing disk I/O.
+pub(crate) fn tx_lookup_validated_hashes(
+    manager: &LedgerManager,
+    params: &Value,
+) -> Result<Vec<(u32, Hash256)>, RpcError> {
+    let _ = parse_api_version(params)?;
+    let parsed = parse_tx_lookup_params(params)?;
+    let (oldest, latest) = manager.validated_seq_bounds();
+    if oldest == 0 {
+        return Ok(Vec::new());
+    }
+    match parsed.query {
+        TxQuery::Ctid { ledger_seq, .. } => {
+            if let Some((min_l, max_l)) = parsed.ledger_range {
+                let mut hashes = manager.validated_hashes_in_range(min_l, max_l);
+                if !(min_l..=max_l).contains(&ledger_seq) {
+                    hashes.extend(manager.validated_hashes_in_range(ledger_seq, ledger_seq));
+                }
+                Ok(hashes)
+            } else {
+                Ok(manager.validated_hashes_in_range(ledger_seq, ledger_seq))
+            }
+        }
+        TxQuery::Hash(_) => {
+            let (start, end) = parsed
+                .ledger_range
+                .unwrap_or_else(|| (oldest.max(latest.saturating_sub(1023)), latest));
+            Ok(manager.validated_hashes_in_range(start, end))
+        }
+    }
+}
+
 /// Off-loop `tx` lookup directly against `TxLedgerStore` (`Arc<dyn NodeStore>`),
 /// populating [`RecentTxCache`] on miss so subsequent lookups hit RAM in O(1).
 pub(crate) fn tx_lookup_from_store(
@@ -2167,6 +2212,9 @@ pub(super) fn tx_lookup_from_store_with_gate(
         TxQuery::Hash(tx_hash) => {
             if let Some((min_l, max_l)) = parsed.ledger_range {
                 let seq_to_hash: HashMap<u32, Hash256> = recent_validated.iter().copied().collect();
+                if seq_to_hash.is_empty() {
+                    return Ok(txn_not_found_with_searched_all(false));
+                }
                 let mut searched_all = true;
                 let mut scan_permit: Option<TxStoreScanPermit> = None;
                 for seq in (min_l..=max_l).rev() {
@@ -2250,14 +2298,19 @@ pub(super) fn tx_lookup_from_store_with_gate(
                 return Ok(txn_not_found_with_searched_all(searched_all));
             }
             if let Some(cached) = cache.get_ledger_for_tx(&tx_hash.0) {
-                if let Some(val) = format_tx_from_cached(
-                    &cached,
-                    &tx_hash,
-                    parsed.binary,
-                    api_version,
-                    node_net_id,
-                )? {
-                    return Ok(val);
+                if recent_validated
+                    .iter()
+                    .any(|&(_, h)| h.0 == cached.header.hash)
+                {
+                    if let Some(val) = format_tx_from_cached(
+                        &cached,
+                        &tx_hash,
+                        parsed.binary,
+                        api_version,
+                        node_net_id,
+                    )? {
+                        return Ok(val);
+                    }
                 }
             }
             // O(1) hit in the 1,024-ledger tx index when the ledger was evicted from the 128-ledger SHAMap cache.

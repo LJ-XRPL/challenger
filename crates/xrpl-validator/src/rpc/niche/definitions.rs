@@ -134,6 +134,9 @@ pub(crate) fn channel_verify(params: &Value) -> Result<Value, RpcError> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| RpcError::invalid_params("Missing or empty field 'signature'."))?;
+    if sig_hex.len() > 256 || sig_hex.len() % 2 != 0 {
+        return Err(RpcError::invalid_params("Invalid hex in 'signature'."));
+    }
     let sig = hex::decode(sig_hex)
         .map_err(|_| RpcError::invalid_params("Invalid hex in 'signature'."))?;
     let pk_str = params
@@ -141,12 +144,17 @@ pub(crate) fn channel_verify(params: &Value) -> Result<Value, RpcError> {
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::invalid_params("Missing field 'public_key'."))?;
 
-    let pk = if let Ok(bytes) = hex::decode(pk_str) {
+    let pk = if pk_str.len() == 66 {
+        let bytes = hex::decode(pk_str)
+            .map_err(|_| RpcError::public_malformed("Malformed 'public_key'."))?;
         if PublicKey::public_key_type(&bytes).is_none() {
             return Err(RpcError::public_malformed("Malformed 'public_key'."));
         }
         PublicKey::from_slice(&bytes).ok()
     } else {
+        if pk_str.len() > 128 {
+            return Err(RpcError::public_malformed("Malformed 'public_key'."));
+        }
         Some(
             AccountPublicKey::from_base58(pk_str)
                 .map(|k| k.0)
@@ -1414,5 +1422,29 @@ mod tests {
             "seed_hex": seed_hex,
         }))
         .is_err());
+    }
+
+    #[test]
+    fn channel_verify_rejects_oversized_hex_before_decode() {
+        let ch_id = Hash256([0x33; 32]).to_string();
+        let big_hex = "AA".repeat(128 * 1024); // 256 KiB valid hex
+
+        let err_sig = channel_verify(&json!({
+            "channel_id": ch_id,
+            "amount": "100",
+            "signature": big_hex,
+            "public_key": "02".to_owned() + &"11".repeat(32),
+        }))
+        .expect_err("oversized signature must be rejected");
+        assert_eq!(err_sig.error, "invalidParams");
+
+        let err_pk = channel_verify(&json!({
+            "channel_id": ch_id,
+            "amount": "100",
+            "signature": "AA".repeat(64),
+            "public_key": big_hex,
+        }))
+        .expect_err("oversized public_key must be rejected");
+        assert_eq!(err_pk.error, "publicMalformed");
     }
 }

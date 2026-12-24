@@ -5078,4 +5078,85 @@ mod tests {
         rt.overlay.shutdown().await;
         let _ = std::fs::remove_dir_all(db_dir);
     }
+
+    #[tokio::test]
+    async fn node_command_tx_never_returns_unvalidated_ledger_as_validated() {
+        let mut rt = build_test_runtime(false).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+
+        // Close ledger 2 with a signed payment so it is in `seq_to_hash` and `tx_store`,
+        // but NOT validated, and clear `validated_seqs` so no ledgers are validated.
+        let dest = xrpl_crypto::AccountId::from_bytes([0x44; 20]);
+        let (tx_hash, raw) = make_signed_payment("masterpassphrase", dest, 10_000_000, 1);
+        let mut tx_set = xrpl_consensus::TxSet::new();
+        tx_set.insert(tx_hash, raw.clone()).unwrap();
+        let req = xrpl_consensus::CloseLedgerRequest {
+            parent_header: rt.ledger_mgr.get_header(&rt.ledger_mgr.lcl().1).unwrap(),
+            tx_set,
+            ordered_txs: vec![xrpl_consensus::OrderedTx {
+                tx_id: tx_hash,
+                account_key: [0u8; 32],
+                seq_proxy: xrpl_consensus::SeqProxy::seq(1),
+                raw_tx: raw,
+                decoded_tx: None,
+            }],
+            close_time: 120,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+        let closed = rt.ledger_mgr.close_ledger(&req).unwrap();
+        assert_eq!(closed.ledger_seq, 2);
+        rt.ledger_mgr.clear_validated_for_test();
+        assert_eq!(rt.ledger_mgr.validated_seq_bounds(), (0, 0));
+
+        // 1) Ranged lookup by tx hash must return txnNotFound + searched_all: false.
+        let (tx1, rx1) = tokio::sync::oneshot::channel();
+        rt.handle_command(NodeCommand::Tx {
+            params: json!({
+                "transaction": tx_hash.to_string(),
+                "min_ledger": 2,
+                "max_ledger": 2,
+            }),
+            reply: tx1,
+        })
+        .await;
+        let res1 = rx1.await.unwrap().unwrap();
+        assert_eq!(res1["error"], "txnNotFound");
+        assert_eq!(res1["searched_all"], false);
+        assert_ne!(res1.get("validated"), Some(&Value::Bool(true)));
+
+        // 2) CTID matching unvalidated ledger 2 with range must return txnNotFound + searched_all: false.
+        let ctid = format!("{:016X}", (0xCu64 << 60) | (2u64 << 32));
+        let (tx2, rx2) = tokio::sync::oneshot::channel();
+        rt.handle_command(NodeCommand::Tx {
+            params: json!({
+                "ctid": ctid,
+                "min_ledger": 2,
+                "max_ledger": 2,
+            }),
+            reply: tx2,
+        })
+        .await;
+        let res2 = rx2.await.unwrap().unwrap();
+        assert_eq!(res2["error"], "txnNotFound");
+        assert_eq!(res2["searched_all"], false);
+        assert_ne!(res2.get("validated"), Some(&Value::Bool(true)));
+
+        // 3) CTID without range must fail with txnNotFound error.
+        let (tx3, rx3) = tokio::sync::oneshot::channel();
+        rt.handle_command(NodeCommand::Tx {
+            params: json!({ "ctid": ctid }),
+            reply: tx3,
+        })
+        .await;
+        let err3 = rx3
+            .await
+            .unwrap()
+            .expect_err("unvalidated CTID must fail with txnNotFound");
+        assert_eq!(err3.error, "txnNotFound");
+
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
 }

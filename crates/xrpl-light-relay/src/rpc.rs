@@ -3843,6 +3843,20 @@ async fn proxy_rippled_rpc_inner(
                     {
                         match lh.handle_ledger_rpc(seq, ws_req).await {
                             Ok(Some(res)) => {
+                                if is_singleflight_leader {
+                                    if let Some(ref key) = hub_cache_key {
+                                        if is_cacheable_hub_result(cmd, &res) {
+                                            store_hub_read_cache(
+                                                state,
+                                                key,
+                                                tip_seq,
+                                                RpcBackend::Lakehouse,
+                                                &res,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
                                 return (
                                     serde_json::json!({
                                         "id": id,
@@ -4001,6 +4015,20 @@ async fn proxy_rippled_rpc_inner(
                             .await
                         {
                             Ok(Some(res)) => {
+                                if is_singleflight_leader {
+                                    if let Some(ref key) = hub_cache_key {
+                                        if is_cacheable_hub_result(cmd, &res) {
+                                            store_hub_read_cache(
+                                                state,
+                                                key,
+                                                tip_seq,
+                                                RpcBackend::Lakehouse,
+                                                &res,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
                                 return (
                                     serde_json::json!({
                                         "id": id,
@@ -6153,5 +6181,115 @@ mod tests {
                 .is_none(),
             "book_offers with domain filter must bypass Lakehouse"
         );
+    }
+
+    #[tokio::test]
+    async fn stage2_lakehouse_fallback_populates_cache_and_coalesces_singleflight_waiters() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hub_entered = Arc::new(tokio::sync::Notify::new());
+        let hub_release = Arc::new(tokio::sync::Notify::new());
+        let (hits_bg, entered_bg, release_bg) = (
+            Arc::clone(&hits),
+            Arc::clone(&hub_entered),
+            Arc::clone(&hub_release),
+        );
+        let body = r#"{"result":{"status":"error","error":"lgrNotFound"}}"#;
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_bg.fetch_add(1, Ordering::Relaxed);
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                entered_bg.notify_one();
+                release_bg.notified().await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let tip_seq = 100_000_500u32;
+        let lh = lakehouse::LakehouseReader::new_for_test(90_000_000);
+        lh.seed_ledger_for_test(100_000_000).await;
+        let state = make_test_rpc_state(vec![format!("http://{addr}/")], Some(lh), None).await;
+        state
+            .record_quorum_header(Hash256([0x22; 32]), tip_seq, Arc::new(vec![0u8; 119]))
+            .await;
+
+        let cases = [
+            (
+                "ledger",
+                serde_json::json!({
+                    "command": "ledger",
+                    "ledger_index": 100_000_000,
+                }),
+            ),
+            (
+                "nft_history",
+                serde_json::json!({
+                    "command": "nft_history",
+                    "nft_id": "0008000000000000000000000000000000000000000000000000000000000001",
+                    "forward": true,
+                    "ledger_index_min": 100_000_200,
+                    "ledger_index_max": 100_000_400,
+                    "marker": { "ledger": 100_000_500, "seq": 0 },
+                    "limit": 10,
+                }),
+            ),
+        ];
+
+        for (idx, (cmd, req)) in cases.into_iter().enumerate() {
+            let expected_hits = idx + 1;
+            let cache_key =
+                hub_read_cache_key(cmd, &sanitize_forwarded_rpc_params(&req), tip_seq).unwrap();
+
+            let (s1, r1) = (Arc::clone(&state), req.clone());
+            let leader = tokio::spawn(async move {
+                proxy_rippled_rpc(&s1, cmd, &r1, &serde_json::json!(1)).await
+            });
+            hub_entered.notified().await;
+
+            let (s2, r2) = (Arc::clone(&state), req.clone());
+            let waiter = tokio::spawn(async move {
+                proxy_rippled_rpc(&s2, cmd, &r2, &serde_json::json!(2)).await
+            });
+            while !state
+                .hub_read_inflight
+                .lock()
+                .unwrap()
+                .get(&cache_key)
+                .is_some_and(|(_, w)| !w.is_empty())
+            {
+                tokio::task::yield_now().await;
+            }
+            hub_release.notify_one();
+
+            let (r1, r2) = tokio::join!(leader, waiter);
+            let ((resp1, b1), (resp2, b2)) = (r1.unwrap(), r2.unwrap());
+            assert_eq!(b1, RpcBackend::Lakehouse, "{cmd} leader backend");
+            assert_eq!(b2, RpcBackend::Lakehouse, "{cmd} waiter backend");
+            assert_eq!(resp1["status"], "success", "{cmd} leader status");
+            assert_eq!(resp2["status"], "success", "{cmd} waiter status");
+            assert_eq!(
+                hits.load(Ordering::Relaxed),
+                expected_hits,
+                "{cmd} singleflight waiter must coalesce without re-hitting Hub"
+            );
+            assert!(
+                state.hub_read_cache.read().await.entries.get(&cache_key).is_some(),
+                "{cmd} Stage 2 Lakehouse fallback must populate hub_read_cache"
+            );
+        }
+
+        handle.abort();
     }
 }
