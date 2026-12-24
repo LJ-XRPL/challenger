@@ -1619,6 +1619,41 @@ pub fn adjust_amounts_by_lp_tokens(
     Ok((*amount, *amount2, lp_tokens_actual))
 }
 
+/// Pre-`fixAMMv1_3` single-asset counterpart of [`adjust_amounts_by_lp_tokens`]
+/// (`adjustAmountsByLPTokens` when `amount2 == std::nullopt`, `AMMHelpers.cpp:193-238`).
+pub fn adjust_single_amount_by_lp_tokens(
+    amount_balance: &STAmount,
+    amount: &STAmount,
+    lpt_amm_balance: &STAmount,
+    lp_tokens: &STAmount,
+    tfee: u16,
+    is_deposit: IsDeposit,
+    rules: &Rules,
+) -> Result<(STAmount, STAmount), TxEngineError> {
+    if rules.enabled(&feature_ids::FIX_AM_MV1_3) {
+        return Ok((*amount, *lp_tokens));
+    }
+    let lp_tokens_actual = adjust_lp_tokens(lpt_amm_balance, lp_tokens, is_deposit)?;
+    if lp_tokens_actual.is_zero() {
+        return Ok((
+            STAmount::zero_for_issue(amount.issue()),
+            STAmount::zero_for_issue(lp_tokens.issue()),
+        ));
+    }
+    if lp_tokens_actual < *lp_tokens {
+        let amount_actual = match is_deposit {
+            IsDeposit::Yes => {
+                amm_asset_in(amount_balance, lpt_amm_balance, &lp_tokens_actual, tfee, rules)?
+            }
+            IsDeposit::No => {
+                amm_asset_out(amount_balance, lpt_amm_balance, &lp_tokens_actual, tfee, rules)?
+            }
+        };
+        return Ok((amount_actual, lp_tokens_actual));
+    }
+    Ok((*amount, lp_tokens_actual))
+}
+
 /// Converts a `Number` to `STAmount` matching `balance.issue()`, rounding according to `is_deposit` under `fixAMMv1_3`.
 pub fn get_rounded_asset_cb<F1, F2>(
     rules: &Rules,
@@ -2260,5 +2295,58 @@ mod tests {
             let up = a_neg.add_round(b_pos, RoundingMode::Upward).unwrap();
             assert_eq!(up.mantissa(), -8_999_999_999_999_999_999);
         }
+    }
+
+    #[test]
+    fn single_asset_withdraw_pre_ammv1_3_adjusts_lp_tokens_downward() {
+        // Reproduces diff-fuzz-rippled#17/tx002/AMMWithdraw/3E74919DAA34:
+        // Pre-fixAMMv1_3 (`MantissaScale::Small`), `AMMWithdraw::withdraw` calls
+        // `adjustAmountsByLPTokens` which calls `adjustLPTokens(..., IsDeposit::No)`
+        // with Downward rounding, preventing a 1-ULP LP token over-burn.
+        let _guard = NumberScaleGuard::set_scale(MantissaScale::Small);
+        let rules = Rules::from_ids([feature_ids::AMM, feature_ids::FIX_UNIVERSAL_NUMBER]);
+        let amm_acct = AccountId::from_bytes([0x6Du8; 20]);
+        let lpt_cur = Currency::from_bytes([0x03u8; 20]);
+        let bal = STAmount::xrp(65_999_999).unwrap();
+        let amt = STAmount::xrp(10_000).unwrap();
+        let lpt_bal = STAmount::iou(7_872_153_948_534_458, -11, lpt_cur, amm_acct).unwrap();
+        let tfee = 476;
+
+        let raw_tokens = lp_tokens_in(&bal, &amt, &lpt_bal, tfee, &rules).unwrap();
+        let (amt_adj, tokens_adj) = adjust_single_amount_by_lp_tokens(
+            &bal,
+            &amt,
+            &lpt_bal,
+            &raw_tokens,
+            tfee,
+            IsDeposit::No,
+            &rules,
+        )
+        .unwrap();
+
+        assert_eq!(amt_adj, amt);
+        assert!(tokens_adj < raw_tokens);
+        let new_lpt = lpt_bal.sub(&tokens_adj).unwrap();
+        assert_eq!(new_lpt.mantissa(), 7_871_556_127_929_232);
+        assert_eq!(new_lpt.exponent(), -11);
+
+        // With fixAMMv1_3 enabled, adjust_single_amount_by_lp_tokens is a no-op.
+        let rules_v13 = Rules::from_ids([
+            feature_ids::AMM,
+            feature_ids::FIX_UNIVERSAL_NUMBER,
+            feature_ids::FIX_AM_MV1_3,
+        ]);
+        let (amt_v13, tok_v13) = adjust_single_amount_by_lp_tokens(
+            &bal,
+            &amt,
+            &lpt_bal,
+            &raw_tokens,
+            tfee,
+            IsDeposit::No,
+            &rules_v13,
+        )
+        .unwrap();
+        assert_eq!(amt_v13, amt);
+        assert_eq!(tok_v13, raw_tokens);
     }
 }

@@ -23,4 +23,7 @@ pub use repro::{
     verify_dir, ExecResponse, FixtureProvenance, ReplayOutcome, TxReproducer, PITWALL_SCHEMA_ID,
 };
 pub use rpc::{RippledLedger, RippledRpcClient, RippledTx};
-pub use slice::{LedgerReplaySummary, PitwallOptions, PitwallReplayer, TxReplayReport};
+pub use slice::{
+    load_amendments_file, parse_amendments_list, LedgerReplaySummary, PitwallOptions,
+    PitwallReplayer, TxReplayReport,
+};

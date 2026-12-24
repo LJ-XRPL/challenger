@@ -40,6 +40,35 @@ pub struct PitwallOptions {
     pub check_post_state: bool,
     /// Network label prefix used in saved reproducer filenames (e.g. `"devnet"`, `"mainnet"`).
     pub network_label: String,
+    /// Extra amendment IDs (64-char hex) merged into the parent ledger's `Amendments` SLE when
+    /// constructing [`Rules`] and writing divergence/golden fixtures.
+    pub extra_amendments: Vec<String>,
+}
+
+/// Parses newline-separated 64-hex amendment IDs, ignoring blank lines and `#` comments.
+pub fn parse_amendments_list(input: &str) -> Result<Vec<String>, PitwallError> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (idx, raw_line) in input.lines().enumerate() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let hash = crate::repro::decode_hash256(line).map_err(|e| {
+            PitwallError::InvalidArg(format!("invalid amendment ID on line {}: {e}", idx + 1))
+        })?;
+        let norm = hex::encode_upper(hash.as_bytes());
+        if seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+    Ok(out)
+}
+
+/// Loads newline-separated 64-hex amendment IDs from `path` (ignoring blank lines and `#` comments).
+pub fn load_amendments_file(path: &std::path::Path) -> Result<Vec<String>, PitwallError> {
+    let content = std::fs::read_to_string(path)?;
+    parse_amendments_list(&content)
 }
 
 /// Per-transaction differential execution report.
@@ -166,7 +195,7 @@ impl PitwallReplayer {
         let (fee_bytes, fee_fetched) = fee_res;
 
         let mut rpc_entry_fetches = usize::from(am_fetched) + usize::from(fee_fetched);
-        let enabled_amendments: Vec<String> = match &am_bytes {
+        let mut enabled_amendments: Vec<String> = match &am_bytes {
             Some(bytes) => {
                 let sle = deserialize(bytes)?;
                 read_enabled_amendments(&sle)
@@ -176,6 +205,15 @@ impl PitwallReplayer {
             }
             None => Vec::new(),
         };
+        if !self.opts.extra_amendments.is_empty() {
+            let mut seen: HashSet<String> = enabled_amendments.iter().cloned().collect();
+            for id_hex in &self.opts.extra_amendments {
+                let norm = hex::encode_upper(crate::repro::decode_hash256(id_hex)?.as_bytes());
+                if seen.insert(norm.clone()) {
+                    enabled_amendments.push(norm);
+                }
+            }
+        }
 
         let fees = match &fee_bytes {
             Some(bytes) => {
@@ -1105,4 +1143,28 @@ fn extract_book_hops(
     }
 
     hops
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_amendments_list_handles_comments_blanks_case_and_dupes() {
+        let id1_lower = "a".repeat(64);
+        let id1_upper = "A".repeat(64);
+        let id2 = "0123456789abcdef".repeat(4);
+        let id2_upper = id2.to_ascii_uppercase();
+        let input = format!(
+            "\n# full-line comment\n  # indented comment\n  {id1_lower}  \n\n{id2} # inline comment\n{id1_upper}\n"
+        );
+        let parsed = parse_amendments_list(&input).expect("valid amendments list");
+        assert_eq!(parsed, vec![id1_upper, id2_upper]);
+    }
+
+    #[test]
+    fn parse_amendments_list_rejects_bad_hex_or_length() {
+        assert!(parse_amendments_list("deadbeef\n").is_err());
+        assert!(parse_amendments_list(&format!("{}\n", "Z".repeat(64))).is_err());
+    }
 }

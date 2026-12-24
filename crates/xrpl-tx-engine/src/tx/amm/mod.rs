@@ -31,7 +31,8 @@ use crate::ter::TER;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
 use crate::tx::amm_math::{
     adjust_amounts_by_lp_tokens, adjust_asset_in_by_tokens, adjust_asset_out_by_tokens,
-    adjust_frac_by_tokens, adjust_lp_tokens, amm_asset_in, amm_asset_out,
+    adjust_frac_by_tokens, adjust_lp_tokens, adjust_single_amount_by_lp_tokens, amm_asset_in,
+    amm_asset_out,
     amm_auction_effective_bid_price, amm_auction_time_slot, amm_lp_tokens,
     check_amm_precision_loss, fee_mult, fee_mult_half, get_fee, get_rounded_asset,
     get_rounded_asset_cb, get_rounded_lp_tokens, get_rounded_lp_tokens_cb, lp_token_currency,

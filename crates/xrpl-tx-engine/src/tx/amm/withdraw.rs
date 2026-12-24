@@ -494,6 +494,15 @@ impl Transactor for AMMWithdraw {
                 }
                 let (tokens_adj, amt_adj) =
                     adjust_asset_out_by_tokens(&rules, &bal, &amt, &lpt_bal, &tokens, tfee)?;
+                let (amt_adj, tokens_adj) = adjust_single_amount_by_lp_tokens(
+                    &bal,
+                    &amt_adj,
+                    &lpt_bal,
+                    &tokens_adj,
+                    tfee,
+                    IsDeposit::No,
+                    &rules,
+                )?;
                 if tokens_adj.is_zero() || tokens_adj.is_negative() || tokens_adj > lp_holds {
                     return Ok(TER::TecAmmInvalidTokens);
                 }
@@ -551,6 +560,18 @@ impl Transactor for AMMWithdraw {
                 if !amt_min.is_zero() && a_out < amt_min {
                     return Ok(TER::TecAmmFailed);
                 }
+                let (a_out, tok_adj) = adjust_single_amount_by_lp_tokens(
+                    &bal,
+                    &a_out,
+                    &lpt_bal,
+                    &tok_adj,
+                    tfee,
+                    IsDeposit::No,
+                    &rules,
+                )?;
+                if tok_adj.is_zero() || tok_adj.is_negative() || tok_adj > lp_holds {
+                    return Ok(TER::TecAmmInvalidTokens);
+                }
                 (a_out, None, tok_adj)
             }
             TF_LIMIT_LP_TOKEN => {
@@ -584,7 +605,7 @@ impl Transactor for AMMWithdraw {
                     |rm| lpt_num.mul_round(num_factor.div_round(denom, rm)?, rm),
                     IsDeposit::No,
                 )?;
-                if tok_calc.is_zero() || tok_calc.is_negative() || tok_calc > lp_holds {
+                if tok_calc.is_zero() || tok_calc.is_negative() {
                     return Ok(TER::TecAmmInvalidTokens);
                 }
                 if tok_calc == lpt_bal && !other_bal.is_zero() {
@@ -602,6 +623,18 @@ impl Transactor for AMMWithdraw {
                 }
                 if !amt_min.is_zero() && a_out < amt_min {
                     return Ok(TER::TecAmmFailed);
+                }
+                let (a_out, tok_calc) = adjust_single_amount_by_lp_tokens(
+                    &bal,
+                    &a_out,
+                    &lpt_bal,
+                    &tok_calc,
+                    tfee,
+                    IsDeposit::No,
+                    &rules,
+                )?;
+                if tok_calc.is_zero() || tok_calc.is_negative() || tok_calc > lp_holds {
+                    return Ok(TER::TecAmmInvalidTokens);
                 }
                 (a_out, None, tok_calc)
             }

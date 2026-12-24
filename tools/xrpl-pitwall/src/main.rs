@@ -7,8 +7,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use xrpl_pitwall::{
-    eval_builtin, run_matrix, run_parity, verify_dir_with_client, ClientTarget, ParityOptions,
-    PitwallError, PitwallOptions, PitwallReplayer, RippledRpcClient, TxReproducer,
+    eval_builtin, load_amendments_file, run_matrix, run_parity, verify_dir_with_client,
+    ClientTarget, ParityOptions, PitwallError, PitwallOptions, PitwallReplayer, RippledRpcClient,
+    TxReproducer,
 };
 
 #[tokio::main]
@@ -54,9 +55,10 @@ fn print_usage() {
 USAGE:
   xrpl-pitwall replay --rpc <URL> [--start <SEQ>] [--count <N>] [--network-id <ID>]
                       [--label <NAME>] [--out <DIVERGENCE_DIR>] [--harvest-golden <DIR>]
-                      [--check-post-state]
+                      [--amendments-file <PATH>] [--check-post-state]
   xrpl-pitwall follow --rpc <URL> [--poll-ms <MS>] [--network-id <ID>] [--label <NAME>]
-                      [--out <DIVERGENCE_DIR>] [--harvest-golden <DIR>] [--check-post-state]
+                      [--out <DIVERGENCE_DIR>] [--harvest-golden <DIR>]
+                      [--amendments-file <PATH>] [--check-post-state]
   xrpl-pitwall verify <FILE_OR_DIR> [--exec <CMD>]
   xrpl-pitwall eval                           (reads fixture-v1 JSON from stdin, writes exec-response-v1 JSON to stdout)
   xrpl-pitwall matrix <FILE_OR_DIR> [--client builtin] [--client name=<CMD>]... [--markdown]
@@ -149,6 +151,13 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, PitwallError> {
                 opts.golden_dir = Some(PathBuf::from(args.get(i).ok_or_else(|| {
                     PitwallError::InvalidArg("--harvest-golden requires a path".into())
                 })?));
+            }
+            "--amendments-file" => {
+                i += 1;
+                let path = args.get(i).ok_or_else(|| {
+                    PitwallError::InvalidArg("--amendments-file requires a path".into())
+                })?;
+                opts.extra_amendments = load_amendments_file(std::path::Path::new(path))?;
             }
             "--check-post-state" => {
                 opts.check_post_state = true;
@@ -449,5 +458,47 @@ async fn cmd_parity(args: &[String]) -> Result<ExitCode, PitwallError> {
         Ok(ExitCode::SUCCESS)
     } else {
         Ok(ExitCode::FAILURE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_common_flags_loads_amendments_file() {
+        let id1 = "aa".repeat(32);
+        let id2 = "bb".repeat(32);
+        use std::io::Write as _;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "pitwall_amendments_test_{}_{}.txt",
+            std::process::id(),
+            nanos
+        ));
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .unwrap();
+        writeln!(f, "# test amendments\n\n{id1}\n{id2} # note").unwrap();
+        drop(f);
+
+        let args: Vec<String> = vec![
+            "--rpc".into(),
+            "http://127.0.0.1:5005".into(),
+            "--amendments-file".into(),
+            tmp.to_string_lossy().into_owned(),
+        ];
+        let parsed = parse_common_flags(&args).expect("parse_common_flags succeeds");
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(
+            parsed.opts.extra_amendments,
+            vec![id1.to_ascii_uppercase(), id2.to_ascii_uppercase()]
+        );
     }
 }
