@@ -1173,7 +1173,7 @@ pub const AMENDMENTS_96: [AmendmentInfo; 96] = [
         name: "fixFillOrKill",
         id: feature_ids::FIX_FILL_OR_KILL,
         supported: true,
-        default_vote: VoteBehavior::Retired,
+        default_vote: VoteBehavior::DefaultNo,
     },
     AmendmentInfo {
         name: "fixFrozenLPTokenTransfer",

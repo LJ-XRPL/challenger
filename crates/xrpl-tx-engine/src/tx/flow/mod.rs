@@ -1276,6 +1276,8 @@ pub fn flow(
         });
     };
 
+    let fill_or_kill_enabled = base_sb.rules().enabled(&feature_ids::FIX_FILL_OR_KILL);
+
     if actual_out != deliver {
         if actual_out > deliver {
             return Ok(FlowOutput {
@@ -1285,15 +1287,18 @@ pub fn flow(
                 removable_offers: ofrs_to_rm_on_fail,
             });
         }
-        if !partial_payment && offer_crossing != OfferCrossing::Sell {
-            return Ok(FlowOutput {
-                ter: TER::TecPathPartial,
-                actual_in,
-                actual_out,
-                removable_offers: ofrs_to_rm_on_fail,
-            });
-        }
-        if partial_payment && actual_out.is_zero() {
+        if !partial_payment {
+            if offer_crossing == OfferCrossing::No
+                || (fill_or_kill_enabled && offer_crossing != OfferCrossing::Sell)
+            {
+                return Ok(FlowOutput {
+                    ter: TER::TecPathPartial,
+                    actual_in,
+                    actual_out,
+                    removable_offers: ofrs_to_rm_on_fail,
+                });
+            }
+        } else if actual_out.is_zero() {
             return Ok(FlowOutput {
                 ter: TER::TecPathDry,
                 actual_in,
@@ -1303,8 +1308,9 @@ pub fn flow(
         }
     }
 
-    if !partial_payment
-        && offer_crossing == OfferCrossing::Sell
+    if offer_crossing != OfferCrossing::No
+        && !partial_payment
+        && (!fill_or_kill_enabled || offer_crossing == OfferCrossing::Sell)
         && remaining_in.is_some_and(|r| !r.is_zero())
     {
         return Ok(FlowOutput {

@@ -992,4 +992,89 @@ mod tests {
         let final_acct = view.read(&Keylet::account(&acct)).unwrap().unwrap();
         assert_eq!(final_acct.get_u32(&sf::OWNER_COUNT), Some(2));
     }
+
+    #[test]
+    fn fill_or_kill_respects_fix_fill_or_kill_amendment() {
+        // Without `fixFillOrKill`, a `tfFillOrKill` offer (without `tfSell`) that
+        // receives the full `TakerPays` while spending strictly less than `TakerGets`
+        // must fail with `tecKILLED` (matching `xrpld 3.5.0` `StrandFlow.h`).
+        // With `fixFillOrKill` enabled, it succeeds (`tesSUCCESS`).
+        assert!(
+            !crate::amendments::retired_amendment_ids()
+                .any(|id| id == feature_ids::FIX_FILL_OR_KILL),
+            "fixFillOrKill is not retired in xrpld 3.5.0"
+        );
+
+        let run_case = |rules: Rules| -> TER {
+            let engine = TransactionEngine::new();
+            let mut view = OpenView::genesis(rules, FeeSettings::default(), false);
+
+            let gw = AccountId([0x11; 20]);
+            let (maker_apk, _) = xrpl_crypto::Seed::from_bytes([0x22; 16])
+                .derive_account_keypair(xrpl_crypto::KeyType::Ed25519)
+                .unwrap();
+            let maker = maker_apk.account_id();
+            let maker_pk = maker_apk.0;
+            let (taker_apk, _) = xrpl_crypto::Seed::from_bytes([0x33; 16])
+                .derive_account_keypair(xrpl_crypto::KeyType::Ed25519)
+                .unwrap();
+            let taker = taker_apk.account_id();
+            let taker_pk = taker_apk.0;
+            let usd = Currency::from_iso("USD").unwrap();
+
+            for acct in [gw, maker, taker] {
+                let sle = create_account_root(acct, 100_000_000_000, 1).unwrap();
+                view.raw_insert(Keylet::account(&acct).key, &sle).unwrap();
+            }
+            set_trustline(
+                &mut view,
+                maker,
+                gw,
+                usd,
+                STAmount::iou(1_000, 0, usd, AccountId::NO_ACCOUNT).unwrap(),
+            );
+            set_trustline(
+                &mut view,
+                taker,
+                gw,
+                usd,
+                STAmount::iou(0, 0, usd, AccountId::NO_ACCOUNT).unwrap(),
+            );
+
+            // Maker offers 10 USD for 10 XRP (rate = 1 USD / 1 XRP).
+            let resting = make_offer_tx(
+                &maker_pk,
+                maker,
+                1,
+                STAmount::iou(10, 0, usd, gw).unwrap(),
+                STAmount::xrp(10_000_000).unwrap(),
+                0,
+            );
+            let res = engine
+                .apply(&mut view, &resting, ApplyFlags::PREVERIFIED_SIG)
+                .unwrap();
+            assert_eq!(res.ter, TER::TesSuccess);
+
+            // Taker submits tfFillOrKill offering up to 20 XRP to get 1 USD.
+            // Crossing fills all 1 USD for only 1 XRP, leaving 19 XRP unspent.
+            let fok = make_offer_tx(
+                &taker_pk,
+                taker,
+                1,
+                STAmount::xrp(20_000_000).unwrap(),
+                STAmount::iou(1, 0, usd, gw).unwrap(),
+                TF_FILL_OR_KILL,
+            );
+            engine
+                .apply(&mut view, &fok, ApplyFlags::PREVERIFIED_SIG)
+                .unwrap()
+                .ter
+        };
+
+        assert_eq!(run_case(Rules::empty()), TER::TecKilled);
+        assert_eq!(
+            run_case(Rules::from_ids([feature_ids::FIX_FILL_OR_KILL])),
+            TER::TesSuccess
+        );
+    }
 }
