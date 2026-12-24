@@ -260,7 +260,11 @@ fn extract_accounts_from_roar(comp: &[u8]) -> Result<Vec<[u8; 20]>, String> {
     if raw.len() < 12 || &raw[0..8] != b"CHALROAR" {
         return Err("invalid CHALROAR".into());
     }
-    let count = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+    let count = u32::from_le_bytes(
+        raw[8..12]
+            .try_into()
+            .map_err(|_| "invalid CHALROAR".to_string())?,
+    ) as usize;
     let mut out = Vec::with_capacity(count.min(raw.len().saturating_sub(12) / 24));
     let mut pos = 12usize;
     for _ in 0..count {
@@ -269,7 +273,11 @@ fn extract_accounts_from_roar(comp: &[u8]) -> Result<Vec<[u8; 20]>, String> {
         }
         let mut acct = [0u8; 20];
         acct.copy_from_slice(&raw[pos..pos + 20]);
-        let blen = u32::from_le_bytes(raw[pos + 20..pos + 24].try_into().unwrap()) as usize;
+        let blen = u32::from_le_bytes(
+            raw[pos + 20..pos + 24]
+                .try_into()
+                .map_err(|_| "truncated CHALROAR entry header".to_string())?,
+        ) as usize;
         pos += 24;
         if raw.len().saturating_sub(pos) < blen {
             return Err("truncated CHALROAR bitmap payload".into());

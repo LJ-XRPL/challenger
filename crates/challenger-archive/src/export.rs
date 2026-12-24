@@ -171,12 +171,20 @@ fn parse_header_unchecked(header: &[u8]) -> Result<VerifiedLedgerHeader, String>
             header.len()
         ));
     }
-    let seq = u32::from_be_bytes(header[0..4].try_into().unwrap());
+    let seq = u32::from_be_bytes(
+        header[0..4]
+            .try_into()
+            .map_err(|_| "invalid XRPL ledger header".to_string())?,
+    );
     let mut parent_hash = [0u8; 32];
     parent_hash.copy_from_slice(&header[12..44]);
     let mut tx_root = [0u8; 32];
     tx_root.copy_from_slice(&header[44..76]);
-    let close_time = u32::from_be_bytes(header[112..116].try_into().unwrap());
+    let close_time = u32::from_be_bytes(
+        header[112..116]
+            .try_into()
+            .map_err(|_| "invalid XRPL ledger header".to_string())?,
+    );
     let ledger_hash = sha512_half_prefixed(b"LWR\0", &[header]);
     Ok(VerifiedLedgerHeader {
         seq,

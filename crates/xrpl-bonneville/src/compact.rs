@@ -118,7 +118,9 @@ impl Output {
             st.arena.set_leaf_loc(leaf, new);
             live_added += size;
         }
-        let seg = st.log.seg_mut(self.seg).expect("output segment");
+        let seg = st.log.seg_mut(self.seg).ok_or_else(|| {
+            FlatStateError::corrupt(format!("compaction output segment {} missing", self.seg))
+        })?;
         seg.len = self.off;
         seg.live_bytes += live_added;
         seg.tomb_bytes += self.pending_tomb_bytes;
@@ -272,7 +274,9 @@ impl FlatState {
         let mut cursor = 0usize;
         for &id in &sources {
             let (file, len) = {
-                let seg = self.log.seg(id).expect("source segment");
+                let seg = self.log.seg(id).ok_or_else(|| {
+                    FlatStateError::corrupt(format!("compaction source segment {id} missing"))
+                })?;
                 (seg.file().try_clone()?, seg.len)
             };
             let end = scan_records(&file, SEG_HEADER_LEN, len, |off, r| {
@@ -818,7 +822,9 @@ impl CompactionJob {
                             });
                             buf_start = SEG_HEADER_LEN;
                         }
-                        let cur = new_segments.last_mut().expect("active output segment");
+                        let cur = new_segments.last_mut().ok_or_else(|| {
+                            FlatStateError::corrupt("compaction output segment missing")
+                        })?;
                         encode_record(&mut buf, flags, key, seq, blob);
                         let loc = Loc::new(cur.id, cur.len, n);
                         cur.len += n as u64;

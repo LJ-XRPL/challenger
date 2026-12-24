@@ -468,7 +468,11 @@ impl CloseLedgerJob {
                             .as_ref()
                             .is_none_or(|ptx| is_block_stm_barrier(&ptx.tx_obj));
                         if is_barrier {
-                            let ptx = remaining_slots[idx].take().expect("slot present");
+                            let Some(ptx) = remaining_slots[idx].take() else {
+                                return Err(ConsensusError::ExecutionFailed(
+                                    "block-stm barrier slot missing".to_owned(),
+                                ));
+                            };
                             idx += 1;
                             apply_one_sequential(
                                 &engine,
@@ -496,7 +500,11 @@ impl CloseLedgerJob {
                         idx = win_end;
 
                         if win_end - win_start < 2 {
-                            let ptx = remaining_slots[win_start].take().expect("slot present");
+                            let Some(ptx) = remaining_slots[win_start].take() else {
+                                return Err(ConsensusError::ExecutionFailed(
+                                    "block-stm singleton slot missing".to_owned(),
+                                ));
+                            };
                             apply_one_sequential(
                                 &engine,
                                 &mut view,
@@ -683,9 +691,11 @@ impl CloseLedgerJob {
                                 }
                             }
 
-                            let ptx = remaining_slots[win_start + cursor]
-                                .take()
-                                .expect("slot present");
+                            let Some(ptx) = remaining_slots[win_start + cursor].take() else {
+                                return Err(ConsensusError::ExecutionFailed(
+                                    "block-stm cursor slot missing".to_owned(),
+                                ));
+                            };
                             let slot =
                                 std::mem::replace(&mut spec_slots[cursor], SpecSlot::Pending);
                             let can_commit = match &slot {
@@ -698,7 +708,9 @@ impl CloseLedgerJob {
 
                             if can_commit {
                                 let SpecSlot::Executed(spec) = slot else {
-                                    unreachable!("can_commit implies Executed");
+                                    return Err(ConsensusError::ExecutionFailed(
+                                        "block-stm commit slot not executed".to_owned(),
+                                    ));
                                 };
                                 if spec.res.applied {
                                     if spec.wave_id == waves_run {
@@ -707,7 +719,11 @@ impl CloseLedgerJob {
                                     for (k, _) in &spec.delta {
                                         last_write_cursor.insert(*k, cursor);
                                     }
-                                    let meta = spec.res.meta.expect("checked is_some");
+                                    let Some(meta) = spec.res.meta else {
+                                        return Err(ConsensusError::ExecutionFailed(
+                                            "applied speculative tx missing metadata".to_owned(),
+                                        ));
+                                    };
                                     let tx_index = view
                                         .commit_speculative_tx_deferred(
                                             ptx.tx_id,
@@ -901,7 +917,12 @@ impl CloseLedgerJob {
                             raw
                         })
                         .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
-                        built_header.expect("apply_ledger_with_header invokes header builder")
+                        built_header.ok_or_else(|| {
+                            ConsensusError::ExecutionFailed(
+                                "bonneville apply_ledger_with_header did not build header"
+                                    .to_owned(),
+                            )
+                        })?
                     } else {
                         // Fallback (already-applied or same-seq fork replacement): preview
                         // against parent_seq, then verify or replace the tip.
@@ -961,7 +982,11 @@ impl CloseLedgerJob {
                 tx_map.set_immutable();
                 (header, tx_map, None)
             } else {
-                let parent_snap = parent_snap_opt.expect("SHAMap path always loads parent_snap");
+                let parent_snap = parent_snap_opt.ok_or_else(|| {
+                    ConsensusError::ExecutionFailed(
+                        "SHAMap close path missing parent snapshot".to_owned(),
+                    )
+                })?;
                 let header = view
                     .try_close(req.close_time, req.close_time_resolution, close_flags)
                     .map_err(|e| {

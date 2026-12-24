@@ -73,7 +73,7 @@ impl<F: WitnessFetcher> SparseStateProvider<F> {
         let mut slot = self
             .sticky_error
             .lock()
-            .expect("sticky_error lock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             *slot = Some(msg);
         }
@@ -84,7 +84,7 @@ impl<F: WitnessFetcher> SparseStateProvider<F> {
     pub fn sticky_error(&self) -> Option<String> {
         self.sticky_error
             .lock()
-            .expect("sticky_error lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
@@ -99,13 +99,19 @@ impl<F: WitnessFetcher> SparseStateProvider<F> {
         // parent_header.account_hash.
         for (key, _) in mutations {
             let need_proof = {
-                let guard = self.sparse.lock().expect("sparse lock poisoned");
+                let guard = self
+                    .sparse
+                    .lock()
+                    .map_err(|_| "sparse state lock poisoned".to_owned())?;
                 guard.get(key.as_bytes()).is_err()
             };
             if need_proof {
                 self.record_witness_fetch()?;
                 let path = self.fetcher.fetch_proof(key.as_bytes())?;
-                let mut guard = self.sparse.lock().expect("sparse lock poisoned");
+                let mut guard = self
+                    .sparse
+                    .lock()
+                    .map_err(|_| "sparse state lock poisoned".to_owned())?;
                 guard
                     .ingest_verified_proof(key.as_bytes(), &path)
                     .map_err(|e| format!("proof ingest failed for {key}: {e}"))?;
@@ -116,7 +122,10 @@ impl<F: WitnessFetcher> SparseStateProvider<F> {
         for (key, val_opt) in mutations {
             match val_opt {
                 Some(bytes) => {
-                    let mut guard = self.sparse.lock().expect("sparse lock poisoned");
+                    let mut guard = self
+                        .sparse
+                        .lock()
+                        .map_err(|_| "sparse state lock poisoned".to_owned())?;
                     guard
                         .upsert(*key.as_bytes(), bytes.clone())
                         .map_err(|e| format!("sparse upsert failed for {key}: {e}"))?;
@@ -125,7 +134,10 @@ impl<F: WitnessFetcher> SparseStateProvider<F> {
                     let mut removed = false;
                     for _ in 0..64 {
                         let res = {
-                            let mut guard = self.sparse.lock().expect("sparse lock poisoned");
+                            let mut guard = self
+                                .sparse
+                                .lock()
+                                .map_err(|_| "sparse state lock poisoned".to_owned())?;
                             guard
                                 .remove_or_need_sibling(key.as_bytes())
                                 .map_err(|e| format!("sparse remove failed for {key}: {e}"))?
@@ -138,7 +150,10 @@ impl<F: WitnessFetcher> SparseStateProvider<F> {
                             Err(sib_id) => {
                                 self.record_witness_fetch()?;
                                 let decoded = self.fetcher.fetch_node(sib_id)?;
-                                let mut guard = self.sparse.lock().expect("sparse lock poisoned");
+                                let mut guard = self
+                                    .sparse
+                                    .lock()
+                                    .map_err(|_| "sparse state lock poisoned".to_owned())?;
                                 guard
                                     .ingest_decoded_node_at(sib_id, decoded)
                                     .map_err(|e| format!("sibling witness ingest failed: {e}"))?;
@@ -153,7 +168,10 @@ impl<F: WitnessFetcher> SparseStateProvider<F> {
                 }
             }
         }
-        let guard = self.sparse.lock().expect("sparse lock poisoned");
+        let guard = self
+            .sparse
+            .lock()
+            .map_err(|_| "sparse state lock poisoned".to_owned())?;
         Ok(guard.root_hash())
     }
 }
@@ -161,7 +179,10 @@ impl<F: WitnessFetcher> SparseStateProvider<F> {
 impl<F: WitnessFetcher> LazyStateProvider for SparseStateProvider<F> {
     fn load(&self, key: &Hash256) -> Result<Option<Vec<u8>>, TxEngineError> {
         {
-            let guard = self.sparse.lock().expect("sparse lock poisoned");
+            let guard = self.sparse.lock().map_err(|_| {
+                self.set_sticky_error("sparse state lock poisoned".to_owned());
+                TxEngineError::InvalidViewOperation("sparse state lock poisoned")
+            })?;
             if let Ok(opt) = guard.get(key.as_bytes()) {
                 return Ok(opt.map(<[u8]>::to_vec));
             }
@@ -173,7 +194,10 @@ impl<F: WitnessFetcher> LazyStateProvider for SparseStateProvider<F> {
             self.set_sticky_error(format!("witness proof fetch failed for {key}: {e}"));
             TxEngineError::InvalidViewOperation("stateless witness proof fetch failed")
         })?;
-        let mut guard = self.sparse.lock().expect("sparse lock poisoned");
+        let mut guard = self.sparse.lock().map_err(|_| {
+            self.set_sticky_error("sparse state lock poisoned".to_owned());
+            TxEngineError::InvalidViewOperation("sparse state lock poisoned")
+        })?;
         guard
             .ingest_verified_proof(key.as_bytes(), &path)
             .map_err(|e| {
@@ -185,7 +209,10 @@ impl<F: WitnessFetcher> LazyStateProvider for SparseStateProvider<F> {
     fn succ(&self, key: &Hash256, limit: Option<&Hash256>) -> Option<Hash256> {
         for _ in 0..130 {
             let step = {
-                let guard = self.sparse.lock().expect("sparse lock poisoned");
+                let Ok(guard) = self.sparse.lock() else {
+                    self.set_sticky_error("sparse state lock poisoned".to_owned());
+                    return None;
+                };
                 guard.succ(key.as_bytes(), limit.map(Hash256::as_bytes))
             };
             match step {
@@ -201,7 +228,10 @@ impl<F: WitnessFetcher> LazyStateProvider for SparseStateProvider<F> {
                             return None;
                         }
                     };
-                    let mut guard = self.sparse.lock().expect("sparse lock poisoned");
+                    let Ok(mut guard) = self.sparse.lock() else {
+                        self.set_sticky_error("sparse state lock poisoned".to_owned());
+                        return None;
+                    };
                     if let Err(e) = guard.ingest_decoded_node_at(missing_id, decoded) {
                         self.set_sticky_error(format!("succ witness verify failed: {e}"));
                         return None;

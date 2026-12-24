@@ -60,7 +60,11 @@ pub fn decode_binary_ledger(buf: &[u8]) -> Result<BinaryLedger, String> {
         if end > buf.len() {
             return Err("truncated binary ledger u32".into());
         }
-        let v = u32::from_le_bytes(buf[*p..end].try_into().unwrap());
+        let v = u32::from_le_bytes(
+            buf[*p..end]
+                .try_into()
+                .map_err(|_| "truncated binary ledger u32".to_string())?,
+        );
         *p = end;
         Ok(v)
     };
@@ -151,14 +155,22 @@ pub fn lookup_nft_bitmap_in_raw(
     if raw.len() < 12 || &raw[0..8] != NFT_INDEX_MAGIC {
         return Err("invalid CHALNFT1 shard".into());
     }
-    let count = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+    let count = u32::from_le_bytes(
+        raw[8..12]
+            .try_into()
+            .map_err(|_| "invalid CHALNFT1 shard".to_string())?,
+    ) as usize;
     let mut pos = 12usize;
     for _ in 0..count {
         if raw.len().saturating_sub(pos) < 36 {
             return Err("truncated CHALNFT1 entry header".into());
         }
         let key = &raw[pos..pos + 32];
-        let blen = u32::from_le_bytes(raw[pos + 32..pos + 36].try_into().unwrap()) as usize;
+        let blen = u32::from_le_bytes(
+            raw[pos + 32..pos + 36]
+                .try_into()
+                .map_err(|_| "truncated CHALNFT1 entry header".to_string())?,
+        ) as usize;
         pos += 36;
         if raw.len().saturating_sub(pos) < blen {
             return Err("truncated CHALNFT1 bitmap payload".into());
@@ -204,7 +216,11 @@ pub fn extract_nfts_from_roar(comp: &[u8]) -> Result<Vec<[u8; 32]>, String> {
     if raw.len() < 12 || &raw[0..8] != NFT_INDEX_MAGIC {
         return Err("invalid CHALNFT1".into());
     }
-    let count = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+    let count = u32::from_le_bytes(
+        raw[8..12]
+            .try_into()
+            .map_err(|_| "invalid CHALNFT1".to_string())?,
+    ) as usize;
     let mut out = Vec::with_capacity(count.min(raw.len().saturating_sub(12) / 36));
     let mut pos = 12usize;
     for _ in 0..count {
@@ -213,7 +229,11 @@ pub fn extract_nfts_from_roar(comp: &[u8]) -> Result<Vec<[u8; 32]>, String> {
         }
         let mut nft_id = [0u8; 32];
         nft_id.copy_from_slice(&raw[pos..pos + 32]);
-        let blen = u32::from_le_bytes(raw[pos + 32..pos + 36].try_into().unwrap()) as usize;
+        let blen = u32::from_le_bytes(
+            raw[pos + 32..pos + 36]
+                .try_into()
+                .map_err(|_| "truncated CHALNFT1 entry header".to_string())?,
+        ) as usize;
         pos += 36;
         if raw.len().saturating_sub(pos) < blen {
             return Err("truncated CHALNFT1 bitmap payload".into());

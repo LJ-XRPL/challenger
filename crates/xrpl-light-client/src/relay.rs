@@ -220,11 +220,11 @@ pub fn encode_client_frame_with_mask(opcode: u8, payload: &[u8], mask: [u8; 4]) 
 }
 
 /// Encode a single FIN=1, MASK=1 client-to-server RFC 6455 frame with a cryptographic random mask.
-pub fn encode_client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+pub fn encode_client_frame(opcode: u8, payload: &[u8]) -> Result<Vec<u8>, String> {
     let mut mask = [0u8; 4];
     openssl::rand::rand_bytes(&mut mask)
-        .expect("CSPRNG failure generating WebSocket masking key");
-    encode_client_frame_with_mask(opcode, payload, mask)
+        .map_err(|e| format!("CSPRNG failure generating WebSocket masking key: {e}"))?;
+    Ok(encode_client_frame_with_mask(opcode, payload, mask))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -299,7 +299,7 @@ impl<R: AsyncRead + Unpin> WsFrameReader<R> {
                 self.read_exact(&mut ext).await?;
                 usize::from(u16::from_be_bytes(ext))
             }
-            127 => {
+            127..=u8::MAX => {
                 let mut ext = [0u8; 8];
                 self.read_exact(&mut ext).await?;
                 let raw_len = u64::from_be_bytes(ext);
@@ -310,7 +310,6 @@ impl<R: AsyncRead + Unpin> WsFrameReader<R> {
                 }
                 raw_len as usize
             }
-            _ => unreachable!(),
         };
 
         if payload_len > MAX_WS_FRAME_BYTES {
@@ -637,7 +636,7 @@ impl RelayPool {
             guard.iter().map(|(_, tx)| tx.clone()).collect()
         };
 
-        let frame = encode_client_frame(OPCODE_TEXT, json_text.as_bytes());
+        let frame = encode_client_frame(OPCODE_TEXT, json_text.as_bytes())?;
         let start = self.rr.fetch_add(1, Ordering::Relaxed) % senders.len();
         for offset in 0..senders.len() {
             let tx = &senders[(start + offset) % senders.len()];
@@ -746,7 +745,13 @@ async fn run_relay_worker(state: Arc<ClientState>, url: String) {
                                 }
                             }
                             _ = ping_tick.tick() => {
-                                let ping = encode_client_frame(OPCODE_PING, b"cl");
+                                let ping = match encode_client_frame(OPCODE_PING, b"cl") {
+                                    Ok(frame) => frame,
+                                    Err(e) => {
+                                        warn!(error = %e, "failed to encode WebSocket ping frame");
+                                        break;
+                                    }
+                                };
                                 let res = tokio::time::timeout(WRITE_TIMEOUT, async {
                                     write_half.write_all(&ping).await?;
                                     write_half.flush().await
@@ -770,8 +775,15 @@ async fn run_relay_worker(state: Arc<ClientState>, url: String) {
                             handle_text_frame(&state, &url, &text, &mut first_quorum_logged).await;
                         }
                         Ok(Ok(WsMessage::Ping(payload))) => {
-                            let pong = encode_client_frame(OPCODE_PONG, &payload);
-                            let _ = frame_tx.try_send(pong);
+                            match encode_client_frame(OPCODE_PONG, &payload) {
+                                Ok(pong) => {
+                                    let _ = frame_tx.try_send(pong);
+                                }
+                                Err(e) => {
+                                    warn!(url = %url, error = %e, "failed to encode WebSocket pong frame");
+                                    break;
+                                }
+                            }
                         }
                         Ok(Ok(WsMessage::Pong(_))) => {}
                         Ok(Ok(WsMessage::Close)) => {

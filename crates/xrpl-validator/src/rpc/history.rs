@@ -50,7 +50,7 @@ fn unwrap_no_miss<T>(res: Result<T, ReadErr>) -> Result<T, RpcError> {
     match res {
         Ok(v) => Ok(v),
         Err(ReadErr::Rpc(e)) => Err(e),
-        Err(ReadErr::CacheMiss) => unreachable!("non-cached StateRead returned CacheMiss"),
+        Err(ReadErr::CacheMiss) => Err(RpcError::bad_syntax("unexpected state cache miss")),
     }
 }
 

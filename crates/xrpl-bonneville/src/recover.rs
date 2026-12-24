@@ -215,7 +215,7 @@ impl FlatState {
         let ckpt_root = self.root_hash();
         let ckpt_header = self
             .latest()
-            .expect("checkpoint holds a version")
+            .ok_or_else(|| FlatStateError::corrupt("checkpoint holds no version"))?
             .header
             .clone();
         let ckpt_idx = entries
@@ -268,7 +268,9 @@ impl FlatState {
             } else {
                 (0, [0u8; 32])
             };
-            let v = self.latest().expect("checkpoint holds a version");
+            let v = self
+                .latest()
+                .ok_or_else(|| FlatStateError::corrupt("checkpoint holds no version"))?;
             kept = vec![Entry {
                 kind: KIND_LEDGER,
                 flags: FLAG_UNDO_DROPPED | FLAG_RANGE_DROPPED,
@@ -372,13 +374,11 @@ impl FlatState {
                 _ => NIL,
             };
             if shared_root != NIL {
-                for &n in &old.created_inner {
-                    if n == shared_root {
-                        self.versions
-                            .front_mut()
-                            .expect("next version")
-                            .created_inner
-                            .push(n);
+                if let Some(next) = self.versions.front_mut() {
+                    for &n in &old.created_inner {
+                        if n == shared_root {
+                            next.created_inner.push(n);
+                        }
                     }
                 }
             }
@@ -669,11 +669,18 @@ impl FlatState {
                 Err(FlatStateError::Corrupt(_)) => return Ok(false),
                 Err(err) => return Err(err),
             }
-            self.log.seg_mut(seg_id).expect("just opened").len = SEG_HEADER_LEN;
+            self.log
+                .seg_mut(seg_id)
+                .ok_or_else(|| FlatStateError::corrupt(format!("segment {seg_id} missing after open")))?
+                .len = SEG_HEADER_LEN;
             opened_here = true;
         }
         if has_records {
-            let committed = self.log.seg(seg_id).expect("registered").len;
+            let committed = self
+                .log
+                .seg(seg_id)
+                .ok_or_else(|| FlatStateError::corrupt(format!("segment {seg_id} missing")))?
+                .len;
             if e.start.1 != committed {
                 return Err(FlatStateError::corrupt(format!(
                     "journal entry {} starts at offset {} but segment {seg_id} is committed to {committed}",
@@ -692,7 +699,10 @@ impl FlatState {
             return Ok(false);
         };
         if has_records {
-            self.log.seg_mut(seg_id).expect("registered").len = e.end.1;
+            self.log
+                .seg_mut(seg_id)
+                .ok_or_else(|| FlatStateError::corrupt(format!("segment {seg_id} missing")))?
+                .len = e.end.1;
         }
 
         records.sort_unstable_by_key(|r| r.key);
@@ -780,7 +790,10 @@ impl FlatState {
             *rewrite = true;
         }
         if has_records {
-            let seg = self.log.seg_mut(seg_id).expect("registered");
+            let seg = self
+                .log
+                .seg_mut(seg_id)
+                .ok_or_else(|| FlatStateError::corrupt(format!("segment {seg_id} missing")))?;
             seg.live_bytes += live_added;
             seg.tomb_bytes += tomb_added;
             self.log.active = seg_id;
@@ -933,7 +946,7 @@ impl FlatState {
             *live.entry(r.loc.seg()).or_default() += u64::from(r.padded);
         }
         drop(all);
-        let built = builder.finish(&mut self.arena);
+        let built = builder.finish(&mut self.arena)?;
         let root_hash = self.hash_of_root(built.root);
         let header_root = parse_header(&tgt.header).map(|(_, h)| h);
         if root_hash != tgt.root || header_root.is_some_and(|h| h != root_hash) {
@@ -950,7 +963,10 @@ impl FlatState {
                 self.log.remove_segment(id)?;
                 continue;
             }
-            let seg = self.log.seg_mut(id).expect("scanned segment");
+            let seg = self
+                .log
+                .seg_mut(id)
+                .ok_or_else(|| FlatStateError::corrupt(format!("scanned segment {id} missing")))?;
             seg.len = cut;
             seg.live_bytes = live.get(&id).copied().unwrap_or(0);
             seg.tomb_bytes = tombs.get(&id).copied().unwrap_or(0);
@@ -964,7 +980,10 @@ impl FlatState {
     }
 
     fn scan_segment(&self, id: u32, target_seq: u32) -> Result<SegmentScan, FlatStateError> {
-        let seg = self.log.seg(id).expect("listed segment");
+        let seg = self
+            .log
+            .seg(id)
+            .ok_or_else(|| FlatStateError::corrupt(format!("listed segment {id} missing")))?;
         let file_len = seg.file().metadata()?.len();
         let mut scan = SegmentScan {
             id,
@@ -1030,7 +1049,9 @@ impl FlatState {
     /// undo pointers no longer lead to a tree with the expected root.
     fn restore_previous(&mut self, e: &Entry, entries: &[Entry]) -> Result<bool, FlatStateError> {
         let (root, objects, inner_nodes) = {
-            let v = self.versions.front().expect("oldest version");
+            let Some(v) = self.versions.front() else {
+                return Ok(false);
+            };
             (v.root, v.objects, v.inner_nodes)
         };
         let keys: Vec<Key> = e.undo.iter().map(|(k, _)| *k).collect();
@@ -1075,7 +1096,10 @@ impl FlatState {
         }
         // Nodes created here exist only in the older version: they are exactly what
         // must be freed when that version leaves the window again.
-        let newer = self.versions.front_mut().expect("oldest version");
+        let newer = self
+            .versions
+            .front_mut()
+            .ok_or_else(|| FlatStateError::corrupt("no retained version during history restore"))?;
         newer.garbage_inner = out.created_inner.clone();
         newer.garbage_leaf = out.created_leaf.clone();
         let header = entries

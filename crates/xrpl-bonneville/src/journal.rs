@@ -445,4 +445,40 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn corrupt_or_truncated_journal_and_write_failure_return_err() {
+        let dir = std::env::temp_dir().join(format!(
+            "bonneville-journal-corrupt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let jpath = dir.join(JOURNAL_FILE);
+
+        // 1. Truncated header (< JOURNAL_HEADER_LEN) returns Ok(None) cleanly.
+        std::fs::write(&jpath, b"XFSJ").unwrap();
+        assert!(matches!(Journal::open(&dir), Ok(None)));
+
+        // 2. Corrupt header magic returns Ok(None) cleanly.
+        let mut bad_magic = [0u8; JOURNAL_HEADER_LEN as usize];
+        bad_magic[..8].copy_from_slice(b"BADMAGIC");
+        std::fs::write(&jpath, bad_magic).unwrap();
+        assert!(matches!(Journal::open(&dir), Ok(None)));
+
+        // 3. Corrupting an entry body on disk causes read_all() to return Err(Corrupt) cleanly.
+        let mut j = Journal::create(&dir).unwrap();
+        j.append(&sample(1)).unwrap();
+        let mut raw = std::fs::read(&jpath).unwrap();
+        raw[JOURNAL_HEADER_LEN as usize + 12] ^= 0xFF;
+        std::fs::write(&jpath, &raw).unwrap();
+        assert!(matches!(j.read_all(), Err(FlatStateError::Corrupt(_))));
+
+        // 4. Write/create failure on a non-existent directory returns Err(Io) cleanly.
+        let missing = dir.join("does-not-exist").join("nested");
+        assert!(matches!(Journal::create(&missing), Err(FlatStateError::Io(_))));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

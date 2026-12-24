@@ -1014,16 +1014,19 @@ impl ValidatorHandle {
                             true,
                             &params_owned,
                         ),
-                        "simulate" => crate::rpc::simulate::simulate_from_snapshot_with_permit(
-                            &header,
-                            snap,
-                            rules,
-                            fees,
-                            network_id,
-                            true,
-                            &params_owned,
-                            sim_permit.as_ref().expect("simulate permit acquired"),
-                        ),
+                        "simulate" => match sim_permit.as_ref() {
+                            Some(permit) => crate::rpc::simulate::simulate_from_snapshot_with_permit(
+                                &header,
+                                snap,
+                                rules,
+                                fees,
+                                network_id,
+                                true,
+                                &params_owned,
+                                permit,
+                            ),
+                            None => Err(RpcError::bad_syntax("simulate permit unavailable")),
+                        },
                         "ledger_entry" => history_rpc::ledger_entry_from_snapshot(
                             &header,
                             &snap,
@@ -1053,7 +1056,7 @@ impl ValidatorHandle {
                                 &params_owned,
                             )
                         }
-                        _ => unreachable!(),
+                        _ => Err(RpcError::bad_syntax("unsupported snapshot RPC method")),
                     })
                     .await
                     .map_err(|_| RpcError::bad_syntax("RPC read worker panicked"))?;

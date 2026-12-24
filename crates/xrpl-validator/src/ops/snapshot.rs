@@ -278,7 +278,11 @@ pub fn load_and_verify_snapshot(path: &Path) -> Result<(LedgerSnapshot, usize), 
     }
 
     let mut pos = 8usize;
-    let hdr_len = u32::from_be_bytes(body[pos..pos + 4].try_into().unwrap()) as usize;
+    let hdr_len = u32::from_be_bytes(
+        body.get(pos..pos + 4)
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| ValidatorError::Database("truncated snapshot header length".to_owned()))?,
+    ) as usize;
     pos += 4;
     let hdr_end = pos
         .checked_add(hdr_len)
@@ -287,7 +291,11 @@ pub fn load_and_verify_snapshot(path: &Path) -> Result<(LedgerSnapshot, usize), 
     let header = LedgerHeader::decode_raw(&body[pos..hdr_end], false)?;
     pos = hdr_end;
 
-    let count = usize::try_from(u64::from_be_bytes(body[pos..pos + 8].try_into().unwrap()))
+    let count = usize::try_from(u64::from_be_bytes(
+        body.get(pos..pos + 8)
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| ValidatorError::Database("truncated snapshot entry count".to_owned()))?,
+    ))
         .map_err(|_| ValidatorError::Database("corrupt snapshot entry count".to_owned()))?;
     pos += 8;
 
@@ -301,7 +309,11 @@ pub fn load_and_verify_snapshot(path: &Path) -> Result<(LedgerSnapshot, usize), 
         let mut key = [0u8; 32];
         key.copy_from_slice(&body[pos..pos + 32]);
         pos += 32;
-        let vlen = u32::from_be_bytes(body[pos..pos + 4].try_into().unwrap()) as usize;
+        let vlen = u32::from_be_bytes(
+            body.get(pos..pos + 4)
+                .and_then(|b| b.try_into().ok())
+                .ok_or_else(|| ValidatorError::Database("truncated snapshot value length".to_owned()))?,
+        ) as usize;
         pos += 4;
         let val_end = pos
             .checked_add(vlen)

@@ -245,7 +245,9 @@ pub fn extract_nft_index_from_pack(
                 let dec = flate2::read::GzDecoder::new(comp);
                 read_bounded_slot(dec, &total_decompressed)?
             } else if version == PACK_VERSION_ZSTD_DICT {
-                let d = dict.unwrap();
+                let d = dict.ok_or_else(|| {
+                    "CHALPACK v3 requires --dict (or dicts/xrpl-v1.zdict in store)".to_string()
+                })?;
                 let dec = zstd::stream::Decoder::with_dictionary(comp, d)
                     .map_err(|e| format!("zstd dict: {e}"))?;
                 read_bounded_slot(dec, &total_decompressed)?

@@ -224,7 +224,7 @@ mod tests {
             decode_base58_token("rrr", TokenType::FamilySeed),
             Err(CryptoError::InputTooSmall)
         );
-        let mut bad_cksum = seed_b58.clone().into_bytes();
+        let mut bad_cksum = seed_b58.as_bytes().to_vec();
         let last = bad_cksum.len() - 1;
         bad_cksum[last] = if bad_cksum[last] == b'r' { b'p' } else { b'r' };
         let bad_cksum_str = String::from_utf8(bad_cksum).unwrap();
@@ -747,7 +747,7 @@ mod tests {
 
         let b58 = s1.to_base58();
         assert_eq!(Seed::from_base58(&b58).unwrap(), s1);
-        let mut bad = b58.into_bytes();
+        let mut bad = b58.as_bytes().to_vec();
         bad[4] = if bad[4] == b'r' { b'p' } else { b'r' };
         assert_eq!(
             Seed::from_base58(&String::from_utf8(bad).unwrap()),

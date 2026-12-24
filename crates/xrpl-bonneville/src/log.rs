@@ -941,7 +941,9 @@ impl Log {
         if roll {
             self.active = self.create_segment(clean_seq)?;
         }
-        let seg = self.seg(self.active).expect("active segment exists");
+        let seg = self.seg(self.active).ok_or_else(|| {
+            FlatStateError::corrupt(format!("active segment {} missing", self.active))
+        })?;
         Ok((seg.id, seg.len))
     }
 

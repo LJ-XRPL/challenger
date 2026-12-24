@@ -579,10 +579,24 @@ impl LakehouseReader {
                 let _ = tokio::fs::write(p, &raw).await;
             }
         }
-        let _version = u32::from_le_bytes(raw[t_off + 8..t_off + 12].try_into().unwrap());
-        let _base_seq = u32::from_le_bytes(raw[t_off + 12..t_off + 16].try_into().unwrap());
-        let count = u32::from_le_bytes(raw[t_off + 16..t_off + 20].try_into().unwrap()) as usize;
-        let dir_bytes = count * DIR_ENTRY_BYTES;
+        let _version = u32::from_le_bytes(
+            raw[t_off + 8..t_off + 12]
+                .try_into()
+                .map_err(|_| "CHALPACK footer truncated".to_string())?,
+        );
+        let _base_seq = u32::from_le_bytes(
+            raw[t_off + 12..t_off + 16]
+                .try_into()
+                .map_err(|_| "CHALPACK footer truncated".to_string())?,
+        );
+        let count = u32::from_le_bytes(
+            raw[t_off + 16..t_off + 20]
+                .try_into()
+                .map_err(|_| "CHALPACK footer truncated".to_string())?,
+        ) as usize;
+        let dir_bytes = count
+            .checked_mul(DIR_ENTRY_BYTES)
+            .ok_or_else(|| "CHALPACK directory size overflow".to_string())?;
         if t_off < dir_bytes {
             return Err("CHALPACK directory truncated".into());
         }
@@ -590,8 +604,16 @@ impl LakehouseReader {
         let mut slots = Vec::with_capacity(count);
         for i in 0..count {
             let p = dir_start + i * DIR_ENTRY_BYTES;
-            let off = u64::from_le_bytes(raw[p..p + 8].try_into().unwrap());
-            let len = u32::from_le_bytes(raw[p + 8..p + 12].try_into().unwrap());
+            let off = u64::from_le_bytes(
+                raw[p..p + 8]
+                    .try_into()
+                    .map_err(|_| "CHALPACK slot truncated".to_string())?,
+            );
+            let len = u32::from_le_bytes(
+                raw[p + 8..p + 12]
+                    .try_into()
+                    .map_err(|_| "CHALPACK slot truncated".to_string())?,
+            );
             slots.push((off, len));
         }
         {
@@ -834,7 +856,11 @@ impl LakehouseReader {
         let mut offsets = Vec::with_capacity(4097);
         for i in 0..4097 {
             let p = 16 + i * 4;
-            offsets.push(u32::from_le_bytes(raw[p..p + 4].try_into().unwrap()));
+            offsets.push(
+                raw.get(p..p + 4)
+                    .and_then(|s| s.try_into().ok())
+                    .map(u32::from_le_bytes)?,
+            );
         }
         let arc = Arc::new(offsets);
         self.tx_global_headers
@@ -890,9 +916,12 @@ impl LakehouseReader {
             if slice[off..off + 8] != p8[..] {
                 break;
             }
-            seqs.push(u32::from_le_bytes(
-                slice[off + 8..off + 12].try_into().unwrap(),
-            ));
+            seqs.push(
+                slice
+                    .get(off + 8..off + 12)
+                    .and_then(|s| s.try_into().ok())
+                    .map(u32::from_le_bytes)?,
+            );
             lo += 1;
         }
         for seq in seqs {
@@ -1581,8 +1610,16 @@ impl LakehouseReader {
         if &trailer[0..8] != b"CHALSTAT" {
             return Err("invalid CHALSTATE trailer".into());
         }
-        let index_offset = u64::from_le_bytes(trailer[24..32].try_into().unwrap());
-        let block_count = u32::from_le_bytes(trailer[32..36].try_into().unwrap()) as usize;
+        let index_offset = u64::from_le_bytes(
+            trailer[24..32]
+                .try_into()
+                .map_err(|_| "truncated CHALSTATE trailer".to_string())?,
+        );
+        let block_count = u32::from_le_bytes(
+            trailer[32..36]
+                .try_into()
+                .map_err(|_| "truncated CHALSTATE trailer".to_string())?,
+        ) as usize;
         if block_count == 0 {
             return Ok(Some(Vec::new()));
         }
@@ -1619,8 +1656,16 @@ impl LakehouseReader {
             let p = i * 44;
             let mut k = [0u8; 32];
             k.copy_from_slice(&raw_idx[p..p + 32]);
-            let off = u64::from_le_bytes(raw_idx[p + 32..p + 40].try_into().unwrap());
-            let len = u32::from_le_bytes(raw_idx[p + 40..p + 44].try_into().unwrap());
+            let off = u64::from_le_bytes(
+                raw_idx[p + 32..p + 40]
+                    .try_into()
+                    .map_err(|_| "truncated CHALSTATE index".to_string())?,
+            );
+            let len = u32::from_le_bytes(
+                raw_idx[p + 40..p + 44]
+                    .try_into()
+                    .map_err(|_| "truncated CHALSTATE index".to_string())?,
+            );
             out.push((k, off, len));
         }
         {
@@ -1926,8 +1971,11 @@ impl LakehouseReader {
                             return Err("truncated CHALSTATE entry header".into());
                         }
                         let k = &raw[p..p + 32];
-                        let vlen =
-                            u32::from_le_bytes(raw[p + 32..p + 36].try_into().unwrap()) as usize;
+                        let vlen = u32::from_le_bytes(
+                            raw[p + 32..p + 36]
+                                .try_into()
+                                .map_err(|_| "truncated CHALSTATE entry header".to_string())?,
+                        ) as usize;
                         let Some(val_end) = hdr_end.checked_add(vlen) else {
                             return Err("CHALSTATE entry value length overflow".into());
                         };
@@ -2031,8 +2079,11 @@ impl LakehouseReader {
                         }
                         let mut k = [0u8; 32];
                         k.copy_from_slice(&raw[p..p + 32]);
-                        let vlen =
-                            u32::from_le_bytes(raw[p + 32..p + 36].try_into().unwrap()) as usize;
+                        let vlen = u32::from_le_bytes(
+                            raw[p + 32..p + 36]
+                                .try_into()
+                                .map_err(|_| "truncated CHALSTATE entry header".to_string())?,
+                        ) as usize;
                         let Some(val_end) = hdr_end.checked_add(vlen) else {
                             return Err("CHALSTATE entry value length overflow".into());
                         };
@@ -2168,7 +2219,7 @@ impl LakehouseReader {
                 Value::String(hex::encode_upper(&sle_bytes)),
             );
         } else {
-            let sle_obj = decoded_sle.expect("decoded when !binary");
+            let sle_obj = decoded_sle.ok_or_else(|| "missing decoded SLE".to_string())?;
             let mut node_json = stobject_to_json(&sle_obj).map_err(|e| format!("SLE json: {e}"))?;
             if let Some(obj) = node_json.as_object_mut() {
                 obj.insert("index".to_owned(), Value::String(idx_upper));
@@ -3318,7 +3369,12 @@ impl LakehouseReader {
                     .ok()
                     .flatten()
                     .filter(|bl| bl.header.len() == 118)
-                    .map(|bl| u32::from_be_bytes(bl.header[112..116].try_into().unwrap()))
+                    .and_then(|bl| {
+                        bl.header
+                            .get(112..116)
+                            .and_then(|s| s.try_into().ok())
+                            .map(u32::from_be_bytes)
+                    })
                     .filter(|&t| t > 0)
                 {
                     amm_out.insert(

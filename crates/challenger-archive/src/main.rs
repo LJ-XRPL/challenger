@@ -327,7 +327,7 @@ fn build_store(cfg: &Config) -> Result<ObjectStore, String> {
         .r2_secret_key
         .clone()
         .ok_or("missing R2_SECRET_ACCESS_KEY")?;
-    Ok(ObjectStore::R2(R2Client::new(endpoint, bucket, ak, sk)))
+    Ok(ObjectStore::R2(R2Client::new(endpoint, bucket, ak, sk)?))
 }
 
 async fn fetch_ledger_rpc(
@@ -880,7 +880,11 @@ async fn main() -> Result<(), String> {
         let mut handles = Vec::with_capacity((seq_end - seq_start + 1) as usize);
 
         for seq in seq_start..=seq_end {
-            let permit = sem.clone().acquire_owned().await.unwrap();
+            let permit = sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|e| format!("worker semaphore closed: {e}"))?;
             let h = Arc::clone(&http);
             let rpcs = cfg.rpcs.clone();
             let bin = cfg.binary_mode;
@@ -1116,7 +1120,11 @@ async fn run_xrpla_bootstrap(
         if range.last < min_target || range.first > max_target {
             continue;
         }
-        let permit = sem.clone().acquire_owned().await.unwrap();
+        let permit = sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| format!("worker semaphore closed: {e}"))?;
         let cfg_c = cfg.clone();
         let store_c = store.clone();
         let http_c = http.clone();

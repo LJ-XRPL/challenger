@@ -151,7 +151,7 @@ fn write_secret_file(path: &Path, content: &str) {
     }
 }
 
-pub fn load_or_create_auth_token_at(path: &Path) -> String {
+pub fn load_or_create_auth_token_at(path: &Path) -> Result<String, String> {
     if let Ok(raw) = std::fs::read_to_string(path) {
         let trimmed = raw.trim().to_ascii_lowercase();
         if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -160,14 +160,15 @@ pub fn load_or_create_auth_token_at(path: &Path) -> String {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
             }
-            return trimmed;
+            return Ok(trimmed);
         }
     }
     let mut raw = [0u8; 32];
-    openssl::rand::rand_bytes(&mut raw).expect("CSPRNG failure generating light-client auth_token");
+    openssl::rand::rand_bytes(&mut raw)
+        .map_err(|e| format!("CSPRNG failure generating light-client auth_token: {e}"))?;
     let token = hex::encode(raw);
     write_secret_file(path, &token);
-    token
+    Ok(token)
 }
 
 /// Strips ANSI/OSC/CSI escape sequences and all C0/DEL/C1 control characters
@@ -247,12 +248,12 @@ pub(crate) fn sanitize_terminal_text(s: &str, max_chars: usize) -> String {
     out.trim().to_owned()
 }
 
-pub fn load_or_create_identity(override_callsign: Option<&str>) -> NodeIdentity {
+pub fn load_or_create_identity(override_callsign: Option<&str>) -> Result<NodeIdentity, String> {
     let path = identity_path();
     let share_dir = data_share_dir();
     let shared_node_id_path = share_dir.as_ref().map(|d| d.join("node_id"));
 
-    let mut ident = path
+    let mut ident = match path
         .as_ref()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str::<NodeIdentity>(&s).ok())
@@ -269,11 +270,12 @@ pub fn load_or_create_identity(override_callsign: Option<&str>) -> NodeIdentity 
                 callsign,
                 auth_token: String::new(),
             })
-        })
-        .unwrap_or_else(|| {
+        }) {
+        Some(existing) => existing,
+        None => {
             let mut raw = [0u8; 8];
             openssl::rand::rand_bytes(&mut raw)
-                .expect("CSPRNG failure generating light-client node_id");
+                .map_err(|e| format!("CSPRNG failure generating light-client node_id: {e}"))?;
             let node_id = hex::encode(raw);
             let callsign = generate_callsign(&node_id);
             NodeIdentity {
@@ -281,7 +283,8 @@ pub fn load_or_create_identity(override_callsign: Option<&str>) -> NodeIdentity 
                 callsign,
                 auth_token: String::new(),
             }
-        });
+        }
+    };
 
     ident.callsign = {
         let clean = sanitize_terminal_text(&ident.callsign, 28);
@@ -302,12 +305,12 @@ pub fn load_or_create_identity(override_callsign: Option<&str>) -> NodeIdentity 
     ident.auth_token = match share_dir {
         Some(dir) => {
             write_secret_file(&dir.join("node_id"), &ident.node_id);
-            load_or_create_auth_token_at(&dir.join("auth_token"))
+            load_or_create_auth_token_at(&dir.join("auth_token"))?
         }
         None => {
             let mut raw = [0u8; 32];
             openssl::rand::rand_bytes(&mut raw)
-                .expect("CSPRNG failure generating ephemeral auth_token");
+                .map_err(|e| format!("CSPRNG failure generating ephemeral auth_token: {e}"))?;
             hex::encode(raw)
         }
     };
@@ -320,7 +323,7 @@ pub fn load_or_create_identity(override_callsign: Option<&str>) -> NodeIdentity 
             let _ = std::fs::write(p, json);
         }
     }
-    ident
+    Ok(ident)
 }
 
 pub async fn claim_pair_code_and_save(raw_code: &str) -> Result<NodeIdentity, String> {

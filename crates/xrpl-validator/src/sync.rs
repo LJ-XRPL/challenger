@@ -276,7 +276,14 @@ pub fn reply_from_snapshot(
                 },
             }
         }
-        TMLedgerInfoType::LiTsCandidate => unreachable!(),
+        TMLedgerInfoType::LiTsCandidate => TMLedgerData {
+            ledger_hash: hash,
+            ledger_seq: seq,
+            info_type: req.itype,
+            nodes: Vec::new(),
+            request_cookie: cookie,
+            error: Some(TMReplyError::ReNoNode),
+        },
     }
 }
 
@@ -1517,7 +1524,7 @@ impl SyncEngine {
                 }
                 Ok(None)
             }
-            TMLedgerInfoType::LiTsCandidate => unreachable!(),
+            TMLedgerInfoType::LiTsCandidate => Ok(None),
         }
     }
 
@@ -2033,7 +2040,9 @@ impl SyncEngine {
         }
 
         if is_complete {
-            let mut completed = self.pending_tx_sets.remove(&hash).expect("checked");
+            let Some(mut completed) = self.pending_tx_sets.remove(&hash) else {
+                return Ok(None);
+            };
             self.have_set_peers.remove(&hash);
             completed.map.set_immutable();
             if completed.map.root_hash256() != hash {

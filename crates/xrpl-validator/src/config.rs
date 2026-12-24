@@ -340,9 +340,10 @@ impl InitArgs {
                 "--peer-tls" => {
                     if let Some(next) = iter.peek() {
                         if !next.starts_with('-') {
-                            let val = iter.next().expect("peeked");
-                            parsed.peer_tls = parse_transport_mode(&val, "--peer-tls")?;
-                            continue;
+                            if let Some(val) = iter.next() {
+                                parsed.peer_tls = parse_transport_mode(&val, "--peer-tls")?;
+                                continue;
+                            }
                         }
                     }
                     parsed.peer_tls = TransportMode::Tls;
@@ -354,9 +355,10 @@ impl InitArgs {
                 "--cluster" => {
                     if let Some(next) = iter.peek() {
                         if !next.starts_with('-') {
-                            let val = iter.next().expect("peeked");
-                            parsed.cluster = parse_positive_quorum(&val)?;
-                            continue;
+                            if let Some(val) = iter.next() {
+                                parsed.cluster = parse_positive_quorum(&val)?;
+                                continue;
+                            }
                         }
                     }
                     parsed.cluster = 5;

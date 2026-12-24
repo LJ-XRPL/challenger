@@ -142,15 +142,27 @@ pub fn decode_footer(pack_bytes: &[u8]) -> Result<PackFooter, String> {
     if &t[0..8] != PACK_MAGIC {
         return Err("invalid CHALPACK magic".into());
     }
-    let version = u32::from_le_bytes(t[8..12].try_into().unwrap());
+    let version = u32::from_le_bytes(
+        t[8..12]
+            .try_into()
+            .map_err(|_| "CHALPACK trailer truncated".to_string())?,
+    );
     if version != PACK_VERSION_ZSTD
         && version != PACK_VERSION_GZIP
         && version != PACK_VERSION_ZSTD_DICT
     {
         return Err(format!("unsupported CHALPACK version {version}"));
     }
-    let base_seq = u32::from_le_bytes(t[12..16].try_into().unwrap());
-    let count = u32::from_le_bytes(t[16..20].try_into().unwrap());
+    let base_seq = u32::from_le_bytes(
+        t[12..16]
+            .try_into()
+            .map_err(|_| "CHALPACK trailer truncated".to_string())?,
+    );
+    let count = u32::from_le_bytes(
+        t[16..20]
+            .try_into()
+            .map_err(|_| "CHALPACK trailer truncated".to_string())?,
+    );
     let dir_bytes = (count as usize)
         .checked_mul(DIR_ENTRY_BYTES)
         .ok_or_else(|| "CHALPACK directory size overflow".to_string())?;
@@ -164,8 +176,16 @@ pub fn decode_footer(pack_bytes: &[u8]) -> Result<PackFooter, String> {
     let mut slots = Vec::with_capacity((count as usize).min(65_536));
     for i in 0..(count as usize) {
         let p = dir_start + i * DIR_ENTRY_BYTES;
-        let offset = u64::from_le_bytes(pack_bytes[p..p + 8].try_into().unwrap());
-        let len = u32::from_le_bytes(pack_bytes[p + 8..p + 12].try_into().unwrap());
+        let offset = u64::from_le_bytes(
+            pack_bytes[p..p + 8]
+                .try_into()
+                .map_err(|_| "CHALPACK directory truncated".to_string())?,
+        );
+        let len = u32::from_le_bytes(
+            pack_bytes[p + 8..p + 12]
+                .try_into()
+                .map_err(|_| "CHALPACK directory truncated".to_string())?,
+        );
         slots.push(DirSlot { offset, len });
     }
     Ok(PackFooter {

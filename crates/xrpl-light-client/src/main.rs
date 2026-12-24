@@ -155,7 +155,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut rpc_listen: SocketAddr = "127.0.0.1:5005".parse().expect("valid default loopback");
+    let mut rpc_listen: SocketAddr = SocketAddr::from(([127, 0, 0, 1], 5005));
     let mut network = Network::Mainnet;
     let mut peers: Vec<String> = Vec::new();
     let mut unl_url: Option<String> = None;
@@ -229,16 +229,17 @@ OPTIONS:
             "--wallet-ws" => {
                 let default_addr: SocketAddr = wallet_ws::DEFAULT_WALLET_WS_ADDR
                     .parse()
-                    .expect("valid default wallet ws addr");
+                    .map_err(|e| format!("invalid default wallet ws addr: {e}"))?;
                 if let Some(next) = args.peek() {
                     if !next.as_ref().starts_with('-') {
-                        let v = args.next().unwrap();
-                        let v_str = v.as_ref();
-                        wallet_ws = Some(
-                            v_str
-                                .parse()
-                                .map_err(|e| format!("invalid --wallet-ws '{v_str}': {e}"))?,
-                        );
+                        if let Some(v) = args.next() {
+                            let v_str = v.as_ref();
+                            wallet_ws = Some(
+                                v_str
+                                    .parse()
+                                    .map_err(|e| format!("invalid --wallet-ws '{v_str}': {e}"))?,
+                            );
+                        }
                     } else {
                         wallet_ws = Some(default_addr);
                     }
@@ -793,26 +794,39 @@ async fn main() {
             .init();
     }
 
-    let verifier =
-        LightVerifier::new(&config.publisher_key).expect("invalid pinned UNL publisher public key");
+    let verifier = match LightVerifier::new(&config.publisher_key) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: invalid UNL publisher public key: {e}");
+            std::process::exit(2);
+        }
+    };
 
     let priv_key = NodePrivateKey::from_secret_key(SecretKey::random());
-    let pub_key = priv_key
-        .derive_public_key(KeyType::Secp256k1)
-        .expect("derive secp256k1 pubkey");
+    let pub_key = match priv_key.derive_public_key(KeyType::Secp256k1) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("error: failed to derive secp256k1 pubkey: {e}");
+            std::process::exit(1);
+        }
+    };
     let mut overlay_cfg = OverlayConfig::new(
         pub_key,
         priv_key,
-        "127.0.0.1:0".parse().expect("loopback ephemeral addr"),
+        SocketAddr::from(([127, 0, 0, 1], 0)),
     );
     overlay_cfg.network_id = config.network.network_id();
     overlay_cfg.transport_mode = TransportMode::Tls;
     overlay_cfg.max_peers = config.max_peers;
     overlay_cfg.user_agent = "challenger-light/0.1.0".to_owned();
 
-    let (overlay, event_rx) = OverlayManager::start(overlay_cfg)
-        .await
-        .expect("failed to start XRPL overlay");
+    let (overlay, event_rx) = match OverlayManager::start(overlay_cfg).await {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: failed to start XRPL overlay: {e}");
+            std::process::exit(1);
+        }
+    };
 
     let proposer = match stateless::StatelessProposer::new(
         config.stateless_propose,
@@ -831,7 +845,13 @@ async fn main() {
         None
     };
 
-    let identity = tui::load_or_create_identity(config.callsign.as_deref());
+    let identity = match tui::load_or_create_identity(config.callsign.as_deref()) {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    };
     let (ledger_tx, _) = tokio::sync::broadcast::channel(64);
     let (account_objects_sem, object_proof_sem) = wallet_ws::new_wallet_semaphores();
     let mesh_metrics = Arc::new(mesh_relay::MeshMetrics::from_config(&config.mesh));
@@ -937,9 +957,16 @@ async fn main() {
         .layer(DefaultBodyLimit::max(256 * 1024))
         .with_state(Arc::clone(&state));
 
-    let listener = tokio::net::TcpListener::bind(config.rpc_listen)
-        .await
-        .expect("failed to bind local JSON-RPC listener");
+    let listener = match tokio::net::TcpListener::bind(config.rpc_listen).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!(
+                "error: failed to bind local JSON-RPC listener {}: {e}",
+                config.rpc_listen
+            );
+            std::process::exit(1);
+        }
+    };
     let rpc_url = format!("http://{}", config.rpc_listen);
 
     if let Some(ws_addr) = config.wallet_ws {
@@ -1025,9 +1052,10 @@ async fn main() {
         "challenger-light zero-trust local JSON-RPC ready"
     );
 
-    axum::serve(listener, app)
-        .await
-        .expect("local JSON-RPC server failed");
+    if let Err(e) = axum::serve(listener, app).await {
+        eprintln!("error: local JSON-RPC server failed: {e}");
+        std::process::exit(1);
+    }
 }
 
 fn unl_fetch_sleep_duration(
@@ -3363,7 +3391,10 @@ fn rpc_err(code: &str, message: &str) -> Response {
 
 fn json_response(status: StatusCode, body: Value) -> Response {
     let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    headers.insert(
+        header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
     (status, headers, body.to_string()).into_response()
 }
 
@@ -3547,13 +3578,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("challenger-light-test-{}", hex::encode(raw)));
         let token_path = dir.join("auth_token");
 
-        let t1 = tui::load_or_create_auth_token_at(&token_path);
+        let t1 = tui::load_or_create_auth_token_at(&token_path).unwrap();
         assert_eq!(t1.len(), 64);
         assert!(t1
             .chars()
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
 
-        let t2 = tui::load_or_create_auth_token_at(&token_path);
+        let t2 = tui::load_or_create_auth_token_at(&token_path).unwrap();
         assert_eq!(t1, t2);
 
         #[cfg(unix)]

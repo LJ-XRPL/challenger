@@ -397,14 +397,22 @@ fn decode_chalstate_all_with_limit(
         return Err("invalid CHALSTATE magic".into());
     }
     let entry_count = usize::try_from(u64::from_le_bytes(
-        blob[t_off + 16..t_off + 24].try_into().unwrap(),
+        blob[t_off + 16..t_off + 24]
+            .try_into()
+            .map_err(|_| "CHALSTATE trailer truncated".to_string())?,
     ))
     .map_err(|_| "CHALSTATE entry_count overflow".to_string())?;
     let index_offset = usize::try_from(u64::from_le_bytes(
-        blob[t_off + 24..t_off + 32].try_into().unwrap(),
+        blob[t_off + 24..t_off + 32]
+            .try_into()
+            .map_err(|_| "CHALSTATE trailer truncated".to_string())?,
     ))
     .map_err(|_| "CHALSTATE index_offset overflow".to_string())?;
-    let block_count = u32::from_le_bytes(blob[t_off + 32..t_off + 36].try_into().unwrap()) as usize;
+    let block_count = u32::from_le_bytes(
+        blob[t_off + 32..t_off + 36]
+            .try_into()
+            .map_err(|_| "CHALSTATE trailer truncated".to_string())?,
+    ) as usize;
     if block_count > MAX_ARCHIVE_BLOCKS {
         return Err(format!(
             "CHALSTATE block_count {block_count} exceeds limit {MAX_ARCHIVE_BLOCKS}"
@@ -425,9 +433,17 @@ fn decode_chalstate_all_with_limit(
     let mut prev_end = 0usize;
     for i in 0..block_count {
         let p = index_offset + i * 44;
-        let off = usize::try_from(u64::from_le_bytes(blob[p + 32..p + 40].try_into().unwrap()))
-            .map_err(|_| "CHALSTATE block offset overflow".to_string())?;
-        let len = u32::from_le_bytes(blob[p + 40..p + 44].try_into().unwrap()) as usize;
+        let off = usize::try_from(u64::from_le_bytes(
+            blob[p + 32..p + 40]
+                .try_into()
+                .map_err(|_| "CHALSTATE index entry truncated".to_string())?,
+        ))
+        .map_err(|_| "CHALSTATE block offset overflow".to_string())?;
+        let len = u32::from_le_bytes(
+            blob[p + 40..p + 44]
+                .try_into()
+                .map_err(|_| "CHALSTATE index entry truncated".to_string())?,
+        ) as usize;
         let end = off
             .checked_add(len)
             .ok_or_else(|| "CHALSTATE block range overflow".to_string())?;
@@ -456,7 +472,11 @@ fn decode_chalstate_all_with_limit(
             while p + 36 <= raw.len() {
                 let mut k = [0u8; 32];
                 k.copy_from_slice(&raw[p..p + 32]);
-                let vlen = u32::from_le_bytes(raw[p + 32..p + 36].try_into().unwrap()) as usize;
+                let vlen = u32::from_le_bytes(
+                    raw[p + 32..p + 36]
+                        .try_into()
+                        .map_err(|_| "truncated CHALSTATE block record".to_string())?,
+                ) as usize;
                 p += 36;
                 if vlen > raw.len().saturating_sub(p) {
                     return Err("truncated CHALSTATE block record".into());
@@ -618,8 +638,16 @@ fn decode_cpack_to_ops_with_limit(
     if &pack[t_off..t_off + 8] != PACK_MAGIC {
         return Err("invalid CHALPACK magic".into());
     }
-    let base_seq = u32::from_le_bytes(pack[t_off + 12..t_off + 16].try_into().unwrap());
-    let count = u32::from_le_bytes(pack[t_off + 16..t_off + 20].try_into().unwrap()) as usize;
+    let base_seq = u32::from_le_bytes(
+        pack[t_off + 12..t_off + 16]
+            .try_into()
+            .map_err(|_| "CHALPACK trailer truncated".to_string())?,
+    );
+    let count = u32::from_le_bytes(
+        pack[t_off + 16..t_off + 20]
+            .try_into()
+            .map_err(|_| "CHALPACK trailer truncated".to_string())?,
+    ) as usize;
     if count > MAX_ARCHIVE_BLOCKS {
         return Err(format!(
             "CHALPACK count {count} exceeds limit {MAX_ARCHIVE_BLOCKS}"
@@ -635,9 +663,17 @@ fn decode_cpack_to_ops_with_limit(
     let mut spans: Vec<(usize, usize, u32)> = Vec::with_capacity(count);
     for i in 0..count {
         let p = dir_start + i * DIR_ENTRY_BYTES;
-        let off = usize::try_from(u64::from_le_bytes(pack[p..p + 8].try_into().unwrap()))
-            .map_err(|_| "CHALPACK slot offset overflow".to_string())?;
-        let len = u32::from_le_bytes(pack[p + 8..p + 12].try_into().unwrap()) as usize;
+        let off = usize::try_from(u64::from_le_bytes(
+            pack[p..p + 8]
+                .try_into()
+                .map_err(|_| "CHALPACK directory entry truncated".to_string())?,
+        ))
+        .map_err(|_| "CHALPACK slot offset overflow".to_string())?;
+        let len = u32::from_le_bytes(
+            pack[p + 8..p + 12]
+                .try_into()
+                .map_err(|_| "CHALPACK directory entry truncated".to_string())?,
+        ) as usize;
         if len > 0 {
             let end = off
                 .checked_add(len)

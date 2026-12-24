@@ -100,7 +100,7 @@ impl Default for MeshConfig {
             enabled: false,
             listen: DEFAULT_MESH_LISTEN
                 .parse()
-                .expect("valid default mesh listen addr"),
+                .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 8080))),
             public_url: None,
             region: None,
         }

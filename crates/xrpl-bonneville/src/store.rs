@@ -981,9 +981,11 @@ impl FlatState {
             let op_hit = hit.map(|(l, k, _)| (l, k));
             match value {
                 Some(_) => {
+                    let h = hash
+                        .ok_or_else(|| FlatStateError::corrupt("missing leaf hash for put"))?;
                     ops.push(LeafOp {
                         key: *key,
-                        new: Some((hash.expect("hash for put"), dummy_loc)),
+                        new: Some((h, dummy_loc)),
                         hit: op_hit,
                     });
                 }
@@ -1400,11 +1402,9 @@ impl FlatState {
                 if n == shared_root {
                     // A ledger without state changes shares its root with the next
                     // one: hand the index entry over instead of dropping it.
-                    versions
-                        .front_mut()
-                        .expect("next version")
-                        .created_inner
-                        .push(n);
+                    if let Some(next) = versions.front_mut() {
+                        next.created_inner.push(n);
+                    }
                     continue;
                 }
                 index.remove_inner(arena, n);
@@ -1667,9 +1667,11 @@ impl FlatState {
                     let n = encode_record(&mut buf, 0, key, seq, blob);
                     let loc = Loc::new(seg, off, n);
                     live_added += n as u64;
+                    let h = hash
+                        .ok_or_else(|| FlatStateError::corrupt("missing leaf hash for put"))?;
                     ops.push(LeafOp {
                         key: *key,
-                        new: Some((hash.expect("hash for put"), loc)),
+                        new: Some((h, loc)),
                         hit: op_hit,
                     });
                     undo.push((*key, prev.unwrap_or(Loc::NONE)));
@@ -1781,7 +1783,10 @@ impl FlatState {
 
         // Publish.
         if batch_len > 0 {
-            let s = self.log.seg_mut(seg).expect("reserved segment");
+            let s = self
+                .log
+                .seg_mut(seg)
+                .ok_or_else(|| FlatStateError::corrupt(format!("reserved segment {seg} missing")))?;
             s.len = end;
             s.live_bytes += live_added;
             s.tomb_bytes += tomb_added;
@@ -1931,7 +1936,10 @@ impl FlatState {
                     // Seal this segment and continue in a fresh one.
                     self.log.write_at(seg, flushed, &buf)?;
                     buf.clear();
-                    let s = self.log.seg_mut(seg).expect("bulk segment");
+                    let s = self
+                        .log
+                        .seg_mut(seg)
+                        .ok_or_else(|| FlatStateError::corrupt(format!("bulk segment {seg} missing")))?;
                     s.len = off;
                     s.live_bytes = seg_live;
                     seg = self.log.create_segment(seq)?;
@@ -1959,11 +1967,14 @@ impl FlatState {
         }
         self.log.write_at(seg, flushed, &buf)?;
         drop(buf);
-        let s = self.log.seg_mut(seg).expect("bulk segment");
+        let s = self
+            .log
+            .seg_mut(seg)
+            .ok_or_else(|| FlatStateError::corrupt(format!("bulk segment {seg} missing")))?;
         s.len = off;
         s.live_bytes = seg_live;
 
-        let built = builder.finish(&mut self.arena);
+        let built = builder.finish(&mut self.arena)?;
         let root_hash = self.hash_of_root(built.root);
         if let Some(expected) = expected_root {
             if expected != root_hash {

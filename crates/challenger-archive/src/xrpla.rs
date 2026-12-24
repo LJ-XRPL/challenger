@@ -245,22 +245,25 @@ pub async fn fetch_xrpp_segment(
 }
 
 fn le_u16(d: &[u8], at: usize) -> Result<u16, String> {
-    if at + 2 > d.len() {
-        return Err("truncated u16".into());
-    }
-    Ok(u16::from_le_bytes(d[at..at + 2].try_into().unwrap()))
+    let end = at.checked_add(2).ok_or_else(|| "truncated u16".to_string())?;
+    d.get(at..end)
+        .and_then(|s| s.try_into().ok())
+        .map(u16::from_le_bytes)
+        .ok_or_else(|| "truncated u16".into())
 }
 fn le_u32(d: &[u8], at: usize) -> Result<u32, String> {
-    if at + 4 > d.len() {
-        return Err("truncated u32".into());
-    }
-    Ok(u32::from_le_bytes(d[at..at + 4].try_into().unwrap()))
+    let end = at.checked_add(4).ok_or_else(|| "truncated u32".to_string())?;
+    d.get(at..end)
+        .and_then(|s| s.try_into().ok())
+        .map(u32::from_le_bytes)
+        .ok_or_else(|| "truncated u32".into())
 }
 fn le_u64(d: &[u8], at: usize) -> Result<u64, String> {
-    if at + 8 > d.len() {
-        return Err("truncated u64".into());
-    }
-    Ok(u64::from_le_bytes(d[at..at + 8].try_into().unwrap()))
+    let end = at.checked_add(8).ok_or_else(|| "truncated u64".to_string())?;
+    d.get(at..end)
+        .and_then(|s| s.try_into().ok())
+        .map(u64::from_le_bytes)
+        .ok_or_else(|| "truncated u64".into())
 }
 
 fn parse_xrpp_directory(
@@ -734,7 +737,9 @@ impl ViewCache {
             self.bytes = next_bytes;
             self.entries.insert(key, vec![usize::MAX; hlen]);
         }
-        Ok(self.entries.get_mut(&key).expect("just inserted"))
+        self.entries
+            .get_mut(&key)
+            .ok_or_else(|| "XRPH view cache missing entry".to_string())
     }
 }
 

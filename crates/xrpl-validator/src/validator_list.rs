@@ -202,7 +202,13 @@ impl ValidatorList {
                 }
                 return Err("invalid list signature encoding");
             };
-            if !manifest.signing.unwrap().verify(&raw, &sig) {
+            let Some(signing) = manifest.signing else {
+                if multi {
+                    continue;
+                }
+                return Err("missing publisher signing key");
+            };
+            if !signing.verify(&raw, &sig) {
                 if multi {
                     continue;
                 }

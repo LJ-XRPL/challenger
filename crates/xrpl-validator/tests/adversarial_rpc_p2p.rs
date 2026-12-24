@@ -1244,3 +1244,185 @@ async fn bonneville_open_ledger_current_state_rpcs_and_historical_fail_fast() {
     running.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+// ============================================================================
+// Probe 6: /api/telemetry Burst Scraping & Slow-Reader / Stalled TCP Isolation
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn probe_6_telemetry_burst_and_slow_reader_p2p_isolation() {
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir_guard = TempDirGuard(temp_dir("probe6_tel_slow"));
+    let dir = &dir_guard.0;
+    let ini = format!(
+        "[server]\nport_rpc\n[port_rpc]\nip = 127.0.0.1\nport = 5005\nprotocol = http\nadmin = 127.0.0.1\n\
+         [node_db]\ntype = bonneville\npath = {}/nodes\n[database_path]\n{}/db\n",
+        dir.display(),
+        dir.display()
+    );
+    let mut cfg = ValidatorConfig::from_ini_str(&ini, dir).unwrap();
+    cfg.rpc_addr.as_mut().unwrap().set_port(0);
+    cfg.peer_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.standalone = true;
+    cfg.start_fresh = true;
+
+    let running = ValidatorNode::start(cfg).await.unwrap();
+    let rpc_addr = running.handle().rpc_addr().expect("RPC listener bound");
+    let peer_addr = running.handle().peer_addr();
+
+    let probe_res = tokio::spawn(async move {
+        // 1. Burst-scrape /api/telemetry concurrently (32 parallel requests) with bounded
+        //    deadlines and verify HTTP 200 + valid JSON without stalling the validator.
+        let burst_start = std::time::Instant::now();
+        let mut burst_tasks = Vec::with_capacity(32);
+        for _ in 0..32 {
+            burst_tasks.push(tokio::spawn(async move {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    raw_http_bytes(
+                        rpc_addr,
+                        b"GET /api/telemetry HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                    ),
+                )
+                .await
+                .expect("burst /api/telemetry timed out")
+            }));
+        }
+        for task in burst_tasks {
+            let (status, _head, body) = task
+                .await
+                .expect("telemetry task join")
+                .expect("telemetry HTTP response");
+            assert_eq!(status, 200, "burst /api/telemetry must return 200");
+            let parsed: Value =
+                serde_json::from_slice(&body).expect("/api/telemetry must return valid JSON");
+            assert!(
+                parsed.is_object(),
+                "/api/telemetry payload must be a JSON object"
+            );
+        }
+        assert!(
+            burst_start.elapsed() < Duration::from_secs(5),
+            "32-way /api/telemetry burst stalled: {:?}",
+            burst_start.elapsed()
+        );
+
+        // 2. Open stalled P2P sockets and slow-reader RPC sockets that pipeline multiple
+        //    keep-alive requests without reading any response bytes (inducing real backpressure).
+        let mut stalled_peers = Vec::new();
+        for _ in 0..8 {
+            let mut s = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(peer_addr))
+                .await
+                .expect("stalled peer connect timed out")
+                .expect("connect stalled peer");
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                s.write_all(b"GET / HTTP/1.1\r\nUpgrade: RTXP/2.0\r\nConnection: Upgrade\r\n"),
+            )
+            .await;
+            stalled_peers.push(s);
+        }
+
+        let pipelined_telemetry =
+            b"GET /api/telemetry HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+                .repeat(32);
+        let mut stalled_rpc_readers = Vec::new();
+        for _ in 0..4 {
+            let mut s = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(rpc_addr))
+                .await
+                .expect("slow RPC reader connect timed out")
+                .expect("connect slow RPC reader");
+            let _ = tokio::time::timeout(Duration::from_secs(2), s.write_all(&pipelined_telemetry))
+                .await;
+            stalled_rpc_readers.push(s);
+        }
+
+        // While slow readers and stalled P2P sockets remain open, healthy RPC and P2P connections
+        // must remain responsive and return valid application-level replies.
+        tokio::time::timeout(Duration::from_secs(5), assert_server_healthy(rpc_addr))
+            .await
+            .expect("healthy RPC timed out under slow-reader load");
+        let (status, _head, body) = tokio::time::timeout(
+            Duration::from_secs(5),
+            raw_http_bytes(
+                rpc_addr,
+                b"GET /api/telemetry HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            ),
+        )
+        .await
+        .expect("healthy /api/telemetry timed out under slow-reader load")
+        .expect("healthy /api/telemetry under slow-reader load");
+        assert_eq!(status, 200);
+        assert!(serde_json::from_slice::<Value>(&body).is_ok());
+
+        let healthy_tcp =
+            tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(peer_addr))
+                .await
+                .expect("healthy peer connect timed out")
+                .expect("healthy peer connect failed");
+        let mut tls_builder =
+            openssl::ssl::SslConnector::builder(openssl::ssl::SslMethod::tls())
+                .expect("TLS connector builder");
+        tls_builder.set_verify(openssl::ssl::SslVerifyMode::NONE);
+        let ssl = tls_builder
+            .build()
+            .configure()
+            .expect("TLS configure")
+            .verify_hostname(false)
+            .into_ssl("127.0.0.1")
+            .expect("into_ssl");
+        let mut healthy_peer =
+            tokio_openssl::SslStream::new(ssl, healthy_tcp).expect("SslStream::new");
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            std::pin::Pin::new(&mut healthy_peer).connect(),
+        )
+        .await
+        .expect("healthy peer TLS handshake timed out")
+        .expect("healthy peer TLS handshake failed");
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            healthy_peer.write_all(
+                b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: XRPL/2.2\r\nConnection: Upgrade\r\n\r\n",
+            ),
+        )
+        .await
+        .expect("healthy peer write timed out")
+        .expect("healthy peer write");
+        tokio::time::timeout(Duration::from_secs(2), healthy_peer.flush())
+            .await
+            .expect("healthy peer flush timed out")
+            .expect("healthy peer flush");
+        let mut peer_resp = [0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(2), healthy_peer.read(&mut peer_resp))
+            .await
+            .expect("healthy peer response timed out")
+            .expect("healthy peer read failed");
+        let reply = std::str::from_utf8(&peer_resp[..n]).expect("valid UTF-8 P2P HTTP reply");
+        assert!(
+            reply.starts_with("HTTP/1.1 "),
+            "expected HTTP/1.1 reply from P2P listener over TLS, got: {reply:?}"
+        );
+        drop(healthy_peer);
+
+        drop(stalled_rpc_readers);
+        drop(stalled_peers);
+    })
+    .await;
+
+    let shutdown_res = running.shutdown().await;
+    drop(dir_guard);
+    shutdown_res.unwrap();
+    if let Err(err) = probe_res {
+        if err.is_panic() {
+            std::panic::resume_unwind(err.into_panic());
+        }
+        panic!("probe_6 task failed: {err}");
+    }
+}

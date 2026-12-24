@@ -480,7 +480,9 @@ fn validate_version_trees(arena: &Arena, versions: &VecDeque<Version>) -> bool {
             let depth_after_top = stack.len();
             let mut pushed: Option<Frame> = None;
             {
-                let top = stack.last_mut().expect("non-empty DFS stack");
+                let Some(top) = stack.last_mut() else {
+                    break;
+                };
                 let view = arena.inner(top.node);
                 while top.mask != 0 {
                     let b = top.mask.trailing_zeros();
@@ -525,7 +527,9 @@ fn validate_version_trees(arena: &Arena, versions: &VecDeque<Version>) -> bool {
                 stack.push(frame);
                 continue;
             }
-            let done = stack.pop().expect("non-empty DFS stack");
+            let Some(done) = stack.pop() else {
+                break;
+            };
             let h = done.max_child_h + 1;
             if usize::from(h) > MAX_DEPTH {
                 return false;

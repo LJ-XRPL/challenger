@@ -351,7 +351,11 @@ pub async fn run_build_tx_global(
                         raw.len()
                     ));
                 }
-                let count = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+                let count = u32::from_le_bytes(
+                    raw[8..12]
+                        .try_into()
+                        .map_err(|_| format!("tx_idx_v3/{b:09}.txfp.zst: truncated count"))?,
+                ) as usize;
                 let expected_len = count
                     .checked_mul(12)
                     .and_then(|n| n.checked_add(12))
@@ -477,7 +481,11 @@ pub async fn run_build_tx_global(
                     let p = i * 12;
                     let mut p8 = [0u8; 8];
                     p8.copy_from_slice(&bytes[p..p + 8]);
-                    let seq = u32::from_le_bytes(bytes[p + 8..p + 12].try_into().unwrap());
+                    let seq = u32::from_le_bytes(
+                        bytes[p + 8..p + 12]
+                            .try_into()
+                            .map_err(|_| "truncated scatter record".to_string())?,
+                    );
                     recs.push((p8, seq));
                 }
                 recs.par_sort_unstable();

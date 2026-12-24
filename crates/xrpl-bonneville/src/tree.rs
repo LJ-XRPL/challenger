@@ -12,6 +12,7 @@
 use rayon::prelude::*;
 
 use crate::arena::{Arena, Slot, NIL};
+use crate::error::FlatStateError;
 use crate::log::Loc;
 use crate::util::{common_nibbles, mask_key, nibble, set_nibble};
 use crate::{Hash, Key};
@@ -538,7 +539,9 @@ impl BulkBuilder {
         }
         self.stack[depth][nibble(key, depth)] = Slot::Leaf(leaf);
         while self.stack.len() - 1 > lcp_next {
-            let frame = self.stack.pop().expect("non-empty stack");
+            let Some(frame) = self.stack.pop() else {
+                break;
+            };
             let d = self.stack.len();
             let n = arena.alloc_inner(&frame);
             self.dirty[d].push(n);
@@ -548,12 +551,16 @@ impl BulkBuilder {
     }
 
     /// Finishes the tree and hashes every inner node.
-    pub(crate) fn finish(mut self, arena: &mut Arena) -> Built {
+    pub(crate) fn finish(mut self, arena: &mut Arena) -> Result<Built, FlatStateError> {
         if let Some((key, leaf)) = self.pending.take() {
             self.place(arena, &key, leaf, 0);
         }
         debug_assert_eq!(self.stack.len(), 1);
-        let root_frame = self.stack.pop().expect("root frame");
+        let Some(root_frame) = self.stack.pop() else {
+            return Err(FlatStateError::corrupt(
+                "bulk tree builder finished with empty root stack",
+            ));
+        };
         let root = if root_frame.iter().all(|s| *s == Slot::Empty) {
             NIL
         } else {
@@ -563,11 +570,11 @@ impl BulkBuilder {
             n
         };
         arena.rehash(&self.dirty);
-        Built {
+        Ok(Built {
             root,
             leaves: self.leaves,
             inner: self.inner,
-        }
+        })
     }
 }
 
@@ -718,7 +725,7 @@ mod tests {
                 builder.push(&mut arena, *k, l);
                 reference.insert(*k, v.into_bytes()).unwrap();
             }
-            let built = builder.finish(&mut arena);
+            let built = builder.finish(&mut arena).expect("bulk finish");
             let got = if built.root == NIL {
                 [0u8; 32]
             } else {

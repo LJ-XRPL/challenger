@@ -10,7 +10,9 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
+arbitrary = "1"
 bytes = "1"
+crc32c = "0.6"
 libfuzzer-sys = "0.4"
 serde_json = "1"
 xrpl-codec = { path = "../../xrpl-codec" }
@@ -70,4 +72,9 @@ doc = false
 [[bin]]
 name = "fuzz_rpc"
 path = "fuzz_targets/fuzz_rpc.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_txrr2"
+path = "fuzz_targets/fuzz_txrr2.rs"
 doc = false

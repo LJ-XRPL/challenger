@@ -249,7 +249,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str> + Into<String>,
 {
-    let mut listen: SocketAddr = "0.0.0.0:8080".parse().expect("valid default socket addr");
+    let mut listen: SocketAddr = SocketAddr::from(([0, 0, 0, 0], 8080));
     let mut network = Network::Testnet;
     let mut peers: Vec<String> = Vec::new();
     let mut vpn_exit = vpn::VpnExitConfig::default();

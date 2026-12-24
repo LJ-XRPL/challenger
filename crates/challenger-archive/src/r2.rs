@@ -24,17 +24,22 @@ pub struct R2Client {
 }
 
 impl R2Client {
-    pub fn new(endpoint: String, bucket: String, access_key: String, secret_key: String) -> Self {
-        Self {
+    pub fn new(
+        endpoint: String,
+        bucket: String,
+        access_key: String,
+        secret_key: String,
+    ) -> Result<Self, String> {
+        Ok(Self {
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(300))
                 .build()
-                .expect("reqwest client"),
+                .map_err(|e| format!("reqwest client: {e}"))?,
             endpoint: endpoint.trim_end_matches('/').to_owned(),
             bucket,
             access_key,
             secret_key,
-        }
+        })
     }
 
     fn host_header(&self) -> String {
