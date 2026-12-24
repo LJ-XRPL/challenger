@@ -528,13 +528,13 @@ impl Transactor for AMMDeposit {
                         return Ok(TER::TecAmmInvalidTokens);
                     }
                     let dep_amt = amm_asset_in(&bal, &lpt_bal, &tokens_adj, tfee, &rules)?;
-                    if dep_amt > amt || dep_amt.is_zero() {
+                    if dep_amt > amt {
                         return Ok(TER::TecAmmFailed);
                     }
                     (dep_amt, None, tokens_adj, false)
                 } else {
                     let dep_amt = amm_asset_in(&bal, &lpt_bal, &lp_out, tfee, &rules)?;
-                    if dep_amt > amt || dep_amt.is_zero() {
+                    if dep_amt > amt {
                         return Ok(TER::TecAmmFailed);
                     }
                     let (amt_adj, tokens_adj) = adjust_single_amount_by_lp_tokens(
@@ -548,9 +548,6 @@ impl Transactor for AMMDeposit {
                     )?;
                     if tokens_adj.is_zero() || tokens_adj.is_negative() {
                         return Ok(TER::TecAmmInvalidTokens);
-                    }
-                    if amt_adj > amt || amt_adj.is_zero() {
-                        return Ok(TER::TecAmmFailed);
                     }
                     (amt_adj, None, tokens_adj, false)
                 }
@@ -630,8 +627,12 @@ impl Transactor for AMMDeposit {
             _ => return Ok(TER::TemMalformed),
         };
 
-        // Check depositor funds for dep1 and dep2
+        // Check depositor funds for dep1 and dep2 (matches `AMMDeposit::deposit` `checkBalance`:
+        // rejects zero/negative post-adjustment deposit amounts with `temBAD_AMOUNT` before sending).
         for amt_dep in [Some(dep1), dep2].into_iter().flatten() {
+            if amt_dep.is_zero() || amt_dep.is_negative() {
+                return Ok(TER::TemBadAmount);
+            }
             let funds = match amt_dep.issue() {
                 Issue::Xrp => {
                     let liq = xrp_liquid_apply(ctx.view, &account, 0)?;

@@ -3525,3 +3525,70 @@ fn amm_withdraw_limit_lp_token_rejects_full_burn_when_other_asset_nonzero() {
         .unwrap();
     assert!(!usd_line.get_amount(&sf::BALANCE).unwrap().is_zero());
 }
+
+#[test]
+fn amm_deposit_single_asset_pre_ammv1_3_zero_adjusted_amount_rejected() {
+    let (gw_pk, gw_sk, gw) = keypair(0xA1);
+    let (alice_pk, alice_sk, alice) = keypair(0xA2);
+    let (bob_pk, bob_sk, bob) = keypair(0xA3);
+    let usd = Currency::from_iso("USD").unwrap();
+    let usd_issue = Issue::Iou {
+        currency: usd,
+        issuer: gw,
+    };
+
+    let rules = Rules::from_ids([feature_ids::AMM, feature_ids::FIX_UNIVERSAL_NUMBER]);
+
+    let pool_xrp: u64 = 4_000_000_000_000_000;
+    let mut view = setup_ledger(
+        &[
+            (gw, 1000 * XRP, 1),
+            (alice, pool_xrp + 1000 * XRP, 1),
+            (bob, 1000 * XRP, 1),
+        ],
+        rules,
+    );
+    set_account_flags(&mut view, gw, ASF_DEFAULT_RIPPLE, &gw_pk, &gw_sk, 1);
+
+    let mut ts = base_tx(TransactionType::TrustSet, alice, 1, 10);
+    ts.set_amount(sf::LIMIT_AMOUNT, STAmount::iou(1_000_000_000_000_000, 3, usd, gw).unwrap())
+        .unwrap();
+    assert_eq!(apply(&mut view, &sign_tx(ts, &alice_pk, &alice_sk)).ter, TER::TesSuccess);
+
+    // 24_502_500_000_000_000 USD * 4_000_000_000_000_000 drops -> sqrt = 9_900_000_000_000_000 LP
+    let pool_usd = STAmount::iou(2_450_250_000_000_000, 1, usd, gw).unwrap();
+    let mut pay = base_tx(TransactionType::Payment, gw, 2, 10);
+    pay.set_account(sf::DESTINATION, alice).unwrap();
+    pay.set_amount(sf::AMOUNT, pool_usd).unwrap();
+    assert_eq!(apply(&mut view, &sign_tx(pay, &gw_pk, &gw_sk)).ter, TER::TesSuccess);
+
+    let mut create = base_tx(TransactionType::AMMCreate, alice, 2, 2_000_000);
+    create.set_amount(sf::AMOUNT, STAmount::xrp(pool_xrp).unwrap()).unwrap();
+    create.set_amount(sf::AMOUNT2, pool_usd).unwrap();
+    create.set_u16(sf::TRADING_FEE, 500).unwrap();
+    assert_eq!(apply(&mut view, &sign_tx(create, &alice_pk, &alice_sk)).ter, TER::TesSuccess);
+
+    let amm_kl = Keylet::amm(&Issue::Xrp, &usd_issue);
+    let amm_acct = view
+        .read(&amm_kl)
+        .unwrap()
+        .unwrap()
+        .get_account(&sf::ACCOUNT)
+        .unwrap();
+
+    // Pre-fixAMMv1_3, depositing 1 drop rounds adjusted deposit amount down to 0 while
+    // LP tokens remain positive. Must reject with temBAD_AMOUNT (xrpld checkBalance parity).
+    let mut dep = base_tx(TransactionType::AMMDeposit, bob, 1, 10);
+    dep.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_SINGLE_ASSET)
+        .unwrap();
+    dep.set_issue(sf::ASSET, Issue::Xrp).unwrap();
+    dep.set_issue(sf::ASSET2, usd_issue).unwrap();
+    dep.set_amount(sf::AMOUNT, STAmount::xrp(1).unwrap()).unwrap();
+    let res = apply(&mut view, &sign_tx(dep, &bob_pk, &bob_sk));
+    assert_eq!(res.ter, TER::TemBadAmount);
+    let lp_cur = lp_token_currency(&Issue::Xrp, &usd_issue);
+    assert!(view
+        .read(&Keylet::ripple_state(&bob, &amm_acct, &lp_cur))
+        .unwrap()
+        .is_none());
+}
