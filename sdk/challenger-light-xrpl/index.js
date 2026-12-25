@@ -60,6 +60,8 @@ const VALIDATED_READ_COMMANDS = new Set([
 const RPC_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_FEE_DROPS = 2_000_000n; // 2 XRP ceiling matching xrpl.js default maxFeeXRP
 const DEFAULT_LEDGER_OFFSET = 20;
+const ALPHANET_NETWORK_ID = 21339;
+const ALPHANET_DEFAULT_LEDGER_OFFSET = 172; // ~60s nominal lifetime at 350ms block cadence
 const FEE_SETTINGS_INDEX = "4BC50C9B0D8515D3EAAE1E74B29A95804346C491EE1A95BF25E4AAB854A6A651";
 const FEE_DROP_FIELDS = ["base_fee", "minimum_fee", "median_fee", "open_ledger_fee"];
 
@@ -391,7 +393,11 @@ async function strictAutofill(client, tx, signersCount) {
     if (!Number.isInteger(ledgerSeq) || ledgerSeq <= 0) {
       throw new Error("Verified ledger response missing valid ledger_index");
     }
-    prepared.LastLedgerSequence = ledgerSeq + DEFAULT_LEDGER_OFFSET;
+    const ledgerOffset =
+      Number(prepared.NetworkID) === ALPHANET_NETWORK_ID
+        ? ALPHANET_DEFAULT_LEDGER_OFFSET
+        : DEFAULT_LEDGER_OFFSET;
+    prepared.LastLedgerSequence = ledgerSeq + ledgerOffset;
   }
 
   return prepared;

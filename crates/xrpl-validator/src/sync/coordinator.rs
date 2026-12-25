@@ -59,21 +59,100 @@ fn ext_base_cache_limit_per_shard() -> usize {
     })
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_cgroup_memory_limit_bytes(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("max") {
+        return None;
+    }
+    let bytes = trimmed.parse::<u64>().ok()?;
+    // Ignore cgroup v1 "unlimited" sentinel values (>= 1 EiB) or zero.
+    if bytes == 0 || bytes >= (1u64 << 60) {
+        return None;
+    }
+    Some(bytes)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_cgroup_v2_rel_path(proc_self_cgroup: &str) -> Option<&str> {
+    proc_self_cgroup.lines().find_map(|line| {
+        // Unified cgroup v2 entry format: `0::<path>`
+        let rest = line.strip_prefix("0::")?;
+        let trimmed = rest.trim().trim_start_matches('/');
+        Some(trimmed)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn detect_cgroup_memory_limit_bytes() -> Option<u64> {
+    let mut min_limit: Option<u64> = None;
+    let mut record = |raw: &str| {
+        if let Some(limit) = parse_cgroup_memory_limit_bytes(raw) {
+            min_limit = Some(min_limit.map_or(limit, |cur| cur.min(limit)));
+        }
+    };
+
+    // Walk nested cgroup v2 ancestors from `/proc/self/cgroup` up to `/sys/fs/cgroup`.
+    if let Ok(proc_cg) = std::fs::read_to_string("/proc/self/cgroup") {
+        if let Some(rel) = parse_cgroup_v2_rel_path(&proc_cg) {
+            let root = std::path::Path::new("/sys/fs/cgroup");
+            let mut cur = if rel.is_empty() {
+                root.to_path_buf()
+            } else {
+                root.join(rel)
+            };
+            loop {
+                if let Ok(raw) = std::fs::read_to_string(cur.join("memory.max")) {
+                    record(&raw);
+                }
+                if cur == root {
+                    break;
+                }
+                let Some(parent) = cur.parent() else {
+                    break;
+                };
+                cur = parent.to_path_buf();
+            }
+        }
+    }
+
+    // Fallback to root cgroup v2 and cgroup v1 files.
+    if let Ok(raw) = std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
+        record(&raw);
+    }
+    if let Ok(raw) = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes") {
+        record(&raw);
+    }
+    min_limit
+}
+
 pub(crate) fn detect_total_ram_gib() -> u64 {
+    static CACHED_RAM_GIB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CACHED_RAM_GIB.get_or_init(detect_total_ram_gib_uncached)
+}
+
+fn detect_total_ram_gib_uncached() -> u64 {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
-            for line in meminfo.lines() {
-                if let Some(rest) = line.strip_prefix("MemTotal:") {
-                    if let Some(kb) = rest
-                        .split_whitespace()
-                        .next()
+        let host_bytes = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|meminfo| {
+                meminfo.lines().find_map(|line| {
+                    line.strip_prefix("MemTotal:")
+                        .and_then(|rest| rest.split_whitespace().next())
                         .and_then(|s| s.parse::<u64>().ok())
-                    {
-                        return kb / (1024 * 1024);
-                    }
-                }
-            }
+                        .map(|kb| kb.saturating_mul(1024))
+                })
+            });
+        let cgroup_bytes = detect_cgroup_memory_limit_bytes();
+        let effective_bytes = match (host_bytes, cgroup_bytes) {
+            (Some(h), Some(c)) => Some(h.min(c)),
+            (Some(h), None) => Some(h),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        };
+        if let Some(bytes) = effective_bytes {
+            return (bytes / (1024 * 1024 * 1024)).max(1);
         }
         16
     }
@@ -2146,5 +2225,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cgroup_memory_limit_parser_handles_v1_v2_and_unlimited() {
+        assert_eq!(parse_cgroup_memory_limit_bytes("max\n"), None);
+        assert_eq!(parse_cgroup_memory_limit_bytes(""), None);
+        assert_eq!(parse_cgroup_memory_limit_bytes("0\n"), None);
+        // cgroup v1 unlimited sentinel (~8 EiB)
+        assert_eq!(
+            parse_cgroup_memory_limit_bytes("9223372036854771712\n"),
+            None
+        );
+        // 256 MiB & 4 GiB cgroup limits
+        assert_eq!(
+            parse_cgroup_memory_limit_bytes("268435456\n"),
+            Some(268_435_456)
+        );
+        assert_eq!(
+            parse_cgroup_memory_limit_bytes("4294967296"),
+            Some(4_294_967_296)
+        );
+        assert_eq!(
+            parse_cgroup_v2_rel_path("0::/system.slice/alphanet-350ms@1.service\n"),
+            Some("system.slice/alphanet-350ms@1.service")
+        );
+        assert_eq!(parse_cgroup_v2_rel_path("0::/\n"), Some(""));
     }
 }

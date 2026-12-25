@@ -72,12 +72,15 @@ fn flat_err(err: FlatStateError) -> ValidatorError {
     ValidatorError::Database(err.to_string())
 }
 
-fn open_flat(dir: &Path) -> Result<Arc<Mutex<FlatState>>, ValidatorError> {
+fn open_flat(
+    dir: &Path,
+    retained_versions: Option<u32>,
+) -> Result<Arc<Mutex<FlatState>>, ValidatorError> {
     let mut cfg = FlatStateConfig::new(dir);
     let ram_gib = crate::sync::detect_total_ram_gib();
-    // On <= 8 GiB hosts (e.g. 8 GB Mac mini), use `HashIndexMode::Recent`, 64-ledger
-    // retention, and a 65k RecordCache to stay comfortably under ~1 GiB RSS; larger hosts
-    // scale RecordCache up to 1M entries for >99% hit rates.
+    // On <= 8 GiB hosts (e.g. 8 GB Mac mini or cgroup-capped containers), use
+    // `HashIndexMode::Recent`, 64-ledger retention, and a 65k RecordCache to stay
+    // comfortably under ~1 GiB RSS; larger hosts scale RecordCache up to 1M entries.
     if ram_gib <= 8 {
         cfg.hash_index = HashIndexMode::Recent;
         cfg.retention = 64;
@@ -94,6 +97,14 @@ fn open_flat(dir: &Path) -> Result<Arc<Mutex<FlatState>>, ValidatorError> {
         cfg.hash_index = HashIndexMode::Full;
         cfg.retention = 256;
         cfg.record_cache_capacity = 1_048_576;
+    }
+    if let Some(n) = retained_versions {
+        if !(16..=65_536).contains(&n) {
+            return Err(ValidatorError::Config(format!(
+                "[node_db] `retained_versions`={n} out of allowed range 16..=65536"
+            )));
+        }
+        cfg.retention = n;
     }
     // Batch disk fsyncs every 8 ledgers (~25s): writes remain immediately durable in the OS
     // page cache across process restarts and flush cleanly on shutdown, while cutting
@@ -231,7 +242,10 @@ impl DeferredBonnevilleSnapshot {
             }
             h
         };
-        if self.expected_seq.is_some_and(|seq| header.ledger_seq != seq) {
+        if self
+            .expected_seq
+            .is_some_and(|seq| header.ledger_seq != seq)
+        {
             return None;
         }
         header.accepted = true;
@@ -708,7 +722,7 @@ impl LedgerManager {
             Self::init_genesis_with_store(
                 store,
                 Some(tx_handle),
-                Some(open_flat(db_dir)?),
+                Some(open_flat(db_dir, cfg.node_db.retained_versions)?),
                 None,
                 amendment_table,
                 cfg.fees,
@@ -730,7 +744,7 @@ impl LedgerManager {
                 tx_online_delete,
             )?);
             let store: Arc<dyn NodeStore> = Arc::clone(&tx_handle) as Arc<dyn NodeStore>;
-            let flat = open_flat(db_dir)?;
+            let flat = open_flat(db_dir, cfg.node_db.retained_versions)?;
             let flat_lookup = flat.lock().ok().map(|g| g.node_lookup_handle());
             let flat_empty = flat.lock().ok().is_none_or(|g| g.latest_seq() == 0);
             if cfg.bootstrap_ledger.is_some()
@@ -754,7 +768,7 @@ impl LedgerManager {
                     seq_to_hash: BTreeMap::new(),
                     validated_seqs: BTreeSet::new(),
                     validated_ranges: Vec::new(),
-            deferred_retired_seqs: Vec::new(),
+                    deferred_retired_seqs: Vec::new(),
                     validated_hashes: HashSet::new(),
                     lcl_hash: Hash256::ZERO,
                     lcl_seq: 0,

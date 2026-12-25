@@ -1921,6 +1921,100 @@ impl GossipStats {
     }
 }
 
+/// Sharded, bounded cross-peer best-effort deduplication cache for **already-verified**
+/// consensus messages (`TMProposeSet` and `TMValidation`).
+///
+/// Each shard maintains two rotating generations (`current` + `previous`), so total retained
+/// capacity is up to `2 * total_capacity` entries before oldest-generation eviction.
+/// Lookups and insertions are short-lived mutex operations never held across `.await`;
+/// concurrent peer tasks may rarely both miss and deliver the same message, which downstream
+/// consensus handling in `xrpl-validator` handles idempotently.
+///
+/// # Security invariant (verify-before-cache)
+/// Callers MUST only consult or insert into [`Self`] when `verify_consensus_signatures` is
+/// enabled AND AFTER cryptographic signature verification succeeds and the message is delivered
+/// to the validator event loop (`SendEventOutcome::Sent`).
+const CONSENSUS_DEDUP_SHARDS: usize = 16;
+const CONSENSUS_DEDUP_DEFAULT_CAP: usize = 4_096;
+
+#[derive(Debug)]
+struct RotatingConsensusSet {
+    current: std::collections::HashSet<[u8; 32]>,
+    previous: std::collections::HashSet<[u8; 32]>,
+    cap: usize,
+}
+
+impl RotatingConsensusSet {
+    fn new(cap: usize) -> Self {
+        Self {
+            current: std::collections::HashSet::with_capacity(cap),
+            previous: std::collections::HashSet::with_capacity(cap),
+            cap,
+        }
+    }
+
+    fn contains(&self, key: &[u8; 32]) -> bool {
+        self.current.contains(key) || self.previous.contains(key)
+    }
+
+    fn insert(&mut self, key: [u8; 32]) {
+        if self.current.len() >= self.cap {
+            self.previous = std::mem::replace(
+                &mut self.current,
+                std::collections::HashSet::with_capacity(self.cap),
+            );
+        }
+        self.current.insert(key);
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct SharedConsensusDedup {
+    shards: [std::sync::Mutex<RotatingConsensusSet>; CONSENSUS_DEDUP_SHARDS],
+    dropped_duplicates: AtomicU64,
+}
+
+impl SharedConsensusDedup {
+    pub(crate) fn new(total_capacity: usize) -> Self {
+        let shard_cap = (total_capacity / CONSENSUS_DEDUP_SHARDS).max(8);
+        let shards =
+            std::array::from_fn(|_| std::sync::Mutex::new(RotatingConsensusSet::new(shard_cap)));
+        Self {
+            shards,
+            dropped_duplicates: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn default_cap() -> Self {
+        Self::new(CONSENSUS_DEDUP_DEFAULT_CAP)
+    }
+
+    pub(crate) fn has_seen(&self, key: &[u8; 32]) -> bool {
+        let idx = (key[0] as usize) & (CONSENSUS_DEDUP_SHARDS - 1);
+        let seen = self.shards[idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(key);
+        if seen {
+            self.dropped_duplicates.fetch_add(1, Ordering::Relaxed);
+        }
+        seen
+    }
+
+    pub(crate) fn mark_seen(&self, key: [u8; 32]) {
+        let idx = (key[0] as usize) & (CONSENSUS_DEDUP_SHARDS - 1);
+        self.shards[idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dropped_duplicates(&self) -> u64 {
+        self.dropped_duplicates.load(Ordering::Relaxed)
+    }
+}
+
 pub(crate) struct PeerSessionArgs<S> {
     pub(crate) peer_id: PeerId,
     pub(crate) addr: SocketAddr,
@@ -1943,6 +2037,7 @@ pub(crate) struct PeerSessionArgs<S> {
     pub(crate) tx_dedup: Option<Arc<TxDedupFilter>>,
     pub(crate) recent_tx_cache: Arc<RecentTxCache>,
     pub(crate) trusted_signers: Arc<std::sync::RwLock<Option<std::collections::HashSet<Vec<u8>>>>>,
+    pub(crate) consensus_dedup: Arc<SharedConsensusDedup>,
 }
 
 /// Builds a [`PeerHandle`] and spawns the split reader/writer tasks for an authenticated peer.
@@ -2036,6 +2131,7 @@ where
         args.tx_dedup,
         args.recent_tx_cache,
         args.trusted_signers,
+        args.consensus_dedup,
         args.pings_sent,
         args.gossip_stats,
     ));
@@ -2074,6 +2170,7 @@ async fn run_peer_session<S>(
     tx_dedup: Option<Arc<TxDedupFilter>>,
     recent_tx_cache: Arc<RecentTxCache>,
     trusted_signers: Arc<std::sync::RwLock<Option<std::collections::HashSet<Vec<u8>>>>>,
+    consensus_dedup: Arc<SharedConsensusDedup>,
     pings_sent: Arc<AtomicU64>,
     gossip_stats: Arc<GossipStats>,
 ) where
@@ -2815,7 +2912,7 @@ async fn run_peer_session<S>(
     let disconnect_reason: String;
 
     // Process any coalesced frames already buffered during the HTTP Upgrade read.
-    if let Err(reason) = process_buffered_frames(
+    if let Err(reason) = process_buffered_frames_with_dedup(
         peer_id,
         public_key,
         &mut read_buf,
@@ -2836,6 +2933,7 @@ async fn run_peer_session<S>(
         Some(recent_tx_cache.as_ref()),
         txrr2_reader.as_mut(),
         &trusted_signers,
+        Some(&consensus_dedup),
     )
     .await
     {
@@ -2914,7 +3012,7 @@ async fn run_peer_session<S>(
                         break;
                     }
                     Ok(_) => {
-                        if let Err(reason) = process_buffered_frames(
+                        if let Err(reason) = process_buffered_frames_with_dedup(
                             peer_id,
                             public_key,
                             &mut read_buf,
@@ -2935,6 +3033,7 @@ async fn run_peer_session<S>(
                             Some(recent_tx_cache.as_ref()),
                             txrr2_reader.as_mut(),
                             &trusted_signers,
+                            Some(&consensus_dedup),
                         ).await {
                             disconnect_reason = reason;
                             break;
@@ -3064,68 +3163,64 @@ async fn send_event_with_wire_len_or_shutdown(
             return SendEventOutcome::ClosedOrShutdown;
         }
         let within_wire_cap = within_protocol_wire_cap(&event, wire_bytes);
-        let (byte_permits, peer_byte_permits, peer_slot_permit) = if let Some((
-            lane_budget,
-            lane_max_kb,
-        )) =
-            event_tx.budget_for(&event)
-        {
-            let cost_kb = event_tx.permit_cost_kb(&event, wire_bytes, lane_max_kb);
-            if cost_kb > 0 {
-                // Enforce per-peer in-flight slot and byte quotas before touching the shared
-                // lane budget so a single peer cannot starve honest peers' data_tx/bulk_tx
-                // capacity via either large payloads or tiny-frame slot exhaustion.
-                let (peer_permit, slot_permit) = if let Some((
-                    peer_budget,
-                    peer_max_kb,
-                    peer_slots,
-                )) = event_tx.peer_budget_for(&event)
-                {
-                    let peer_cost_kb = if within_wire_cap {
-                        cost_kb.min(peer_max_kb)
-                    } else if cost_kb > peer_max_kb {
-                        return SendEventOutcome::Shed;
-                    } else {
-                        cost_kb
-                    };
-                    let slot_permit = match peer_slots.try_acquire_owned() {
-                        Ok(permit) => Some(permit),
-                        Err(tokio::sync::TryAcquireError::NoPermits) => {
-                            return SendEventOutcome::Shed;
-                        }
-                        Err(tokio::sync::TryAcquireError::Closed) => {
-                            return SendEventOutcome::ClosedOrShutdown;
-                        }
-                    };
-                    let byte_permit = match peer_budget.try_acquire_many_owned(peer_cost_kb) {
-                        Ok(permit) => Some(permit),
-                        Err(tokio::sync::TryAcquireError::NoPermits) => {
-                            return SendEventOutcome::Shed;
-                        }
-                        Err(tokio::sync::TryAcquireError::Closed) => {
-                            return SendEventOutcome::ClosedOrShutdown;
-                        }
-                    };
-                    (byte_permit, slot_permit)
+        let (byte_permits, peer_byte_permits, peer_slot_permit) =
+            if let Some((lane_budget, lane_max_kb)) = event_tx.budget_for(&event) {
+                let cost_kb = event_tx.permit_cost_kb(&event, wire_bytes, lane_max_kb);
+                if cost_kb > 0 {
+                    // Enforce per-peer in-flight slot and byte quotas before touching the shared
+                    // lane budget so a single peer cannot starve honest peers' data_tx/bulk_tx
+                    // capacity via either large payloads or tiny-frame slot exhaustion.
+                    let (peer_permit, slot_permit) =
+                        if let Some((peer_budget, peer_max_kb, peer_slots)) =
+                            event_tx.peer_budget_for(&event)
+                        {
+                            let peer_cost_kb = if within_wire_cap {
+                                cost_kb.min(peer_max_kb)
+                            } else if cost_kb > peer_max_kb {
+                                return SendEventOutcome::Shed;
+                            } else {
+                                cost_kb
+                            };
+                            let slot_permit = match peer_slots.try_acquire_owned() {
+                                Ok(permit) => Some(permit),
+                                Err(tokio::sync::TryAcquireError::NoPermits) => {
+                                    return SendEventOutcome::Shed;
+                                }
+                                Err(tokio::sync::TryAcquireError::Closed) => {
+                                    return SendEventOutcome::ClosedOrShutdown;
+                                }
+                            };
+                            let byte_permit = match peer_budget.try_acquire_many_owned(peer_cost_kb)
+                            {
+                                Ok(permit) => Some(permit),
+                                Err(tokio::sync::TryAcquireError::NoPermits) => {
+                                    return SendEventOutcome::Shed;
+                                }
+                                Err(tokio::sync::TryAcquireError::Closed) => {
+                                    return SendEventOutcome::ClosedOrShutdown;
+                                }
+                            };
+                            (byte_permit, slot_permit)
+                        } else {
+                            (None, None)
+                        };
+                    let global_permit =
+                        match Arc::clone(lane_budget).try_acquire_many_owned(cost_kb) {
+                            Ok(permit) => Some(permit),
+                            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                                return SendEventOutcome::Shed;
+                            }
+                            Err(tokio::sync::TryAcquireError::Closed) => {
+                                return SendEventOutcome::ClosedOrShutdown;
+                            }
+                        };
+                    (global_permit, peer_permit, slot_permit)
                 } else {
-                    (None, None)
-                };
-                let global_permit = match Arc::clone(lane_budget).try_acquire_many_owned(cost_kb) {
-                    Ok(permit) => Some(permit),
-                    Err(tokio::sync::TryAcquireError::NoPermits) => {
-                        return SendEventOutcome::Shed;
-                    }
-                    Err(tokio::sync::TryAcquireError::Closed) => {
-                        return SendEventOutcome::ClosedOrShutdown;
-                    }
-                };
-                (global_permit, peer_permit, slot_permit)
+                    (None, None, None)
+                }
             } else {
                 (None, None, None)
-            }
-        } else {
-            (None, None, None)
-        };
+            };
         return match lane_tx.try_send(QueuedEvent {
             event,
             _byte_permits: byte_permits,
@@ -3331,6 +3426,7 @@ async fn send_event_with_wire_len_or_shutdown(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn process_buffered_frames(
     peer_id: PeerId,
@@ -3351,8 +3447,58 @@ async fn process_buffered_frames(
     verify_consensus_signatures: bool,
     tx_dedup: Option<&TxDedupFilter>,
     recent_tx_cache: Option<&RecentTxCache>,
+    txrr2_reader: Option<&mut Txrr2ReaderState>,
+    trusted_signers: &std::sync::RwLock<Option<std::collections::HashSet<Vec<u8>>>>,
+) -> Result<(), String> {
+    process_buffered_frames_with_dedup(
+        peer_id,
+        public_key,
+        read_buf,
+        read_buf_oversized,
+        pending_ping,
+        control_limiter,
+        info,
+        write_tx,
+        bulk_write_tx,
+        event_tx,
+        table,
+        pings_sent,
+        gossip_stats,
+        shutdown_rx,
+        manager_shutdown_rx,
+        verify_consensus_signatures,
+        tx_dedup,
+        recent_tx_cache,
+        txrr2_reader,
+        trusted_signers,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_buffered_frames_with_dedup(
+    peer_id: PeerId,
+    public_key: NodePublicKey,
+    read_buf: &mut BytesMut,
+    read_buf_oversized: &mut bool,
+    pending_ping: &mut Option<(u32, Instant)>,
+    control_limiter: &mut PeerControlLimiter,
+    info: &Arc<RwLock<PeerInfo>>,
+    write_tx: &mpsc::Sender<Bytes>,
+    bulk_write_tx: &mpsc::Sender<Bytes>,
+    event_tx: &OverlayEventSender,
+    table: &Arc<RwLock<PeerTable>>,
+    pings_sent: &AtomicU64,
+    gossip_stats: &GossipStats,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    manager_shutdown_rx: &mut watch::Receiver<bool>,
+    verify_consensus_signatures: bool,
+    tx_dedup: Option<&TxDedupFilter>,
+    recent_tx_cache: Option<&RecentTxCache>,
     mut txrr2_reader: Option<&mut Txrr2ReaderState>,
     trusted_signers: &std::sync::RwLock<Option<std::collections::HashSet<Vec<u8>>>>,
+    consensus_dedup: Option<&SharedConsensusDedup>,
 ) -> Result<(), String> {
     loop {
         if *shutdown_rx.borrow() || *manager_shutdown_rx.borrow() {
@@ -3432,39 +3578,37 @@ async fn process_buffered_frames(
         let mut pending_consensus_key: Option<[u8; 32]> = None;
 
         match &mut msg {
-            PeerMessage::Ping(ping) => {
-                match ping.ping_type {
-                    PingType::PtPing => {
-                        let pong = PeerMessage::Ping(TMPing {
-                            ping_type: PingType::PtPong,
-                            seq: ping.seq,
-                            ping_time: None,
-                            net_time: None,
-                        });
-                        let mut frame = BytesMut::new();
-                        if let Err(e) = pong.encode_frame(&mut frame) {
-                            return Err(format!("pong encode error: {e}"));
-                        }
-                        if write_tx.try_send(frame.freeze()).is_ok() {
-                            pings_sent.fetch_add(1, Ordering::Relaxed);
-                        }
+            PeerMessage::Ping(ping) => match ping.ping_type {
+                PingType::PtPing => {
+                    let pong = PeerMessage::Ping(TMPing {
+                        ping_type: PingType::PtPong,
+                        seq: ping.seq,
+                        ping_time: None,
+                        net_time: None,
+                    });
+                    let mut frame = BytesMut::new();
+                    if let Err(e) = pong.encode_frame(&mut frame) {
+                        return Err(format!("pong encode error: {e}"));
                     }
-                    PingType::PtPong => {
-                        if let Some((expected_seq, sent_at)) = *pending_ping {
-                            if ping.seq == Some(expected_seq) {
-                                let rtt = sent_at.elapsed();
-                                *pending_ping = None;
-                                if let Ok(mut guard) = info.write() {
-                                    guard.latency = Some(match guard.latency {
-                                        Some(prev) => (prev * 7 + rtt) / 8,
-                                        None => rtt,
-                                    });
-                                }
+                    if write_tx.try_send(frame.freeze()).is_ok() {
+                        pings_sent.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                PingType::PtPong => {
+                    if let Some((expected_seq, sent_at)) = *pending_ping {
+                        if ping.seq == Some(expected_seq) {
+                            let rtt = sent_at.elapsed();
+                            *pending_ping = None;
+                            if let Ok(mut guard) = info.write() {
+                                guard.latency = Some(match guard.latency {
+                                    Some(prev) => (prev * 7 + rtt) / 8,
+                                    None => rtt,
+                                });
                             }
                         }
                     }
                 }
-            }
+            },
             PeerMessage::StatusChange(status) => {
                 let local_seq = table.read().ok().and_then(|t| t.local_ledger_seq);
                 if let Ok(mut guard) = info.write() {
@@ -3662,7 +3806,10 @@ async fn process_buffered_frames(
             }
             PeerMessage::ProposeSet(prop) => {
                 let suppression_key = prop.suppression_id().0;
-                if control_limiter.has_seen_consensus(&suppression_key) {
+                if control_limiter.has_seen_consensus(&suppression_key)
+                    || (verify_consensus_signatures
+                        && consensus_dedup.is_some_and(|d| d.has_seen(&suppression_key)))
+                {
                     tracing::trace!(
                         %peer_id,
                         propose_seq = prop.propose_seq,
@@ -3737,7 +3884,10 @@ async fn process_buffered_frames(
                             continue;
                         }
                     };
-                    if control_limiter.has_seen_consensus(&val_key) {
+                    if control_limiter.has_seen_consensus(&val_key)
+                        || (verify_consensus_signatures
+                            && consensus_dedup.is_some_and(|d| d.has_seen(&val_key)))
+                    {
                         tracing::trace!(%peer_id, "dropping duplicate TMValidation at peer edge");
                         continue;
                     }
@@ -3772,7 +3922,10 @@ async fn process_buffered_frames(
                     pending_consensus_key = Some(val_key);
                 } else {
                     let val_key = val.signing_key().unwrap_or_else(|_| val.key()).0;
-                    if control_limiter.has_seen_consensus(&val_key) {
+                    if control_limiter.has_seen_consensus(&val_key)
+                        || (verify_consensus_signatures
+                            && consensus_dedup.is_some_and(|d| d.has_seen(&val_key)))
+                    {
                         tracing::trace!(%peer_id, "dropping duplicate TMValidation at peer edge");
                         continue;
                     }
@@ -3816,6 +3969,11 @@ async fn process_buffered_frames(
             SendEventOutcome::Sent => {
                 if let Some(key) = pending_consensus_key {
                     control_limiter.mark_seen_consensus(key);
+                    if verify_consensus_signatures {
+                        if let Some(d) = consensus_dedup {
+                            d.mark_seen(key);
+                        }
+                    }
                 }
                 match pending_tx_admit {
                     PendingTxAdmit::None => {}
@@ -7036,8 +7194,14 @@ mod tests {
         });
 
         // Drain the 2 priority pings; PeerDisconnected must then be delivered rather than dropped.
-        assert!(matches!(event_rx.recv().await, Some(OverlayEvent::Message { .. })));
-        assert!(matches!(event_rx.recv().await, Some(OverlayEvent::Message { .. })));
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(OverlayEvent::Message { .. })
+        ));
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(OverlayEvent::Message { .. })
+        ));
         let disconnected = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
             .await
             .expect("PeerDisconnected must not stall")
@@ -7248,7 +7412,10 @@ mod tests {
         assert_eq!(reply.transactions[0].raw_transaction.len(), 300 * 1024);
         assert_eq!(reply.transactions[1].raw_transaction.len(), 600 * 1024);
         assert!(shared.lookup_announced_batch(&[sid_300k, sid_a]).is_empty());
-        assert_eq!(shared.lookup_announced_batch(&[sid_b]), vec![(sid_b, hash_b)]);
+        assert_eq!(
+            shared.lookup_announced_batch(&[sid_b]),
+            vec![(sid_b, hash_b)]
+        );
 
         // 3. Flooding >64 TMGetShortTxs frames triggers PeerControlLimiter pre-decode drop
         // (65th frame has malformed protobuf and must not error).
@@ -7470,5 +7637,36 @@ mod tests {
         .unwrap();
         assert!(pending_ping.is_none());
         assert!(info.read().unwrap().latency.is_some());
+    }
+
+    #[test]
+    fn shared_consensus_dedup_bounds_and_verify_before_cache_contract() {
+        let dedup = SharedConsensusDedup::new(64);
+        let key_a = [0x11u8; 32];
+        let key_b = [0x22u8; 32];
+
+        // Unseen keys return false and do NOT insert (verify-before-cache).
+        assert!(!dedup.has_seen(&key_a));
+        assert!(!dedup.has_seen(&key_a));
+        assert_eq!(dedup.dropped_duplicates(), 0);
+
+        // Once explicitly marked after verification, subsequent cross-peer checks hit.
+        dedup.mark_seen(key_a);
+        assert!(dedup.has_seen(&key_a));
+        assert!(dedup.has_seen(&key_a));
+        assert_eq!(dedup.dropped_duplicates(), 2);
+        assert!(!dedup.has_seen(&key_b));
+
+        // Rotating eviction keeps memory bounded while retaining recent keys.
+        for i in 0u32..512 {
+            let mut k = [0u8; 32];
+            k[0] = 0x11;
+            k[1..5].copy_from_slice(&i.to_be_bytes());
+            dedup.mark_seen(k);
+        }
+        let mut last = [0u8; 32];
+        last[0] = 0x11;
+        last[1..5].copy_from_slice(&511u32.to_be_bytes());
+        assert!(dedup.has_seen(&last));
     }
 }

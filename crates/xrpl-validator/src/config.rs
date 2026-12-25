@@ -561,6 +561,9 @@ pub struct NodeDbConfig {
     pub path: Option<PathBuf>,
     /// Online deletion retention count.
     pub online_delete: Option<u32>,
+    /// Optional Bonneville retained state version count (`16..=65536`).
+    /// When `None`, auto-sized from effective (cgroup-aware) RAM.
+    pub retained_versions: Option<u32>,
     /// Advisory delete toggle.
     pub advisory_delete: bool,
     /// Fast load toggle.
@@ -573,6 +576,7 @@ impl Default for NodeDbConfig {
             db_type: "bonneville".to_owned(),
             path: None,
             online_delete: None,
+            retained_versions: None,
             advisory_delete: false,
             fast_load: false,
         }
@@ -1322,6 +1326,17 @@ fn parse_node_db(lines: &[String], base_dir: &Path) -> Result<NodeDbConfig, Vali
                     ValidatorError::Config(format!("[node_db] invalid online_delete `{val}`"))
                 })?;
                 cfg.online_delete = Some(n);
+            }
+            "retained_versions" => {
+                let n: u32 = val.parse().map_err(|_| {
+                    ValidatorError::Config(format!("[node_db] invalid retained_versions `{val}`"))
+                })?;
+                if !(16..=65_536).contains(&n) {
+                    return Err(ValidatorError::Config(format!(
+                        "[node_db] `retained_versions`={n} out of allowed range 16..=65536"
+                    )));
+                }
+                cfg.retained_versions = Some(n);
             }
             "advisory_delete" => {
                 cfg.advisory_delete = parse_bool_flag(val, "node_db.advisory_delete")?;
@@ -2156,5 +2171,37 @@ protocol = peer
         let cfg2 = ValidatorConfig::from_ini_str(rpc_public_only_ini, Path::new(".")).unwrap();
         assert_eq!(cfg2.rpc_addr, Some("127.0.0.1:5006".parse().unwrap()));
         assert!(cfg2.rpc_admin.is_empty());
+    }
+
+    #[test]
+    fn parses_node_db_retained_versions_and_enforces_bounds() {
+        let valid_ini = "\
+[server]
+port_peer
+
+[port_peer]
+port = 51235
+ip = 127.0.0.1
+protocol = peer
+
+[node_db]
+type = bonneville
+path = db/nudb
+online_delete = 32768
+retained_versions = 1024
+";
+        let cfg = ValidatorConfig::from_ini_str(valid_ini, Path::new(".")).unwrap();
+        assert_eq!(cfg.node_db.online_delete, Some(32_768));
+        assert_eq!(cfg.node_db.retained_versions, Some(1_024));
+
+        for bad in ["0", "8", "100000", "abc"] {
+            let bad_ini = format!(
+                "[server]\nport_peer\n[port_peer]\nport = 51235\nip = 127.0.0.1\nprotocol = peer\n[node_db]\nretained_versions = {bad}\n"
+            );
+            assert!(
+                ValidatorConfig::from_ini_str(&bad_ini, Path::new(".")).is_err(),
+                "expected retained_versions={bad} to be rejected"
+            );
+        }
     }
 }

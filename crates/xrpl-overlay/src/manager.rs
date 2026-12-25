@@ -26,10 +26,10 @@ use crate::messages::{
 };
 use crate::peer::{
     create_and_spawn_peer, is_priority_outbound, record_tx_for_txrr2, record_txs_for_txrr2,
-    GossipStats,
-    GossipStatsSnapshot, OverlayEventReceiver, OverlayEventSender, PeerDirection, PeerHandle,
-    PeerId, PeerInfo, PeerSessionArgs, PeerTable, RecentTxCache, SeenPeers, TxDedupFilter,
-    DEFAULT_TX_BATCH_LINGER, DEFAULT_TX_DEDUP_CAPACITY, TXRR2_RECENT_TX_CACHE_CAP,
+    GossipStats, GossipStatsSnapshot, OverlayEventReceiver, OverlayEventSender, PeerDirection,
+    PeerHandle, PeerId, PeerInfo, PeerSessionArgs, PeerTable, RecentTxCache, SeenPeers,
+    SharedConsensusDedup, TxDedupFilter, DEFAULT_TX_BATCH_LINGER, DEFAULT_TX_DEDUP_CAPACITY,
+    TXRR2_RECENT_TX_CACHE_CAP,
 };
 use crate::tls::{
     accept_tls, connect_tls, looks_like_tls_client_hello, PeerStream, TlsMaterial, TransportMode,
@@ -221,6 +221,7 @@ struct OverlayInner {
     tx_dedup: Option<Arc<TxDedupFilter>>,
     recent_tx_cache: Arc<RecentTxCache>,
     trusted_signers: Arc<std::sync::RwLock<Option<std::collections::HashSet<Vec<u8>>>>>,
+    consensus_dedup: Arc<SharedConsensusDedup>,
 }
 
 /// Entrypoint for starting the async XRPL P2P overlay subsystem.
@@ -275,6 +276,7 @@ impl OverlayManager {
             tx_dedup,
             recent_tx_cache: Arc::new(RecentTxCache::new(TXRR2_RECENT_TX_CACHE_CAP)),
             trusted_signers: Arc::new(std::sync::RwLock::new(None)),
+            consensus_dedup: Arc::new(SharedConsensusDedup::default_cap()),
         });
 
         let accept_inner = Arc::clone(&inner);
@@ -1360,6 +1362,7 @@ async fn register_authenticated_peer(
                 tx_dedup: inner.tx_dedup.clone(),
                 recent_tx_cache: Arc::clone(&inner.recent_tx_cache),
                 trusted_signers: Arc::clone(&inner.trusted_signers),
+                consensus_dedup: Arc::clone(&inner.consensus_dedup),
             });
 
         tbl.by_pubkey.insert(initial_info.public_key, peer_id);
@@ -2708,8 +2711,7 @@ mod tests {
             .derive_node_keypair(KeyType::Secp256k1)
             .unwrap();
 
-        let mut cfg =
-            OverlayConfig::new(local_pk, local_sk, "127.0.0.1:0".parse().unwrap());
+        let mut cfg = OverlayConfig::new(local_pk, local_sk, "127.0.0.1:0".parse().unwrap());
         cfg.transport_mode = TransportMode::Plain;
         cfg.max_peers = 1;
         let (handle, _events) = OverlayManager::start(cfg).await.unwrap();
@@ -2801,6 +2803,7 @@ mod tests {
                 tx_dedup: None,
                 recent_tx_cache: Arc::clone(&handle.inner.recent_tx_cache),
                 trusted_signers: Arc::clone(&handle.inner.trusted_signers),
+                consensus_dedup: Arc::clone(&handle.inner.consensus_dedup),
             });
             tbl.by_pubkey.insert(info.public_key, pid);
             tbl.by_id.insert(pid, ph);
