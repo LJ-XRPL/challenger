@@ -181,7 +181,7 @@ impl CloseLedgerJob {
             const PARALLEL_PREVERIFY_THRESHOLD: usize = 8;
             const PARALLEL_BLOCK_STM_THRESHOLD: usize = 12;
             const PARALLEL_ENCODE_THRESHOLD: usize = 16;
-            const BLOCK_STM_WINDOW_SIZE: usize = 64;
+            const BLOCK_STM_WINDOW_SIZE: usize = 256;
             const BLOCK_STM_MIN_WAVE_SIZE: usize = 8;
             const BLOCK_STM_MAX_WAVES: usize = 4;
 

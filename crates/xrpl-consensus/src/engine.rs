@@ -1253,9 +1253,19 @@ impl ConsensusEngine {
                 && (seq < self.validated_seq
                     || (seq == self.validated_seq
                         && self.validated_hash.is_some_and(|vh| vh != hash)));
+            let max_unvalidated_gap: u32 = if self.config.parms.ledger_min_close_ms < 1_000 {
+                4
+            } else {
+                2
+            };
+            let anchor_seq = self.validated_seq.max(self.boot_lcl_seq);
+            let tiebreak_active =
+                self.prev_ledger.ledger_seq.saturating_sub(anchor_seq) > max_unvalidated_gap;
             let fails_proposal_advancement = self.proposal_fallback_target == Some(hash)
                 && !self.validation_tracker.is_quorum_met(&hash)
-                && (seq <= self.prev_ledger.ledger_seq || seq <= self.validated_seq);
+                && (seq <= self.validated_seq
+                    || (!tiebreak_active && seq <= self.prev_ledger.ledger_seq)
+                    || (tiebreak_active && seq < self.prev_ledger.ledger_seq));
             if hash == self.prev_ledger_id
                 && !conflicts_with_validated
                 && !fails_proposal_advancement
@@ -1453,10 +1463,20 @@ impl ConsensusEngine {
             return None;
         }
         let majority = (effective_unl / 2).saturating_add(1);
+        let plurality_min = (effective_unl / 3).saturating_add(1).max(2);
+        let max_unvalidated_gap: u32 = if self.config.parms.ledger_min_close_ms < 1_000 {
+            4
+        } else {
+            2
+        };
+        let anchor_seq = self.validated_seq.max(self.boot_lcl_seq);
+        let tiebreak_active =
+            self.prev_ledger.ledger_seq.saturating_sub(anchor_seq) > max_unvalidated_gap;
         let self_id = self.canonical_self_key().map(|k| k.node_id());
         let peer_cutoff = now_s.saturating_sub(self.config.parms.propose_freshness_s);
 
         let mut counts: BTreeMap<Hash256, usize> = BTreeMap::new();
+        let mut total_fresh_votes = 0usize;
         for (&peer_id, history) in &self.recent_peer_positions {
             if self_id == Some(peer_id) || !self.validation_tracker.is_effective_trusted(&peer_id) {
                 continue;
@@ -1473,22 +1493,50 @@ impl ConsensusEngine {
                 continue;
             }
             *counts.entry(latest.proposal.prev_ledger).or_insert(0) += 1;
+            total_fresh_votes += 1;
         }
 
-        let (best_hash, best_count) = counts.into_iter().max_by_key(|&(_, count)| count)?;
-        if best_count < majority {
+        // During extended quorum loss (`unvalidated_gap > max_unvalidated_gap`), include our own
+        // locally held `prev_ledger` vote ONLY when we are actively `Proposing` and effective-trusted.
+        if tiebreak_active && self.mode == ConsensusMode::Proposing {
+            if let Some(sid) = self_id {
+                if self.validation_tracker.is_effective_trusted(&sid) {
+                    *counts.entry(self.prev_ledger.hash256()).or_insert(0) += 1;
+                    total_fresh_votes += 1;
+                }
+            }
+        }
+
+        let (best_hash, best_count) = counts
+            .into_iter()
+            .max_by_key(|&(hash, count)| (count, hash))?;
+        // Only relax from strict majority to scaled plurality (`> effective_unl / 3`) when
+        // we have affirmative evidence of a live split across at least `quorum` fresh trusted
+        // proposers while validation quorum has been absent past `max_unvalidated_gap`.
+        let min_required = if tiebreak_active && total_fresh_votes >= quorum {
+            plurality_min
+        } else {
+            majority
+        };
+        if best_count < min_required {
             return None;
         }
         if let Some(known) = self.validation_tracker.get_ledger(&best_hash) {
             // Allow staying on our own current `prev_ledger_id` (above `validated_seq`) so stale
             // pre-partition validations don't pull us backwards; otherwise require strictly
-            // higher sequence than both `prev_ledger` and `validated_seq` (never switch to a
-            // conflicting same-sequence fork or regress below `validated_seq` via proposals).
+            // higher sequence than `validated_seq` and (outside extended tie-break) strictly
+            // higher than `prev_ledger`.
             if known.ledger_seq <= self.validated_seq {
                 return None;
             }
-            if best_hash != self.prev_ledger_id && known.ledger_seq <= self.prev_ledger.ledger_seq {
-                return None;
+            if best_hash != self.prev_ledger_id {
+                if tiebreak_active {
+                    if known.ledger_seq < self.prev_ledger.ledger_seq {
+                        return None;
+                    }
+                } else if known.ledger_seq <= self.prev_ledger.ledger_seq {
+                    return None;
+                }
             }
         }
         Some(best_hash)
@@ -4410,5 +4458,111 @@ mod tests {
         );
         assert_eq!(engine.prev_ledger_id(), l10.hash256());
         assert_eq!(engine.prev_ledger().ledger_seq, 10);
+    }
+
+    #[test]
+    fn multi_validator_2_2_1_split_auto_heals_without_restart() {
+        let keys: Vec<_> = (0..5)
+            .map(|i| make_key(&format!("mv-221-split-{i}")))
+            .collect();
+        let unl: Vec<_> = keys.iter().map(|(pk, _)| *pk).collect();
+        let parms = ConsensusParms {
+            enforce_resolution_idle_floor: false,
+            ledger_min_close_ms: 1_000,
+            ledger_idle_interval_ms: 1_000,
+            ledger_min_consensus_ms: 1_000,
+            ledger_max_consensus_ms: 4_000,
+            av_min_consensus_time_ms: 1_000,
+            av_min_rounds: 1,
+            ..ConsensusParms::rippled_modern()
+        };
+
+        let start_s = 70_000u32;
+        let mut l10 = make_genesis();
+        l10.ledger_seq = 10;
+        l10.validated = true;
+        l10.close_time = start_s;
+        l10.hash = xrpl_crypto::sha512_half(b"mv-221-split-l10");
+
+        let mut known_ledgers = BTreeMap::new();
+        known_ledgers.insert(l10.hash256(), l10.clone());
+
+        let make_fork = |tag: &[u8]| -> LedgerHeader {
+            let mut h = l10.clone();
+            h.ledger_seq = 14;
+            h.validated = false;
+            h.close_time = start_s + 16;
+            h.hash = xrpl_crypto::sha512_half(tag);
+            h
+        };
+        let fork_a = make_fork(b"mv-221-fork-a");
+        let fork_b = make_fork(b"mv-221-fork-b");
+        let fork_c = make_fork(b"mv-221-fork-c");
+        known_ledgers.insert(fork_a.hash256(), fork_a.clone());
+        known_ledgers.insert(fork_b.hash256(), fork_b.clone());
+        known_ledgers.insert(fork_c.hash256(), fork_c.clone());
+
+        let mut engines: Vec<_> = (0..5)
+            .map(|i| {
+                let mut eng = ConsensusEngine::new(
+                    ConsensusConfig {
+                        validator_keys: Some(keys[i].clone()),
+                        parms: parms.clone(),
+                        trusted_unl: unl.clone(),
+                        proposing: true,
+                        require_trusted_proposals: true,
+                        validation_cookie: (i as u64) + 50,
+                        quorum_override: None,
+                    },
+                    l10.clone(),
+                    start_s,
+                    0,
+                );
+                let fork = match i {
+                    0 | 1 => fork_a.clone(),
+                    2 | 3 => fork_b.clone(),
+                    _ => fork_c.clone(),
+                };
+                let _ = eng.start_round(start_s + 16, 16_000, fork.hash256(), fork, &[], true);
+                eng
+            })
+            .collect();
+
+        let online = [true; 5];
+        let mut max_signed_seq = [12u32; 5];
+        let mut mono_ms = 16_000u64;
+        let mut healed = false;
+
+        for _ in 0..300 {
+            mono_ms += 250;
+            let now_s = start_s + (mono_ms / 1_000) as u32;
+            step_multi_validator_network(
+                &mut engines,
+                &online,
+                &mut known_ledgers,
+                &mut max_signed_seq,
+                now_s,
+                mono_ms,
+            );
+            let vals: Vec<_> = engines
+                .iter()
+                .filter_map(|e| e.validated_ledger())
+                .collect();
+            if vals.len() == 5
+                && vals.iter().all(|(s, _)| *s >= 15)
+                && vals.windows(2).all(|w| w[0] == w[1])
+            {
+                healed = true;
+                break;
+            }
+        }
+        assert!(
+            healed,
+            "2+2+1 split must self-heal via deterministic plurality tie-break; states: {:?}",
+            engines
+                .iter()
+                .map(|e| (e.mode(), e.prev_ledger().ledger_seq, e.validated_ledger()))
+                .collect::<Vec<_>>()
+        );
     }
 }

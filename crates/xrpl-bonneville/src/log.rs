@@ -1016,6 +1016,13 @@ impl Log {
 
     /// Stages a copy-on-write truncated copy of segment `id` containing `[0, new_len)`
     /// without mutating the live segment file (preserving immutable `StateSnapshot` readers).
+    ///
+    /// To keep speculative fork rollbacks `O(rolled-back bytes)` rather than scanning a full
+    /// multi-hundred-MB segment, surviving `tomb_bytes` is computed by scanning only the
+    /// discarded tail `[new_len, seg.len)` and subtracting from `seg.tomb_bytes` (falling back
+    /// to a full prefix scan if the tail is malformed). Retained records remain CRC32C-verified
+    /// on every read and during crash recovery.
+    ///
     /// Returns `(tmp_path, staged_file, surviving_tomb_bytes)`.
     pub(crate) fn stage_truncated_segment(
         &self,
@@ -1032,37 +1039,61 @@ impl Log {
                 seg.len
             )));
         }
+        // Compute surviving `tomb_bytes` by scanning only the rolled-back tail `[new_len, seg.len)`
+        // (O(rolled-back bytes) instead of scanning the entire multi-MB segment), falling back to
+        // a full prefix scan only if the tail scan does not terminate cleanly.
         let mut tomb_bytes = 0u64;
         if new_len > SEG_HEADER_LEN {
-            match scan_records(seg.file(), SEG_HEADER_LEN, new_len, |_off, r| {
-                if r.is_tombstone() {
-                    tomb_bytes += r.padded_len as u64;
-                }
-                Ok(())
-            })? {
-                ScanEnd::Clean => {}
-                ScanEnd::Stopped(at) => {
-                    return Err(FlatStateError::corrupt(format!(
-                        "segment {id} corrupt before rollback boundary at offset {at}"
-                    )));
+            let mut tail_tomb = 0u64;
+            let tail_clean = if new_len < seg.len {
+                matches!(
+                    scan_records(seg.file(), new_len, seg.len, |_off, r| {
+                        if r.is_tombstone() {
+                            tail_tomb += r.padded_len as u64;
+                        }
+                        Ok(())
+                    })?,
+                    ScanEnd::Clean
+                )
+            } else {
+                true
+            };
+            if tail_clean && tail_tomb <= seg.tomb_bytes {
+                tomb_bytes = seg.tomb_bytes - tail_tomb;
+            } else {
+                match scan_records(seg.file(), SEG_HEADER_LEN, new_len, |_off, r| {
+                    if r.is_tombstone() {
+                        tomb_bytes += r.padded_len as u64;
+                    }
+                    Ok(())
+                })? {
+                    ScanEnd::Clean => {}
+                    ScanEnd::Stopped(at) => {
+                        return Err(FlatStateError::corrupt(format!(
+                            "segment {id} corrupt before rollback boundary at offset {at}"
+                        )));
+                    }
                 }
             }
         }
         let tmp_path = self.dir.join(format!("objects-{id:06}.log.rollback.tmp"));
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(true)
             .open(&tmp_path)?;
         let copy_res = (|| -> io::Result<()> {
-            let mut buf = vec![0u8; 256 * 1024];
-            let mut off = 0u64;
-            while off < new_len {
-                let n = (new_len - off).min(buf.len() as u64) as usize;
-                seg.file().read_exact_at(&mut buf[..n], off)?;
-                file.write_all_at(&buf[..n], off)?;
-                off += n as u64;
+            use std::io::Read as _;
+            // Open an independent read-only fd at offset 0 so `io::copy` can use Linux's
+            // in-kernel `copy_file_range` without disturbing concurrent `pread` readers.
+            let src = File::open(&seg.handle.path)?;
+            let copied = io::copy(&mut src.take(new_len), &mut file)?;
+            if copied != new_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("short rollback copy: copied {copied} of {new_len} bytes"),
+                ));
             }
             if durable {
                 file.sync_all()?;

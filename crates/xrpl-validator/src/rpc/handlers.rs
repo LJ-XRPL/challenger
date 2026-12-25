@@ -1955,8 +1955,7 @@ impl NodeRuntime {
             self.seen_txs.insert(tx_id);
             self.held_txs.remove(&tx_id);
             let (acct, seq_proxy) = tx_account_seq(&tx_obj);
-            self.deferred_txs
-                .insert(tx_id, (raw_tx.clone(), acct, seq_proxy));
+            self.insert_deferred_tx(tx_id, raw_tx.clone(), acct, seq_proxy);
             if is_open_phase {
                 let _ = self.engine.submit_open_tx(raw_tx.clone());
             }
