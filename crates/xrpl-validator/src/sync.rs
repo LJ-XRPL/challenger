@@ -1832,22 +1832,23 @@ impl SyncEngine {
             return Some(ext);
         }
         let flat_lock = ledger_mgr.flat_state()?;
-        let (tip_seq, has_target) = {
+        let tip_seq = {
             let g = flat_lock.lock().ok()?;
             let tip = g.latest_seq();
             if tip <= 1 {
                 return None;
             }
-            let has_target = target_seq < tip && g.root_at(target_seq).is_some();
-            (tip, has_target)
+            tip
         };
-        let base_seq = if has_target { target_seq } else { tip_seq };
+        // Always prune against `tip_seq` (Bonneville's current tip) so `commit_flat_locked`'s
+        // `flat.diff_to_shamap(state)` (which walks against `flat.current_root()`) never hits a
+        // pruned subtree whose hash matched an older retained `target_seq` instead of `tip_seq`.
         Some(std::sync::Arc::new(
             move |depth: u8, path: &[u8; 32], hash: &[u8; 32]| {
                 flat_lock
                     .lock()
                     .ok()
-                    .is_some_and(|g| g.slot_hash_at(base_seq, depth, path) == Some(*hash))
+                    .is_some_and(|g| g.slot_hash_at(tip_seq, depth, path) == Some(*hash))
             },
         ))
     }
