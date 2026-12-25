@@ -183,7 +183,7 @@ impl CloseLedgerJob {
             const PARALLEL_ENCODE_THRESHOLD: usize = 16;
             const BLOCK_STM_WINDOW_SIZE: usize = 256;
             const BLOCK_STM_MIN_WAVE_SIZE: usize = 8;
-            const BLOCK_STM_MAX_WAVES: usize = 4;
+            const BLOCK_STM_MAX_WAVES: usize = 12;
 
             update_skip_list(&mut view, &req.parent_header)
                 .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
@@ -282,6 +282,37 @@ impl CloseLedgerJob {
                             | TransactionType::UNLModify
                     )
                 )
+            }
+
+            fn extract_block_stm_conflict_accounts(
+                tx_obj: &STObject,
+            ) -> ([Option<AccountId>; 4], usize) {
+                let mut out = [None; 4];
+                let mut len = 0usize;
+                let mut push = |acct: AccountId| {
+                    if len < out.len() && !out[..len].contains(&Some(acct)) {
+                        out[len] = Some(acct);
+                        len += 1;
+                    }
+                };
+                if let Some(a) = tx_obj.get_account(&sf::ACCOUNT) {
+                    push(a);
+                }
+                if let Some(d) = tx_obj.get_account(&sf::DESTINATION) {
+                    push(d);
+                }
+                for field in [
+                    &sf::TAKER_PAYS,
+                    &sf::TAKER_GETS,
+                    &sf::LIMIT_AMOUNT,
+                    &sf::AMOUNT,
+                ] {
+                    if let Some(xrpl_codec::STAmount::Iou { issuer, .. }) = tx_obj.get_amount(field)
+                    {
+                        push(issuer);
+                    }
+                }
+                (out, len)
             }
 
             #[allow(clippy::too_many_arguments)]
@@ -524,21 +555,16 @@ impl CloseLedgerJob {
                         let mut last_write_cursor: BTreeMap<Hash256, usize> = BTreeMap::new();
                         let mut spec_slots: Vec<SpecSlot> =
                             (0..win_len).map(|_| SpecSlot::Pending).collect();
-                        let tx_accounts: Vec<(Option<AccountId>, Option<AccountId>)> =
-                            remaining_slots[win_start..win_end]
-                                .iter()
-                                .map(|slot| {
-                                    let Some(ptx) = slot.as_ref() else {
-                                        return (None, None);
-                                    };
-                                    let acct = ptx.tx_obj.get_account(&sf::ACCOUNT);
-                                    let dest = ptx
-                                        .tx_obj
-                                        .get_account(&sf::DESTINATION)
-                                        .filter(|d| Some(*d) != acct);
-                                    (acct, dest)
-                                })
-                                .collect();
+                        let tx_accounts: Vec<([Option<AccountId>; 4], usize)> = remaining_slots
+                            [win_start..win_end]
+                            .iter()
+                            .map(|slot| {
+                                let Some(ptx) = slot.as_ref() else {
+                                    return ([None; 4], 0);
+                                };
+                                extract_block_stm_conflict_accounts(&ptx.tx_obj)
+                            })
+                            .collect();
                         let mut last_wave_size = 0usize;
                         let mut last_wave_commits = 0usize;
 
@@ -571,7 +597,7 @@ impl CloseLedgerJob {
                                     Vec::with_capacity(win_len - cursor);
                                 let mut wave_accounts: HashSet<AccountId> = HashSet::new();
                                 for j in cursor..win_len {
-                                    let (acct, dest) = tx_accounts[j];
+                                    let (accts, acct_len) = tx_accounts[j];
                                     let needs_exec = match &spec_slots[j] {
                                         SpecSlot::Pending => true,
                                         SpecSlot::Executed(spec) => {
@@ -580,26 +606,21 @@ impl CloseLedgerJob {
                                         SpecSlot::ForceSequential => false,
                                     };
                                     if !needs_exec {
-                                        if let Some(a) = acct {
-                                            wave_accounts.insert(a);
-                                        }
-                                        if let Some(d) = dest {
-                                            wave_accounts.insert(d);
+                                        for a in accts[..acct_len].iter().flatten() {
+                                            wave_accounts.insert(*a);
                                         }
                                         continue;
                                     }
-                                    let conflicts = acct
-                                        .is_some_and(|a| wave_accounts.contains(&a))
-                                        || dest.is_some_and(|d| wave_accounts.contains(&d));
+                                    let conflicts = accts[..acct_len]
+                                        .iter()
+                                        .flatten()
+                                        .any(|a| wave_accounts.contains(a));
                                     if conflicts {
                                         spec_slots[j] = SpecSlot::Pending;
                                         continue;
                                     }
-                                    if let Some(a) = acct {
-                                        wave_accounts.insert(a);
-                                    }
-                                    if let Some(d) = dest {
-                                        wave_accounts.insert(d);
+                                    for a in accts[..acct_len].iter().flatten() {
+                                        wave_accounts.insert(*a);
                                     }
                                     wave_indices.push(j);
                                 }
