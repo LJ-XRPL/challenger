@@ -1180,7 +1180,12 @@ impl SyncEngine {
         overlay: &OverlayHandle,
         is_backfill: bool,
     ) {
-        if ledger_hash.is_zero() || ledger_mgr.has_ledger(&ledger_hash) {
+        let already_have = if is_backfill {
+            ledger_mgr.has_ledger(&ledger_hash)
+        } else {
+            ledger_mgr.has_executable_ledger(&ledger_hash)
+        };
+        if ledger_hash.is_zero() || already_have {
             return;
         }
         if let Some(existing) = self.pending_ledgers.get_mut(&ledger_hash) {
@@ -1380,7 +1385,7 @@ impl SyncEngine {
                 {
                     return Ok(None);
                 }
-                if ledger_mgr.has_ledger(&hash) {
+                if ledger_mgr.has_executable_ledger(&hash) {
                     self.pending_ledgers.remove(&hash);
                     return Ok(None);
                 }
@@ -1932,7 +1937,7 @@ impl SyncEngine {
         let Some((_, _, hash)) = next else {
             return;
         };
-        if ledger_mgr.has_ledger(&hash) {
+        if ledger_mgr.has_executable_ledger(&hash) {
             self.pending_ledgers.remove(&hash);
             return;
         }
@@ -2131,7 +2136,7 @@ impl SyncEngine {
             .pending_ledgers
             .keys()
             .copied()
-            .filter(|h| ledger_mgr.has_ledger(h))
+            .filter(|h| ledger_mgr.has_executable_ledger(h))
             .collect();
         for hash in already_have {
             self.on_ledger_locally_available(hash);
@@ -4816,7 +4821,8 @@ mod tests {
             "unchanged subtrees must be pruned by ExternalBase instead of hydrated via local_node_source"
         );
 
-        // Persisting the pruned same-seq fork ledger into Bonneville must succeed cleanly.
+        // Persisting the pruned same-seq fork ledger stages its Bonneville delta without
+        // evicting the active LCL, then `switch_lcl` installs it atomically.
         dst.store_acquired_ledger_with_base(
             finished.header.clone(),
             finished.state_map,
@@ -4824,6 +4830,13 @@ mod tests {
             finished.base.as_ref(),
         )
         .unwrap();
+        let flat_root_before = dst.flat_state().unwrap().lock().unwrap().root_hash();
+        assert_ne!(
+            flat_root_before, fork_hdr.account_hash,
+            "speculative same-seq acquisition must not evict active LCL before switch_lcl"
+        );
+        assert!(dst.has_executable_ledger(&fork_hdr.hash256()));
+        assert!(dst.switch_lcl(fork_hdr.hash256(), fork_hdr.ledger_seq));
         let flat_root = dst.flat_state().unwrap().lock().unwrap().root_hash();
         assert_eq!(flat_root, fork_hdr.account_hash);
 
@@ -5283,13 +5296,10 @@ mod tests {
             let (pk, sk) = Seed::from_passphrase(&format!("hedged-bad-reply-peer-{i}"))
                 .derive_node_keypair(KeyType::Secp256k1)
                 .unwrap();
-            let (p_ov, p_rx) = OverlayManager::start(OverlayConfig::new(
-                pk,
-                sk,
-                "127.0.0.1:0".parse().unwrap(),
-            ))
-            .await
-            .unwrap();
+            let (p_ov, p_rx) =
+                OverlayManager::start(OverlayConfig::new(pk, sk, "127.0.0.1:0".parse().unwrap()))
+                    .await
+                    .unwrap();
             p_ov.connect(local_addr).await.unwrap();
             let pid = tokio::time::timeout(std::time::Duration::from_secs(3), async {
                 while let Some(ev) = local_rx.recv().await {
@@ -5308,7 +5318,11 @@ mod tests {
 
         let [peer_bad, peer_good, peer_standby] = [peer_ids[0], peer_ids[1], peer_ids[2]];
         let mut sync = SyncEngine::new();
-        for (pid, rtt) in [(peer_bad, 100u64), (peer_good, 200u64), (peer_standby, 300u64)] {
+        for (pid, rtt) in [
+            (peer_bad, 100u64),
+            (peer_good, 200u64),
+            (peer_standby, 300u64),
+        ] {
             sync.on_peer_connected(pid, ProtocolVersion::V2_3, Some(100));
             sync.peer_rtt_ms.insert(pid, rtt);
         }

@@ -277,6 +277,18 @@ pub(crate) struct PreparedLedgerStore {
     allow_replace_latest: bool,
 }
 
+/// Staged same-sequence fork candidate awaiting explicit consensus LCL selection.
+///
+/// Computing the delta against Bonneville's tip off-loop avoids overwriting the active
+/// execution parent while keeping the alternate fork immediately installable if consensus
+/// calls `switch_lcl` onto it.
+pub(crate) struct PendingFlatFork {
+    pub header: LedgerHeader,
+    pub base_seq: u32,
+    pub base_root: [u8; 32],
+    pub changes: Vec<([u8; 32], Option<Vec<u8>>)>,
+}
+
 /// Output of off-loop ledger persistence, ready for fast in-memory finalization.
 pub(crate) struct PersistedLedger {
     pub hash: Hash256,
@@ -284,6 +296,7 @@ pub(crate) struct PersistedLedger {
     state_map: Option<SHAMap>,
     tx_map: SHAMap,
     flat_retained: bool,
+    staged_fork: Option<PendingFlatFork>,
     already_validated: bool,
 }
 
@@ -307,11 +320,12 @@ impl PreparedLedgerStore {
         } = self;
         let hash = header.hash256();
         let mut flat_retained = state_map.is_none();
+        let mut staged_fork = None;
         if needs_write {
             let started = Instant::now();
             let written = if let Some(ref smap) = state_map {
                 if let Some(flat_lock) = &flat {
-                    flat_retained = commit_flat_locked(
+                    let (retained, staged) = commit_flat_locked(
                         flat_lock,
                         &header,
                         flat_parent.as_ref(),
@@ -319,6 +333,8 @@ impl PreparedLedgerStore {
                         &metrics,
                         allow_replace_latest,
                     )?;
+                    flat_retained = retained;
+                    staged_fork = staged;
                     save_ledger_header_and_tx_map(store.as_ref(), &header, &tx_map)?
                 } else {
                     save_ledger_with_base(store.as_ref(), &header, smap, base.as_ref(), &tx_map)?
@@ -355,6 +371,7 @@ impl PreparedLedgerStore {
             state_map,
             tx_map,
             flat_retained,
+            staged_fork,
             already_validated,
         })
     }
@@ -456,25 +473,37 @@ fn commit_flat_locked(
     state: &SHAMap,
     metrics: &StorageMetrics,
     allow_replace_latest: bool,
-) -> Result<bool, ValidatorError> {
+) -> Result<(bool, Option<PendingFlatFork>), ValidatorError> {
     let mut flat = flat_lock
         .lock()
         .map_err(|_| ValidatorError::Database("bonneville flat state lock poisoned".into()))?;
     let seq = header.ledger_seq;
     let current_seq = flat.latest_seq();
     if current_seq != 0 && seq < current_seq {
-        return Ok(flat.root_at(seq) == Some(header.account_hash));
+        return Ok((flat.root_at(seq) == Some(header.account_hash), None));
     }
     if current_seq != 0 && seq == current_seq {
         if flat.root_at(seq) == Some(header.account_hash) {
-            return Ok(true);
+            return Ok((true, None));
         }
         if !allow_replace_latest {
-            tracing::warn!(
+            // Do NOT evict the active LCL from Bonneville on a speculative same-seq
+            // acquisition. Stage the delta so `switch_lcl` can install it atomically
+            // if consensus explicitly selects this alternate branch.
+            let changes = flat.diff_to_shamap(state).map_err(flat_err)?;
+            let staged = PendingFlatFork {
+                header: header.clone(),
+                base_seq: current_seq,
+                base_root: flat.root_hash(),
+                changes,
+            };
+            tracing::debug!(
                 seq,
-                "skipping Bonneville same-seq replace for already-validated ledger"
+                hash = %header.hash256(),
+                diff_entries = staged.changes.len(),
+                "staged same-seq Bonneville fork candidate without evicting active tip"
             );
-            return Ok(false);
+            return Ok((false, Some(staged)));
         }
         let started = Instant::now();
         let header_raw = header.encode_raw(false);
@@ -496,7 +525,7 @@ fn commit_flat_locked(
             elapsed_ms,
             "replaced Bonneville latest ledger on same-seq fork recovery"
         );
-        return Ok(true);
+        return Ok((true, None));
     }
     let started = Instant::now();
     let header_raw = header.encode_raw(false);
@@ -587,7 +616,7 @@ fn commit_flat_locked(
     metrics
         .bonneville_last_diff_entries
         .store(diff_count, Ordering::Relaxed);
-    Ok(true)
+    Ok((true, None))
 }
 
 /// Returns the deterministic XRPL genesis account ID (`rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh`).
@@ -645,6 +674,8 @@ pub struct LedgerManager {
     /// headers and tx trees stay resident (~50 KB each) without holding 20M-node `SHAMap`s.
     flat_tx_cache: HashMap<Hash256, (LedgerHeader, SHAMap)>,
     flat_tx_order: VecDeque<Hash256>,
+    /// Staged same-sequence Bonneville fork deltas awaiting explicit `switch_lcl`.
+    staged_flat_forks: HashMap<Hash256, PendingFlatFork>,
     /// Closed ledgers queued for the off-loop `ledger-writer` thread; kept pinned in RAM
     /// until persisted so reads and validation never miss a ledger before it reaches disk.
     pending_persist: HashMap<Hash256, LedgerSnapshot>,
@@ -762,6 +793,7 @@ impl LedgerManager {
                     snapshot_order: VecDeque::new(),
                     flat_tx_cache: HashMap::new(),
                     flat_tx_order: VecDeque::new(),
+                    staged_flat_forks: HashMap::new(),
                     pending_persist: HashMap::new(),
                     pending_flat_persist: HashSet::new(),
                     deferred_validated_tip: None,
@@ -869,7 +901,7 @@ impl LedgerManager {
 
         let store_metrics = Arc::new(StorageMetrics::default());
         let flat_retained = if let Some(flat_lock) = &flat {
-            commit_flat_locked(flat_lock, &header, None, &state_map, &store_metrics, true)?
+            commit_flat_locked(flat_lock, &header, None, &state_map, &store_metrics, true)?.0
         } else {
             false
         };
@@ -894,6 +926,7 @@ impl LedgerManager {
             snapshot_order: VecDeque::new(),
             flat_tx_cache: HashMap::new(),
             flat_tx_order: VecDeque::new(),
+            staged_flat_forks: HashMap::new(),
             pending_persist: HashMap::new(),
             pending_flat_persist: HashSet::new(),
             deferred_validated_tip: None,
@@ -1246,6 +1279,7 @@ impl LedgerManager {
             snapshot_order: VecDeque::new(),
             flat_tx_cache: HashMap::new(),
             flat_tx_order: VecDeque::new(),
+            staged_flat_forks: HashMap::new(),
             pending_persist: HashMap::new(),
             pending_flat_persist: HashSet::new(),
             deferred_validated_tip: None,
@@ -2270,15 +2304,21 @@ impl LedgerManager {
                 "cannot replace validated ledger {ledger_seq} with {ledger_hash}"
             )));
         }
+        // If this validated ledger was staged as a same-seq Bonneville fork candidate,
+        // install it into Bonneville BEFORE writing `validated.dat` on disk.
+        self.install_staged_fork(ledger_hash, ledger_seq);
+        let missing_flat_state = self.flat.is_some() && !self.flat_retains_header(&tip_header);
+
         let is_new_tip = ledger_seq >= self.validated_seq;
         if is_new_tip {
             let changed = ledger_seq != self.validated_seq || ledger_hash != self.validated_hash;
             if changed {
                 if self.pending_persist.contains_key(&ledger_hash)
                     || self.pending_flat_persist.contains(&ledger_hash)
+                    || missing_flat_state
                 {
                     // Wait until the off-loop writer persists this closed ledger to NodeStore
-                    // before updating validated.dat on disk (crash-safety invariant).
+                    // (and Bonneville retains its state) before updating validated.dat on disk.
                     self.deferred_validated_tip = Some((ledger_seq, ledger_hash));
                 } else {
                     if let Some(path) = &self.validated_meta_path {
@@ -2431,6 +2471,7 @@ impl LedgerManager {
                 &self.store_metrics,
                 true,
             )?
+            .0
         } else {
             false
         };
@@ -2516,7 +2557,8 @@ impl LedgerManager {
             || self.pending_persist.contains_key(&hash)
             || self.pending_flat_persist.contains(&hash)
             || self.store.contains(&hash.0)?;
-        let needs_write = !already_validated && !already_stored;
+        let has_exec = self.has_executable_ledger(&hash);
+        let needs_write = !has_exec || (!already_validated && !already_stored);
         let flat_parent = if needs_write {
             self.flat_parent_state(&header, base.as_ref())
         } else {
@@ -2535,7 +2577,7 @@ impl LedgerManager {
             flat_parent,
             needs_write,
             already_validated,
-            allow_replace_latest: !self.validated_seqs.contains(&seq),
+            allow_replace_latest: false,
         })
     }
 
@@ -2545,7 +2587,12 @@ impl LedgerManager {
         self.pending_persist.remove(&hash);
         self.pending_flat_persist.remove(&hash);
         if let Some((seq, tip_hash)) = self.deferred_validated_tip {
-            if !self.pending_persist.contains_key(&tip_hash)
+            let flat_ok = self.flat.is_none()
+                || self
+                    .get_header(&tip_hash)
+                    .is_some_and(|hdr| self.flat_retains_header(&hdr));
+            if flat_ok
+                && !self.pending_persist.contains_key(&tip_hash)
                 && !self.pending_flat_persist.contains(&tip_hash)
             {
                 if let Some(path) = &self.validated_meta_path {
@@ -2571,14 +2618,33 @@ impl LedgerManager {
             state_map,
             tx_map,
             flat_retained,
+            staged_fork,
             already_validated,
         } = persisted;
         let seq = header.ledger_seq;
 
-        // If Bonneville now owns this ledger's state, cache only the lightweight
-        // `(header, tx_map)` and drop the 20M-node `SHAMap` so Mainnet RAM stays at
-        // ~3-4 GiB instead of ~14.5 GiB.
-        if flat_retained {
+        if let Some(fork) = staged_fork {
+            self.staged_flat_forks
+                .retain(|_, f| f.header.ledger_seq >= self.lcl_seq.saturating_sub(16));
+            if self.staged_flat_forks.len() >= 32 {
+                if let Some(oldest_k) = self
+                    .staged_flat_forks
+                    .iter()
+                    .min_by_key(|(_, f)| f.header.ledger_seq)
+                    .map(|(k, _)| *k)
+                {
+                    self.staged_flat_forks.remove(&oldest_k);
+                }
+            }
+            self.staged_flat_forks.insert(hash, fork);
+            if seq >= self.lcl_seq.saturating_sub(ACQUIRED_TIP_CACHE_WINDOW) {
+                self.cache_flat_tx(hash, header, tx_map);
+            }
+            if state_map.is_some() {
+                drop(state_map);
+                trim_allocator();
+            }
+        } else if flat_retained {
             if seq >= self.lcl_seq.saturating_sub(ACQUIRED_TIP_CACHE_WINDOW) {
                 self.cache_flat_tx(hash, header, tx_map);
             }
@@ -2653,15 +2719,112 @@ impl LedgerManager {
             .map(|s| s.state_map.clone())
     }
 
+    /// Installs a staged same-sequence Bonneville fork candidate if its base still matches
+    /// Bonneville's current tip. Invalidates obsolete staged candidates after installation.
+    fn install_staged_fork(&mut self, hash: Hash256, seq: u32) -> bool {
+        let Some(fork) = self.staged_flat_forks.remove(&hash) else {
+            return false;
+        };
+        let Some(flat_lock) = &self.flat else {
+            return false;
+        };
+        let Ok(mut flat) = flat_lock.lock() else {
+            return false;
+        };
+        if flat.latest_seq() != fork.base_seq || flat.root_hash() != fork.base_root {
+            return false;
+        }
+        let started = Instant::now();
+        let header_raw = fork.header.encode_raw(false);
+        let count = fork.changes.len();
+        match flat.replace_latest_ledger(seq, &header_raw, &fork.changes) {
+            Ok(_) => {
+                let new_root = flat.root_hash();
+                drop(flat);
+                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                self.store_metrics
+                    .bonneville_latest_seq
+                    .store(seq, Ordering::Relaxed);
+                self.store_metrics
+                    .bonneville_last_apply_ms
+                    .store(elapsed_ms, Ordering::Relaxed);
+                self.store_metrics
+                    .bonneville_last_diff_entries
+                    .store(count, Ordering::Relaxed);
+                self.staged_flat_forks
+                    .retain(|_, f| f.base_seq == seq && f.base_root == new_root);
+                tracing::info!(
+                    %hash,
+                    seq,
+                    diff_entries = count,
+                    elapsed_ms,
+                    "installed staged Bonneville same-seq fork"
+                );
+                true
+            }
+            Err(err) => {
+                tracing::warn!(
+                    %hash,
+                    seq,
+                    %err,
+                    "failed to install staged Bonneville fork"
+                );
+                false
+            }
+        }
+    }
+
+    /// Returns `true` if `hash` has executable account state available locally
+    /// (retained in Bonneville, staged as an installable fork delta against the current
+    /// Bonneville tip, resident as a complete `SHAMap`, or backed by non-Bonneville `NodeStore`).
+    #[must_use]
+    pub fn has_executable_ledger(&self, hash: &Hash256) -> bool {
+        let Some(hdr) = self.get_header(hash) else {
+            return false;
+        };
+        if self.flat_retains_header(&hdr) {
+            return true;
+        }
+        if let Some(fork) = self.staged_flat_forks.get(hash) {
+            if let Some(flat_lock) = &self.flat {
+                if let Ok(flat) = flat_lock.lock() {
+                    if flat.latest_seq() == fork.base_seq && flat.root_hash() == fork.base_root {
+                        return true;
+                    }
+                }
+            }
+        }
+        if self.snapshots_by_hash.get(hash).is_some_and(|s| {
+            s.state_map.is_complete() && s.state_map.root_hash() == hdr.account_hash
+        }) {
+            return true;
+        }
+        if self.flat.is_none() {
+            return self.store.contains(&hdr.account_hash).unwrap_or(false);
+        }
+        false
+    }
+
     /// Switches LCL to an already-acquired preferred ledger (`SwitchedLedger`).
-    pub fn switch_lcl(&mut self, hash: Hash256, seq: u32) {
+    /// Returns `true` if the transition succeeded and `false` if refused (conflicting
+    /// validated sequence or missing executable account state).
+    pub fn switch_lcl(&mut self, hash: Hash256, seq: u32) -> bool {
         if self.validated_seqs.contains(&seq) && self.seq_to_hash.get(&seq) != Some(&hash) {
             tracing::warn!(
                 %hash,
                 seq,
                 "refusing switch_lcl onto conflicting branch at already-validated seq"
             );
-            return;
+            return false;
+        }
+        self.install_staged_fork(hash, seq);
+        if !self.has_executable_ledger(&hash) {
+            tracing::warn!(
+                %hash,
+                seq,
+                "refusing switch_lcl onto ledger without executable account state"
+            );
+            return false;
         }
         self.lcl_hash = hash;
         self.lcl_seq = seq;
@@ -2680,6 +2843,7 @@ impl LedgerManager {
                 );
             }
         }
+        true
     }
 
     /// Caches a candidate `TxSet` for serving `TMGetLedger(LiTsCandidate)` and indexes its
@@ -3086,6 +3250,13 @@ impl LedgerManager {
         if self.store.fetch(&self.validated_hash.0)?.is_none() {
             return Ok(());
         }
+        if self.flat.is_some()
+            && !self
+                .get_header(&self.validated_hash)
+                .is_some_and(|hdr| self.flat_retains_header(&hdr))
+        {
+            return Ok(());
+        }
         if let Some(path) = &self.validated_meta_path {
             write_validated_tip(path, self.validated_seq, self.validated_hash)?;
         }
@@ -3401,15 +3572,18 @@ mod h8_tests {
 
         let flat_lock = Mutex::new(flat);
         let metrics = StorageMetrics::default();
-        assert!(commit_flat_locked(
-            &flat_lock,
-            &h2,
-            Some(&parent_pruned),
-            &child_full,
-            &metrics,
-            false
-        )
-        .unwrap());
+        assert!(
+            commit_flat_locked(
+                &flat_lock,
+                &h2,
+                Some(&parent_pruned),
+                &child_full,
+                &metrics,
+                false
+            )
+            .unwrap()
+            .0
+        );
         let guard = flat_lock.lock().unwrap();
         assert_eq!(guard.latest_seq(), 2);
         assert_eq!(guard.root_hash(), child_full.root_hash());

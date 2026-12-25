@@ -1156,7 +1156,7 @@ impl LedgerManager {
                         flat_parent: None,
                         needs_write: true,
                         already_validated: false,
-                        allow_replace_latest: !self.validated_seqs.contains(&closed_seq),
+                        allow_replace_latest: false,
                     })
                 } else {
                     None
