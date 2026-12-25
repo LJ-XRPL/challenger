@@ -1881,13 +1881,18 @@ mod tests {
         let mut pm = PeerDecisionModel::new();
         let peer2 = PeerId(2);
         pm.observe_connect_rtt(peer2, 200); // initial rtt_ewma_ms = 100.0
-        let rtt_before = pm.peer_rtt_ms(peer2).unwrap();
+        let rtt_initial = pm.peer_rtt_ms(peer2).unwrap();
         pm.record_timeout(peer2, 500);
+        let rtt_after_timeout = pm.peer_rtt_ms(peer2).unwrap();
+        assert!(
+            rtt_after_timeout > rtt_initial,
+            "timeout must penalize peer rtt_ewma_ms"
+        );
         // Simulate 1ms ReNoLedger reply (useful=false, bad_peer=false)
         pm.record_reply(peer2, 1, false, false);
         let rtt_after = pm.peer_rtt_ms(peer2).unwrap();
         assert_eq!(
-            rtt_after, rtt_before,
+            rtt_after, rtt_after_timeout,
             "negative ReNoLedger reply must not lower peer rtt_ewma_ms"
         );
 

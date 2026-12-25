@@ -273,15 +273,24 @@ fn render_xrpld_cfg(
 /// peering ONLY with `hub-1` and `hub-2`), plus `docker-compose.yml` and `ufw-hardening.sh`.
 fn init_shielded_validator_topology(args: &InitArgs) -> Result<InitSummary, ValidatorError> {
     let roles = [
-        ("hub-1", false, 51235u16, 5005u16),
-        ("hub-2", false, 51236, 5006),
-        ("validator-private", true, 51237, 5007),
+        ("hub-1", false, 51235u16, 5005u16, "172.30.2.2", "172.30.2.1"),
+        ("hub-2", false, 51236, 5006, "172.30.2.3", "172.30.2.1"),
+        (
+            "validator-private",
+            true,
+            51237,
+            5007,
+            "172.30.1.2",
+            "172.30.1.1",
+        ),
     ];
     let mut nodes = Vec::with_capacity(3);
     let mut fixed_validator_peers = Vec::new();
     let mut hub_keys = Vec::new();
 
-    for (idx, &(name, is_validator, peer_port, rpc_port)) in roles.iter().enumerate() {
+    for (idx, &(name, is_validator, peer_port, rpc_port, rpc_bind_ip, admin_gateway)) in
+        roles.iter().enumerate()
+    {
         let dir = args.dir.join(name);
         let cfg_path = dir.join("xrpld.cfg");
         if !args.force && cfg_path.exists() {
@@ -300,7 +309,7 @@ fn init_shielded_validator_topology(args: &InitArgs) -> Result<InitSummary, Vali
         let _ = writeln!(cfg, "[server]\nport_rpc_admin_local\nport_peer\n");
         let _ = writeln!(
             cfg,
-            "[port_rpc_admin_local]\nport = {rpc_port}\nip = 0.0.0.0\nadmin = 127.0.0.1\nprotocol = http\n"
+            "[port_rpc_admin_local]\nport = {rpc_port}\nip = {rpc_bind_ip}\nadmin = 127.0.0.1, {admin_gateway}\nprotocol = http\n"
         );
         let bind_ip = "0.0.0.0";
         let _ = writeln!(
@@ -367,7 +376,11 @@ services:
       - "127.0.0.1:5005:5005"
     volumes:
       - ./hub-1:/data
-    networks: [public_net, validator_internal]
+    networks:
+      public_net:
+      validator_internal:
+      hub_admin:
+        ipv4_address: 172.30.2.2
     restart: unless-stopped
 
   hub-2:
@@ -390,7 +403,11 @@ services:
       - "127.0.0.1:5006:5006"
     volumes:
       - ./hub-2:/data
-    networks: [public_net, validator_internal]
+    networks:
+      public_net:
+      validator_internal:
+      hub_admin:
+        ipv4_address: 172.30.2.3
     restart: unless-stopped
 
   validator-private:
@@ -412,13 +429,29 @@ services:
       - "127.0.0.1:5007:5007"
     volumes:
       - ./validator-private:/data
-    networks: [validator_internal]
+    networks:
+      validator_internal:
+      validator_admin:
+        ipv4_address: 172.30.1.2
     restart: unless-stopped
 
 networks:
   public_net:
   validator_internal:
     internal: true
+  validator_admin:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.1.0/29
+          gateway: 172.30.1.1
+  hub_admin:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.2.0/29
+          gateway: 172.30.2.1
 "#;
     fs::write(args.dir.join("docker-compose.yml"), compose)?;
 
@@ -745,9 +778,48 @@ mod tests {
             );
         }
 
-        for node in &summary.nodes {
+        // Dedicated admin bridge subnets isolate validator-private RPC from hubs and validator_internal.
+        for snippet in [
+            "validator_admin:",
+            "subnet: 172.30.1.0/29",
+            "gateway: 172.30.1.1",
+            "ipv4_address: 172.30.1.2",
+            "hub_admin:",
+            "subnet: 172.30.2.0/29",
+            "gateway: 172.30.2.1",
+            "ipv4_address: 172.30.2.2",
+            "ipv4_address: 172.30.2.3",
+        ] {
+            assert!(
+                compose.contains(snippet),
+                "expected `{snippet}` in docker-compose.yml"
+            );
+        }
+        // Only validator-private attaches to validator_admin (1 service ref + 1 network definition).
+        assert_eq!(compose.matches("validator_admin:").count(), 2);
+        // Only hub-1 and hub-2 attach to hub_admin (2 service refs + 1 network definition).
+        assert_eq!(compose.matches("hub_admin:").count(), 3);
+
+        let expected_rpc = [
+            (5005u16, "172.30.2.2", "172.30.2.1"),
+            (5006, "172.30.2.3", "172.30.2.1"),
+            (5007, "172.30.1.2", "172.30.1.1"),
+        ];
+        for (node, (port, bind_ip, gateway)) in summary.nodes.iter().zip(expected_rpc) {
             let cfg = fs::read_to_string(&node.config_path).unwrap();
-            assert!(cfg.contains("ip = 0.0.0.0\nadmin = 127.0.0.1\n"));
+            let expected_block = format!(
+                "[port_rpc_admin_local]\nport = {port}\nip = {bind_ip}\nadmin = 127.0.0.1, {gateway}\nprotocol = http\n"
+            );
+            assert!(
+                cfg.contains(&expected_block),
+                "unexpected [port_rpc_admin_local] in {}: {cfg}",
+                node.config_path.display()
+            );
+            assert!(
+                !cfg.contains(&format!("[port_rpc_admin_local]\nport = {port}\nip = 0.0.0.0")),
+                "RPC must not bind to 0.0.0.0 in {}",
+                node.config_path.display()
+            );
         }
 
         let _ = fs::remove_dir_all(dir);

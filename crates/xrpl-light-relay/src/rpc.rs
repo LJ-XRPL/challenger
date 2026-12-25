@@ -1124,7 +1124,20 @@ fn parse_gateway_balances_hotwallets(
 struct ParsedTxParams {
     min_ledger: Option<u32>,
     max_ledger: Option<u32>,
+    ledger_index: Option<u32>,
     binary: bool,
+}
+
+impl ParsedTxParams {
+    fn effective_ledger_bounds(&self) -> (Option<u32>, Option<u32>) {
+        match self.min_ledger.zip(self.max_ledger) {
+            Some((lo, hi)) => (Some(lo), Some(hi)),
+            None => match self.ledger_index {
+                Some(l) => (Some(l), Some(l)),
+                None => (None, None),
+            },
+        }
+    }
 }
 
 fn parse_tx_rpc_params(
@@ -1188,9 +1201,39 @@ fn parse_tx_rpc_params(
         }
         (None, None) => {}
     }
+    let ledger_index = match ws_req.get("ledger_index") {
+        None => None,
+        Some(v) => {
+            if let Some(u) = v.as_u64() {
+                let n = u32::try_from(u)
+                    .map_err(|_| ("invalidParams", "Invalid 'ledger_index' parameter."))?;
+                Some(n)
+            } else if let Some(s) = v.as_str() {
+                match s {
+                    "validated" | "current" | "closed" => None,
+                    _ => {
+                        let valid_canonical = s == "0"
+                            || (!s.is_empty()
+                                && !s.starts_with('0')
+                                && s.bytes().all(|b| b.is_ascii_digit()));
+                        if !valid_canonical {
+                            return Err(("invalidParams", "Invalid 'ledger_index' parameter."));
+                        }
+                        let n = s
+                            .parse::<u32>()
+                            .map_err(|_| ("invalidParams", "Invalid 'ledger_index' parameter."))?;
+                        Some(n)
+                    }
+                }
+            } else {
+                return Err(("invalidParams", "Invalid 'ledger_index' parameter."));
+            }
+        }
+    };
     Ok(ParsedTxParams {
         min_ledger,
         max_ledger,
+        ledger_index,
         binary,
     })
 }
@@ -1272,6 +1315,11 @@ async fn try_lakehouse_state_rpc(
             if ws_req.get("peer").is_some() {
                 return None;
             }
+            if let Some(v) = ws_req.get("ignore_default") {
+                if v.as_bool() != Some(false) {
+                    return None;
+                }
+            }
             let acct = ws_req.get("account").and_then(|v| v.as_str())?;
             let limit = clamped_limit(200);
             let marker = ws_req.get("marker");
@@ -1308,14 +1356,19 @@ async fn try_lakehouse_state_rpc(
         "account_objects" => {
             let unsupported = ws_req
                 .get("deletion_blockers_only")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+                .is_some_and(|v| v.as_bool() != Some(false));
             if unsupported {
                 return None;
             }
+            let obj_type = match ws_req.get("type") {
+                None => None,
+                Some(v) => match v.as_str() {
+                    Some(s) => Some(s),
+                    None => return None,
+                },
+            };
             let acct = ws_req.get("account").and_then(|v| v.as_str())?;
             let limit = clamped_limit(200);
-            let obj_type = ws_req.get("type").and_then(|v| v.as_str());
             let marker = ws_req.get("marker");
             match lh
                 .handle_account_objects_rpc(acct, seq, obj_type, limit, marker, tip_seq)
@@ -1382,8 +1435,14 @@ async fn try_lakehouse_state_rpc(
             if ws_req.get("marker").is_some() {
                 return None;
             }
+            let dest = match ws_req.get("destination_account") {
+                None => None,
+                Some(v) => match v.as_str() {
+                    Some(s) => Some(s),
+                    None => return None,
+                },
+            };
             let acct = ws_req.get("account").and_then(|v| v.as_str())?;
-            let dest = ws_req.get("destination_account").and_then(|v| v.as_str());
             let limit = clamped_limit(200);
             map_res(
                 lh.handle_account_channels_rpc(acct, dest, seq, limit, tip_seq)
@@ -2818,17 +2877,9 @@ async fn proxy_rippled_rpc_inner(
                 .and_then(|v| v.as_str())
             {
                 let parsed = parsed_tx_params.as_ref();
-                let (min_l, max_l) = match parsed.and_then(|p| p.min_ledger.zip(p.max_ledger)) {
-                    Some((lo, hi)) => (Some(lo), Some(hi)),
-                    None => match ws_req
-                        .get("ledger_index")
-                        .and_then(|v| v.as_u64())
-                        .and_then(|n| u32::try_from(n).ok())
-                    {
-                        Some(l) => (Some(l), Some(l)),
-                        None => (None, None),
-                    },
-                };
+                let (min_l, max_l) = parsed
+                    .map(ParsedTxParams::effective_ledger_bounds)
+                    .unwrap_or((None, None));
                 let binary = parsed.map(|p| p.binary).unwrap_or(false);
                 let api_ver = parse_api_version(ws_req);
                 if let Some(res) = lh.get_cached_tx(txh, binary, api_ver).await {
@@ -3836,7 +3887,11 @@ async fn proxy_rippled_rpc_inner(
                 }
             }
             Ok(resp) => last_err = format!("upstream HTTP {}", resp.status()),
-            Err(e) => last_err = format!("upstream error: {e}"),
+            Err(e) => {
+                let sanitized = e.without_url();
+                tracing::warn!(cmd, error = %sanitized, "upstream hub RPC transport error");
+                last_err = format!("upstream error: {sanitized}");
+            }
         }
     }
 
@@ -3899,24 +3954,11 @@ async fn proxy_rippled_rpc_inner(
                         .or_else(|| ws_req.get("tx_hash"))
                         .and_then(|v| v.as_str())
                     {
-                        let (min_l, max_l) = match parsed_tx_params
-                            .as_ref()
-                            .and_then(|p| p.min_ledger.zip(p.max_ledger))
-                        {
-                            Some((lo, hi)) => (Some(lo), Some(hi)),
-                            None => match ws_req
-                                .get("ledger_index")
-                                .and_then(|v| v.as_u64())
-                                .and_then(|n| u32::try_from(n).ok())
-                            {
-                                Some(l) => (Some(l), Some(l)),
-                                None => (None, None),
-                            },
-                        };
-                        let binary = ws_req
-                            .get("binary")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
+                        let parsed = parsed_tx_params.as_ref();
+                        let (min_l, max_l) = parsed
+                            .map(ParsedTxParams::effective_ledger_bounds)
+                            .unwrap_or((None, None));
+                        let binary = parsed.map(|p| p.binary).unwrap_or(false);
                         let api_ver = parse_api_version(ws_req);
                         match lh
                             .handle_tx_rpc_fast(txh, min_l, max_l, tip_seq, binary, api_ver)
@@ -4124,8 +4166,14 @@ async fn proxy_rippled_rpc_inner(
         return (err_resp, RpcBackend::Hub);
     }
     let err_code = if saw_503 { "tooBusy" } else { "internal" };
+    tracing::warn!(cmd, err_code, last_err = %last_err, "all upstream RPC fallbacks failed");
     (
-        build_rpc_error_envelope(id, err_code, &last_err, None),
+        build_rpc_error_envelope(
+            id,
+            err_code,
+            "upstream hub temporarily unavailable; try again shortly",
+            None,
+        ),
         RpcBackend::Hub,
     )
 }
@@ -6438,6 +6486,159 @@ mod tests {
         assert_eq!(resp_ok["result"]["ledger_index"], 80_000_500);
         assert_eq!(hits.load(Ordering::Relaxed), 0);
 
+        // String-encoded ledger_index is enforced on Stage 0 cache hit, and overflow is rejected.
+        let (resp_str_oob, _) = proxy_rippled_rpc(
+            &state,
+            "tx",
+            &serde_json::json!({
+                "command": "tx",
+                "transaction": tx_hash,
+                "ledger_index": "80000501",
+            }),
+            &serde_json::json!(4),
+        )
+        .await;
+        assert_eq!(resp_str_oob["error"], "txnNotFound");
+        let (resp_str_ok, _) = proxy_rippled_rpc(
+            &state,
+            "tx",
+            &serde_json::json!({
+                "command": "tx",
+                "transaction": tx_hash,
+                "ledger_index": "80000500",
+            }),
+            &serde_json::json!(5),
+        )
+        .await;
+        assert_eq!(resp_str_ok["status"], "success");
+        let (resp_overflow, _) = proxy_rippled_rpc(
+            &state,
+            "tx",
+            &serde_json::json!({
+                "command": "tx",
+                "transaction": tx_hash,
+                "ledger_index": 4_294_967_296u64,
+            }),
+            &serde_json::json!(6),
+        )
+        .await;
+        assert_eq!(resp_overflow["error"], "invalidParams");
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
         handle.abort();
+    }
+
+    #[test]
+    fn tx_params_validates_ledger_index_strictly() {
+        let h = "A".repeat(64);
+        assert_eq!(
+            parse_tx_rpc_params(&serde_json::json!({
+                "command": "tx",
+                "transaction": h,
+                "ledger_index": "90000000",
+            }))
+            .unwrap()
+            .ledger_index,
+            Some(90_000_000)
+        );
+        for kw in ["validated", "current", "closed"] {
+            assert_eq!(
+                parse_tx_rpc_params(&serde_json::json!({
+                    "command": "tx",
+                    "transaction": h,
+                    "ledger_index": kw,
+                }))
+                .unwrap()
+                .ledger_index,
+                None
+            );
+        }
+        for bad in [
+            serde_json::json!(-1),
+            serde_json::json!(4_294_967_296u64),
+            serde_json::json!("4294967296"),
+            serde_json::json!("0090000000"),
+            serde_json::json!("+90000000"),
+            serde_json::json!("bogus"),
+            serde_json::json!(true),
+        ] {
+            assert_eq!(
+                parse_tx_rpc_params(&serde_json::json!({
+                    "command": "tx",
+                    "transaction": h,
+                    "ledger_index": bad,
+                }))
+                .unwrap_err()
+                .0,
+                "invalidParams"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_rippled_rpc_sanitizes_upstream_transport_error_url() {
+        let state = make_test_rpc_state(
+            vec!["http://127.0.0.1:1/internal-secret-hub-token".to_owned()],
+            None,
+            None,
+        )
+        .await;
+        let (resp, _) = proxy_rippled_rpc(
+            &state,
+            "server_info",
+            &serde_json::json!({ "command": "server_info" }),
+            &serde_json::json!(1),
+        )
+        .await;
+        assert_eq!(resp["status"], "error");
+        let msg = resp["error_message"].as_str().unwrap_or("");
+        assert_eq!(msg, "upstream hub temporarily unavailable; try again shortly");
+        assert!(!msg.contains("127.0.0.1") && !msg.contains("internal-secret-hub-token"));
+    }
+
+    #[tokio::test]
+    async fn try_lakehouse_state_rpc_bypasses_unsupported_query_params() {
+        let cp_seq = 90_000_000u32;
+        let tip_seq = 90_005_000u32;
+        let lh = lakehouse::LakehouseReader::new_for_test(cp_seq);
+        let acct = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+
+        for bad_ignore in [serde_json::json!(true), serde_json::json!("yes")] {
+            let req = serde_json::json!({
+                "command": "account_lines",
+                "account": acct,
+                "ledger_index": cp_seq,
+                "ignore_default": bad_ignore,
+            });
+            assert!(
+                try_lakehouse_state_rpc(&lh, "account_lines", &req, cp_seq, tip_seq, &serde_json::json!(1))
+                    .await
+                    .is_none()
+            );
+        }
+        for bad_type in [serde_json::json!(123), serde_json::json!("nonexistent_type")] {
+            let req = serde_json::json!({
+                "command": "account_objects",
+                "account": acct,
+                "ledger_index": cp_seq,
+                "type": bad_type,
+            });
+            assert!(
+                try_lakehouse_state_rpc(&lh, "account_objects", &req, cp_seq, tip_seq, &serde_json::json!(2))
+                    .await
+                    .is_none()
+            );
+        }
+        let bad_dest = serde_json::json!({
+            "command": "account_channels",
+            "account": acct,
+            "ledger_index": cp_seq,
+            "destination_account": 123,
+        });
+        assert!(
+            try_lakehouse_state_rpc(&lh, "account_channels", &bad_dest, cp_seq, tip_seq, &serde_json::json!(3))
+                .await
+                .is_none()
+        );
     }
 }

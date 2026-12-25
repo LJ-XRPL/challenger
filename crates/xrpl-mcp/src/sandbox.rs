@@ -670,6 +670,7 @@ pub fn simulate_tx_sync(
     tx_json: &Value,
     pre_seed: Option<&[(AccountId, u64)]>,
 ) -> Result<Value, String> {
+    crate::policy::reject_forbidden_secrets(tx_json)?;
     let backing = Arc::new(RpcLazyBacking::new(rpc, tip.seq, [0u8; 32]));
     let header = tip.to_header();
     let mut view = OpenView::new_open_backed(
@@ -983,6 +984,9 @@ impl SandboxManager {
             return Err(format!(
                 "txs exceeds maximum of {MAX_EXEC_TXS} entries per exec call"
             ));
+        }
+        for tx in txs {
+            crate::policy::reject_forbidden_secrets(tx)?;
         }
         let sb_arc = {
             let guard = self.inner.lock().map_err(|_| "sandbox lock poisoned")?;

@@ -489,6 +489,9 @@ impl McpServer {
         } else {
             return Err("provide `txs` (array) or `tx_json` (object)".to_owned());
         };
+        for tx in &txs {
+            crate::policy::reject_forbidden_secrets(tx)?;
+        }
         let advance_ledger = args
             .get("advance_ledger")
             .and_then(Value::as_bool)
@@ -534,6 +537,7 @@ impl McpServer {
             .get("tx_json")
             .cloned()
             .ok_or_else(|| "missing required parameter `tx_json`".to_owned())?;
+        crate::policy::reject_forbidden_secrets(&tx_json)?;
         if args.get("allow_high_fee").and_then(Value::as_bool) == Some(true) {
             if let Some(m) = tx_json.as_object_mut() {
                 m.insert("allow_high_fee".to_owned(), Value::Bool(true));
@@ -2596,6 +2600,19 @@ mod tests {
         let rpc = RpcClient::new(&format!("http://{addr}")).unwrap();
         let srv = McpServer::new(Some(rpc.clone()), "https://challenger.lukejudges.com".into());
         let tip = LiveTip::default();
+        let sb_mgr = SandboxManager::new();
+        let sb_id = sb_mgr
+            .create(Some(rpc.clone()), tip.clone(), &[], false)
+            .unwrap()["sandbox_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let valid_tx = json!({
+            "TransactionType": "Payment",
+            "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+            "Destination": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+            "Amount": "1000000"
+        });
 
         let payloads = [
             json!({
@@ -2652,6 +2669,43 @@ mod tests {
             assert!(
                 err.contains("refusing to accept"),
                 "expected secret rejection in prepare_tx_sync, got: {err}"
+            );
+
+            let err = srv
+                .call_tool("xrpl_prepare_tx", &json!({ "tx_json": tx_json }))
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("refusing to accept"),
+                "expected secret rejection in xrpl_prepare_tx, got: {err}"
+            );
+
+            let err = simulate_tx_sync(Some(rpc.clone()), &tip, tx_json, None).unwrap_err();
+            assert!(
+                err.contains("refusing to accept"),
+                "expected secret rejection in simulate_tx_sync, got: {err}"
+            );
+
+            for exec_args in [
+                json!({ "sandbox_id": "sb-nonexistent", "tx_json": tx_json }),
+                json!({ "sandbox_id": "sb-nonexistent", "txs": [valid_tx, tx_json] }),
+            ] {
+                let err = srv
+                    .call_tool("xrpl_sandbox_exec", &exec_args)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    err.contains("refusing to accept"),
+                    "expected secret rejection in xrpl_sandbox_exec, got: {err}"
+                );
+            }
+
+            let err = sb_mgr
+                .exec(&sb_id, &[valid_tx.clone(), tx_json.clone()], true)
+                .unwrap_err();
+            assert!(
+                err.contains("refusing to accept"),
+                "expected secret rejection in SandboxManager::exec, got: {err}"
             );
         }
 

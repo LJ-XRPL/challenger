@@ -180,20 +180,28 @@ impl PeerDecisionModel {
     }
 
     pub(crate) fn record_timeout(&mut self, peer: PeerId, elapsed_ms: u64) {
+        let lat = (elapsed_ms as f64).clamp(1.0, 10_000.0);
         let ctx = PeerContext {
             overlay_rtt_ms: elapsed_ms,
             seq_lag: 0.0,
             is_backfill: false,
             stalled: false,
         };
+        if self.peers.len() > 256 && !self.peers.contains_key(&peer) {
+            self.peers.clear();
+        }
         let st = self
             .peers
             .entry(peer)
-            .or_insert_with(|| PeerStats::new(elapsed_ms as f64));
+            .or_insert_with(|| PeerStats::new(lat));
         let x = Self::features(st, ctx);
         Self::sgd_update(&mut self.weights, &x, 0.0);
 
         st.obs = st.obs.saturating_add(1);
+        st.useful_ewma *= 1.0 - EWMA_ALPHA;
+        if lat > st.rtt_ewma_ms {
+            st.rtt_ewma_ms = (1.0 - EWMA_ALPHA) * st.rtt_ewma_ms + EWMA_ALPHA * lat;
+        }
         st.timeout_ewma = (1.0 - EWMA_ALPHA) * st.timeout_ewma + EWMA_ALPHA;
     }
 
@@ -465,5 +473,28 @@ mod tests {
             matches!(evicted, Some((id, _)) if id == blackhole),
             "silent dual-cast blackhole must become toxic and evictable, got {evicted:?}"
         );
+    }
+
+    #[test]
+    fn record_timeout_decays_usefulness_penalizes_rtt_clamps_and_caps_peers() {
+        let mut m = PeerDecisionModel::new();
+        let peer = PeerId(42);
+        m.record_reply(peer, 20, true, false);
+        let before_useful = m.peers.get(&peer).unwrap().useful_ewma;
+        let before_rtt = m.peers.get(&peer).unwrap().rtt_ewma_ms;
+
+        // Elapsed above 10_000ms must clamp to 10_000ms, decay useful_ewma, and raise rtt_ewma_ms.
+        m.record_timeout(peer, 50_000);
+        let st = m.peers.get(&peer).unwrap();
+        assert!(st.useful_ewma < before_useful);
+        let expected_rtt = (1.0 - EWMA_ALPHA) * before_rtt + EWMA_ALPHA * 10_000.0;
+        assert!((st.rtt_ewma_ms - expected_rtt).abs() < 1e-6);
+        assert!(st.timeout_ewma > 0.0);
+
+        // Peer map cap (> 256) must prevent unbounded growth on record_timeout.
+        for i in 100u64..400 {
+            m.record_timeout(PeerId(i), 500);
+        }
+        assert!(m.peers.len() <= 257);
     }
 }

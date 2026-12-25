@@ -79,6 +79,13 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedLru<K, V> {
         }
         self.map.insert(key, (t, val));
     }
+
+    pub(crate) fn retain<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&K, &V) -> bool,
+    {
+        self.map.retain(|k, (_, v)| f(k, v));
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -675,6 +682,15 @@ impl LakehouseReader {
 
     /// Serves a historical XRPL `ledger` RPC request from R2 Lakehouse (API v1 and v2).
     pub async fn handle_ledger_rpc(&self, seq: u32, req: &Value) -> Result<Option<Value>, String> {
+        if req
+            .get("owner_funds")
+            .is_some_and(|v| v != &Value::Bool(false) && !v.is_null())
+            || req
+                .get("queue")
+                .is_some_and(|v| v != &Value::Bool(false) && !v.is_null())
+        {
+            return Ok(None);
+        }
         let _permit = self
             .op_sem
             .try_acquire()
@@ -1993,7 +2009,10 @@ impl LakehouseReader {
                 Ok(Some(b)) => b,
                 Ok(None) if attempt == 0 => {
                     self.state_index_cache.write().await.remove(&cp_seq);
-                    *self.state_block_cache.write().await = BoundedLru::new(256);
+                    self.state_block_cache
+                        .write()
+                        .await
+                        .retain(|k, _| k.0 != cp_seq);
                     continue;
                 }
                 Ok(None) => {
@@ -2001,9 +2020,7 @@ impl LakehouseReader {
                         "missing state block at offset {off} in checkpoint {cp_seq}"
                     ));
                 }
-                Err(_e) if attempt == 0 => {
-                    self.state_index_cache.write().await.remove(&cp_seq);
-                    *self.state_block_cache.write().await = BoundedLru::new(256);
+                Err(e) if e == "state block singleflight cancelled" && attempt == 0 => {
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -2061,7 +2078,10 @@ impl LakehouseReader {
                 Err(_) if attempt == 0 => {
                     // Self-heal if checkpoint `.cstate` was repaired/replaced in R2 with new offsets
                     self.state_index_cache.write().await.remove(&cp_seq);
-                    *self.state_block_cache.write().await = BoundedLru::new(256);
+                    self.state_block_cache
+                        .write()
+                        .await
+                        .retain(|k, _| k.0 != cp_seq);
                     if let Some(ref p) = disk_path {
                         let _ = tokio::fs::remove_file(p).await;
                     }
@@ -3112,6 +3132,13 @@ impl LakehouseReader {
         marker: Option<&Value>,
         tip_seq: u32,
     ) -> Result<Option<Value>, String> {
+        let expected_let_type: Option<&'static str> = match type_filter {
+            None => None,
+            Some(s) => match map_account_objects_type_filter(s) {
+                Some(mapped) => Some(mapped),
+                None => return Ok(None),
+            },
+        };
         let start_marker = parse_owner_dir_marker(marker)?;
         let _permit = self
             .op_sem
@@ -3139,7 +3166,6 @@ impl LakehouseReader {
             return Ok(None);
         };
         let cap = limit.clamp(1, 400);
-        let filter_lower = type_filter.map(|s| s.to_ascii_lowercase());
         let (raw_objs, next_marker) = self
             .fetch_owner_directory_page_filtered(
                 cp_seq,
@@ -3148,28 +3174,14 @@ impl LakehouseReader {
                 cap,
                 start_marker,
                 |v| {
-                let Some(ref flt) = filter_lower else {
-                    return true;
-                };
-                let let_type = v
-                    .get("LedgerEntryType")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                match flt.as_str() {
-                    "state" => let_type == "ripplestate",
-                    "offer" => let_type == "offer",
-                    "escrow" => let_type == "escrow",
-                    "payment_channel" => let_type == "paychannel",
-                    "check" => let_type == "check",
-                    "nft_offer" => let_type == "nftokenoffer",
-                    "nft_page" => let_type == "nftokenpage",
-                    "deposit_preauth" => let_type == "depositpreauth",
-                    "ticket" => let_type == "ticket",
-                    "signer_list" => let_type == "signerlist",
-                    other => let_type == other,
-                }
-            })
+                    let Some(expected) = expected_let_type else {
+                        return true;
+                    };
+                    v.get("LedgerEntryType")
+                        .and_then(|x| x.as_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(expected))
+                },
+            )
             .await?;
 
         let objects: Vec<Value> = raw_objs.into_iter().map(|(_, v)| v).collect();
@@ -4203,123 +4215,142 @@ impl LakehouseReader {
         };
 
         // First-seen (newest <= hi) wins per (currency, peer_account). None = DeletedNode.
+        const MAX_ACCOUNT_LINES_DELTA_ENTRIES: usize = 512;
         let mut lines_map: HashMap<(String, String), Option<Value>> = HashMap::new();
 
         // 1) If between checkpoints, apply recent (cp, hi] delta from acct_idx_v3 (bounded)
         let mut scanned_ledgers = 0usize;
         if cp != hi {
-            let hi_base = (hi / PACK_SIZE) * PACK_SIZE;
-            let lo_bound = cp + 1;
-            let lo_base = (lo_bound / PACK_SIZE) * PACK_SIZE;
-            let skip_delta_scan = !self
-                .bloom_might_contain_range(lo_bound, hi, &acct_bytes)
-                .await;
-            let mut base = hi_base;
-            let mut scanned_shards = 0usize;
-            let mut lowest_scanned_base: Option<u32> = None;
-            let mut hit_ledger_cap = false;
-            let max_shards = if skip_delta_scan { 0 } else { 64 };
-            const MAX_LINES_LEDGERS: usize = 32;
-            const BATCH: usize = 8;
+            let phase1_res = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let hi_base = (hi / PACK_SIZE) * PACK_SIZE;
+                let lo_bound = cp + 1;
+                let lo_base = (lo_bound / PACK_SIZE) * PACK_SIZE;
+                let skip_delta_scan = !self
+                    .bloom_might_contain_range(lo_bound, hi, &acct_bytes)
+                    .await;
+                let mut base = hi_base;
+                let mut scanned_shards = 0usize;
+                let mut lowest_scanned_base: Option<u32> = None;
+                let mut hit_ledger_cap = false;
+                let max_shards = if skip_delta_scan { 0 } else { 64 };
+                const MAX_LINES_LEDGERS: usize = 32;
+                const BATCH: usize = 8;
 
-            while base >= lo_base
-                && scanned_shards < max_shards
-                && scanned_ledgers < MAX_LINES_LEDGERS
-            {
-                let mut batch_bases = Vec::with_capacity(BATCH);
-                for _ in 0..BATCH {
-                    if base < lo_base || scanned_shards >= max_shards {
-                        break;
-                    }
-                    batch_bases.push(base);
-                    lowest_scanned_base = Some(base);
-                    scanned_shards += 1;
-                    if base < PACK_SIZE {
-                        base = 0;
-                        break;
-                    }
-                    base -= PACK_SIZE;
-                }
-                if batch_bases.is_empty() {
-                    break;
-                }
-
-                let futs: Vec<_> = batch_bases
-                    .iter()
-                    .map(|&b| async move {
-                        let raw = match self.get_acct_idx_shard(b).await {
-                            Ok(Some(r)) => r,
-                            Ok(None) => return Err(format!("missing acct_idx_v3 shard {b}")),
-                            Err(e) => return Err(e),
-                        };
-                        let bm = match find_account_bitmap_in_raw(&raw, acct_bytes) {
-                            Ok(Some(bm)) => bm,
-                            Ok(None) => return Ok(Vec::new()),
-                            Err(e) => return Err(format!("corrupt acct_idx_v3 shard {b}: {e}")),
-                        };
-                        let mut seqs: Vec<u32> =
-                            bm.iter().filter(|&s| s >= lo_bound && s <= hi).collect();
-                        seqs.sort_unstable_by(|a, b| b.cmp(a));
-                        Ok(seqs)
-                    })
-                    .collect();
-                let results = futures_util::future::join_all(futs).await;
-
-                for res in results {
-                    let seqs = match res {
-                        Ok(s) => s,
-                        Err(_) => return Ok(None),
-                    };
-                    for seq in seqs {
-                        if scanned_ledgers >= MAX_LINES_LEDGERS {
-                            hit_ledger_cap = true;
+                while base >= lo_base
+                    && scanned_shards < max_shards
+                    && scanned_ledgers < MAX_LINES_LEDGERS
+                {
+                    let mut batch_bases = Vec::with_capacity(BATCH);
+                    for _ in 0..BATCH {
+                        if base < lo_base || scanned_shards >= max_shards {
                             break;
                         }
-                        let bl = match self.get_ledger(seq).await {
-                            Ok(Some(bl)) => bl,
-                            Ok(None) | Err(_) => return Ok(None),
+                        batch_bases.push(base);
+                        lowest_scanned_base = Some(base);
+                        scanned_shards += 1;
+                        if base < PACK_SIZE {
+                            base = 0;
+                            break;
+                        }
+                        base -= PACK_SIZE;
+                    }
+                    if batch_bases.is_empty() {
+                        break;
+                    }
+
+                    let futs: Vec<_> = batch_bases
+                        .iter()
+                        .map(|&b| async move {
+                            let raw = match self.get_acct_idx_shard(b).await {
+                                Ok(Some(r)) => r,
+                                Ok(None) => return Err(format!("missing acct_idx_v3 shard {b}")),
+                                Err(e) => return Err(e),
+                            };
+                            let bm = match find_account_bitmap_in_raw(&raw, acct_bytes) {
+                                Ok(Some(bm)) => bm,
+                                Ok(None) => return Ok(Vec::new()),
+                                Err(e) => return Err(format!("corrupt acct_idx_v3 shard {b}: {e}")),
+                            };
+                            let mut seqs: Vec<u32> =
+                                bm.iter().filter(|&s| s >= lo_bound && s <= hi).collect();
+                            seqs.sort_unstable_by(|a, b| b.cmp(a));
+                            Ok(seqs)
+                        })
+                        .collect();
+                    let results = futures_util::future::join_all(futs).await;
+
+                    let mut candidate_seqs: Vec<u32> = Vec::new();
+                    for res in results {
+                        let seqs = match res {
+                            Ok(s) => s,
+                            Err(_) => return false,
                         };
-                        scanned_ledgers += 1;
-                        if collect_ripple_states_from_ledger(&bl, account_str, &mut lines_map)
-                            .is_err()
-                        {
-                            return Ok(None);
+                        for seq in seqs {
+                            if scanned_ledgers + candidate_seqs.len() >= MAX_LINES_LEDGERS {
+                                hit_ledger_cap = true;
+                                break;
+                            }
+                            candidate_seqs.push(seq);
+                        }
+                        if hit_ledger_cap {
+                            break;
                         }
                     }
-                    if hit_ledger_cap {
+
+                    for chunk in candidate_seqs.chunks(8) {
+                        let ledger_futs = chunk.iter().map(|&seq| self.get_ledger(seq));
+                        let ledger_results = futures_util::future::join_all(ledger_futs).await;
+                        for lres in ledger_results {
+                            let bl = match lres {
+                                Ok(Some(bl)) => bl,
+                                Ok(None) | Err(_) => return false,
+                            };
+                            scanned_ledgers += 1;
+                            if collect_ripple_states_from_ledger(&bl, account_str, &mut lines_map)
+                                .is_err()
+                            {
+                                return false;
+                            }
+                            if lines_map.len() > MAX_ACCOUNT_LINES_DELTA_ENTRIES {
+                                return false;
+                            }
+                        }
+                    }
+                    if hit_ledger_cap || base == 0 {
                         break;
                     }
                 }
-                if base == 0 {
-                    break;
-                }
-            }
 
-            // Fail closed if the delta scan hit max_shards or MAX_LINES_LEDGERS before reaching
-            // cp, leaving an un-scanned gap where Bloom cannot rule out activity.
-            if !skip_delta_scan {
-                let unscanned_gap = hit_ledger_cap
-                    || match lowest_scanned_base {
-                        Some(lsb) if lsb > lo_base => {
-                            self.bloom_might_contain_range(
-                                lo_bound,
-                                lsb.saturating_sub(1),
-                                &acct_bytes,
-                            )
-                            .await
-                        }
-                        None if hi >= lo_bound => true,
-                        _ => false,
-                    };
-                if unscanned_gap {
-                    return Ok(None);
+                // Fail closed if the delta scan hit max_shards or MAX_LINES_LEDGERS before reaching
+                // cp, leaving an un-scanned gap where Bloom cannot rule out activity.
+                if !skip_delta_scan {
+                    let unscanned_gap = hit_ledger_cap
+                        || match lowest_scanned_base {
+                            Some(lsb) if lsb > lo_base => {
+                                self.bloom_might_contain_range(
+                                    lo_bound,
+                                    lsb.saturating_sub(1),
+                                    &acct_bytes,
+                                )
+                                .await
+                            }
+                            None if hi >= lo_bound => true,
+                            _ => false,
+                        };
+                    if unscanned_gap {
+                        return false;
+                    }
                 }
+                true
+            })
+            .await;
+            if !matches!(phase1_res, Ok(true)) {
+                return Ok(None);
             }
         }
 
         // 2) Merge complete baseline from CHALSTATE v1 OwnerDirectory with resumable pagination,
         //    plus deterministic pagination over any trustlines newly created in `(cp, hi]`.
-        const MAX_ACCOUNT_LINES_DELTA_ENTRIES: usize = 512;
         if lines_map.len() > MAX_ACCOUNT_LINES_DELTA_ENTRIES {
             return Ok(None);
         }
@@ -6763,6 +6794,39 @@ fn encode_amm_issue_40b(v: &Value) -> Option<[u8; 40]> {
     Some(out)
 }
 
+/// Maps XRPL `account_objects` `type` filter values (snake_case) to lowercased
+/// `LedgerEntryType` names. Returns `None` for unknown/unsupported filters.
+fn map_account_objects_type_filter(type_filter: &str) -> Option<&'static str> {
+    match type_filter.to_ascii_lowercase().as_str() {
+        "state" => Some("ripplestate"),
+        "offer" => Some("offer"),
+        "escrow" => Some("escrow"),
+        "payment_channel" => Some("paychannel"),
+        "check" => Some("check"),
+        "nft_offer" => Some("nftokenoffer"),
+        "nft_page" => Some("nftokenpage"),
+        "deposit_preauth" => Some("depositpreauth"),
+        "ticket" => Some("ticket"),
+        "signer_list" => Some("signerlist"),
+        "amm" => Some("amm"),
+        "bridge" => Some("bridge"),
+        "did" => Some("did"),
+        "oracle" => Some("oracle"),
+        "credential" => Some("credential"),
+        "delegate" => Some("delegate"),
+        "vault" => Some("vault"),
+        "mptoken" => Some("mptoken"),
+        "mpt_issuance" => Some("mptokenissuance"),
+        "permissioned_domain" => Some("permissioneddomain"),
+        "xchain_owned_claim_id" => Some("xchainownedclaimid"),
+        "xchain_owned_create_account_claim_id" => Some("xchainownedcreateaccountclaimid"),
+        "loan_broker" => Some("loanbroker"),
+        "loan" => Some("loan"),
+        "sponsorship" => Some("sponsorship"),
+        _ => None,
+    }
+}
+
 /// Resolves a `ledger_entry` request (`index`, `account_root`, `ripple_state`, `offer`,
 /// `directory`, `amm`, `check`, `escrow`, `payment_channel`, `ticket`) to its 32-byte XRPL
 /// keylet and optional expected `LedgerEntryType` (for typed selectors).
@@ -6834,7 +6898,7 @@ fn resolve_ledger_entry_keylet(req: &Value) -> Option<([u8; 32], Option<xrpl_cod
     // 4. offer: { account, seq }
     if let Some(of) = req.get("offer").and_then(|v| v.as_object()) {
         let acct = AccountId::from_base58(of.get("account")?.as_str()?).ok()?;
-        let seq = of.get("seq")?.as_u64()? as u32;
+        let seq = u32::try_from(of.get("seq")?.as_u64()?).ok()?;
         let mut buf = [0u8; 26];
         buf[1] = b'o';
         buf[2..22].copy_from_slice(acct.as_bytes());
@@ -7092,6 +7156,9 @@ fn collect_ripple_states_from_ledger(
                 lines_map.insert(key, None);
             } else {
                 lines_map.insert(key, Some(line));
+            }
+            if lines_map.len() > 512 {
+                return Ok(());
             }
         }
     }
@@ -10657,5 +10724,212 @@ mod local_tests {
             !err.contains("127.0.0.1") && !err.contains("secret-internal-r2-bucket"),
             "r2_get error must strip internal URL/bucket, got: {err}"
         );
+    }
+
+    #[test]
+    fn bounded_lru_retain_preserves_lru_order_and_scopes_eviction() {
+        let mut lru: BoundedLru<(u32, u64), u32> = BoundedLru::new(3);
+        lru.insert((1, 0), 10);
+        lru.insert((2, 0), 20);
+        lru.insert((1, 1), 11);
+        // Touch (2, 0) so (1, 1) is older than (2, 0), then retain only cp != 1.
+        assert_eq!(lru.get(&(2, 0)), Some(20));
+        lru.insert((3, 0), 30); // evicts (1, 0)
+        lru.retain(|k, _| k.0 != 1);
+        assert_eq!(lru.get(&(1, 1)), None);
+        // (2, 0) and (3, 0) remain; (2, 0) is older than (3, 0) unless touched.
+        // Insert two more to force eviction of the oldest retained entry.
+        lru.insert((4, 0), 40);
+        lru.insert((5, 0), 50); // cap=3 -> evicts (2, 0) (oldest retained)
+        assert_eq!(lru.get(&(2, 0)), None);
+        assert_eq!(lru.get(&(3, 0)), Some(30));
+        assert_eq!(lru.get(&(4, 0)), Some(40));
+        assert_eq!(lru.get(&(5, 0)), Some(50));
+    }
+
+    #[tokio::test]
+    async fn get_checkpoint_entry_preserves_other_checkpoints_on_transient_or_corrupt_error() {
+        let cp_other = 89_000_000u32;
+        let cp_target = 90_000_000u32;
+        let mut lh = make_test_reader_with_checkpoint(cp_target);
+        lh.endpoint = "http://127.0.0.1:1".to_owned();
+        lh.host = "127.0.0.1:1".to_owned();
+
+        let other_idx = vec![([0u8; 32], 0u64, 16u32)];
+        let target_idx = vec![([0u8; 32], 0u64, 16u32)];
+        {
+            let mut idx_cache = lh.state_index_cache.write().await;
+            idx_cache.insert(cp_other, other_idx);
+            idx_cache.insert(cp_target, target_idx);
+        }
+        lh.state_block_cache
+            .write()
+            .await
+            .insert((cp_other, 0), Arc::new(b"other-cp-block".to_vec()));
+
+        // 1) Transient R2 error: must propagate Err without wiping either checkpoint's cache.
+        let err = lh.get_checkpoint_entry(cp_target, [1u8; 32]).await;
+        assert!(err.is_err());
+        assert!(lh.state_index_cache.read().await.contains_key(&cp_target));
+        assert!(lh.state_index_cache.read().await.contains_key(&cp_other));
+        assert!(lh.state_block_cache.write().await.get(&(cp_other, 0)).is_some());
+
+        // 2) Corrupt block decode for cp_target: must invalidate only cp_target, keeping cp_other.
+        lh.state_block_cache
+            .write()
+            .await
+            .insert((cp_target, 0), Arc::new(b"not-valid-zstd".to_vec()));
+        let err2 = lh.get_checkpoint_entry(cp_target, [1u8; 32]).await;
+        assert!(err2.is_err());
+        assert!(!lh.state_index_cache.read().await.contains_key(&cp_target));
+        assert!(lh.state_block_cache.write().await.get(&(cp_target, 0)).is_none());
+        assert!(lh.state_index_cache.read().await.contains_key(&cp_other));
+        assert!(lh.state_block_cache.write().await.get(&(cp_other, 0)).is_some());
+    }
+
+    #[tokio::test]
+    async fn handle_account_lines_rpc_aborts_phase1_early_on_delta_cap() {
+        use xrpl_codec::{sf, Currency, LedgerEntryType, STAmount, STArray, STObject, serialize};
+        let cp_seq = 90_000_000u32;
+        let tip_seq = 91_000_000u32;
+        let lh = make_test_reader_with_checkpoint(cp_seq);
+        let acct_str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let acct = AccountId::from_base58(acct_str).unwrap();
+
+        let mut acct_in = [0u8; 22];
+        acct_in[1] = b'a';
+        acct_in[2..22].copy_from_slice(acct.as_bytes());
+        let mut acct_keylet = [0u8; 32];
+        acct_keylet.copy_from_slice(&Sha512::digest(acct_in)[..32]);
+        let mut acct_root = STObject::new();
+        acct_root
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        acct_root.set_account(sf::ACCOUNT, acct).unwrap();
+        acct_root.set_u32(sf::OWNER_COUNT, 0).unwrap();
+        acct_root
+            .set_amount(sf::BALANCE, STAmount::xrp(100_000_000).unwrap())
+            .unwrap();
+        lh.state_entry_cache
+            .write()
+            .await
+            .insert((cp_seq, acct_keylet), Some(serialize(&acct_root).unwrap()));
+
+        // Seed 8 ledgers in chunk 1 (newest has 513 RippleStates; 7 others are empty)
+        // and put a 9th ledger in the bitmap that is NOT cached. Early cap abort must stop
+        // during chunk 1 and never attempt an R2 fetch for the 9th ledger.
+        let mut affected = STArray::new();
+        for i in 0u32..513 {
+            let mut peer_bytes = [0u8; 20];
+            peer_bytes[16..20].copy_from_slice(&(i + 1).to_be_bytes());
+            let peer = AccountId::from_bytes(peer_bytes);
+            let cur = Currency::from_iso("USD").unwrap();
+            let mut fields = STObject::new();
+            fields
+                .set_amount(sf::BALANCE, STAmount::zero_iou(cur, acct).unwrap())
+                .unwrap();
+            fields
+                .set_amount(sf::LOW_LIMIT, STAmount::zero_iou(cur, acct).unwrap())
+                .unwrap();
+            fields
+                .set_amount(sf::HIGH_LIMIT, STAmount::zero_iou(cur, peer).unwrap())
+                .unwrap();
+            fields.set_u32(sf::FLAGS, 0).unwrap();
+            let mut created = STObject::new();
+            created
+                .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+                .unwrap();
+            created.set_object(sf::NEW_FIELDS, fields).unwrap();
+            affected.push(sf::CREATED_NODE, created).unwrap();
+        }
+        let mut meta = STObject::new();
+        meta.set_array(sf::AFFECTED_NODES, affected).unwrap();
+        let meta_blob = serialize(&meta).unwrap();
+
+        let mut bm = roaring::RoaringBitmap::new();
+        for offset in 1u32..=9 {
+            let seq = cp_seq + offset;
+            bm.insert(seq);
+            if offset >= 2 {
+                let mut header = vec![0u8; 118];
+                header[0..4].copy_from_slice(&seq.to_be_bytes());
+                let txs = if offset == 9 {
+                    vec![(Vec::new(), meta_blob.clone())]
+                } else {
+                    Vec::new()
+                };
+                lh.ledger_cache
+                    .write()
+                    .await
+                    .insert(seq, Arc::new(BinaryLedger { seq, header, txs }));
+            }
+        }
+        let mut bm_bytes = Vec::new();
+        bm.serialize_into(&mut bm_bytes).unwrap();
+        let mut shard = Vec::new();
+        shard.extend_from_slice(b"CHALROAR");
+        shard.extend_from_slice(&1u32.to_le_bytes());
+        shard.extend_from_slice(acct.as_bytes());
+        shard.extend_from_slice(&(bm_bytes.len() as u32).to_le_bytes());
+        shard.extend_from_slice(&bm_bytes);
+        lh.acct_idx_cache
+            .write()
+            .await
+            .insert(cp_seq, Arc::new(shard));
+
+        let res = lh
+            .handle_account_lines_rpc(acct_str, cp_seq + 9, 20, None, tip_seq)
+            .await
+            .unwrap();
+        assert!(res.is_none());
+        assert_eq!(
+            lh.stats.r2_requests.load(Ordering::Relaxed),
+            0,
+            "Phase 1 must abort immediately on cap without fetching chunk 2"
+        );
+    }
+
+    #[tokio::test]
+    async fn account_objects_type_filter_ledger_flags_and_offer_seq_validation() {
+        assert_eq!(
+            map_account_objects_type_filter("mpt_issuance"),
+            Some("mptokenissuance")
+        );
+        assert_eq!(
+            map_account_objects_type_filter("permissioned_domain"),
+            Some("permissioneddomain")
+        );
+        assert_eq!(
+            map_account_objects_type_filter("xchain_owned_claim_id"),
+            Some("xchainownedclaimid")
+        );
+        assert_eq!(
+            map_account_objects_type_filter("xchain_owned_create_account_claim_id"),
+            Some("xchainownedcreateaccountclaimid")
+        );
+        assert_eq!(map_account_objects_type_filter("unknown_type"), None);
+
+        let lh = make_test_reader_with_checkpoint(90_000_000);
+        assert!(lh
+            .handle_ledger_rpc(90_000_000, &json!({ "owner_funds": true }))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(lh
+            .handle_ledger_rpc(90_000_000, &json!({ "queue": true }))
+            .await
+            .unwrap()
+            .is_none());
+
+        // Overflowing offer.seq (> u32::MAX) must be rejected instead of truncated.
+        let acct = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        assert!(resolve_ledger_entry_keylet(&json!({
+            "offer": { "account": acct, "seq": u64::from(u32::MAX) + 1 }
+        }))
+        .is_none());
+        assert!(resolve_ledger_entry_keylet(&json!({
+            "offer": { "account": acct, "seq": u32::MAX }
+        }))
+        .is_some());
     }
 }
