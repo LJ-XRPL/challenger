@@ -617,7 +617,11 @@ async fn handle_http_connection(
             .await;
             return;
         }
-        let cross_origin = req.origin.as_deref().is_some_and(|o| !is_local_origin(o));
+        let cross_fetch_site = req.sec_fetch_site.as_deref().is_some_and(|s| {
+            !s.eq_ignore_ascii_case("same-origin") && !s.eq_ignore_ascii_case("none")
+        });
+        let cross_origin =
+            cross_fetch_site || req.origin.as_deref().is_some_and(|o| !is_local_origin(o));
         let req_is_admin = is_admin && !cross_origin;
 
         if req.method == HttpMethod::Get {
@@ -1119,6 +1123,7 @@ struct HttpRequestMeta {
     ws_key: Option<String>,
     host: Option<String>,
     origin: Option<String>,
+    sec_fetch_site: Option<String>,
     content_type: Option<String>,
     keep_alive: bool,
 }
@@ -1218,6 +1223,7 @@ async fn read_http_request(
         let mut ws_key: Option<String> = None;
         let mut host: Option<String> = None;
         let mut origin: Option<String> = None;
+        let mut sec_fetch_site: Option<String> = None;
         let mut content_type: Option<String> = None;
         let mut conn_close = false;
         let mut conn_keep_alive = false;
@@ -1290,6 +1296,15 @@ async fn read_http_request(
                         ));
                     }
                     origin = Some(val.to_owned());
+                } else if key.eq_ignore_ascii_case("sec-fetch-site") {
+                    if sec_fetch_site.is_some() {
+                        return Err(HttpReadError::Protocol(
+                            400,
+                            "Bad Request",
+                            "duplicate Sec-Fetch-Site".to_owned(),
+                        ));
+                    }
+                    sec_fetch_site = Some(val.to_owned());
                 } else if key.eq_ignore_ascii_case("content-type") {
                     if content_type.is_some() {
                         return Err(HttpReadError::Protocol(
@@ -1365,6 +1380,7 @@ async fn read_http_request(
             ws_key,
             host,
             origin,
+            sec_fetch_site,
             content_type,
             keep_alive,
         })
@@ -3516,5 +3532,50 @@ mod tests {
             .await
             .expect_err("saturated admin_cmd_tx must fail fast");
         assert_eq!(err.error, "tooBusy");
+    }
+
+    #[tokio::test]
+    async fn sec_fetch_site_downgrades_cross_site_get_admin_and_rejects_duplicates() {
+        let dir = temp_dir("rpc_sec_fetch_site");
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.peer_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.rpc_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg.rpc_admin = vec!["127.0.0.1".to_owned()];
+        cfg.start_fresh = true;
+
+        let running = ValidatorNode::start(cfg).await.unwrap();
+        let addr = running.handle().rpc_addr().unwrap();
+
+        // Cross-site GET without Origin must be denied admin access on /api/events and /api/telemetry?live=1.
+        for req in [
+            "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n",
+            "GET /api/telemetry?live=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n",
+            "GET /api/telemetry?live=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-Fetch-Site: same-site\r\nConnection: close\r\n\r\n",
+        ] {
+            let (head, body) = raw_http_call(addr, req).await;
+            assert!(head.starts_with("HTTP/1.1 403"), "head={head} body={body}");
+        }
+
+        // Duplicate Sec-Fetch-Site must be rejected with 400 Bad Request.
+        let (head, _) = raw_http_call(
+            addr,
+            "GET /api/telemetry HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(head.starts_with("HTTP/1.1 400"), "head={head}");
+
+        // Same-origin, none, and omitted (CLI/scraper) requests retain admin access.
+        for req in [
+            "GET /api/telemetry?live=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-Fetch-Site: Same-Origin\r\nConnection: close\r\n\r\n",
+            "GET /api/telemetry?live=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-Fetch-Site: NONE\r\nConnection: close\r\n\r\n",
+            "GET /api/telemetry?live=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        ] {
+            let (head, body) = raw_http_call(addr, req).await;
+            assert!(head.starts_with("HTTP/1.1 200"), "head={head} body={body}");
+        }
+
+        running.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

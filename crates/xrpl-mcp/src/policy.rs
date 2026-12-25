@@ -696,7 +696,7 @@ fn extract_effective_xrp_drops(
     }
 }
 
-fn reject_forbidden_secrets(args: &Value) -> Result<(), String> {
+pub(crate) fn reject_forbidden_secrets(args: &Value) -> Result<(), String> {
     if let Some(key) = find_forbidden_secret_key(args, 0) {
         return Err(format!(
             "refusing to accept `{key}`: challenger-mcp never handles private keys"

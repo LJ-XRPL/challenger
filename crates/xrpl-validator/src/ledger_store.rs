@@ -2301,6 +2301,14 @@ impl LedgerManager {
             if self.validated_seqs.contains(&expected_seq) {
                 break;
             }
+            if let Some(tx_store) = &self.tx_store {
+                if !tx_store.contains(&cur_hash.0)?
+                    && !self.pending_persist.contains_key(&cur_hash)
+                    && !self.pending_flat_persist.contains(&cur_hash)
+                {
+                    break;
+                }
+            }
             let (hdr_seq, parent_hash) =
                 if let Some(snap) = self.snapshots_by_hash.get_mut(&cur_hash) {
                     if snap.header.ledger_seq != expected_seq {
@@ -2712,7 +2720,7 @@ impl LedgerManager {
     }
 
     fn prune_retired_tx_store_seqs(&mut self) {
-        let Some(tx_store) = &self.tx_store else {
+        let Some(tx_store) = self.tx_store.as_ref().map(Arc::clone) else {
             return;
         };
         let mut retired = std::mem::take(&mut self.deferred_retired_seqs);
@@ -2720,6 +2728,8 @@ impl LedgerManager {
         if retired.is_empty() {
             return;
         }
+        let mut pruned_seqs = HashSet::new();
+        let mut pruned_hashes = HashSet::new();
         for seq in retired {
             if seq == self.validated_seq || seq == self.lcl_seq {
                 if !self.deferred_retired_seqs.contains(&seq) {
@@ -2727,12 +2737,69 @@ impl LedgerManager {
                 }
                 continue;
             }
+            let current_hash = self.seq_to_hash.get(&seq).copied();
+            let by_seq_live = match tx_store.fetch_ledger_hash_by_seq(seq) {
+                Ok(opt) => opt.is_some(),
+                Err(_) => {
+                    if !self.deferred_retired_seqs.contains(&seq) {
+                        self.deferred_retired_seqs.push(seq);
+                    }
+                    continue;
+                }
+            };
+            let by_hash_live = match current_hash {
+                Some(h) => {
+                    if self.pending_persist.contains_key(&h)
+                        || self.pending_flat_persist.contains(&h)
+                    {
+                        true
+                    } else {
+                        match tx_store.contains(&h.0) {
+                            Ok(present) => present,
+                            Err(_) => {
+                                if !self.deferred_retired_seqs.contains(&seq) {
+                                    self.deferred_retired_seqs.push(seq);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+                None => false,
+            };
+            if by_seq_live || by_hash_live {
+                continue;
+            }
+            pruned_seqs.insert(seq);
             if self.validated_seqs.remove(&seq) {
                 remove_validated_range(&mut self.validated_ranges, seq);
             }
             if let Some(hash) = self.seq_to_hash.remove(&seq) {
                 self.validated_hashes.remove(&hash);
+                pruned_hashes.insert(hash);
             }
+        }
+        if !pruned_seqs.is_empty() {
+            self.flat_tx_cache.retain(|h, (hdr, _)| {
+                let drop = pruned_hashes.contains(h)
+                    || (pruned_seqs.contains(&hdr.ledger_seq)
+                        && !tx_store.contains(&h.0).unwrap_or(false)
+                        && !self.pending_persist.contains_key(h)
+                        && !self.pending_flat_persist.contains(h));
+                !drop
+            });
+            self.flat_tx_order
+                .retain(|h| self.flat_tx_cache.contains_key(h));
+            self.snapshots_by_hash.retain(|h, snap| {
+                let drop = pruned_hashes.contains(h)
+                    || (pruned_seqs.contains(&snap.header.ledger_seq)
+                        && !tx_store.contains(&h.0).unwrap_or(false)
+                        && !self.pending_persist.contains_key(h)
+                        && !self.pending_flat_persist.contains(h));
+                !drop
+            });
+            self.snapshot_order
+                .retain(|h| self.snapshots_by_hash.contains_key(h));
         }
     }
 
@@ -3450,6 +3517,84 @@ mod h8_tests {
             assert_eq!(mgr.seq_to_hash.get(&retained_seq), Some(&hash));
             assert!(mgr.validated_hashes.contains(&hash));
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_protects_live_ledgers_evicts_caches_and_prevents_ancestor_resurrection() {
+        let dir = std::env::temp_dir().join(format!(
+            "challenger_prune_resurrection_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.start_fresh = true;
+        cfg.node_db.online_delete = Some(4);
+
+        let mut mgr = LedgerManager::open_or_init(&cfg).unwrap();
+        let mut headers_by_seq = HashMap::new();
+        headers_by_seq.insert(1u32, mgr.get_header(&mgr.lcl().1).unwrap());
+
+        let mut parent_header = headers_by_seq[&1].clone();
+        for seq in 2u32..=12 {
+            let req = CloseLedgerRequest {
+                parent_header: parent_header.clone(),
+                tx_set: TxSet::new(),
+                ordered_txs: Vec::new(),
+                close_time: 100 + seq * 10,
+                close_time_agreed: true,
+                close_time_resolution: 10,
+                consensus_fail: false,
+            };
+            let hdr = mgr.close_ledger(&req).unwrap();
+            let hash = hdr.hash256();
+            mgr.mark_validated(hash, seq).unwrap();
+            headers_by_seq.insert(seq, hdr.clone());
+            parent_header = hdr;
+        }
+
+        // 1. Pruned ledgers (1..=8) must be evicted from both in-memory caches and order deques.
+        for pruned_seq in 1u32..=8 {
+            let hash = headers_by_seq[&pruned_seq].hash256();
+            assert!(!mgr.flat_tx_cache.contains_key(&hash));
+            assert!(!mgr.flat_tx_order.contains(&hash));
+            assert!(!mgr.snapshots_by_hash.contains_key(&hash));
+            assert!(!mgr.snapshot_order.contains(&hash));
+        }
+
+        // 2. Live-ledger protection: a seq still in tx_store (seq 9) or pending_flat_persist
+        //    must not be pruned even if listed in deferred_retired_seqs.
+        let h9 = headers_by_seq[&9].hash256();
+        let pending_hash = Hash256([0xAB; 32]);
+        mgr.record_validated(77, pending_hash);
+        mgr.pending_flat_persist.insert(pending_hash);
+        mgr.deferred_retired_seqs.extend([9u32, 77u32]);
+        mgr.prune_retired_tx_store_seqs();
+        assert!(mgr.validated_seqs.contains(&9));
+        assert_eq!(mgr.seq_to_hash.get(&9), Some(&h9));
+        assert!(mgr.validated_seqs.contains(&77));
+        assert_eq!(mgr.seq_to_hash.get(&77), Some(&pending_hash));
+        mgr.pending_flat_persist.remove(&pending_hash);
+
+        // 3. Ancestor walk in mark_validated_inner must NOT resurrect pruned seq 8 from cache.
+        let hdr8 = headers_by_seq[&8].clone();
+        let h8 = hdr8.hash256();
+        let mut empty_tx = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        empty_tx.set_immutable();
+        mgr.cache_flat_tx(h8, hdr8, empty_tx);
+        mgr.validated_seqs.remove(&9);
+        remove_validated_range(&mut mgr.validated_ranges, 9);
+        mgr.mark_validated(h9, 9).unwrap();
+        assert!(mgr.validated_seqs.contains(&9));
+        assert!(
+            !mgr.validated_seqs.contains(&8),
+            "pruned ancestor 8 must not be resurrected from flat_tx_cache"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

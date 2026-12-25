@@ -370,6 +370,7 @@ impl McpServer {
             .get("tx_json")
             .cloned()
             .ok_or_else(|| "missing required parameter `tx_json`".to_owned())?;
+        crate::policy::reject_forbidden_secrets(&tx_json)?;
         let mode = args
             .get("mode")
             .and_then(Value::as_str)
@@ -1405,6 +1406,7 @@ impl McpServer {
         let tx_json = args
             .get("tx_json")
             .ok_or_else(|| "missing required parameter `tx_json`".to_owned())?;
+        crate::policy::reject_forbidden_secrets(tx_json)?;
         let policy: crate::policy::AgentPolicy = match args.get("policy") {
             None | Some(Value::Null) => crate::policy::AgentPolicy::default(),
             Some(v) => serde_json::from_value(v.clone())
@@ -2574,5 +2576,91 @@ mod tests {
             .call_tool("xrpl_sandbox_create", &json!({ "fund_accounts": "oops" }))
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_nested_and_mixed_case_secrets_before_rpc() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rpc_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&rpc_hits);
+        let server_task = tokio::spawn(async move {
+            while let Ok((_stream, _)) = listener.accept().await {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let rpc = RpcClient::new(&format!("http://{addr}")).unwrap();
+        let srv = McpServer::new(Some(rpc.clone()), "https://challenger.lukejudges.com".into());
+        let tip = LiveTip::default();
+
+        let payloads = [
+            json!({
+                "TransactionType": "Payment",
+                "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+                "Destination": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+                "Amount": "1000000",
+                "Secret": "sEd123456"
+            }),
+            json!({
+                "TransactionType": "Payment",
+                "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+                "Destination": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+                "Amount": "1000000",
+                "Memos": [{ "Memo": { "Private_Key": "deadbeef" } }]
+            }),
+            json!({
+                "TransactionType": "Payment",
+                "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+                "Destination": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+                "Amount": "1000000",
+                "Extra": { "nested": [{ "MNEMONIC": "word1 word2" }] }
+            }),
+        ];
+
+        for tx_json in &payloads {
+            let err = srv
+                .call_tool(
+                    "xrpl_policy_check",
+                    &json!({ "tx_json": tx_json, "run_simulate": true }),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("refusing to accept"),
+                "expected secret rejection in xrpl_policy_check, got: {err}"
+            );
+
+            for mode in ["rpc", "auto", "local"] {
+                let err = srv
+                    .call_tool(
+                        "xrpl_simulate_tx",
+                        &json!({ "tx_json": tx_json, "mode": mode }),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(
+                    err.contains("refusing to accept"),
+                    "expected secret rejection in xrpl_simulate_tx ({mode}), got: {err}"
+                );
+            }
+
+            let err = prepare_tx_sync(Some(rpc.clone()), &tip, tx_json, None).unwrap_err();
+            assert!(
+                err.contains("refusing to accept"),
+                "expected secret rejection in prepare_tx_sync, got: {err}"
+            );
+        }
+
+        tokio::task::yield_now().await;
+        assert_eq!(
+            rpc_hits.load(Ordering::SeqCst),
+            0,
+            "RPC endpoint must never be contacted when tx_json contains forbidden secrets"
+        );
+        server_task.abort();
     }
 }

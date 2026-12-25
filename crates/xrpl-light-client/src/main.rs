@@ -3090,6 +3090,7 @@ async fn handle_submit(state: &Arc<ClientState>, param: &Value) -> Response {
 
     let peers_sent = state.overlay.broadcast_transaction(tm_tx).await;
     if peers_sent == 0 {
+        state.recent_submits.lock().await.remove(&tx_id_bytes);
         return rpc_err(
             "noNetwork",
             "no connected XRPL peers available to broadcast transaction",
@@ -4415,5 +4416,99 @@ mod tests {
             "CHALLENGER_DEST".to_owned(),
             Some(dir.to_string_lossy().into_owned())
         )));
+    }
+
+    #[tokio::test]
+    async fn handle_submit_no_network_does_not_poison_recent_submits() {
+        use axum::body::to_bytes;
+        use xrpl_codec::{serialize, sf, sign_transaction, STAmount, STObject, TransactionType};
+        use xrpl_crypto::{KeyType, Seed};
+
+        let cfg = parse_args_from(std::iter::empty::<&str>()).unwrap();
+        let verifier = LightVerifier::new(&cfg.publisher_key).unwrap();
+        let node_sk = NodePrivateKey::from_secret_key(SecretKey::random());
+        let node_pk = node_sk.derive_public_key(KeyType::Secp256k1).unwrap();
+        let overlay_cfg = OverlayConfig::new(node_pk, node_sk, "127.0.0.1:0".parse().unwrap());
+        let (overlay, _rx) = OverlayManager::start(overlay_cfg).await.unwrap();
+        let proposer = stateless::StatelessProposer::new(false, None, Some(0)).unwrap();
+        let mesh_metrics = Arc::new(mesh_relay::MeshMetrics::from_config(
+            &mesh_relay::MeshConfig::default(),
+        ));
+        let state = Arc::new(ClientState {
+            config: cfg,
+            overlay,
+            verifier: RwLock::new(verifier),
+            proposer: Mutex::new(proposer),
+            verify_stats: StatelessVerifyStats::new(false),
+            pending_proofs: Mutex::new(HashMap::new()),
+            cookie_to_proof: std::sync::Mutex::new(HashMap::new()),
+            pending_raw_ledger_data: Arc::new(Mutex::new(HashMap::new())),
+            next_cookie: AtomicU64::new(1),
+            proof_rr: AtomicUsize::new(0),
+            discovered_peers: Mutex::new(VecDeque::new()),
+            rpc_requests: AtomicU64::new(0),
+            started_at: Instant::now(),
+            ledger_tx: tokio::sync::broadcast::channel(16).0,
+            last_broadcast_seq: AtomicU32::new(0),
+            fee_cache: RwLock::new(None),
+            fee_fetch_lock: Mutex::new(()),
+            account_objects_sem: tokio::sync::Semaphore::new(4),
+            object_proof_sem: tokio::sync::Semaphore::new(16),
+            tx_set_sem: tokio::sync::Semaphore::new(TX_SET_MAX_CONCURRENT),
+            recent_submits: Mutex::new(HashMap::new()),
+            mesh_metrics: Arc::clone(&mesh_metrics),
+            mesh_controller: Arc::new(mesh_relay::MeshRelayController::new(
+                mesh_relay::MeshConfig::default(),
+                "Submit-Test".to_owned(),
+                mesh_metrics,
+            )),
+        });
+
+        let (pk, sk) = Seed::from_passphrase("submit-nonetwork-retry")
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap();
+        let (dest_pk, _) = Seed::from_passphrase("submit-nonetwork-dest")
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap();
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, pk.account_id()).unwrap();
+        tx.set_account(sf::DESTINATION, dest_pk.account_id())
+            .unwrap();
+        tx.set_amount(sf::AMOUNT, STAmount::xrp(1_000_000).unwrap())
+            .unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(12).unwrap()).unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        sign_transaction(&mut tx, pk.as_public_key(), sk.as_secret_key()).unwrap();
+        let blob_hex = hex::encode(serialize(&tx).unwrap());
+
+        let first_bytes = to_bytes(
+            handle_submit(&state, &json!({ "tx_blob": &blob_hex }))
+                .await
+                .into_body(),
+            1024 * 1024,
+        )
+        .await
+        .unwrap();
+        let first: Value = serde_json::from_slice(&first_bytes).unwrap();
+        assert_eq!(first["result"]["error"], "noNetwork");
+        assert!(
+            state.recent_submits.lock().await.is_empty(),
+            "noNetwork submission must not remain in recent_submits"
+        );
+
+        let retry_bytes = to_bytes(
+            handle_submit(&state, &json!({ "tx_blob": &blob_hex }))
+                .await
+                .into_body(),
+            1024 * 1024,
+        )
+        .await
+        .unwrap();
+        let retry: Value = serde_json::from_slice(&retry_bytes).unwrap();
+        assert_eq!(retry["result"]["error"], "noNetwork");
+        assert_ne!(retry["result"]["broadcast"], true);
+        assert!(state.recent_submits.lock().await.is_empty());
     }
 }

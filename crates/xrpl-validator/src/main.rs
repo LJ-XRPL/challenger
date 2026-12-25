@@ -61,7 +61,16 @@ async fn main() -> ExitCode {
                             node.dashboard_url
                         );
                     }
-                    if let Some(first) = summary.nodes.first() {
+                    if init_args.topology.as_deref() == Some("shielded-validator") {
+                        println!(
+                            "Prepare data dirs for UID 65532: sudo chown -R 65532:65532 {0}/hub-1 {0}/hub-2 {0}/validator-private && sudo chmod 600 {0}/validator-private/xrpld.cfg",
+                            summary.root_dir.display()
+                        );
+                        println!(
+                            "Launch with: docker compose -f {}/docker-compose.yml up -d",
+                            summary.root_dir.display()
+                        );
+                    } else if let Some(first) = summary.nodes.first() {
                         println!(
                             "Launch with: xrpl-validator --conf {} --start",
                             first.config_path.display()

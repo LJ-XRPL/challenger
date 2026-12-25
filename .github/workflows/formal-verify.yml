@@ -18,11 +18,7 @@ on:
       - "tools/xrpl-pitwall/**"
       - "scripts/verify-all.sh"
       - "Cargo.lock"
-      - "crates/xrpl-formal/Cargo.lock"
-      - "crates/xrpl-light-ffi/Cargo.lock"
-      - "crates/xrpl-light-wasm/Cargo.lock"
-      - "crates/challenger-mesh/Cargo.lock"
-      - "bench/storebench/Cargo.lock"
+      - "**/Cargo.lock"
       - ".github/workflows/formal-verify.yml"
   pull_request:
     branches: ["main"]
@@ -48,7 +44,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Run xrpl-formal conformance and proptest suites
         working-directory: crates/xrpl-formal
-        run: cargo test --manifest-path Cargo.toml
+        run: cargo test --locked --manifest-path Cargo.toml
 
   tla-model-check:
     name: TLA+ / TLC Model Checking (13 specs)
@@ -136,15 +132,16 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - name: Audit excluded & standalone Cargo.lock files
+      - name: Audit all tracked Cargo.lock files
         run: |
+          set -euo pipefail
           cargo install --locked --version 0.23.0 cargo-audit
-          for lockfile in \
-            crates/xrpl-formal/Cargo.lock \
-            crates/xrpl-light-ffi/Cargo.lock \
-            crates/xrpl-light-wasm/Cargo.lock \
-            crates/challenger-mesh/Cargo.lock \
-            bench/storebench/Cargo.lock; do
+          mapfile -t lockfiles < <(git ls-files 'Cargo.lock' '**/Cargo.lock' | sort -u)
+          if [ "${#lockfiles[@]}" -eq 0 ]; then
+            echo "Error: no tracked Cargo.lock files found" >&2
+            exit 1
+          fi
+          for lockfile in "${lockfiles[@]}"; do
             echo "Auditing ${lockfile}..."
             cargo audit --deny yanked -f "${lockfile}"
           done

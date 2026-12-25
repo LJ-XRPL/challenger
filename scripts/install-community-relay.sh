@@ -51,18 +51,105 @@ sanitize_region() {
 }
 
 xml_escape() {
-  printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'
+  printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g; s/'"'"'/\&apos;/g'
 }
 
-REGION=$(sanitize_region "${CHALLENGER_REGION:-community}")
-[ -z "$REGION" ] && REGION="community"
+reject_control_chars() {
+  local val="$1" name="$2"
+  case "$val" in
+    *$'\n'*|*$'\r'*|*$'\t'*)
+      echo "Error: Invalid ${name}: control characters/newlines are not allowed." >&2
+      exit 1
+      ;;
+  esac
+}
+
+validate_https_url() {
+  local val="$1" name="$2"
+  reject_control_chars "$val" "$name"
+  if [ -z "$val" ] || [ "${#val}" -gt 256 ] || [[ "$val" == *".."* ]] \
+     || ! [[ "$val" =~ ^https://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]]; then
+    echo "Error: Invalid ${name}: must be a clean https:// URL without metacharacters." >&2
+    exit 1
+  fi
+  if [[ "$val" =~ ^https://[^/:]+:([0-9]{1,5})(/|$) ]]; then
+    local url_port="${BASH_REMATCH[1]}"
+    if [ "$((10#$url_port))" -lt 1 ] || [ "$((10#$url_port))" -gt 65535 ]; then
+      echo "Error: Invalid ${name}: port must be between 1 and 65535." >&2
+      exit 1
+    fi
+  fi
+}
+
+validate_bandwidth_mbps() {
+  local val="$1" name="$2"
+  reject_control_chars "$val" "$name"
+  if [ -z "$val" ] || ! [[ "$val" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    echo "Error: Invalid ${name}: must be a non-negative number between 0 and 100000." >&2
+    exit 1
+  fi
+  if ! awk -v v="$val" 'BEGIN { exit !(v + 0 >= 0 && v + 0 <= 100000) }'; then
+    echo "Error: Invalid ${name}: must be between 0 and 100000 Mbps." >&2
+    exit 1
+  fi
+}
+
+validate_port() {
+  local val="$1" name="$2"
+  reject_control_chars "$val" "$name"
+  if [ -z "$val" ] || ! [[ "$val" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$val" -lt 1 ] || [ "$val" -gt 65535 ]; then
+    echo "Error: Invalid ${name}: must be a TCP port between 1 and 65535." >&2
+    exit 1
+  fi
+}
+
+validate_release_tag() {
+  local val="$1" name="$2"
+  reject_control_chars "$val" "$name"
+  if [ -z "$val" ] || [ "${#val}" -gt 122 ] || [[ "$val" == *".."* ]] \
+     || ! [[ "$val" =~ ^light-v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+    echo "Error: Invalid ${name}: must match release tag format light-vX.Y.Z." >&2
+    exit 1
+  fi
+}
+
+validate_region() {
+  local val="$1" name="$2"
+  reject_control_chars "$val" "$name"
+  if [ -z "$val" ] || ! [[ "$val" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$ ]]; then
+    echo "Error: Invalid ${name}: must be 1-32 alphanumeric/._- characters." >&2
+    exit 1
+  fi
+}
+
+sha256_file() {
+  local file="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$file" | awk '{print tolower($1)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$file" | awk '{print tolower($1)}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$file" | awk '{print tolower($NF)}'
+  else
+    return 1
+  fi
+}
+
+REGION="${CHALLENGER_REGION:-community}"
+validate_region "$REGION" "REGION"
 RAW_LABEL="${CHALLENGER_LABEL:-}"
 LABEL=$(sanitize_json "${RAW_LABEL:-Community Relay}")
 [ -z "$LABEL" ] && LABEL="Community Relay"
 
 REGISTER_URL="${CHALLENGER_REGISTER_URL:-https://challenger.lukejudges.com/api/mesh/register}"
+validate_https_url "$REGISTER_URL" "CHALLENGER_REGISTER_URL"
 LAKEHOUSE_URL="${LAKEHOUSE_PUBLIC_URL:-https://archive.lukejudges.com}"
+validate_https_url "$LAKEHOUSE_URL" "LAKEHOUSE_PUBLIC_URL"
 MAX_BANDWIDTH_MBPS="${CHALLENGER_MAX_BANDWIDTH_MBPS:-10}"
+validate_bandwidth_mbps "$MAX_BANDWIDTH_MBPS" "CHALLENGER_MAX_BANDWIDTH_MBPS"
+if [ -n "${CHALLENGER_PORT:-}" ]; then
+  validate_port "$CHALLENGER_PORT" "CHALLENGER_PORT"
+fi
 NET="challenger-mesh-net"
 RELAY_CTR="challenger-community-relay"
 TUNNEL_CTR="challenger-community-tunnel"
@@ -82,6 +169,7 @@ NATIVE_PLIST="${HOME}/Library/LaunchAgents/com.challenger.relay.plist"
 NATIVE_USER_UNIT="${HOME}/.config/systemd/user/challenger-relay.service"
 NATIVE_SYS_UNIT="/etc/systemd/system/challenger-relay.service"
 NATIVE_RELEASE_TAG="${CHALLENGER_LIGHT_VERSION:-light-v0.4.0}"
+validate_release_tag "$NATIVE_RELEASE_TAG" "CHALLENGER_LIGHT_VERSION"
 
 # Ensure Homebrew, Cargo, and ~/.local/bin are on PATH even in non-login SSH shells.
 if [ "$(uname -s)" = "Darwin" ]; then
@@ -381,19 +469,57 @@ install_native_challenger_light() {
   if [ -n "$asset" ]; then
     echo "  Downloading prebuilt ${asset} (${NATIVE_RELEASE_TAG})..."
     tmp_dl=$(mktemp -d)
-    if curl -fsSL "https://github.com/LJ-XRPL/challenger/releases/download/${NATIVE_RELEASE_TAG}/${asset}" -o "${tmp_dl}/${asset}" 2>/dev/null \
-       && command -v tar >/dev/null 2>&1 \
-       && tar -xzf "${tmp_dl}/${asset}" -C "$tmp_dl" 2>/dev/null; then
-      bin_path=$(find "$tmp_dl" -type f -name "challenger-light" | head -n 1 || true)
-      if [ -n "$bin_path" ]; then
-        mv "$bin_path" "${NATIVE_BIN_DIR}/challenger-light"
-        prepare_native_bin "${NATIVE_BIN_DIR}/challenger-light"
-        rm -rf "$tmp_dl"
-        if "${NATIVE_BIN_DIR}/challenger-light" --help 2>&1 | grep -- '--join-mesh' >/dev/null 2>&1; then
-          return 0
+    local release_base="https://github.com/LJ-XRPL/challenger/releases/download/${NATIVE_RELEASE_TAG}"
+    if curl -fsSL "${release_base}/${asset}" -o "${tmp_dl}/${asset}" 2>/dev/null; then
+      local sums_http_code
+      sums_http_code=$(curl -sSL -w '%{http_code}' "${release_base}/SHA256SUMS.txt" -o "${tmp_dl}/SHA256SUMS.txt" 2>/dev/null || echo "000")
+      if [ "$sums_http_code" = "200" ]; then
+        local expected_sha actual_sha
+        expected_sha=$(awk -v target="$asset" '{
+          gsub(/\r$/, "", $0);
+          fname = $2;
+          sub(/^\*/, "", fname);
+          sub(/^\.\//, "", fname);
+          if (fname == target && $1 ~ /^[0-9a-fA-F]{64}$/) {
+            print tolower($1);
+            exit;
+          }
+        }' "${tmp_dl}/SHA256SUMS.txt")
+        if [ -z "$expected_sha" ]; then
+          echo "Error: SHA256SUMS.txt for ${NATIVE_RELEASE_TAG} does not contain an entry for ${asset}; refusing to extract." >&2
+          rm -rf "$tmp_dl"
+          exit 1
         fi
-        echo "  Prebuilt binary failed smoke test on this host; falling back to source build..."
-        rm -f "${NATIVE_BIN_DIR}/challenger-light"
+        if ! actual_sha=$(sha256_file "${tmp_dl}/${asset}") || [ -z "$actual_sha" ]; then
+          echo "Error: No SHA-256 tool (sha256sum/shasum/openssl) available to verify ${asset}; refusing to extract." >&2
+          rm -rf "$tmp_dl"
+          exit 1
+        fi
+        if [ "$actual_sha" != "$expected_sha" ]; then
+          echo "Error: SHA-256 checksum mismatch for ${asset} (expected ${expected_sha}, got ${actual_sha}); refusing to extract." >&2
+          rm -rf "$tmp_dl"
+          exit 1
+        fi
+        echo "  Verified SHA-256 checksum for ${asset}."
+      elif [ "$sums_http_code" = "404" ]; then
+        echo "  Note: SHA256SUMS.txt not published for ${NATIVE_RELEASE_TAG}; continuing without release checksum."
+      else
+        echo "Error: Failed to fetch SHA256SUMS.txt for ${NATIVE_RELEASE_TAG} (HTTP ${sums_http_code}); refusing to extract." >&2
+        rm -rf "$tmp_dl"
+        exit 1
+      fi
+      if command -v tar >/dev/null 2>&1 && tar -xzf "${tmp_dl}/${asset}" -C "$tmp_dl" 2>/dev/null; then
+        bin_path=$(find "$tmp_dl" -type f -name "challenger-light" | head -n 1 || true)
+        if [ -n "$bin_path" ]; then
+          mv "$bin_path" "${NATIVE_BIN_DIR}/challenger-light"
+          prepare_native_bin "${NATIVE_BIN_DIR}/challenger-light"
+          rm -rf "$tmp_dl"
+          if "${NATIVE_BIN_DIR}/challenger-light" --help 2>&1 | grep -- '--join-mesh' >/dev/null 2>&1; then
+            return 0
+          fi
+          echo "  Prebuilt binary failed smoke test on this host; falling back to source build..."
+          rm -f "${NATIVE_BIN_DIR}/challenger-light"
+        fi
       fi
     fi
     rm -rf "$tmp_dl"
@@ -425,7 +551,11 @@ install_native_challenger_light() {
       exit 1
     fi
   done
-  cargo install --git https://github.com/LJ-XRPL/challenger xrpl-light-client --force </dev/null
+  local cargo_tag_args=()
+  if [ -n "${NATIVE_RELEASE_TAG:-}" ]; then
+    cargo_tag_args=(--tag "${NATIVE_RELEASE_TAG}")
+  fi
+  cargo install --locked --git https://github.com/LJ-XRPL/challenger ${cargo_tag_args[@]+"${cargo_tag_args[@]}"} xrpl-light-client --force </dev/null
 }
 
 run_native_relay() {
@@ -470,11 +600,13 @@ run_native_relay() {
 
   if [ "$OS_NAME" = "Darwin" ]; then
     mkdir -p "$(dirname "$NATIVE_PLIST")"
-    local x_bin x_reg x_path x_lh x_log x_cs_xml=""
+    local x_bin x_port x_reg x_path x_lh x_bw x_log x_cs_xml=""
     x_bin=$(xml_escape "$LIGHT_BIN")
+    x_port=$(xml_escape "$NATIVE_PORT")
     x_reg=$(xml_escape "$REGION")
     x_path=$(xml_escape "${NATIVE_BIN_DIR}:${HOME}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
     x_lh=$(xml_escape "$LAKEHOUSE_URL")
+    x_bw=$(xml_escape "$MAX_BANDWIDTH_MBPS")
     x_log=$(xml_escape "$NATIVE_LOG_FILE")
     if [ -n "$RAW_LABEL" ]; then
       x_cs_xml="    <string>--callsign</string><string>$(xml_escape "$LABEL")</string>"
@@ -491,7 +623,7 @@ run_native_relay() {
     <string>--no-tui</string>
     <string>--rpc</string><string>127.0.0.1:0</string>
     <string>--join-mesh</string>
-    <string>--mesh-listen</string><string>127.0.0.1:${NATIVE_PORT}</string>
+    <string>--mesh-listen</string><string>127.0.0.1:${x_port}</string>
     <string>--mesh-region</string><string>${x_reg}</string>
 ${x_cs_xml}
   </array>
@@ -499,7 +631,7 @@ ${x_cs_xml}
   <dict>
     <key>PATH</key><string>${x_path}</string>
     <key>LAKEHOUSE_PUBLIC_URL</key><string>${x_lh}</string>
-    <key>CHALLENGER_MAX_BANDWIDTH_MBPS</key><string>${MAX_BANDWIDTH_MBPS}</string>
+    <key>CHALLENGER_MAX_BANDWIDTH_MBPS</key><string>${x_bw}</string>
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>

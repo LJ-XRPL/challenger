@@ -965,21 +965,66 @@ fn rewrite_synthetic_open_pack_marker_for_hub(
     }
 }
 
+fn lakehouse_unavailable_error(
+    id: &serde_json::Value,
+    cmd: &str,
+    lh_err: &str,
+) -> (serde_json::Value, RpcBackend) {
+    tracing::warn!(cmd = %cmd, error = %lh_err, "lakehouse historical archive error");
+    let err_code = if is_lakehouse_overload_err(lh_err) {
+        "slowDown"
+    } else {
+        "internal"
+    };
+    (
+        build_rpc_error_envelope(
+            id,
+            err_code,
+            "historical archive temporarily unavailable; try again shortly",
+            None,
+        ),
+        RpcBackend::Lakehouse,
+    )
+}
+
 fn parse_account_tx_params(
     ws_req: &serde_json::Value,
 ) -> Result<ParsedAccountTxParams, (&'static str, &'static str)> {
-    let parse_ledger_bound = |key: &str| -> Option<u32> {
-        ws_req
-            .get(key)
-            .and_then(|v| {
-                v.as_i64()
-                    .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
-            })
-            .filter(|&n| n > 0)
-            .and_then(|n| u32::try_from(n).ok())
+    let parse_ledger_bound = |key: &str| -> Result<Option<u32>, (&'static str, &'static str)> {
+        let Some(v) = ws_req.get(key) else {
+            return Ok(None);
+        };
+        if v.is_null() {
+            return Ok(None);
+        }
+        let n: i128 = if let Some(i) = v.as_i64() {
+            i128::from(i)
+        } else if let Some(u) = v.as_u64() {
+            i128::from(u)
+        } else if let Some(s) = v.as_str() {
+            let valid_canonical = s == "-1"
+                || s == "0"
+                || (!s.is_empty()
+                    && !s.starts_with('0')
+                    && s.bytes().all(|b| b.is_ascii_digit()));
+            if !valid_canonical {
+                return Err(("invalidParams", "Invalid ledger index bound."));
+            }
+            s.parse::<i128>()
+                .map_err(|_| ("invalidParams", "Invalid ledger index bound."))?
+        } else {
+            return Err(("invalidParams", "Invalid ledger index bound."));
+        };
+        if n == -1 || n == 0 {
+            Ok(None)
+        } else if n >= 1 && n <= i128::from(u32::MAX) {
+            Ok(Some(n as u32))
+        } else {
+            Err(("invalidParams", "Invalid ledger index bound."))
+        }
     };
-    let ledger_min = parse_ledger_bound("ledger_index_min");
-    let ledger_max = parse_ledger_bound("ledger_index_max");
+    let ledger_min = parse_ledger_bound("ledger_index_min")?;
+    let ledger_max = parse_ledger_bound("ledger_index_max")?;
     if let (Some(min), Some(max)) = (ledger_min, ledger_max) {
         if min > max {
             return Err(("lgrIdxsInvalid", "Ledger indexes invalid."));
@@ -2787,6 +2832,26 @@ async fn proxy_rippled_rpc_inner(
                 let binary = parsed.map(|p| p.binary).unwrap_or(false);
                 let api_ver = parse_api_version(ws_req);
                 if let Some(res) = lh.get_cached_tx(txh, binary, api_ver).await {
+                    if min_l.is_some() || max_l.is_some() {
+                        let seq_ok = res
+                            .get("ledger_index")
+                            .and_then(|v| v.as_u64())
+                            .and_then(|s| u32::try_from(s).ok())
+                            .is_some_and(|s| {
+                                min_l.is_none_or(|lo| s >= lo) && max_l.is_none_or(|hi| s <= hi)
+                            });
+                        if !seq_ok {
+                            return (
+                                build_rpc_error_envelope(
+                                    id,
+                                    "txnNotFound",
+                                    "Transaction not found.",
+                                    None,
+                                ),
+                                RpcBackend::Lakehouse,
+                            );
+                        }
+                    }
                     return (
                         serde_json::json!({
                             "id": id,
@@ -3271,15 +3336,7 @@ async fn proxy_rippled_rpc_inner(
                             }
                             Ok(None) => {}
                             Err(e) if is_lakehouse_overload_err(&e) => {
-                                return (
-                                    build_rpc_error_envelope(
-                                        id,
-                                        "slowDown",
-                                        &format!("historical archive temporarily unavailable: {e}"),
-                                        None,
-                                    ),
-                                    RpcBackend::Lakehouse,
-                                );
+                                return lakehouse_unavailable_error(id, cmd, &e);
                             }
                             Err(e) => {
                                 lakehouse_acct_tx_err = Some(e);
@@ -3349,15 +3406,7 @@ async fn proxy_rippled_rpc_inner(
                         }
                         Ok(None) => {}
                         Err(e) if is_lakehouse_overload_err(&e) => {
-                            return (
-                                build_rpc_error_envelope(
-                                    id,
-                                    "slowDown",
-                                    &format!("historical archive temporarily unavailable: {e}"),
-                                    None,
-                                ),
-                                RpcBackend::Lakehouse,
-                            );
+                            return lakehouse_unavailable_error(id, cmd, &e);
                         }
                         Err(e) => {
                             lakehouse_nft_history_err = Some(e);
@@ -3712,22 +3761,7 @@ async fn proxy_rippled_rpc_inner(
                             if hub_min.is_none_or(|hm| hm > effective_lo) {
                                 let lh_err = lakehouse_acct_tx_err.take().unwrap();
                                 drop(_hub_inflight_guard);
-                                let err_code = if is_lakehouse_overload_err(&lh_err) {
-                                    "slowDown"
-                                } else {
-                                    "internal"
-                                };
-                                return (
-                                    build_rpc_error_envelope(
-                                        id,
-                                        err_code,
-                                        &format!(
-                                            "historical archive temporarily unavailable: {lh_err}"
-                                        ),
-                                        None,
-                                    ),
-                                    RpcBackend::Lakehouse,
-                                );
+                                return lakehouse_unavailable_error(id, cmd, &lh_err);
                             }
                         }
                         if cmd == "nft_history" && lakehouse_nft_history_err.is_some() {
@@ -3752,22 +3786,7 @@ async fn proxy_rippled_rpc_inner(
                             if hub_min.is_none_or(|hm| hm > effective_lo) {
                                 let lh_err = lakehouse_nft_history_err.take().unwrap();
                                 drop(_hub_inflight_guard);
-                                let err_code = if is_lakehouse_overload_err(&lh_err) {
-                                    "slowDown"
-                                } else {
-                                    "internal"
-                                };
-                                return (
-                                    build_rpc_error_envelope(
-                                        id,
-                                        err_code,
-                                        &format!(
-                                            "historical archive temporarily unavailable: {lh_err}"
-                                        ),
-                                        None,
-                                    ),
-                                    RpcBackend::Lakehouse,
-                                );
+                                return lakehouse_unavailable_error(id, cmd, &lh_err);
                             }
                         }
                         // If hub returned empty `account_tx` and the requested range overlaps
@@ -3979,15 +3998,7 @@ async fn proxy_rippled_rpc_inner(
                             }
                             Ok(None) => {}
                             Err(e) if is_lakehouse_overload_err(&e) => {
-                                return (
-                                    build_rpc_error_envelope(
-                                        id,
-                                        "slowDown",
-                                        &format!("historical archive temporarily unavailable: {e}"),
-                                        None,
-                                    ),
-                                    RpcBackend::Lakehouse,
-                                );
+                                return lakehouse_unavailable_error(id, cmd, &e);
                             }
                             Err(e) => {
                                 lakehouse_acct_tx_err = Some(e);
@@ -4078,20 +4089,7 @@ async fn proxy_rippled_rpc_inner(
         // fail closed with a retryable error instead.
         if let Some(lh_err) = lakehouse_acct_tx_err {
             drop(_hub_inflight_guard);
-            let err_code = if is_lakehouse_overload_err(&lh_err) {
-                "slowDown"
-            } else {
-                "internal"
-            };
-            return (
-                build_rpc_error_envelope(
-                    id,
-                    err_code,
-                    &format!("historical archive temporarily unavailable: {lh_err}"),
-                    None,
-                ),
-                RpcBackend::Lakehouse,
-            );
+            return lakehouse_unavailable_error(id, cmd, &lh_err);
         }
         if is_singleflight_leader {
             if let Some(ref key) = hub_cache_key {
@@ -4118,20 +4116,7 @@ async fn proxy_rippled_rpc_inner(
             .or(lakehouse_nft_history_err)
             .or(lakehouse_ledger_err)
         {
-            let err_code = if is_lakehouse_overload_err(&lh_err) {
-                "slowDown"
-            } else {
-                "internal"
-            };
-            return (
-                build_rpc_error_envelope(
-                    id,
-                    err_code,
-                    &format!("historical archive temporarily unavailable: {lh_err}"),
-                    None,
-                ),
-                RpcBackend::Lakehouse,
-            );
+            return lakehouse_unavailable_error(id, cmd, &lh_err);
         }
     }
 
@@ -6289,6 +6274,169 @@ mod tests {
                 "{cmd} Stage 2 Lakehouse fallback must populate hub_read_cache"
             );
         }
+
+        handle.abort();
+    }
+
+    #[test]
+    fn parse_account_tx_params_rejects_invalid_and_overflow_ledger_bounds() {
+        // Omitted, null, -1, 0, and canonical 1..=u32::MAX strings/integers succeed.
+        let ok = parse_account_tx_params(&serde_json::json!({
+            "ledger_index_min": null,
+            "ledger_index_max": "4294967295",
+        }))
+        .unwrap();
+        assert_eq!(ok.ledger_min, None);
+        assert_eq!(ok.ledger_max, Some(u32::MAX));
+
+        let ok_str_sentinels = parse_account_tx_params(&serde_json::json!({
+            "ledger_index_min": "-1",
+            "ledger_index_max": "0",
+        }))
+        .unwrap();
+        assert_eq!(ok_str_sentinels.ledger_min, None);
+        assert_eq!(ok_str_sentinels.ledger_max, None);
+
+        for bad in [
+            serde_json::json!(-2),
+            serde_json::json!("-2"),
+            serde_json::json!("-0"),
+            serde_json::json!(u64::from(u32::MAX) + 1),
+            serde_json::json!("4294967296"),
+            serde_json::json!(1.5),
+            serde_json::json!(true),
+            serde_json::json!("abc"),
+            serde_json::json!(""),
+            serde_json::json!([]),
+            serde_json::json!({}),
+        ] {
+            for key in ["ledger_index_min", "ledger_index_max"] {
+                let err = parse_account_tx_params(&serde_json::json!({ key: bad }))
+                    .unwrap_err();
+                assert_eq!(
+                    err.0, "invalidParams",
+                    "expected invalidParams for {key}={bad}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lakehouse_unavailable_error_sanitizes_internal_details() {
+        let (env, backend) = lakehouse_unavailable_error(
+            &serde_json::json!(1),
+            "account_tx",
+            "R2 GET packs/90000000.cpack: error sending request for url (https://acct.r2.cloudflarestorage.com/private-bucket/packs/90000000.cpack)",
+        );
+        assert_eq!(backend, RpcBackend::Lakehouse);
+        assert_eq!(env["error"], "internal");
+        assert_eq!(
+            env["error_message"],
+            "historical archive temporarily unavailable; try again shortly"
+        );
+        let msg = env["error_message"].as_str().unwrap();
+        assert!(!msg.contains("r2.cloudflarestorage.com"));
+        assert!(!msg.contains("private-bucket"));
+
+        let (overload_env, _) = lakehouse_unavailable_error(
+            &serde_json::json!(2),
+            "account_tx",
+            "lakehouse concurrency limit",
+        );
+        assert_eq!(overload_env["error"], "slowDown");
+    }
+
+    #[tokio::test]
+    async fn stage0_tx_ram_cache_respects_ledger_bounds() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(move || {
+                let h = Arc::clone(&hits_clone);
+                async move {
+                    h.fetch_add(1, Ordering::Relaxed);
+                    axum::Json(serde_json::json!({
+                        "result": { "status": "success", "hash": "AABB" }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let lh = lakehouse::LakehouseReader::new_for_test(90_000_000);
+        let tx_hash = "A".repeat(64);
+        lh.seed_tx_cache_for_test(
+            &tx_hash,
+            false,
+            1,
+            serde_json::json!({
+                "hash": tx_hash,
+                "ledger_index": 80_000_500u32,
+                "validated": true,
+            }),
+        )
+        .await;
+
+        let state = make_test_rpc_state(vec![format!("http://{addr}/")], Some(lh), None).await;
+
+        // Out-of-range min_ledger/max_ledger must immediately return txnNotFound without querying hub.
+        let (resp_oob, backend_oob) = proxy_rippled_rpc(
+            &state,
+            "tx",
+            &serde_json::json!({
+                "command": "tx",
+                "transaction": tx_hash,
+                "min_ledger": 80_001_000,
+                "max_ledger": 80_002_000,
+            }),
+            &serde_json::json!(1),
+        )
+        .await;
+        assert_eq!(backend_oob, RpcBackend::Lakehouse);
+        assert_eq!(resp_oob["error"], "txnNotFound");
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            0,
+            "out-of-range Stage 0 RAM cache hit must not query upstream hub"
+        );
+
+        // Out-of-range exact ledger_index must also return txnNotFound without querying hub.
+        let (resp_li, _) = proxy_rippled_rpc(
+            &state,
+            "tx",
+            &serde_json::json!({
+                "command": "tx",
+                "transaction": tx_hash,
+                "ledger_index": 80_000_501,
+            }),
+            &serde_json::json!(2),
+        )
+        .await;
+        assert_eq!(resp_li["error"], "txnNotFound");
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        // In-range min_ledger/max_ledger returns cached tx.
+        let (resp_ok, backend_ok) = proxy_rippled_rpc(
+            &state,
+            "tx",
+            &serde_json::json!({
+                "command": "tx",
+                "transaction": tx_hash,
+                "min_ledger": 80_000_000,
+                "max_ledger": 80_001_000,
+            }),
+            &serde_json::json!(3),
+        )
+        .await;
+        assert_eq!(backend_ok, RpcBackend::Lakehouse);
+        assert_eq!(resp_ok["status"], "success");
+        assert_eq!(resp_ok["result"]["ledger_index"], 80_000_500);
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
 
         handle.abort();
     }

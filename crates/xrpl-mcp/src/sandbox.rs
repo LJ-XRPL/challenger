@@ -749,16 +749,8 @@ pub fn prepare_tx_sync(
     tx_json: &Value,
     pre_seed: Option<&[(AccountId, u64)]>,
 ) -> Result<Value, String> {
-    // Reject if caller accidentally passed a secret/seed field.
-    if let Some(obj) = tx_json.as_object() {
-        for forbidden in ["secret", "seed", "master_seed", "private_key", "passphrase"] {
-            if obj.contains_key(forbidden) {
-                return Err(format!(
-                    "refusing to accept `{forbidden}`: challenger-mcp never handles private keys"
-                ));
-            }
-        }
-    }
+    // Reject if caller accidentally passed a secret/seed field anywhere in tx_json.
+    crate::policy::reject_forbidden_secrets(tx_json)?;
 
     let sim = simulate_tx_sync(rpc, tip, tx_json, pre_seed)?;
     let normalized = sim["normalized_tx"].clone();

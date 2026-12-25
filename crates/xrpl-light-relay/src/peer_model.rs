@@ -225,6 +225,39 @@ impl PeerDecisionModel {
         }
     }
 
+    /// Records that a peer lost a simultaneous dual-cast proof race before replying.
+    /// Only penalizes peers that have never delivered a useful reply (`replies == 0`) so
+    /// silent blackhole peers cannot stay frozen at `obs == 0` forever while healthy peers
+    /// that occasionally lose a simultaneous race are not unfairly crushed.
+    pub(crate) fn record_dual_cast_loss(&mut self, peer: PeerId, elapsed_ms: u64) {
+        let lat = (elapsed_ms as f64).clamp(1.0, 10_000.0);
+        if self.peers.len() > 256 && !self.peers.contains_key(&peer) {
+            self.peers.clear();
+        }
+        let st = self
+            .peers
+            .entry(peer)
+            .or_insert_with(|| PeerStats::new(lat));
+        if st.replies > 0 {
+            return;
+        }
+        let ctx = PeerContext {
+            overlay_rtt_ms: elapsed_ms,
+            seq_lag: 0.0,
+            is_backfill: false,
+            stalled: false,
+        };
+        let x = Self::features(st, ctx);
+        Self::sgd_update(&mut self.weights, &x, 0.0);
+
+        st.obs = st.obs.saturating_add(1);
+        st.useful_ewma *= 1.0 - EWMA_ALPHA;
+        if lat > st.rtt_ewma_ms {
+            st.rtt_ewma_ms = (1.0 - EWMA_ALPHA) * st.rtt_ewma_ms + EWMA_ALPHA * lat;
+        }
+        st.timeout_ewma = (1.0 - EWMA_ALPHA) * st.timeout_ewma + EWMA_ALPHA;
+    }
+
     /// Returns the current EWMA RTT estimate in ms for `peer`, if known.
     pub(crate) fn peer_rtt_ms(&self, peer: PeerId) -> Option<f64> {
         self.peers.get(&peer).map(|st| st.rtt_ewma_ms)
@@ -375,6 +408,62 @@ mod tests {
         assert!(
             matches!(evicted, Some((id, _)) if id == peer_id),
             "zero-usefulness low-RTT peer must be selected for toxic eviction, got {evicted:?}"
+        );
+    }
+
+    #[test]
+    fn dual_cast_loss_evicts_silent_blackhole_without_crushing_healthy_peer() {
+        let mut m = PeerDecisionModel::new();
+        let blackhole = PeerId(10);
+        let healthy = PeerId(11);
+        m.observe_connect_rtt(blackhole, 20);
+        m.observe_connect_rtt(healthy, 20);
+        m.record_reply(healthy, 15, true, false);
+        let healthy_rtt_before = m.peer_rtt_ms(healthy).unwrap();
+
+        for _ in 0..6 {
+            m.record_dual_cast_loss(blackhole, 25);
+            m.record_dual_cast_loss(healthy, 250);
+        }
+
+        let make_info = |id: PeerId, octet: u8| {
+            let sk =
+                xrpl_crypto::NodePrivateKey::from_secret_key(xrpl_crypto::SecretKey::random());
+            let pk = sk.derive_public_key(xrpl_crypto::KeyType::Secp256k1).unwrap();
+            PeerInfo {
+                id,
+                addr: format!("203.0.113.{octet}:51235").parse().unwrap(),
+                direction: xrpl_overlay::PeerDirection::Outbound,
+                tls: true,
+                tls_version: Some("TLSv1.3".to_owned()),
+                user_agent: None,
+                state: xrpl_overlay::PeerState::Active,
+                protocol_version: xrpl_overlay::ProtocolVersion { major: 2, minor: 1 },
+                public_key: pk,
+                closed_ledger: None,
+                previous_ledger: None,
+                ledger_seq: None,
+                node_status: None,
+                tracking: xrpl_overlay::TrackingState::Diverged,
+                latency: None,
+            }
+        };
+        let peers = [make_info(blackhole, 10), make_info(healthy, 11)];
+
+        assert_eq!(
+            m.fast_peer_count(&peers, 80.0),
+            1,
+            "silent blackhole must drop out of fast_peer_count while healthy peer remains fast"
+        );
+        assert_eq!(
+            m.peer_rtt_ms(healthy).unwrap(),
+            healthy_rtt_before,
+            "healthy peer with replies > 0 must not be penalized by record_dual_cast_loss"
+        );
+        let evicted = m.worst_eviction_candidate(&peers, 110.0, |_| false);
+        assert!(
+            matches!(evicted, Some((id, _)) if id == blackhole),
+            "silent dual-cast blackhole must become toxic and evictable, got {evicted:?}"
         );
     }
 }

@@ -300,7 +300,7 @@ fn init_shielded_validator_topology(args: &InitArgs) -> Result<InitSummary, Vali
         let _ = writeln!(cfg, "[server]\nport_rpc_admin_local\nport_peer\n");
         let _ = writeln!(
             cfg,
-            "[port_rpc_admin_local]\nport = {rpc_port}\nip = 127.0.0.1\nadmin = 127.0.0.1\nprotocol = http\n"
+            "[port_rpc_admin_local]\nport = {rpc_port}\nip = 0.0.0.0\nadmin = 127.0.0.1\nprotocol = http\n"
         );
         let bind_ip = "0.0.0.0";
         let _ = writeln!(
@@ -344,9 +344,23 @@ fn init_shielded_validator_topology(args: &InitArgs) -> Result<InitSummary, Vali
         });
     }
 
-    let compose = r#"services:
+    let compose = r#"# Before first start, align host data directory ownership for UID 65532:
+#   sudo chown -R 65532:65532 hub-1 hub-2 validator-private && sudo chmod 600 validator-private/xrpld.cfg
+services:
   hub-1:
-    image: ghcr.io/lj-xrpl/challenger:latest
+    image: ghcr.io/lj-xrpl/challenger:v0.1.9
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 4g
+    pids_limit: 512
+    tmpfs: [/tmp]
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     command: ["--conf", "/data/xrpld.cfg", "--net"]
     ports:
       - "51235:51235"
@@ -357,7 +371,19 @@ fn init_shielded_validator_topology(args: &InitArgs) -> Result<InitSummary, Vali
     restart: unless-stopped
 
   hub-2:
-    image: ghcr.io/lj-xrpl/challenger:latest
+    image: ghcr.io/lj-xrpl/challenger:v0.1.9
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 4g
+    pids_limit: 512
+    tmpfs: [/tmp]
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     command: ["--conf", "/data/xrpld.cfg", "--net"]
     ports:
       - "51236:51236"
@@ -368,7 +394,19 @@ fn init_shielded_validator_topology(args: &InitArgs) -> Result<InitSummary, Vali
     restart: unless-stopped
 
   validator-private:
-    image: ghcr.io/lj-xrpl/challenger:latest
+    image: ghcr.io/lj-xrpl/challenger:v0.1.9
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 4g
+    pids_limit: 512
+    tmpfs: [/tmp]
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     command: ["--conf", "/data/xrpld.cfg", "--net"]
     ports:
       - "127.0.0.1:5007:5007"
@@ -662,5 +700,56 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(dir_shielded);
+    }
+
+    #[test]
+    fn shielded_validator_compose_is_hardened_pinned_and_binds_container_rpc() {
+        let dir = temp_dir("init_shielded_hardened");
+        let cmd = CliCommand::parse_from([
+            "init",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--topology",
+            "shielded-validator",
+        ])
+        .unwrap();
+        let CliCommand::Init(args) = cmd else {
+            panic!("expected Init");
+        };
+        let summary = run_init(&args).unwrap();
+        let compose = fs::read_to_string(dir.join("docker-compose.yml")).unwrap();
+
+        assert!(!compose.contains(":latest"));
+        assert_eq!(
+            compose
+                .matches("image: ghcr.io/lj-xrpl/challenger:v0.1.9")
+                .count(),
+            3
+        );
+        for directive in [
+            r#"user: "65532:65532""#,
+            "read_only: true",
+            "cap_drop: [ALL]",
+            "security_opt: [no-new-privileges:true]",
+            "mem_limit: 4g",
+            "pids_limit: 512",
+            "tmpfs: [/tmp]",
+            "driver: json-file",
+            r#"max-size: "50m""#,
+            r#"max-file: "3""#,
+        ] {
+            assert_eq!(
+                compose.matches(directive).count(),
+                3,
+                "expected 3 occurrences of `{directive}` in docker-compose.yml"
+            );
+        }
+
+        for node in &summary.nodes {
+            let cfg = fs::read_to_string(&node.config_path).unwrap();
+            assert!(cfg.contains("ip = 0.0.0.0\nadmin = 127.0.0.1\n"));
+        }
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

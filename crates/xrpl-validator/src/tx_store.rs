@@ -640,6 +640,10 @@ impl NodeStore for TxLedgerStore {
                 .back()
                 .is_some_and(|seg| seg.seq_index.get(&seq) == Some(&hash))
             {
+                inner.retired_seqs.retain(|&s| s != seq);
+                if inner.retired_seqs.is_empty() {
+                    self.has_retired_seqs.store(false, Ordering::Release);
+                }
                 return Ok(());
             }
             let mut buf = [0u8; 41];
@@ -656,6 +660,10 @@ impl NodeStore for TxLedgerStore {
             active.handle.file.write_all_at(&buf, start)?;
             active.log_end = start + 41;
             active.seq_index.insert(seq, hash);
+            inner.retired_seqs.retain(|&s| s != seq);
+            if inner.retired_seqs.is_empty() {
+                self.has_retired_seqs.store(false, Ordering::Release);
+            }
 
             self.maybe_rotate_locked(&mut inner)?
         };
@@ -1122,5 +1130,30 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&bad_magic_dir);
         let _ = fs::remove_dir_all(&bad_ver_dir);
+    }
+
+    #[test]
+    fn record_ledger_seq_clears_re_recorded_seq_from_retired_seqs() {
+        let dir = temp_dir("rerecord_clears_retired");
+        let store = TxLedgerStore::open_with_retention(&dir, Some(2)).unwrap();
+        for seq in 1..=4u32 {
+            let o = obj(seq);
+            store.store(o.clone()).unwrap();
+            store.record_ledger_seq(seq, o.hash).unwrap();
+        }
+        // Seqs 1 and 2 were retired when seg 1 rotated out at seq 4.
+        // Re-recording seq 2 before draining must remove 2 from `retired_seqs`.
+        let o2 = obj(2);
+        store.store(o2.clone()).unwrap();
+        store.record_ledger_seq(2, o2.hash).unwrap();
+
+        let retired = store.drain_retired_seqs();
+        assert!(retired.contains(&1), "seq 1 should remain retired: {retired:?}");
+        assert!(
+            !retired.contains(&2),
+            "re-recorded seq 2 must be cleared from retired_seqs: {retired:?}"
+        );
+        assert_eq!(store.fetch_ledger_hash_by_seq(2).unwrap(), Some(o2.hash));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1270,14 +1270,22 @@ async fn handle_proof_ledger_data_with_verdict(
                 pm.record_reply(peer_id, sent_at.elapsed().as_millis() as u64, true, false);
                 if let Some(entry) = removed {
                     for (other_id, other_sent_at) in entry.queried_peers {
-                        if other_id != peer_id
-                            && !entry.timed_out_peers.contains(&other_id)
-                            && sent_at.saturating_duration_since(other_sent_at) >= PROOF_HEDGE_DELAY
-                        {
-                            pm.record_hedge_miss(
-                                other_id,
-                                other_sent_at.elapsed().as_millis() as u64,
-                            );
+                        if other_id != peer_id && !entry.timed_out_peers.contains(&other_id) {
+                            let elapsed_ms = other_sent_at.elapsed().as_millis() as u64;
+                            if sent_at >= other_sent_at
+                                && sent_at.duration_since(other_sent_at) >= PROOF_HEDGE_DELAY
+                            {
+                                pm.record_hedge_miss(other_id, elapsed_ms);
+                            } else {
+                                let gap = if sent_at >= other_sent_at {
+                                    sent_at.duration_since(other_sent_at)
+                                } else {
+                                    other_sent_at.duration_since(sent_at)
+                                };
+                                if gap < PROOF_HEDGE_DELAY {
+                                    pm.record_dual_cast_loss(other_id, elapsed_ms);
+                                }
+                            }
                         }
                     }
                 }
@@ -2852,8 +2860,8 @@ mod tests {
                 ledger_seq: 95_000_000,
                 info_type: TMLedgerInfoType::LiAsNode,
                 nodes: vec![TMLedgerNode {
-                    nodedata: leaf,
-                    nodeid: Some(root_nid),
+                    nodedata: leaf.clone(),
+                    nodeid: Some(root_nid.clone()),
                     id: None,
                     depth: None,
                 }],
@@ -2868,6 +2876,89 @@ mod tests {
         assert_eq!(
             rtt_after_reply, rtt_after_timeout,
             "peer already in timed_out_peers must not incur a second hedge-miss penalty"
+        );
+
+        // (c) Simultaneous dual-cast silent blackhole peer (sent_at - other_sent_at < PROOF_HEDGE_DELAY)
+        // must accrue dual-cast losses and become evictable after repeated wins by another peer.
+        let p_blackhole = PeerId(903);
+        state
+            .peer_model
+            .lock()
+            .unwrap()
+            .observe_connect_rtt(p_blackhole, 16);
+        for round in 0..6u32 {
+            let pk_dc: ProofKey = (
+                Hash256([0x70u8.wrapping_add(round as u8); 32]),
+                key,
+                TMLedgerMapType::LmAccountState,
+            );
+            let c_dc = 8800u32 + round;
+            let (tx_dc, _rx_dc) = oneshot::channel();
+            state
+                .pending_proofs
+                .lock()
+                .unwrap()
+                .insert(pk_dc, (1, vec![tx_dc]));
+            let t_send = Instant::now() - Duration::from_millis(20);
+            state.cookie_to_proof.lock().unwrap().insert(
+                c_dc,
+                CookieProofEntry {
+                    proof_key: pk_dc,
+                    generation: 1,
+                    queried_peers: HashMap::from([(p_blackhole, t_send), (p_fast, t_send)]),
+                    timed_out_peers: HashSet::new(),
+                    fallback_pending: false,
+                    last_error_resp: None,
+                    unverified_resp: None,
+                },
+            );
+            handle_proof_ledger_data_with_verdict(
+                &state,
+                p_fast,
+                xrpl_overlay::messages::TMLedgerData {
+                    ledger_hash: pk_dc.0,
+                    ledger_seq: 95_000_000,
+                    info_type: TMLedgerInfoType::LiAsNode,
+                    nodes: vec![TMLedgerNode {
+                        nodedata: leaf.clone(),
+                        nodeid: Some(root_nid.clone()),
+                        id: None,
+                        depth: None,
+                    }],
+                    request_cookie: Some(c_dc),
+                    error: None,
+                },
+                Some(ProofCacheVerdict::Verified),
+            )
+            .await;
+        }
+        let sk = xrpl_crypto::NodePrivateKey::from_secret_key(xrpl_crypto::SecretKey::random());
+        let pk_bh = sk.derive_public_key(xrpl_crypto::KeyType::Secp256k1).unwrap();
+        let bh_info = xrpl_overlay::PeerInfo {
+            id: p_blackhole,
+            addr: "203.0.113.99:51235".parse().unwrap(),
+            direction: xrpl_overlay::PeerDirection::Outbound,
+            tls: true,
+            tls_version: Some("TLSv1.3".to_owned()),
+            user_agent: None,
+            state: xrpl_overlay::PeerState::Active,
+            protocol_version: xrpl_overlay::ProtocolVersion { major: 2, minor: 1 },
+            public_key: pk_bh,
+            closed_ledger: None,
+            previous_ledger: None,
+            ledger_seq: None,
+            node_status: None,
+            tracking: xrpl_overlay::TrackingState::Diverged,
+            latency: None,
+        };
+        let evicted = state
+            .peer_model
+            .lock()
+            .unwrap()
+            .worst_eviction_candidate(&[bh_info], 110.0, |_| false);
+        assert!(
+            matches!(evicted, Some((id, _)) if id == p_blackhole),
+            "silent dual-cast blackhole peer must be selected for toxic eviction, got {evicted:?}"
         );
 
         state.overlay.shutdown().await;

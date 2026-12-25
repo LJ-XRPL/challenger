@@ -792,20 +792,23 @@ impl VpnExitState {
                     ));
                 }
                 if !(Instant::now() < existing.expires_at) {
-                    return Err((
-                        401,
-                        "UNAUTHORIZED",
-                        "session expired; valid Bearer admission token required".to_string(),
-                    ));
-                }
-                let supplied = bearer_token.unwrap_or("");
-                if !verify_token_hash(supplied, &existing.mgmt_token_hash) {
-                    return Err((
-                        409,
-                        "PUBKEY_ALREADY_ACTIVE",
-                        "client_wg_pubkey already has an active session; supply its Bearer management_token to renew"
-                            .to_string(),
-                    ));
+                    if !is_access_ok {
+                        return Err((
+                            401,
+                            "UNAUTHORIZED",
+                            "session expired; valid Bearer admission token required".to_string(),
+                        ));
+                    }
+                } else {
+                    let supplied = bearer_token.unwrap_or("");
+                    if !verify_token_hash(supplied, &existing.mgmt_token_hash) {
+                        return Err((
+                            409,
+                            "PUBKEY_ALREADY_ACTIVE",
+                            "client_wg_pubkey already has an active session; supply its Bearer management_token to renew"
+                                .to_string(),
+                        ));
+                    }
                 }
                 let ip = existing.assigned_ip;
                 st.sessions.remove(&existing_id);
@@ -2163,5 +2166,76 @@ mod tests {
         assert_eq!(removed_err.0, 401);
         assert_eq!(removed_err.1, "UNAUTHORIZED");
         assert!(state.store.lock().unwrap().sessions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn expired_session_allows_reconnect_with_admission_token_and_free_preview() {
+        let secret = "valid-admission-token-reconnect-01";
+        let client_ip: IpAddr = "203.0.113.100".parse().unwrap();
+        let client_pk = random_valid_pubkey();
+        let make_req = || CreateSessionRequest {
+            client_wg_pubkey: client_pk.clone(),
+            client_mlkem_ek: None,
+            pq_psk: false,
+            dns_adblock: false,
+            full_tunnel_ipv6: false,
+            split_lan: false,
+        };
+
+        // (1) Access-token mode: expired active session can be replaced in-place with valid admission token.
+        let state_auth = VpnExitState::new(VpnExitConfig {
+            enabled: true,
+            access_token_hash: Some(sha256_bytes(secret.as_bytes())),
+            free_preview: false,
+            endpoint: Some("1.2.3.4:51820".to_string()),
+            wg_pubkey: Some(random_valid_pubkey()),
+            wg_manage: false,
+            pq_psk: false,
+            ..VpnExitConfig::default()
+        });
+        let first = state_auth
+            .create_session(client_ip, Some(secret), make_req())
+            .await
+            .unwrap();
+        {
+            let mut st = state_auth.store.lock().unwrap();
+            st.sessions.get_mut(&first.session_id).unwrap().expires_at =
+                Instant::now() - Duration::from_secs(1);
+        }
+        let reconnected = state_auth
+            .create_session(client_ip, Some(secret), make_req())
+            .await
+            .expect("expired session must allow reconnect with valid admission token");
+        assert_eq!(reconnected.assigned_ip, first.assigned_ip);
+        assert_ne!(reconnected.session_id, first.session_id);
+
+        // (2) Free-preview mode: expired active session can be replaced in-place without a token.
+        let state_free = VpnExitState::new(VpnExitConfig {
+            enabled: true,
+            access_token_hash: None,
+            free_preview: true,
+            endpoint: Some("1.2.3.4:51820".to_string()),
+            wg_pubkey: Some(random_valid_pubkey()),
+            wg_manage: false,
+            pq_psk: false,
+            ..VpnExitConfig::default()
+        });
+        let first_free = state_free
+            .create_session(client_ip, None, make_req())
+            .await
+            .unwrap();
+        {
+            let mut st = state_free.store.lock().unwrap();
+            st.sessions
+                .get_mut(&first_free.session_id)
+                .unwrap()
+                .expires_at = Instant::now() - Duration::from_secs(1);
+        }
+        let reconnected_free = state_free
+            .create_session(client_ip, None, make_req())
+            .await
+            .expect("expired session must allow reconnect in free-preview mode");
+        assert_eq!(reconnected_free.assigned_ip, first_free.assigned_ip);
+        assert_ne!(reconnected_free.session_id, first_free.session_id);
     }
 }
