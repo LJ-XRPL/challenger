@@ -1953,6 +1953,14 @@ impl NodeRuntime {
             }
             return;
         }
+        if !self.ledger_mgr.has_executable_ledger(&hdr_hash) {
+            warn!(
+                hash = %hdr_hash,
+                seq = hdr.ledger_seq,
+                "acquired ledger lacks executable local state; withholding from consensus"
+            );
+            return;
+        }
         let actions = self.engine.on_ledger_acquired(now_s, now_ms, hdr);
         self.process_actions(actions).await;
     }
@@ -5311,7 +5319,7 @@ mod tests {
         let mut bad_obj = deserialize(&good_raw4).unwrap();
         let mut sig_bytes = bad_obj.get_vl(&sf::TXN_SIGNATURE).unwrap().to_vec();
         sig_bytes[0] ^= 0xFF;
-        bad_obj.set_vl(sf::TXN_SIGNATURE, sig_bytes);
+        let _ = bad_obj.set_vl(sf::TXN_SIGNATURE, sig_bytes);
         let bad_raw = xrpl_codec::serialize(&bad_obj).unwrap();
         let bad_params = json!({ "tx_blob": hex::encode_upper(&bad_raw) });
         let bad_pre =

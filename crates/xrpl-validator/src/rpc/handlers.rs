@@ -12,7 +12,7 @@ use xrpl_tx_engine::{ApplyFlags, Keylet, OpenView, ReadView, TER};
 
 use crate::error::{RpcError, ValidatorError};
 use crate::handle::NodeCommand;
-use crate::node::{tx_account_seq, NodeRuntime, MAX_OPEN_TXS};
+use crate::node::{tx_account_seq, NodeRuntime};
 
 enum ResolvedStateTarget {
     /// Lazy off-loop Bonneville `StateSnapshot` handle (no consensus-loop disk I/O or mutex lock).
