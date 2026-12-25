@@ -1989,7 +1989,10 @@ impl NodeRuntime {
                 tx_id: id,
             });
         }
-        let result = if self.engine.phase() == ConsensusPhase::Open {
+        let result = if matches!(
+            self.engine.phase(),
+            ConsensusPhase::Open | ConsensusPhase::Establish
+        ) {
             engine.apply(&mut self.open_view, tx, flags)?
         } else {
             engine.probe(&mut self.open_view, tx, flags)?
@@ -2020,6 +2023,15 @@ impl NodeRuntime {
             return;
         }
 
+        let is_open = self.engine.phase() == ConsensusPhase::Open;
+        let (acct, seq_proxy) = tx_account_seq(&tx_obj);
+        if self.deferred_txs.len() >= self.effective_max_open_txs() {
+            return;
+        }
+        if !is_open && self.deferred_slots.contains_key(&(acct, seq_proxy)) {
+            return;
+        }
+
         let outcome =
             self.admit_transaction(tx_id, &tx_msg.raw_transaction, &tx_obj, ApplyFlags::NONE);
         match outcome {
@@ -2036,15 +2048,6 @@ impl NodeRuntime {
                 return;
             }
             _ => return,
-        }
-
-        let is_open = self.engine.phase() == ConsensusPhase::Open;
-        let (acct, seq_proxy) = tx_account_seq(&tx_obj);
-        if self.deferred_txs.len() >= MAX_OPEN_TXS {
-            return;
-        }
-        if !is_open && self.deferred_slots.contains_key(&(acct, seq_proxy)) {
-            return;
         }
         self.seen_txs.insert(tx_id);
         if self.proposed_tx_tx.receiver_count() > 0 {
@@ -2083,6 +2086,14 @@ impl NodeRuntime {
             self.overlay.broadcast_transaction(relay).await
         };
         self.inc_tx("mtTRANSACTION", sent as u64);
+    }
+
+    pub(crate) fn has_deferred_slot(&self, acct: AccountId, seq_proxy: SeqProxy) -> bool {
+        self.deferred_slots.contains_key(&(acct, seq_proxy))
+    }
+
+    pub(crate) fn effective_max_open_txs(&self) -> usize {
+        MAX_OPEN_TXS
     }
 
     pub(crate) fn insert_deferred_tx(
@@ -5252,6 +5263,108 @@ mod tests {
             .unwrap()
             .expect_err("unvalidated CTID must fail with txnNotFound");
         assert_eq!(err3.error, "txnNotFound");
+
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn establish_phase_admits_sequential_same_account_txs_with_offloop_preverify() {
+        let mut rt = build_test_runtime(false).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+
+        let dst = Seed::from_passphrase("dst-establish-seq")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id();
+
+        // Transition consensus engine into Establish phase.
+        let now_s = rt.now_s();
+        let _ = rt.engine.timer_entry(now_s + 25, 25_000);
+        assert_eq!(rt.engine.phase(), ConsensusPhase::Establish);
+
+        let rules = rt.open_view.rules().clone();
+        let mut ids = Vec::new();
+        for seq in 1..=3u32 {
+            let (id, raw) = make_signed_payment("masterpassphrase", dst, 10_000_000, seq);
+            let params = json!({ "tx_blob": hex::encode_upper(&raw) });
+            let preverified =
+                crate::rpc::handlers::decode_and_preverify_submit(&params, Some(rules.clone()))
+                    .unwrap();
+            assert!(
+                preverified.preverified_rules.is_some(),
+                "valid signature must preverify off-loop"
+            );
+            let res = rt.handle_submit_preverified(preverified).await.unwrap();
+            assert_eq!(
+                res["engine_result"], "tesSUCCESS",
+                "seq={seq} must not bounce on terPRE_SEQ during Establish"
+            );
+            assert_eq!(res["applied"], true);
+            assert!(rt.deferred_txs.contains_key(&id));
+            ids.push(id);
+        }
+
+        // Explicitly corrupt `TxnSignature` and reserialize so decoding always succeeds.
+        let (_, good_raw4) = make_signed_payment("masterpassphrase", dst, 10_000_000, 4);
+        let mut bad_obj = deserialize(&good_raw4).unwrap();
+        let mut sig_bytes = bad_obj.get_vl(&sf::TXN_SIGNATURE).unwrap().to_vec();
+        sig_bytes[0] ^= 0xFF;
+        bad_obj.set_vl(sf::TXN_SIGNATURE, sig_bytes);
+        let bad_raw = xrpl_codec::serialize(&bad_obj).unwrap();
+        let bad_params = json!({ "tx_blob": hex::encode_upper(&bad_raw) });
+        let bad_pre =
+            crate::rpc::handlers::decode_and_preverify_submit(&bad_params, Some(rules)).unwrap();
+        assert!(
+            bad_pre.preverified_rules.is_none(),
+            "corrupted TxnSignature must never get preverified_rules"
+        );
+        let res = rt.handle_submit_preverified(bad_pre).await.unwrap();
+        assert_ne!(res["engine_result"], "tesSUCCESS");
+        assert_eq!(res["applied"], false);
+
+        // Close ledger 2 (empty frozen Establish tx_set), advance to ledger 3 Open, and verify
+        // all 3 sequential Establish-admitted txs replay cleanly onto the new OpenView & tx_set.
+        let close_actions = rt.engine.simulate(now_s + 26, 26_000, Some(100));
+        let req = close_actions
+            .into_iter()
+            .find_map(|a| match a {
+                ConsensusAction::CloseLedger(r) => Some(r),
+                _ => None,
+            })
+            .expect("expected CloseLedger");
+        let closed = rt.ledger_mgr.close_ledger(&req).unwrap();
+        let _ = rt
+            .engine
+            .on_ledger_closed(now_s + 26, 26_000, closed.clone())
+            .unwrap();
+        let _ = rt
+            .engine
+            .start_round(now_s + 26, 26_000, closed.hash256(), closed, &[], true);
+        assert_eq!(rt.engine.phase(), ConsensusPhase::Open);
+
+        let _ = rt.sync_open_view_to_engine();
+        for id in ids {
+            assert!(rt.deferred_txs.contains_key(&id));
+        }
+        assert_eq!(rt.engine.open_tx_count(), 3);
+        let genesis_acct = Seed::from_passphrase("masterpassphrase")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id();
+        let acct_seq = rt
+            .open_view
+            .read(&xrpl_tx_engine::Keylet::account(&genesis_acct))
+            .unwrap()
+            .unwrap()
+            .get_u32(&sf::SEQUENCE)
+            .unwrap();
+        assert_eq!(
+            acct_seq, 4,
+            "replayed seq 1..=3 must advance account sequence to 4"
+        );
 
         rt.overlay.shutdown().await;
         let _ = std::fs::remove_dir_all(db_dir);

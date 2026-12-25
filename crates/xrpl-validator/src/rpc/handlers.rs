@@ -32,6 +32,81 @@ enum ResolvedStateTarget {
 
 const MAX_LEDGER_INLINE_TXS: usize = 4096;
 const MAX_LEDGER_INLINE_ACCOUNTS: usize = 2048;
+/// Maximum raw transaction size accepted on JSON-RPC `submit` (`1 MiB`).
+const MAX_SUBMIT_TX_BYTES: usize = 1024 * 1024;
+
+/// Off-loop decoded and cryptographically pre-verified `submit` payload handed to `NodeRuntime`.
+pub(crate) struct PreverifiedSubmit {
+    pub raw_tx: Vec<u8>,
+    pub tx_blob_upper: String,
+    pub tx_obj: xrpl_codec::STObject,
+    pub tx_id: Hash256,
+    pub tx_json: Value,
+    pub fail_hard: bool,
+    pub preverified_rules: Option<xrpl_tx_engine::Rules>,
+}
+
+/// Decodes `tx_blob`, builds `tx_json`, and (when `rules` is supplied) verifies stateless
+/// cryptographic signatures off the `NodeRuntime` consensus event loop.
+pub(crate) fn decode_and_preverify_submit(
+    params: &Value,
+    rules: Option<xrpl_tx_engine::Rules>,
+) -> Result<PreverifiedSubmit, RpcError> {
+    let api_version = crate::rpc::history::parse_api_version(params)?;
+    let tx_blob_hex = params
+        .get("tx_blob")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::invalid_params("Missing field 'tx_blob'."))?;
+    if tx_blob_hex.is_empty() || !tx_blob_hex.len().is_multiple_of(2) {
+        return Err(RpcError::invalid_params("Invalid tx_blob hex."));
+    }
+    if tx_blob_hex.len() > MAX_SUBMIT_TX_BYTES * 2 {
+        return Err(RpcError::invalid_transaction(
+            "Transaction blob exceeds maximum size.",
+        ));
+    }
+    let raw_tx = hex::decode(tx_blob_hex)
+        .map_err(|_| RpcError::invalid_params("Invalid hex in tx_blob."))?;
+    let tx_obj = deserialize(&raw_tx)
+        .map_err(|e| RpcError::invalid_transaction(format!("Invalid transaction: {e}")))?;
+    let tx_id = transaction_id(&tx_obj)
+        .map_err(|e| RpcError::invalid_transaction(format!("Invalid transaction ID: {e}")))?;
+    let mut tx_json = stobject_to_json(&tx_obj)
+        .map_err(|e| RpcError::invalid_transaction(format!("Invalid transaction JSON: {e}")))?;
+    if let Some(m) = tx_json.as_object_mut() {
+        m.insert("hash".to_owned(), Value::String(tx_id.to_string()));
+    }
+    if api_version >= 2 {
+        crate::rpc::history::apply_v2_payment_deliver_max(&mut tx_json);
+    }
+
+    let fail_hard = params
+        .get("fail_hard")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let apply_flags = if fail_hard {
+        ApplyFlags::FAIL_HARD
+    } else {
+        ApplyFlags::NONE
+    };
+    let preverified_rules = rules.and_then(|r| {
+        if xrpl_tx_engine::check_preflight_signatures(&tx_obj, apply_flags, &r) == TER::TesSuccess {
+            Some(r)
+        } else {
+            None
+        }
+    });
+
+    Ok(PreverifiedSubmit {
+        tx_blob_upper: hex::encode_upper(&raw_tx),
+        raw_tx,
+        tx_obj,
+        tx_id,
+        tx_json,
+        fail_hard,
+        preverified_rules,
+    })
+}
 
 impl NodeRuntime {
     pub(crate) async fn handle_command(&mut self, cmd: NodeCommand) {
@@ -626,6 +701,14 @@ impl NodeRuntime {
                     Err(RpcError::lgr_not_found("Waiting for the bootstrap ledger"))
                 } else {
                     self.handle_submit_rpc(&params).await
+                };
+                let _ = reply.send(res);
+            }
+            NodeCommand::SubmitPreverified { submit, reply } => {
+                let res = if self.bootstrap.is_some() {
+                    Err(RpcError::lgr_not_found("Waiting for the bootstrap ledger"))
+                } else {
+                    self.handle_submit_preverified(*submit).await
                 };
                 let _ = reply.send(res);
             }
@@ -1910,38 +1993,71 @@ impl NodeRuntime {
     }
 
     pub(crate) async fn handle_submit_rpc(&mut self, params: &Value) -> Result<Value, RpcError> {
-        let api_version = crate::rpc::history::parse_api_version(params)?;
-        let tx_blob_hex = params
-            .get("tx_blob")
-            .and_then(Value::as_str)
-            .ok_or_else(|| RpcError::invalid_params("Missing field 'tx_blob'."))?;
-        if tx_blob_hex.is_empty() || !tx_blob_hex.len().is_multiple_of(2) {
-            return Err(RpcError::invalid_params("Invalid tx_blob hex."));
-        }
-        let raw_tx = hex::decode(tx_blob_hex)
-            .map_err(|_| RpcError::invalid_params("Invalid hex in tx_blob."))?;
-        let tx_obj = deserialize(&raw_tx)
-            .map_err(|e| RpcError::invalid_transaction(format!("Invalid transaction: {e}")))?;
-        let tx_id = transaction_id(&tx_obj)
-            .map_err(|e| RpcError::invalid_transaction(format!("Invalid transaction ID: {e}")))?;
-        let mut tx_json = stobject_to_json(&tx_obj)
-            .map_err(|e| RpcError::invalid_transaction(format!("Invalid transaction JSON: {e}")))?;
-        if let Some(m) = tx_json.as_object_mut() {
-            m.insert("hash".to_owned(), Value::String(tx_id.to_string()));
-        }
-        if api_version >= 2 {
-            crate::rpc::history::apply_v2_payment_deliver_max(&mut tx_json);
+        let preverified = decode_and_preverify_submit(params, None)?;
+        self.handle_submit_preverified(preverified).await
+    }
+
+    pub(crate) async fn handle_submit_preverified(
+        &mut self,
+        submit: PreverifiedSubmit,
+    ) -> Result<Value, RpcError> {
+        let PreverifiedSubmit {
+            raw_tx,
+            tx_blob_upper,
+            tx_obj,
+            tx_id,
+            tx_json,
+            fail_hard,
+            preverified_rules,
+        } = submit;
+
+        let max_open = self.effective_max_open_txs();
+        let (acct, seq_proxy) = tx_account_seq(&tx_obj);
+        let slot_blocked = self.engine.phase() != xrpl_consensus::ConsensusPhase::Open
+            && self.has_deferred_slot(acct, seq_proxy);
+        if self.deferred_txs.len() >= max_open || slot_blocked {
+            let (val_seq, _) = self.ledger_mgr.validated();
+            let fee_metrics = self.tx_queue.metrics(&self.open_view);
+            let acct_seq_avail = tx_obj
+                .get_account(&sf::ACCOUNT)
+                .and_then(|a| self.open_view.read(&Keylet::account(&a)).ok().flatten())
+                .and_then(|sle| sle.get_u32(&sf::SEQUENCE))
+                .unwrap_or(0);
+            let ter = if slot_blocked {
+                TER::TefPastSeq
+            } else {
+                TER::TelLocalError
+            };
+            return Ok(json!({
+                "status": "success",
+                "engine_result": ter.token(),
+                "engine_result_code": ter.code(),
+                "engine_result_message": ter.human(),
+                "tx_json": tx_json,
+                "tx_blob": tx_blob_upper,
+                "accepted": false,
+                "applied": false,
+                "broadcast": false,
+                "queued": false,
+                "kept": false,
+                "account_sequence_available": acct_seq_avail,
+                "account_sequence_next": acct_seq_avail,
+                "open_ledger_cost": fee_metrics.open_ledger_fee.to_string(),
+                "validated_ledger_index": val_seq,
+            }));
         }
 
-        let fail_hard = params
-            .get("fail_hard")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let apply_flags = if fail_hard {
+        let mut apply_flags = if fail_hard {
             ApplyFlags::FAIL_HARD
         } else {
             ApplyFlags::NONE
         };
+        if preverified_rules
+            .as_ref()
+            .is_some_and(|r| r == self.open_view.rules())
+        {
+            apply_flags |= ApplyFlags::PREVERIFIED_SIG;
+        }
 
         let is_open_phase = self.engine.phase() == ConsensusPhase::Open;
         let apply_res = self
@@ -1951,7 +2067,7 @@ impl NodeRuntime {
         let mut broadcast = false;
         let mut kept = apply_res.ter == TER::TerQueued;
         let enforce_fail_hard = fail_hard && !apply_res.ter.is_tes_success();
-        if apply_res.applied && !enforce_fail_hard && self.deferred_txs.len() < MAX_OPEN_TXS {
+        if apply_res.applied && !enforce_fail_hard && self.deferred_txs.len() < max_open {
             self.seen_txs.insert(tx_id);
             self.held_txs.remove(&tx_id);
             let (acct, seq_proxy) = tx_account_seq(&tx_obj);
@@ -1999,7 +2115,7 @@ impl NodeRuntime {
             "engine_result_code": apply_res.ter.code(),
             "engine_result_message": apply_res.ter.human(),
             "tx_json": tx_json,
-            "tx_blob": hex::encode_upper(&raw_tx),
+            "tx_blob": tx_blob_upper,
             "accepted": accepted,
             "applied": apply_res.applied,
             "broadcast": broadcast,

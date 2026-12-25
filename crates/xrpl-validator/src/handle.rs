@@ -313,6 +313,10 @@ pub(crate) enum NodeCommand {
         params: Value,
         reply: oneshot::Sender<Result<Value, RpcError>>,
     },
+    SubmitPreverified {
+        submit: Box<crate::rpc::handlers::PreverifiedSubmit>,
+        reply: oneshot::Sender<Result<Value, RpcError>>,
+    },
     Feature {
         params: Value,
         reply: oneshot::Sender<Result<Value, RpcError>>,
@@ -1009,16 +1013,18 @@ impl ValidatorHandle {
                             &params_owned,
                         ),
                         "simulate" => match sim_permit.as_ref() {
-                            Some(permit) => crate::rpc::simulate::simulate_from_snapshot_with_permit(
-                                &header,
-                                snap,
-                                rules,
-                                fees,
-                                network_id,
-                                true,
-                                &params_owned,
-                                permit,
-                            ),
+                            Some(permit) => {
+                                crate::rpc::simulate::simulate_from_snapshot_with_permit(
+                                    &header,
+                                    snap,
+                                    rules,
+                                    fees,
+                                    network_id,
+                                    true,
+                                    &params_owned,
+                                    permit,
+                                )
+                            }
                             None => Err(RpcError::bad_syntax("simulate permit unavailable")),
                         },
                         "ledger_entry" => history_rpc::ledger_entry_from_snapshot(
@@ -1056,6 +1062,38 @@ impl ValidatorHandle {
                     .map_err(|_| RpcError::bad_syntax("RPC read worker panicked"))?;
                 }
             }
+        }
+        if method == "submit" && params.get("tx_blob").is_some() {
+            let rules = self.validated_tip_rx.borrow().rules.clone();
+            let preverified = tokio::task::spawn_blocking(move || {
+                crate::rpc::handlers::decode_and_preverify_submit(&params, Some(rules))
+            })
+            .await
+            .map_err(|_| RpcError::bad_syntax("RPC submit preverify worker panicked"))??;
+            let (tx, rx) = oneshot::channel();
+            match self.cmd_tx.try_send(QueuedCommand {
+                enqueued_at: Instant::now(),
+                cmd: NodeCommand::SubmitPreverified {
+                    submit: Box::new(preverified),
+                    reply: tx,
+                },
+            }) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    self.rpc_metrics
+                        .rpc_requests_rejected_overload_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(RpcError::too_busy(
+                        "Node command queue is saturated; try again shortly.",
+                    ));
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Err(RpcError::internal("Validator node is shutting down."));
+                }
+            }
+            return rx
+                .await
+                .map_err(|_| RpcError::internal("Validator node dropped RPC reply."))?;
         }
         let (tx, rx) = oneshot::channel();
         let cmd = match method {
@@ -1456,7 +1494,9 @@ mod tests {
         // 2. Specifying both `ledger_hash` and `ledger_index` must bypass call_rpc_raw and fail with invalidParams.
         let conflicting = json!({ "ledger_hash": tip_hash, "ledger_index": 999_999 });
         assert!(!targets_published_validated_tip(&conflicting, &tip));
-        assert!(handle.call_rpc_raw("ledger", &conflicting, &mut out).is_none());
+        assert!(handle
+            .call_rpc_raw("ledger", &conflicting, &mut out)
+            .is_none());
         let err = handle
             .call_rpc("ledger", conflicting)
             .await
@@ -1468,11 +1508,9 @@ mod tests {
             "ledger_hash": tip_hash,
             "ledger_index": 999_999
         });
-        assert!(
-            handle
-                .call_rpc_raw("account_info", &conflicting_acct, &mut out)
-                .is_none()
-        );
+        assert!(handle
+            .call_rpc_raw("account_info", &conflicting_acct, &mut out)
+            .is_none());
 
         running.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
