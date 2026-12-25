@@ -926,6 +926,20 @@ impl CloseLedgerJob {
                     } else {
                         // Fallback (already-applied or same-seq fork replacement): preview
                         // against parent_seq, then verify or replace the tip.
+                        // Verify the retained parent version matches `req.parent_header.account_hash`
+                        // BEFORE previewing, so a stale close job cannot preview against a different
+                        // branch at the same sequence.
+                        if flat.root_at(req.parent_header.ledger_seq)
+                            != Some(req.parent_header.account_hash)
+                        {
+                            return Err(ConsensusError::ExecutionFailed(format!(
+                                "bonneville tip diverged before close: tip seq {} root {}, expected parent seq {} root {}",
+                                flat.latest_seq(),
+                                hex::encode_upper(flat.root_hash()),
+                                req.parent_header.ledger_seq,
+                                hex::encode_upper(req.parent_header.account_hash),
+                            )));
+                        }
                         let account_hash = flat
                             .preview_root_at(req.parent_header.ledger_seq, &changes)
                             .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?
@@ -944,10 +958,27 @@ impl CloseLedgerJob {
                         let header_raw = header.encode_raw(false);
                         if flat.root_at(closed_seq) == Some(header.account_hash) {
                             // Already present in Bonneville with the exact same account_hash.
-                        } else if flat.latest_seq() == closed_seq {
-                            if flat.root_hash() != header.account_hash {
-                                flat.replace_latest_ledger(closed_seq, &header_raw, &changes)
-                                    .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+                        } else if flat.latest_seq() > req.parent_header.ledger_seq {
+                            // Multi-ledger (or same-seq) fork rollback: rewind Bonneville cleanly
+                            // to the validated parent, then apply `closed_seq` on the fast path.
+                            let rolled_back = flat
+                                .rollback_to_seq(
+                                    req.parent_header.ledger_seq,
+                                    req.parent_header.account_hash,
+                                )
+                                .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+                            tracing::warn!(
+                                rolled_back,
+                                parent_seq = req.parent_header.ledger_seq,
+                                closed_seq,
+                                "rolled back speculative Bonneville fork before close"
+                            );
+                            if let Err(e) = flat.apply_ledger(closed_seq, &header_raw, &changes) {
+                                // Keep telemetry truthful if apply fails after rollback committed.
+                                store_metrics
+                                    .bonneville_latest_seq
+                                    .store(flat.latest_seq(), Ordering::Relaxed);
+                                return Err(ConsensusError::ExecutionFailed(e.to_string()));
                             }
                         } else {
                             return Err(ConsensusError::ExecutionFailed(format!(

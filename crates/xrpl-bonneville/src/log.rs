@@ -758,8 +758,9 @@ pub(crate) struct Log {
     pub(crate) segment_bytes: u64,
     /// A segment file was created since the directory was last synced.
     dir_dirty: AtomicBool,
-    /// Shared hot-record cache reused across all snapshots of this store.
+    /// Shared hot-record cache reused across snapshots of the same timeline.
     record_cache: Arc<RecordCache>,
+    record_cache_capacity: usize,
 }
 
 impl Log {
@@ -778,6 +779,7 @@ impl Log {
             segment_bytes: segment_bytes.clamp(4096, MAX_SEGMENT_BYTES - 4096),
             dir_dirty: AtomicBool::new(false),
             record_cache: Arc::new(RecordCache::with_capacity(cap)),
+            record_cache_capacity: cap,
         }
     }
 
@@ -960,6 +962,114 @@ impl Log {
     /// Hot-record cache statistics `(hits, misses, len, capacity)`.
     pub(crate) fn cache_stats(&self) -> (u64, u64, usize, usize) {
         self.record_cache.stats()
+    }
+
+    /// Replaces the hot-record cache with a fresh instance so future snapshots
+    /// never share cache entries with pre-rollback immutable snapshots.
+    pub(crate) fn replace_cache(&mut self) {
+        self.record_cache = Arc::new(RecordCache::with_capacity(self.record_cache_capacity));
+    }
+
+    /// Stages a copy-on-write truncated copy of segment `id` containing `[0, new_len)`
+    /// without mutating the live segment file (preserving immutable `StateSnapshot` readers).
+    /// Returns `(tmp_path, staged_file, surviving_tomb_bytes)`.
+    pub(crate) fn stage_truncated_segment(
+        &self,
+        id: u32,
+        new_len: u64,
+        durable: bool,
+    ) -> Result<(PathBuf, File, u64), FlatStateError> {
+        let seg = self
+            .seg(id)
+            .ok_or_else(|| FlatStateError::invalid(format!("segment {id} missing")))?;
+        if new_len < SEG_HEADER_LEN || new_len > seg.len {
+            return Err(FlatStateError::invalid(format!(
+                "invalid rollback length {new_len} for segment {id} (len {})",
+                seg.len
+            )));
+        }
+        let mut tomb_bytes = 0u64;
+        if new_len > SEG_HEADER_LEN {
+            match scan_records(seg.file(), SEG_HEADER_LEN, new_len, |_off, r| {
+                if r.is_tombstone() {
+                    tomb_bytes += r.padded_len as u64;
+                }
+                Ok(())
+            })? {
+                ScanEnd::Clean => {}
+                ScanEnd::Stopped(at) => {
+                    return Err(FlatStateError::corrupt(format!(
+                        "segment {id} corrupt before rollback boundary at offset {at}"
+                    )));
+                }
+            }
+        }
+        let tmp_path = self.dir.join(format!("objects-{id:06}.log.rollback.tmp"));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        let copy_res = (|| -> io::Result<()> {
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut off = 0u64;
+            while off < new_len {
+                let n = (new_len - off).min(buf.len() as u64) as usize;
+                seg.file().read_exact_at(&mut buf[..n], off)?;
+                file.write_all_at(&buf[..n], off)?;
+                off += n as u64;
+            }
+            if durable {
+                file.sync_all()?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = copy_res {
+            let _ = crate::util::remove_if_exists(&tmp_path);
+            return Err(FlatStateError::Io(e));
+        }
+        Ok((tmp_path, file, tomb_bytes))
+    }
+
+    /// Atomically replaces segment `id` on disk and in the live segment table with a
+    /// previously staged copy-on-write file. Outstanding snapshots keep reading the old inode.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn install_staged_segment(
+        &mut self,
+        id: u32,
+        tmp_path: &Path,
+        file: File,
+        new_len: u64,
+        live_bytes: u64,
+        tomb_bytes: u64,
+        durable: bool,
+    ) -> Result<(), FlatStateError> {
+        let clean_seq = self
+            .seg(id)
+            .ok_or_else(|| FlatStateError::invalid(format!("segment {id} missing")))?
+            .clean_seq;
+        let dest = segment_path(&self.dir, id);
+        std::fs::rename(tmp_path, &dest)?;
+        // Register immediately after rename succeeds so `self.segs` never stays pinned
+        // to the unlinked old inode if `sync_dir` subsequently fails.
+        let new_seg = Segment::new_prepared(
+            id, file, dest, new_len, clean_seq, live_bytes, tomb_bytes, false,
+        );
+        self.register(new_seg);
+        if durable {
+            crate::journal::sync_dir(&self.dir)?;
+        }
+        Ok(())
+    }
+
+    /// Unlinks segment `id` from disk and unconditionally forgets it from the live table
+    /// so a discarded fork segment can never remain active after a committed rollback.
+    /// Existing `StateSnapshot` handles retain their open file descriptor until dropped.
+    pub(crate) fn unlink_and_forget_segment(&mut self, id: u32) -> io::Result<()> {
+        let res = crate::util::remove_if_exists(&segment_path(&self.dir, id));
+        self.forget_segment(id);
+        res
     }
 
     /// Write-through insertion into the hot-record cache for a freshly

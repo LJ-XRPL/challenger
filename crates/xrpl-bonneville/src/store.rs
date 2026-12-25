@@ -985,8 +985,8 @@ impl FlatState {
             let op_hit = hit.map(|(l, k, _)| (l, k));
             match value {
                 Some(_) => {
-                    let h = hash
-                        .ok_or_else(|| FlatStateError::corrupt("missing leaf hash for put"))?;
+                    let h =
+                        hash.ok_or_else(|| FlatStateError::corrupt("missing leaf hash for put"))?;
                     ops.push(LeafOp {
                         key: *key,
                         new: Some((h, dummy_loc)),
@@ -1576,6 +1576,343 @@ impl FlatState {
         })
     }
 
+    /// Rewinds Bonneville back to a retained ancestor `(target_seq, expected_root)`,
+    /// discarding any speculative ledgers committed above `target_seq` on a dead fork.
+    ///
+    /// Preserves strict sequence monotonicity in `objects-*.log`, `journal.log`, and
+    /// `self.versions`, keeps outstanding [`StateSnapshot`] handles completely immutable
+    /// via copy-on-write segment replacement and cache isolation, sweeps unreachable arena
+    /// nodes across all [`HashIndexMode`]s and recovery paths, and invalidates any
+    /// outstanding background compaction jobs.
+    /// Returns the number of rolled-back ledgers (`0` if already at `(target_seq, expected_root)`).
+    pub fn rollback_to_seq(
+        &mut self,
+        target_seq: u32,
+        expected_root: Hash,
+    ) -> Result<u32, FlatStateError> {
+        if self.compaction_commit_in_flight.load(Ordering::Acquire)
+            || !self.pending_undo_remap.is_empty()
+            || self.pending_ranges_stale
+        {
+            return Err(FlatStateError::invalid(
+                "cannot rollback while compaction or pending relocation state is active",
+            ));
+        }
+        if self.latest_seq() == target_seq && self.root_hash() == expected_root {
+            return Ok(0);
+        }
+        if target_seq >= self.latest_seq() {
+            return Err(FlatStateError::invalid(format!(
+                "rollback target seq {target_seq} is not below latest seq {}",
+                self.latest_seq()
+            )));
+        }
+
+        let target_idx = self
+            .versions
+            .iter()
+            .rposition(|v| v.seq == target_seq && v.root_hash == expected_root)
+            .ok_or_else(|| {
+                FlatStateError::invalid(format!(
+                    "rollback target seq {target_seq} root {:02X?} not retained in Bonneville",
+                    &expected_root[..4]
+                ))
+            })?;
+
+        let entries = self.journal.read_all()?;
+        let journal_idx = entries
+            .iter()
+            .rposition(|e| e.seq == target_seq && e.root == expected_root)
+            .ok_or_else(|| {
+                FlatStateError::invalid(format!(
+                    "rollback target seq {target_seq} root {:02X?} not found in journal",
+                    &expected_root[..4]
+                ))
+            })?;
+        // Refuse rollback if compaction already dropped log ranges after `target_seq`,
+        // or if we would have to delete a checkpoint above `target_seq` when earlier
+        // journal ranges were already dropped.
+        let drops_after = entries[journal_idx + 1..]
+            .iter()
+            .any(|e| e.flags & crate::journal::FLAG_RANGE_DROPPED != 0);
+        let drops_at_or_before = entries[..=journal_idx]
+            .iter()
+            .any(|e| e.flags & crate::journal::FLAG_RANGE_DROPPED != 0);
+        let ckpt_above_target = self.checkpoint_seq.is_some_and(|c| c > target_seq);
+        if drops_after || (ckpt_above_target && drops_at_or_before) {
+            return Err(FlatStateError::invalid(format!(
+                "cannot rollback to seq {target_seq}: log ranges were compacted"
+            )));
+        }
+
+        // Determine the exact physical cut boundary from the first rolled-back journal entry
+        // that actually appended records (immune to empty `(0, 0)` target entries).
+        let cut: Option<(u32, u64)> = entries[journal_idx + 1..]
+            .iter()
+            .find(|e| e.start != e.end)
+            .map(|e| e.start);
+        if let Some((cut_seg, cut_off)) = cut {
+            let Some(seg) = self.log.seg(cut_seg) else {
+                return Err(FlatStateError::invalid(format!(
+                    "rollback boundary segment {cut_seg} does not exist"
+                )));
+            };
+            if cut_seg == 0 || cut_off < crate::log::SEG_HEADER_LEN || cut_off > seg.len {
+                return Err(FlatStateError::invalid(format!(
+                    "invalid rollback boundary ({cut_seg}, {cut_off}) for segment len {}",
+                    seg.len
+                )));
+            }
+            for e in &entries[..=journal_idx] {
+                if e.end.0 != 0 && e.end > (cut_seg, cut_off) {
+                    return Err(FlatStateError::invalid(format!(
+                        "retained journal entry seq {} extends past rollback boundary ({cut_seg}, {cut_off})",
+                        e.seq
+                    )));
+                }
+            }
+            for e in &entries[journal_idx + 1..] {
+                if e.start != e.end && (e.start < (cut_seg, cut_off) || e.end < e.start) {
+                    return Err(FlatStateError::invalid(format!(
+                        "rolled-back journal entry seq {} has non-monotonic log range",
+                        e.seq
+                    )));
+                }
+            }
+        }
+
+        // Walk all surviving versions `..=target_idx` BEFORE mutating anything on disk:
+        // 1. Identify every reachable inner/leaf node (works across Off/Recent/Full & recovery).
+        // 2. Verify no surviving leaf points at or past `(cut_seg, cut_off)`.
+        // 3. Compute exact per-segment `live_bytes` for surviving leaves.
+        let mut reachable_inner: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut reachable_leaves: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut stack: Vec<u32> = Vec::new();
+        for v in self.versions.iter().take(target_idx + 1) {
+            if v.root != NIL && reachable_inner.insert(v.root) {
+                stack.push(v.root);
+            }
+        }
+        while let Some(n) = stack.pop() {
+            let view = self.arena.inner(n);
+            let mask = view.mask();
+            let leaf_mask = view.leaf_mask();
+            let mut idx = 0usize;
+            for b in 0..16u32 {
+                let bit = 1u16 << b;
+                if mask & bit != 0 {
+                    let child = view.child(idx);
+                    idx += 1;
+                    if leaf_mask & bit != 0 {
+                        reachable_leaves.insert(child);
+                    } else if reachable_inner.insert(child) {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        let mut live_by_seg: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+        for &l in &reachable_leaves {
+            let loc = self.arena.leaf_loc(l);
+            if let Some((cut_seg, cut_off)) = cut {
+                if loc.seg() > cut_seg || (loc.seg() == cut_seg && loc.off() >= cut_off) {
+                    return Err(FlatStateError::corrupt(format!(
+                        "surviving leaf loc ({}, {}) falls inside rollback cut ({cut_seg}, {cut_off})",
+                        loc.seg(),
+                        loc.off()
+                    )));
+                }
+            }
+            let size = match loc.len_hint() {
+                Some(n) => n as u64,
+                None => self.log.read(loc)?.padded_len() as u64,
+            };
+            *live_by_seg.entry(loc.seg()).or_default() += size;
+        }
+
+        // 1. Flush any dirty retained segments (required for `SyncMode::EveryN` to preserve
+        //    log-before-journal durability ordering) and stage copy-on-write replacement for
+        //    `cut_seg` BEFORE touching checkpoint or journal.
+        let durable = self.durable();
+        if durable {
+            self.log.sync_dirty()?;
+        }
+        let staged = match cut {
+            Some((cut_seg, cut_off)) if cut_off > crate::log::SEG_HEADER_LEN => {
+                let (tmp_path, file, tomb_bytes) = self
+                    .log
+                    .stage_truncated_segment(cut_seg, cut_off, durable)?;
+                Some((cut_seg, cut_off, tmp_path, file, tomb_bytes))
+            }
+            _ => None,
+        };
+
+        // Invalidate any pre-rollback background compaction jobs before mutating on-disk state.
+        self.compaction_gen = self.compaction_gen.wrapping_add(1);
+
+        // 2. Remove any checkpoint newer than `target_seq` before rewriting the journal
+        //    so a crash cannot leave a checkpoint ahead of the truncated journal.
+        let mut deleted_ckpt = false;
+        if ckpt_above_target {
+            let ckpt_path = self.cfg.dir.join(CHECKPOINT_FILE);
+            match std::fs::remove_file(&ckpt_path) {
+                Ok(()) => {
+                    deleted_ckpt = true;
+                    self.checkpoint_seq = None;
+                    self.checkpoint_epoch = None;
+                    self.checkpoint_bytes = 0;
+                    if durable {
+                        if let Err(e) = crate::journal::sync_dir(&self.cfg.dir) {
+                            if let Some((_, _, ref tmp_path, _, _)) = staged {
+                                let _ = crate::util::remove_if_exists(tmp_path);
+                            }
+                            return Err(FlatStateError::Io(e));
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.checkpoint_seq = None;
+                    self.checkpoint_epoch = None;
+                    self.checkpoint_bytes = 0;
+                }
+                Err(e) => {
+                    if let Some((_, _, ref tmp_path, _, _)) = staged {
+                        let _ = crate::util::remove_if_exists(tmp_path);
+                    }
+                    return Err(FlatStateError::Io(e));
+                }
+            }
+        }
+
+        // 3. Durable commit point: atomically rewrite `journal.log` to end at `target_seq`.
+        //    Note: `journal.rewrite()` updates `self.journal.len` immediately after `rename`
+        //    succeeds, even if a subsequent `dir_sync` fails. We distinguish pre-rename errors
+        //    (no journal commit occurred) from post-rename errors (journal already committed).
+        let kept = entries[..=journal_idx].to_vec();
+        let journal_len_before = self.journal.len;
+        let mut post_commit_err: Option<FlatStateError> = None;
+        if let Err(e) = self.journal.rewrite(&kept, durable) {
+            if self.journal.len == journal_len_before {
+                if let Some((_, _, ref tmp_path, _, _)) = staged {
+                    let _ = crate::util::remove_if_exists(tmp_path);
+                }
+                return Err(e);
+            }
+            post_commit_err = Some(e);
+        }
+
+        // 4. Post-commit segment publication: install copy-on-write replacement segment,
+        //    unlink segments wholly above the cut boundary, and isolate the hot-record cache
+        //    so outstanding `StateSnapshot`s remain 100% immutable. Every step completes
+        //    in-memory publication unconditionally so memory never diverges from the committed
+        //    journal; any post-commit I/O error is recorded and returned after publication.
+        let mut staged_install_failed = false;
+        if let Some((cut_seg, cut_off, tmp_path, file, tomb_bytes)) = staged {
+            let live_bytes = live_by_seg.get(&cut_seg).copied().unwrap_or(0);
+            if let Err(e) = self.log.install_staged_segment(
+                cut_seg, &tmp_path, file, cut_off, live_bytes, tomb_bytes, durable,
+            ) {
+                staged_install_failed = true;
+                let _ = crate::util::remove_if_exists(&tmp_path);
+                if post_commit_err.is_none() {
+                    post_commit_err = Some(e);
+                }
+            }
+        }
+        if let Some((cut_seg, cut_off)) = cut {
+            let drop_from_id = if cut_off == crate::log::SEG_HEADER_LEN {
+                cut_seg
+            } else {
+                cut_seg + 1
+            };
+            let remove_ids: Vec<u32> = self
+                .log
+                .ids()
+                .into_iter()
+                .filter(|&id| id >= drop_from_id)
+                .collect();
+            for id in remove_ids {
+                if let Err(e) = self.log.unlink_and_forget_segment(id) {
+                    if post_commit_err.is_none() {
+                        post_commit_err = Some(FlatStateError::Io(e));
+                    }
+                }
+            }
+            if durable {
+                if let Err(e) = crate::journal::sync_dir(&self.cfg.dir) {
+                    if post_commit_err.is_none() {
+                        post_commit_err = Some(FlatStateError::Io(e));
+                    }
+                }
+            }
+            // Refresh exact live_bytes on surviving segments and set active to the highest surviving id
+            // (or 0 if staged replacement failed so the next write rolls a fresh segment).
+            let mut max_id = 0u32;
+            for id in self.log.ids() {
+                max_id = max_id.max(id);
+                if let Some(seg) = self.log.seg_mut(id) {
+                    seg.live_bytes = live_by_seg.get(&id).copied().unwrap_or(0);
+                }
+            }
+            self.log.active = if staged_install_failed { 0 } else { max_id };
+            self.log.replace_cache();
+        }
+        self.since_sync = 0;
+        self.since_checkpoint = if deleted_ckpt {
+            self.cfg.checkpoint_every.saturating_sub(1)
+        } else if let Some(ckpt_seq) = self.checkpoint_seq {
+            kept.iter()
+                .position(|e| e.seq == ckpt_seq)
+                .map_or(kept.len(), |idx| kept.len().saturating_sub(idx + 1)) as u32
+        } else {
+            kept.len() as u32
+        };
+
+        // 5. Pop rolled-back versions, sweep unreachable arena nodes & hash-index entries,
+        //    and publish the rewound snapshot.
+        let rolled_back = (self.versions.len() - 1 - target_idx) as u32;
+        self.versions.truncate(target_idx + 1);
+        let mut dead_inner: Vec<u32> = Vec::new();
+        self.arena.for_each_inner(|n| {
+            if !reachable_inner.contains(&n) {
+                dead_inner.push(n);
+            }
+        });
+        let mut dead_leaves: Vec<u32> = Vec::new();
+        self.arena.for_each_leaf(|l| {
+            if !reachable_leaves.contains(&l) {
+                dead_leaves.push(l);
+            }
+        });
+        {
+            let mut guard = self.lookup.write().unwrap_or_else(|e| e.into_inner());
+            guard.latest_snapshot = None;
+            guard.arena = Arc::new(Arena::new().snapshot());
+            let indexed = self.cfg.hash_index != HashIndexMode::Off;
+            for n in dead_inner {
+                if indexed {
+                    guard.index.remove_inner(&self.arena, n);
+                }
+                self.arena.free_inner(n);
+            }
+            for l in dead_leaves {
+                if indexed {
+                    guard.index.remove_leaf(&self.arena, l);
+                }
+                self.arena.free_leaf(l);
+            }
+            self.commit_epoch = self.commit_epoch.wrapping_add(1);
+            guard.arena = Arc::new(self.arena.snapshot());
+            guard.segments = self.log.snapshot();
+            Self::update_latest_snapshot(&mut guard, &self.versions);
+        }
+
+        if let Some(err) = post_commit_err {
+            return Err(err);
+        }
+        Ok(rolled_back)
+    }
+
     /// Replaces the latest committed ledger at `seq == latest_seq()` with an
     /// alternate state (same-sequence fork recovery). `changes` must be the diff
     /// from the current tip at `seq` to the replacement state at `seq`.
@@ -1671,8 +2008,8 @@ impl FlatState {
                     let n = encode_record(&mut buf, 0, key, seq, blob);
                     let loc = Loc::new(seg, off, n);
                     live_added += n as u64;
-                    let h = hash
-                        .ok_or_else(|| FlatStateError::corrupt("missing leaf hash for put"))?;
+                    let h =
+                        hash.ok_or_else(|| FlatStateError::corrupt("missing leaf hash for put"))?;
                     ops.push(LeafOp {
                         key: *key,
                         new: Some((h, loc)),
@@ -1787,10 +2124,9 @@ impl FlatState {
 
         // Publish.
         if batch_len > 0 {
-            let s = self
-                .log
-                .seg_mut(seg)
-                .ok_or_else(|| FlatStateError::corrupt(format!("reserved segment {seg} missing")))?;
+            let s = self.log.seg_mut(seg).ok_or_else(|| {
+                FlatStateError::corrupt(format!("reserved segment {seg} missing"))
+            })?;
             s.len = end;
             s.live_bytes += live_added;
             s.tomb_bytes += tomb_added;
@@ -1940,10 +2276,9 @@ impl FlatState {
                     // Seal this segment and continue in a fresh one.
                     self.log.write_at(seg, flushed, &buf)?;
                     buf.clear();
-                    let s = self
-                        .log
-                        .seg_mut(seg)
-                        .ok_or_else(|| FlatStateError::corrupt(format!("bulk segment {seg} missing")))?;
+                    let s = self.log.seg_mut(seg).ok_or_else(|| {
+                        FlatStateError::corrupt(format!("bulk segment {seg} missing"))
+                    })?;
                     s.len = off;
                     s.live_bytes = seg_live;
                     seg = self.log.create_segment(seq)?;
@@ -3028,7 +3363,9 @@ mod tests {
             let k1 = [0x05u8; 32];
             let mut st = FlatState::create(cfg.clone()).unwrap();
 
-            let r5a = st.apply_ledger(5, &[], &[(k1, Some(vec![0x51; 64]))]).unwrap();
+            let r5a = st
+                .apply_ledger(5, &[], &[(k1, Some(vec![0x51; 64]))])
+                .unwrap();
             let r5b = st
                 .replace_latest_ledger(5, &[], &[(k1, Some(vec![0x52; 64]))])
                 .unwrap();
@@ -3147,11 +3484,7 @@ mod tests {
         let mut locs_before = Vec::new();
         st.arena
             .for_each_leaf(|l| locs_before.push((l, st.arena.leaf_loc(l))));
-        let segs_before: Vec<(u32, u64)> = st
-            .log
-            .iter()
-            .map(|s| (s.id, s.live_bytes))
-            .collect();
+        let segs_before: Vec<(u32, u64)> = st.log.iter().map(|s| (s.id, s.live_bytes)).collect();
 
         // Temporarily corrupt journal.log so journal.read_all() fails in prepare_compaction_commit.
         let jpath = dir.join(JOURNAL_FILE);
@@ -3169,11 +3502,7 @@ mod tests {
         let mut locs_after = Vec::new();
         st.arena
             .for_each_leaf(|l| locs_after.push((l, st.arena.leaf_loc(l))));
-        let segs_after: Vec<(u32, u64)> = st
-            .log
-            .iter()
-            .map(|s| (s.id, s.live_bytes))
-            .collect();
+        let segs_after: Vec<(u32, u64)> = st.log.iter().map(|s| (s.id, s.live_bytes)).collect();
         assert_eq!(locs_before, locs_after);
         assert_eq!(segs_before, segs_after);
 
@@ -3441,9 +3770,7 @@ mod tests {
         let handle = st.node_lookup_handle();
         assert!(handle.latest_snapshot().is_none());
 
-        let r1 = st
-            .apply_ledger(1, &[], &[(k1, Some(v1.clone()))])
-            .unwrap();
+        let r1 = st.apply_ledger(1, &[], &[(k1, Some(v1.clone()))]).unwrap();
         let snap = handle
             .latest_snapshot()
             .expect("latest_snapshot must be Some under HashIndexMode::Off");
@@ -3504,6 +3831,248 @@ mod tests {
             "expected Corrupt when leaf points at tombstone, got {res:?}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_to_seq_rewinds_multi_ledger_fork_and_recovers_cleanly() {
+        let dir =
+            std::env::temp_dir().join(format!("bonneville_rollback_multi_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut cfg = FlatStateConfig::new(&dir);
+        cfg.retention = 32;
+        cfg.hash_index = HashIndexMode::Recent;
+        cfg.checkpoint_every = 0;
+
+        let k1 = [0x11u8; 32];
+        let k2 = [0x22u8; 32];
+        let k3 = [0x33u8; 32];
+        let k_dead = [0x44u8; 32];
+        let k_win = [0x55u8; 32];
+
+        let mut st = FlatState::create(cfg.clone()).unwrap();
+        st.apply_ledger(
+            1,
+            &[],
+            &[
+                (k1, Some(vec![0xA1; 32])),
+                (k2, Some(vec![0xA2; 32])),
+                (k3, Some(vec![0xA3; 32])),
+            ],
+        )
+        .unwrap();
+        for seq in 2..=5u32 {
+            st.apply_ledger(seq, &[], &[(k1, Some(vec![seq as u8; 32]))])
+                .unwrap();
+        }
+        let root_5 = st.root_hash();
+
+        // Commit 5 speculative dead-fork ledgers (6..=10) including a stale checkpoint at seq 8.
+        for seq in 6..=10u32 {
+            let changes = match seq {
+                6 => vec![(k2, Some(vec![0xDE; 32])), (k_dead, Some(vec![0xAD; 32]))],
+                7 => vec![(k3, None)],
+                _ => vec![(k_dead, Some(vec![seq as u8; 32]))],
+            };
+            st.apply_ledger(seq, &[], &changes).unwrap();
+            if seq == 8 {
+                st.checkpoint().unwrap();
+            }
+        }
+        assert_eq!(st.latest_seq(), 10);
+        assert!(st.get(&k_dead).unwrap().is_some());
+        assert!(st.get(&k3).unwrap().is_none());
+
+        // Reject wrong root and invalid target seq.
+        assert!(st.rollback_to_seq(5, [0xFF; 32]).is_err());
+        assert!(st.rollback_to_seq(11, root_5).is_err());
+
+        // Roll back 5 speculative ledgers to seq 5.
+        let rolled = st.rollback_to_seq(5, root_5).unwrap();
+        assert_eq!(rolled, 5);
+        assert_eq!(st.latest_seq(), 5);
+        assert_eq!(st.root_hash(), root_5);
+        assert_eq!(st.get(&k2).unwrap().as_deref(), Some(&[0xA2u8; 32][..]));
+        assert_eq!(st.get(&k3).unwrap().as_deref(), Some(&[0xA3u8; 32][..]));
+        assert!(st.get(&k_dead).unwrap().is_none());
+
+        // Idempotent no-op when already at target.
+        assert_eq!(st.rollback_to_seq(5, root_5).unwrap(), 0);
+
+        // Apply canonical winning branch 6..=8.
+        st.apply_ledger(6, &[], &[(k_win, Some(vec![0x77; 32]))])
+            .unwrap();
+        st.apply_ledger(7, &[], &[(k1, Some(vec![0x78; 32]))])
+            .unwrap();
+        let root_8 = st
+            .apply_ledger(8, &[], &[(k_win, Some(vec![0x79; 32]))])
+            .unwrap();
+        drop(st);
+
+        // Reopen from disk (full log rebuild after checkpoint removal) and verify exact state.
+        let reopened = FlatState::open(cfg).unwrap();
+        assert_eq!(reopened.latest_seq(), 8);
+        assert_eq!(reopened.root_hash(), root_8);
+        assert_eq!(
+            reopened.get(&k_win).unwrap().as_deref(),
+            Some(&[0x79u8; 32][..])
+        );
+        assert_eq!(
+            reopened.get(&k2).unwrap().as_deref(),
+            Some(&[0xA2u8; 32][..])
+        );
+        assert_eq!(
+            reopened.get(&k3).unwrap().as_deref(),
+            Some(&[0xA3u8; 32][..])
+        );
+        assert!(reopened.get(&k_dead).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_preserves_immutable_snapshots_and_handles_all_index_modes() {
+        for mode in [
+            HashIndexMode::Off,
+            HashIndexMode::Recent,
+            HashIndexMode::Full,
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "bonneville_rollback_snap_{mode:?}_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+
+            let mut cfg = FlatStateConfig::new(&dir);
+            cfg.retention = 32;
+            cfg.hash_index = mode;
+            cfg.checkpoint_every = 100;
+
+            let k1 = [0x11u8; 32];
+            let k2 = [0x22u8; 32];
+            let mut st = FlatState::create(cfg.clone()).unwrap();
+            st.apply_ledger(1, &[], &[(k1, Some(vec![0x10; 48]))])
+                .unwrap();
+            let root_2 = st
+                .apply_ledger(2, &[], &[(k2, Some(vec![0x20; 48]))])
+                .unwrap();
+
+            // Speculative fork 3..=4
+            st.apply_ledger(3, &[], &[(k1, Some(vec![0xD3; 48]))])
+                .unwrap();
+            st.apply_ledger(4, &[], &[(k2, Some(vec![0xD4; 48]))])
+                .unwrap();
+            let fork_snap = st.snapshot().expect("fork snapshot");
+            let gen_before = st.compaction_generation();
+
+            // Capture stale leaf hash from dead fork to verify hash-index cleanup.
+            let dead_leaf_hash = {
+                let l = st.arena.find_leaf(st.current_root(), &k2).unwrap();
+                st.arena.leaf_hash(l)
+            };
+
+            // Rollback to seq 2 and apply a winning branch that overwrites the same keys.
+            assert_eq!(st.rollback_to_seq(2, root_2).unwrap(), 2);
+            assert_ne!(st.compaction_generation(), gen_before);
+            if mode != HashIndexMode::Off {
+                assert!(st.node_by_hash(&dead_leaf_hash).unwrap().is_none());
+            }
+            st.apply_ledger(
+                3,
+                &[],
+                &[(k1, Some(vec![0x99; 48])), (k2, Some(vec![0x88; 48]))],
+            )
+            .unwrap();
+
+            // Old snapshot MUST still read the exact dead-fork values without EOF or corruption!
+            assert_eq!(
+                fork_snap.get(&k1).unwrap().as_deref(),
+                Some(&[0xD3u8; 48][..])
+            );
+            assert_eq!(
+                fork_snap.get(&k2).unwrap().as_deref(),
+                Some(&[0xD4u8; 48][..])
+            );
+            // New tip reads the winning branch values.
+            assert_eq!(st.get(&k1).unwrap().as_deref(), Some(&[0x99u8; 48][..]));
+            assert_eq!(st.get(&k2).unwrap().as_deref(), Some(&[0x88u8; 48][..]));
+            st.verify_all().unwrap();
+
+            drop(fork_snap);
+            drop(st);
+            let reopened = FlatState::open(cfg).unwrap();
+            reopened.verify_all().unwrap();
+            assert_eq!(
+                reopened.get(&k1).unwrap().as_deref(),
+                Some(&[0x99u8; 48][..])
+            );
+            assert_eq!(
+                reopened.get(&k2).unwrap().as_deref(),
+                Some(&[0x88u8; 48][..])
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn rollback_to_empty_ledger_after_full_log_recovery_preserves_segments() {
+        let dir = std::env::temp_dir().join(format!(
+            "bonneville_rollback_empty_recovered_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut cfg = FlatStateConfig::new(&dir);
+        cfg.retention = 32;
+        cfg.hash_index = HashIndexMode::Full;
+        cfg.checkpoint_every = 0;
+
+        let k1 = [0x31u8; 32];
+        let k2 = [0x32u8; 32];
+        {
+            let mut st = FlatState::create(cfg.clone()).unwrap();
+            st.apply_ledger(1, &[], &[(k1, Some(vec![0xAA; 64]))])
+                .unwrap();
+            st.apply_ledger(2, &[], &[(k2, Some(vec![0xBB; 64]))])
+                .unwrap();
+        }
+        // Reopen via full-log recovery (leaves `log.active == 0` until next write).
+        let mut st = FlatState::open(cfg.clone()).unwrap();
+        // Empty ledger 3 records `(0, 0)` when `active == 0`!
+        let root_3 = st.apply_ledger(3, &[], &[]).unwrap();
+        // Speculative fork on ledgers 4..=5
+        st.apply_ledger(4, &[], &[(k1, Some(vec![0xDD; 64]))])
+            .unwrap();
+        st.apply_ledger(5, &[], &[(k2, None)]).unwrap();
+
+        // Rollback to empty ledger 3 must NOT delete segments holding seq 1..=2!
+        assert_eq!(st.rollback_to_seq(3, root_3).unwrap(), 2);
+        assert_eq!(st.latest_seq(), 3);
+        assert_eq!(st.root_hash(), root_3);
+        assert_eq!(st.get(&k1).unwrap().as_deref(), Some(&[0xAAu8; 64][..]));
+        assert_eq!(st.get(&k2).unwrap().as_deref(), Some(&[0xBBu8; 64][..]));
+        st.verify_all().unwrap();
+
+        // Pending compaction relocation state must block rollback.
+        st.apply_ledger(4, &[], &[(k1, Some(vec![0xEE; 64]))])
+            .unwrap();
+        st.pending_ranges_stale = true;
+        assert!(st.rollback_to_seq(3, root_3).is_err());
+        st.pending_ranges_stale = false;
+
+        drop(st);
+        let reopened = FlatState::open(cfg).unwrap();
+        reopened.verify_all().unwrap();
+        assert_eq!(reopened.latest_seq(), 4);
+        assert_eq!(
+            reopened.get(&k1).unwrap().as_deref(),
+            Some(&[0xEEu8; 64][..])
+        );
+        assert_eq!(
+            reopened.get(&k2).unwrap().as_deref(),
+            Some(&[0xBBu8; 64][..])
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
