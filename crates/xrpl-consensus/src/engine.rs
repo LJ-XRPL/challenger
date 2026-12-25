@@ -273,6 +273,8 @@ pub struct ConsensusEngine {
     peer_unchanged_counter: usize,
     establish_counter: usize,
     last_validation_time_s: u32,
+    boot_lcl_seq: u32,
+    proposal_fallback_target: Option<Hash256>,
     validated_seq: u32,
     validated_hash: Option<Hash256>,
     last_clock_offset_s: i64,
@@ -297,6 +299,7 @@ impl ConsensusEngine {
         validation_tracker.set_quorum_override(config.quorum_override);
         validation_tracker.register_ledger_header(initial_lcl.clone());
 
+        let boot_lcl_seq = initial_lcl.ledger_seq;
         let prev_ledger_id = initial_lcl.hash256();
         let (validated_seq, validated_hash) = if initial_lcl.validated && initial_lcl.ledger_seq > 0
         {
@@ -350,6 +353,8 @@ impl ConsensusEngine {
             peer_unchanged_counter: 0,
             establish_counter: 0,
             last_validation_time_s: 0,
+            boot_lcl_seq,
+            proposal_fallback_target: None,
             validated_seq,
             validated_hash,
             last_clock_offset_s: 0,
@@ -406,10 +411,30 @@ impl ConsensusEngine {
 
     /// Seeds the local anti-double-sign watermark from a persisted `last_validation.dat`
     /// file on startup so a restarted validator cannot double-sign a prior ledger sequence.
+    ///
+    /// If the node's local base ledger is behind the persisted watermark (so the next ledger
+    /// `prev_ledger.ledger_seq + 1` cannot legally be validated), this also switches the engine
+    /// from `Proposing` into `Observing` until peers advance us past `seq`.
     pub fn seed_last_validation(&mut self, seq: u32, sign_time_s: u32) {
         self.validation_tracker
             .seed_local_seq_enforcer(seq, sign_time_s);
         self.last_validation_time_s = self.last_validation_time_s.max(sign_time_s);
+        let can_validate_next =
+            self.prev_ledger
+                .ledger_seq
+                .checked_add(1)
+                .is_some_and(|next_seq| {
+                    self.validation_tracker
+                        .would_allow_validate_seq(self.now_s, next_seq)
+                });
+        if self.mode == ConsensusMode::Proposing && !can_validate_next {
+            warn!(
+                boot_seq = self.prev_ledger.ledger_seq,
+                last_signed_seq = seq,
+                "boot ledger is below persisted last_validation.dat watermark; starting in Observing mode until synced past watermark"
+            );
+            self.mode = ConsensusMode::Observing;
+        }
     }
 
     /// Returns the highest `(seq, hash)` ledger validated by `>= 80%` UNL quorum.
@@ -590,24 +615,35 @@ impl ConsensusEngine {
         );
         self.last_expire_mono_ms = now_mono_ms;
 
-        let can_propose = proposing && self.config.validator_keys.is_some();
-        let mut start_mode = if can_propose {
-            ConsensusMode::Proposing
-        } else {
-            ConsensusMode::Observing
-        };
-
+        let mut needs_acquire = false;
         if prev_ledger.hash256() != prev_ledger_id {
             if let Some(known) = self.validation_tracker.get_ledger(&prev_ledger_id).cloned() {
                 prev_ledger = known;
             } else {
-                start_mode = ConsensusMode::WrongLedger;
-                actions.push(ConsensusAction::AcquireLedger {
-                    ledger_hash: prev_ledger_id,
-                    ledger_seq: None,
-                });
+                needs_acquire = true;
             }
         }
+
+        let start_mode = if needs_acquire {
+            actions.push(ConsensusAction::AcquireLedger {
+                ledger_hash: prev_ledger_id,
+                ledger_seq: None,
+            });
+            ConsensusMode::WrongLedger
+        } else {
+            let can_validate_next = prev_ledger
+                .ledger_seq
+                .checked_add(1)
+                .is_some_and(|next_seq| {
+                    self.validation_tracker
+                        .would_allow_validate_seq(now_s, next_seq)
+                });
+            if proposing && self.config.validator_keys.is_some() && can_validate_next {
+                ConsensusMode::Proposing
+            } else {
+                ConsensusMode::Observing
+            }
+        };
 
         self.open_txs = TxSet::new();
         self.open_pseudo_txs = pseudo_txs;
@@ -645,6 +681,7 @@ impl ConsensusEngine {
         self.phase_state = PhaseState::Open {
             open_time: ConsensusTimer::new(now_mono_ms),
         };
+        self.proposal_fallback_target = None;
         self.set_mode(mode, actions);
         self.now_s = now_s;
         self.prev_ledger_id = prev_ledger_id;
@@ -1094,10 +1131,51 @@ impl ConsensusEngine {
         let mut actions = Vec::new();
         let empty_required_unl =
             self.config.require_trusted_proposals && self.validation_tracker.unl_size() == 0;
+        let quorum = self.validation_tracker.quorum();
+        let max_unvalidated_gap: u32 = if self.config.parms.ledger_min_close_ms < 1_000 {
+            4
+        } else {
+            2
+        };
+        let anchor_seq = self.validated_seq.max(self.boot_lcl_seq);
+        let unvalidated_gap = ledger_seq.saturating_sub(anchor_seq);
+        let out_of_quorum_capped = if quorum > 1 && unvalidated_gap > max_unvalidated_gap {
+            let self_canonical_id = self.canonical_self_key().map(|k| k.node_id());
+            let trusted_peer_proposers = self
+                .curr_peer_positions
+                .keys()
+                .filter(|id| {
+                    self.validation_tracker.is_effective_trusted(id)
+                        && self_canonical_id.as_ref() != Some(*id)
+                })
+                .count();
+            let self_trusted = self_canonical_id
+                .as_ref()
+                .is_some_and(|id| self.validation_tracker.is_effective_trusted(id));
+            let participating_trusted =
+                trusted_peer_proposers.saturating_add(usize::from(self_trusted));
+            if participating_trusted < quorum {
+                warn!(
+                    ledger_seq,
+                    validated_seq = self.validated_seq,
+                    unvalidated_gap,
+                    max_unvalidated_gap,
+                    participating_trusted,
+                    quorum,
+                    "pausing validation signing while out of quorum to bound anti-double-sign watermark drift"
+                );
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let should_validate = self.config.proposing
             && self.mode == ConsensusMode::Proposing
             && !consensus_fail
             && !empty_required_unl
+            && !out_of_quorum_capped
             && self
                 .validation_tracker
                 .would_allow_validate_seq(now_s, ledger_seq);
@@ -1171,7 +1249,17 @@ impl ConsensusEngine {
         self.maybe_emit_ledger_validated(hash, &mut actions);
 
         if self.mode == ConsensusMode::WrongLedger {
-            if hash == self.prev_ledger_id {
+            let conflicts_with_validated = self.validated_seq > 0
+                && (seq < self.validated_seq
+                    || (seq == self.validated_seq
+                        && self.validated_hash.is_some_and(|vh| vh != hash)));
+            let fails_proposal_advancement = self.proposal_fallback_target == Some(hash)
+                && !self.validation_tracker.is_quorum_met(&hash)
+                && (seq <= self.prev_ledger.ledger_seq || seq <= self.validated_seq);
+            if hash == self.prev_ledger_id
+                && !conflicts_with_validated
+                && !fails_proposal_advancement
+            {
                 info!(%hash, seq, "acquired preferred ledger; switching from WrongLedger to SwitchedLedger");
                 self.open_pseudo_txs.clear();
                 actions.push(ConsensusAction::SwitchedLedger(header.clone()));
@@ -1183,7 +1271,27 @@ impl ConsensusEngine {
                     ConsensusMode::SwitchedLedger,
                     &mut actions,
                 );
+            } else if hash == self.prev_ledger_id {
+                warn!(
+                    %hash,
+                    seq,
+                    prev_seq = self.prev_ledger.ledger_seq,
+                    validated_seq = self.validated_seq,
+                    fails_proposal_advancement,
+                    "ignoring acquired ledger that conflicts with validated_seq or fails proposal advancement"
+                );
+                let restore = self.prev_ledger.clone();
+                let restore_id = restore.hash256();
+                self.start_round_internal(
+                    now_s,
+                    now_mono_ms,
+                    restore_id,
+                    restore,
+                    ConsensusMode::SwitchedLedger,
+                    &mut actions,
+                );
             } else if seq > self.prev_ledger.ledger_seq
+                && !conflicts_with_validated
                 && self.validation_tracker.is_quorum_met(&hash)
             {
                 // Advance our local base ledger along the UNL-validated chain even if
@@ -1287,7 +1395,7 @@ impl ConsensusEngine {
         if ahead == 0
             || laggards == 0
             || total_validators == 0
-            || !self.config.proposing
+            || self.mode != ConsensusMode::Proposing
             || self.validated_hash.is_none()
             || round.round_time.read_ms() > self.config.parms.ledger_max_consensus_ms
         {
@@ -1330,10 +1438,99 @@ impl ConsensusEngine {
         }
     }
 
+    fn preferred_ledger_from_proposals(&self, now_s: u32) -> Option<Hash256> {
+        let quorum = self.validation_tracker.quorum();
+        if quorum <= 1 {
+            return None;
+        }
+        let effective_unl = self
+            .validation_tracker
+            .trusted_node_ids()
+            .into_iter()
+            .filter(|id| self.validation_tracker.is_effective_trusted(id))
+            .count();
+        if effective_unl < 2 {
+            return None;
+        }
+        let majority = (effective_unl / 2).saturating_add(1);
+        let self_id = self.canonical_self_key().map(|k| k.node_id());
+        let peer_cutoff = now_s.saturating_sub(self.config.parms.propose_freshness_s);
+
+        let mut counts: BTreeMap<Hash256, usize> = BTreeMap::new();
+        for (&peer_id, history) in &self.recent_peer_positions {
+            if self_id == Some(peer_id) || !self.validation_tracker.is_effective_trusted(&peer_id) {
+                continue;
+            }
+            // Select the highest-ordered proposal for this peer (by `(time_seen, propose_seq)`),
+            // so out-of-order stale proposals cannot supersede a newer position or mask a bow-out.
+            let Some(latest) = history
+                .iter()
+                .max_by_key(|p| (p.proposal.time_seen, p.proposal.propose_seq))
+            else {
+                continue;
+            };
+            if latest.proposal.is_bow_out() || latest.proposal.is_stale(peer_cutoff) {
+                continue;
+            }
+            *counts.entry(latest.proposal.prev_ledger).or_insert(0) += 1;
+        }
+
+        let (best_hash, best_count) = counts.into_iter().max_by_key(|&(_, count)| count)?;
+        if best_count < majority {
+            return None;
+        }
+        if let Some(known) = self.validation_tracker.get_ledger(&best_hash) {
+            // Allow staying on our own current `prev_ledger_id` (above `validated_seq`) so stale
+            // pre-partition validations don't pull us backwards; otherwise require strictly
+            // higher sequence than both `prev_ledger` and `validated_seq` (never switch to a
+            // conflicting same-sequence fork or regress below `validated_seq` via proposals).
+            if known.ledger_seq <= self.validated_seq {
+                return None;
+            }
+            if best_hash != self.prev_ledger_id && known.ledger_seq <= self.prev_ledger.ledger_seq {
+                return None;
+            }
+        }
+        Some(best_hash)
+    }
+
     fn check_ledger(&mut self, now_s: u32, now_mono_ms: u64, actions: &mut Vec<ConsensusAction>) {
         let preferred = self.validation_tracker.get_preferred(&self.prev_ledger);
-        let net_lgr = preferred.map_or(self.prev_ledger_id, |(_, h)| h);
-        let net_seq = preferred.map(|(s, _)| s);
+        let mut net_lgr = preferred.map_or(self.prev_ledger_id, |(_, h)| h);
+        let mut net_seq = preferred.map(|(s, _)| s);
+
+        // When validation quorum is absent (or `get_preferred` only reflects a stale
+        // pre-partition validated ledger behind the active proposal majority), prefer
+        // the ledger that a strict majority of effective trusted UNL peers are actively
+        // proposing on. Never override a newer quorum-backed validation preference.
+        let mut from_proposal_fallback = false;
+        if let Some(proposal_lgr) = self.preferred_ledger_from_proposals(now_s) {
+            let proposal_seq = self
+                .validation_tracker
+                .get_ledger(&proposal_lgr)
+                .map(|h| h.ledger_seq);
+            let no_newer_validated = match (net_seq, proposal_seq) {
+                (Some(v_seq), Some(p_seq)) => p_seq > v_seq && p_seq > self.validated_seq,
+                (Some(_), None) => {
+                    net_lgr == self.prev_ledger_id
+                        && self
+                            .validation_tracker
+                            .get_nodes_after(&self.prev_ledger, &self.prev_ledger_id)
+                            == 0
+                }
+                (None, _) => true,
+            };
+            if no_newer_validated {
+                from_proposal_fallback = proposal_lgr != self.prev_ledger_id;
+                net_lgr = proposal_lgr;
+                net_seq = proposal_seq;
+            }
+        }
+        if from_proposal_fallback {
+            self.proposal_fallback_target = Some(net_lgr);
+        } else if net_lgr != self.prev_ledger_id {
+            self.proposal_fallback_target = None;
+        }
 
         // If we are in `WrongLedger` and already hold `net_lgr` as our local `prev_ledger`
         // (e.g. `on_ledger_acquired` advanced `prev_ledger` to a newer UNL-validated ledger
@@ -3563,5 +3760,655 @@ mod tests {
 
         let _ = engine.timer_entry(101, 1_600);
         assert_eq!(engine.phase(), ConsensusPhase::Establish);
+    }
+
+    #[test]
+    fn out_of_quorum_validation_cap_bounds_watermark_and_resumes_on_quorum_return() {
+        let keys: Vec<_> = (0..5)
+            .map(|i| make_key(&format!("quorum-cap-val-{i}")))
+            .collect();
+        let unl: Vec<_> = keys.iter().map(|(pk, _)| *pk).collect();
+        let start_s = 20_000u32;
+        let mut l10 = make_genesis();
+        l10.ledger_seq = 10;
+        l10.validated = true;
+        l10.close_time = start_s;
+        l10.hash = xrpl_crypto::sha512_half(b"quorum-cap-l10");
+
+        let mut engine = ConsensusEngine::new(
+            ConsensusConfig {
+                validator_keys: Some(keys[0].clone()),
+                parms: ConsensusParms::rippled_modern(),
+                trusted_unl: unl,
+                proposing: true,
+                require_trusted_proposals: true,
+                validation_cookie: 9,
+                quorum_override: None,
+            },
+            l10.clone(),
+            start_s,
+            0,
+        );
+        assert_eq!(engine.validation_tracker().quorum(), 4);
+
+        let make_child = |parent: &LedgerHeader, seq: u32, close_time: u32| -> LedgerHeader {
+            let mut h = parent.clone();
+            h.ledger_seq = seq;
+            h.parent_hash = parent.hash;
+            h.parent_close_time = parent.close_time;
+            h.close_time = close_time;
+            h.validated = false;
+            h.hash = xrpl_crypto::sha512_half(&seq.to_be_bytes());
+            h
+        };
+
+        let feed_peer_proposals =
+            |eng: &mut ConsensusEngine, peer_indices: &[usize], prev_hash: Hash256, now_s: u32| {
+                let empty_tx_hash = TxSet::new().id();
+                for &idx in peer_indices {
+                    let (pk, sk) = &keys[idx];
+                    let prop =
+                        Proposal::new_initial(pk.node_id(), prev_hash, empty_tx_hash, now_s, now_s);
+                    let signed = PeerProposal::sign_new(prop, pk, sk).unwrap();
+                    let _ = eng.peer_proposal(now_s, signed).unwrap();
+                }
+            };
+
+        let mut prev = l10;
+        let mut now_s = start_s;
+        let mut mono_ms = 0u64;
+
+        // Ledgers 11 and 12: only 2 peers + self = 3 < quorum 4, but gap <= 2 so still signs.
+        for seq in 11..=12 {
+            now_s += 4;
+            mono_ms += 4_000;
+            feed_peer_proposals(&mut engine, &[1, 2], prev.hash256(), now_s);
+            let _ = engine.simulate(now_s, mono_ms, Some(100));
+            let closed = make_child(&prev, seq, now_s);
+            let actions = engine
+                .on_ledger_closed(now_s, mono_ms, closed.clone())
+                .unwrap();
+            assert!(
+                actions.iter().any(
+                    |a| matches!(a, ConsensusAction::BroadcastValidation(v) if v.ledger_seq == seq)
+                ),
+                "expected BroadcastValidation for seq={seq} within max_unvalidated_gap"
+            );
+            let _ = engine.start_round(now_s, mono_ms, closed.hash256(), closed.clone(), &[], true);
+            prev = closed;
+        }
+
+        // Ledger 13: gap = 3 > 2 AND participating_trusted = 3 < quorum 4 -> validation paused!
+        now_s += 4;
+        mono_ms += 4_000;
+        feed_peer_proposals(&mut engine, &[1, 2], prev.hash256(), now_s);
+        let _ = engine.simulate(now_s, mono_ms, Some(100));
+        let l13 = make_child(&prev, 13, now_s);
+        let actions_13 = engine
+            .on_ledger_closed(now_s, mono_ms, l13.clone())
+            .unwrap();
+        assert!(
+            !actions_13
+                .iter()
+                .any(|a| matches!(a, ConsensusAction::BroadcastValidation(_))),
+            "must pause validation signing when out of quorum past max_unvalidated_gap"
+        );
+        // Watermark must NOT have advanced to 13 (stays bounded at 12).
+        assert!(engine
+            .validation_tracker()
+            .would_allow_validate_seq(now_s, 13));
+        let _ = engine.start_round(now_s, mono_ms, l13.hash256(), l13.clone(), &[], true);
+        prev = l13;
+
+        // Ledger 14: 3rd peer returns (3 peers + self = 4 >= quorum 4) -> immediately resumes!
+        now_s += 4;
+        mono_ms += 4_000;
+        feed_peer_proposals(&mut engine, &[1, 2, 3], prev.hash256(), now_s);
+        let _ = engine.simulate(now_s, mono_ms, Some(100));
+        let l14 = make_child(&prev, 14, now_s);
+        let actions_14 = engine
+            .on_ledger_closed(now_s, mono_ms, l14.clone())
+            .unwrap();
+        assert!(
+            actions_14.iter().any(
+                |a| matches!(a, ConsensusAction::BroadcastValidation(v) if v.ledger_seq == 14)
+            ),
+            "must immediately resume validation signing once quorum proposers participate"
+        );
+    }
+
+    #[test]
+    fn seed_last_validation_below_watermark_enters_observing_until_synced_past_watermark() {
+        let keys: Vec<_> = (0..5)
+            .map(|i| make_key(&format!("watermark-boot-val-{i}")))
+            .collect();
+        let unl: Vec<_> = keys.iter().map(|(pk, _)| *pk).collect();
+        let start_s = 30_000u32;
+        let mut l10 = make_genesis();
+        l10.ledger_seq = 10;
+        l10.validated = true;
+        l10.close_time = start_s;
+        l10.hash = xrpl_crypto::sha512_half(b"watermark-boot-l10");
+
+        let mut engine = ConsensusEngine::new(
+            ConsensusConfig {
+                validator_keys: Some(keys[0].clone()),
+                parms: ConsensusParms::rippled_modern(),
+                trusted_unl: unl,
+                proposing: true,
+                require_trusted_proposals: true,
+                validation_cookie: 11,
+                quorum_override: None,
+            },
+            l10.clone(),
+            start_s,
+            0,
+        );
+        assert_eq!(engine.mode(), ConsensusMode::Proposing);
+
+        // Seeding watermark 14 while booted at 10 (next_seq = 11 <= 14) switches to Observing.
+        engine.seed_last_validation(14, start_s);
+        assert_eq!(engine.mode(), ConsensusMode::Observing);
+
+        // Starting a round on ledger 13 (next_seq = 14 <= 14) stays Observing.
+        let mut l13 = l10.clone();
+        l13.ledger_seq = 13;
+        l13.hash = xrpl_crypto::sha512_half(b"watermark-boot-l13");
+        let _ = engine.start_round(start_s + 12, 12_000, l13.hash256(), l13, &[], true);
+        assert_eq!(engine.mode(), ConsensusMode::Observing);
+
+        // Starting a round on ledger 14 (next_seq = 15 > 14) automatically resumes Proposing.
+        let mut l14 = l10;
+        l14.ledger_seq = 14;
+        l14.hash = xrpl_crypto::sha512_half(b"watermark-boot-l14");
+        let _ = engine.start_round(start_s + 16, 16_000, l14.hash256(), l14, &[], true);
+        assert_eq!(engine.mode(), ConsensusMode::Proposing);
+    }
+
+    #[test]
+    fn start_round_resolves_known_parent_before_watermark_check_and_handles_u32_max() {
+        let keys: Vec<_> = (0..5)
+            .map(|i| make_key(&format!("resolved-parent-val-{i}")))
+            .collect();
+        let unl: Vec<_> = keys.iter().map(|(pk, _)| *pk).collect();
+        let start_s = 35_000u32;
+        let mut l10 = make_genesis();
+        l10.ledger_seq = 10;
+        l10.validated = true;
+        l10.close_time = start_s;
+        l10.hash = xrpl_crypto::sha512_half(b"resolved-parent-l10");
+
+        let mut engine = ConsensusEngine::new(
+            ConsensusConfig {
+                validator_keys: Some(keys[0].clone()),
+                parms: ConsensusParms::rippled_modern(),
+                trusted_unl: unl,
+                proposing: true,
+                require_trusted_proposals: true,
+                validation_cookie: 12,
+                quorum_override: None,
+            },
+            l10.clone(),
+            start_s,
+            0,
+        );
+        engine.seed_last_validation(14, start_s);
+        assert_eq!(engine.mode(), ConsensusMode::Observing);
+
+        // Register a known parent ledger 15 (> watermark 14) and a known parent ledger 12 (< 14).
+        let mut l15 = l10.clone();
+        l15.ledger_seq = 15;
+        l15.hash = xrpl_crypto::sha512_half(b"resolved-parent-l15");
+        let mut l12 = l10.clone();
+        l12.ledger_seq = 12;
+        l12.hash = xrpl_crypto::sha512_half(b"resolved-parent-l12");
+        engine.register_ledger_header(l15.clone());
+        engine.register_ledger_header(l12.clone());
+
+        // Passing stale header l10 with prev_ledger_id = l15 resolves to l15 -> Proposing!
+        let _ = engine.start_round(start_s + 4, 4_000, l15.hash256(), l10.clone(), &[], true);
+        assert_eq!(engine.mode(), ConsensusMode::Proposing);
+
+        // Passing header l15 with prev_ledger_id = l12 resolves to l12 (<= watermark) -> Observing!
+        let _ = engine.start_round(start_s + 8, 8_000, l12.hash256(), l15, &[], true);
+        assert_eq!(engine.mode(), ConsensusMode::Observing);
+
+        // Sequence exhaustion at u32::MAX must not wrap or saturate into Proposing.
+        let mut lmax = l10;
+        lmax.ledger_seq = u32::MAX;
+        lmax.hash = xrpl_crypto::sha512_half(b"resolved-parent-lmax");
+        let _ = engine.start_round(start_s + 12, 12_000, lmax.hash256(), lmax, &[], true);
+        assert_eq!(engine.mode(), ConsensusMode::Observing);
+    }
+
+    /// Drives a deterministic 5-validator network with real `timer_entry`, proposal/validation
+    /// broadcast, ledger closing, and `AcquireLedger` delivery (no `simulate()`).
+    fn step_multi_validator_network(
+        engines: &mut [ConsensusEngine],
+        online: &[bool],
+        known_ledgers: &mut BTreeMap<Hash256, LedgerHeader>,
+        max_signed_seq: &mut [u32],
+        now_s: u32,
+        mono_ms: u64,
+    ) {
+        let mut proposals: Vec<(usize, PeerProposal)> = Vec::new();
+        let mut validations: Vec<(usize, SignedValidation)> = Vec::new();
+        let mut closes: Vec<(usize, CloseLedgerRequest)> = Vec::new();
+        let mut acquires: Vec<(usize, Hash256)> = Vec::new();
+
+        for (i, eng) in engines.iter_mut().enumerate() {
+            if !online[i] {
+                continue;
+            }
+            for action in eng.timer_entry(now_s, mono_ms) {
+                match action {
+                    ConsensusAction::BroadcastProposal(p) => proposals.push((i, p)),
+                    ConsensusAction::BroadcastValidation(v) => {
+                        assert!(
+                            v.ledger_seq > max_signed_seq[i],
+                            "node {i} double-signed seq {} <= {}",
+                            v.ledger_seq,
+                            max_signed_seq[i]
+                        );
+                        max_signed_seq[i] = v.ledger_seq;
+                        validations.push((i, v));
+                    }
+                    ConsensusAction::CloseLedger(req) => closes.push((i, req)),
+                    ConsensusAction::AcquireLedger { ledger_hash, .. } => {
+                        acquires.push((i, ledger_hash));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Execute closed ledgers deterministically from (parent_hash, ledger_seq, close_time).
+        for (i, req) in closes {
+            let mut closed = req.parent_header.clone();
+            closed.ledger_seq = req.parent_header.ledger_seq + 1;
+            closed.parent_hash = req.parent_header.hash;
+            closed.parent_close_time = req.parent_header.close_time;
+            closed.close_time = req.close_time;
+            closed.close_time_resolution = req.close_time_resolution;
+            closed.close_flags = if req.close_time_agreed { 0 } else { 1 };
+            closed.validated = false;
+            let mut preimage = Vec::with_capacity(40);
+            preimage.extend_from_slice(&closed.parent_hash);
+            preimage.extend_from_slice(&closed.ledger_seq.to_be_bytes());
+            preimage.extend_from_slice(&closed.close_time.to_be_bytes());
+            closed.hash = xrpl_crypto::sha512_half(&preimage);
+            known_ledgers.insert(closed.hash256(), closed.clone());
+
+            let post = engines[i]
+                .on_ledger_closed(now_s, mono_ms, closed.clone())
+                .unwrap();
+            for action in post {
+                if let ConsensusAction::BroadcastValidation(v) = action {
+                    assert!(
+                        v.ledger_seq > max_signed_seq[i],
+                        "node {i} double-signed seq {} <= {}",
+                        v.ledger_seq,
+                        max_signed_seq[i]
+                    );
+                    max_signed_seq[i] = v.ledger_seq;
+                    validations.push((i, v));
+                }
+            }
+            if engines[i].phase() == ConsensusPhase::Accepted {
+                let _ = engines[i].start_round(now_s, mono_ms, closed.hash256(), closed, &[], true);
+            }
+        }
+
+        // Deliver proposals to all other online nodes.
+        for (sender, prop) in proposals {
+            for (j, eng) in engines.iter_mut().enumerate() {
+                if j != sender && online[j] {
+                    let _ = eng.peer_proposal(now_s, prop.clone());
+                }
+            }
+        }
+
+        // Deliver validations to all other online nodes (and fulfill any AcquireLedger).
+        for (sender, val) in validations {
+            for (j, eng) in engines.iter_mut().enumerate() {
+                if j != sender && online[j] {
+                    for action in eng.peer_validation(now_s, val.clone()).unwrap_or_default() {
+                        if let ConsensusAction::AcquireLedger { ledger_hash, .. } = action {
+                            acquires.push((j, ledger_hash));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fulfill AcquireLedger requests from the shared network ledger store.
+        for (node_idx, hash) in acquires {
+            if online[node_idx] {
+                if let Some(hdr) = known_ledgers.get(&hash).cloned() {
+                    let _ = engines[node_idx].on_ledger_acquired(now_s, mono_ms, hdr);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multi_validator_quorum_loss_caps_watermark_and_recovers_on_reconnect() {
+        let keys: Vec<_> = (0..5)
+            .map(|i| make_key(&format!("mv-quorum-loss-{i}")))
+            .collect();
+        let unl: Vec<_> = keys.iter().map(|(pk, _)| *pk).collect();
+        let parms = ConsensusParms {
+            enforce_resolution_idle_floor: false,
+            ledger_min_close_ms: 1_000,
+            ledger_idle_interval_ms: 1_000,
+            ledger_min_consensus_ms: 1_000,
+            ledger_max_consensus_ms: 4_000,
+            av_min_consensus_time_ms: 1_000,
+            av_min_rounds: 1,
+            ..ConsensusParms::rippled_modern()
+        };
+
+        let start_s = 40_000u32;
+        let mut l10 = make_genesis();
+        l10.ledger_seq = 10;
+        l10.validated = true;
+        l10.close_time = start_s;
+        l10.hash = xrpl_crypto::sha512_half(b"mv-quorum-loss-l10");
+
+        let mut known_ledgers = BTreeMap::new();
+        known_ledgers.insert(l10.hash256(), l10.clone());
+
+        let mut engines: Vec<_> = (0..5)
+            .map(|i| {
+                ConsensusEngine::new(
+                    ConsensusConfig {
+                        validator_keys: Some(keys[i].clone()),
+                        parms: parms.clone(),
+                        trusted_unl: unl.clone(),
+                        proposing: true,
+                        require_trusted_proposals: true,
+                        validation_cookie: (i as u64) + 1,
+                        quorum_override: None,
+                    },
+                    l10.clone(),
+                    start_s,
+                    0,
+                )
+            })
+            .collect();
+        let mut online = [true; 5];
+        let mut max_signed_seq = [10u32; 5];
+        let mut mono_ms = 0u64;
+
+        // Phase 1: All 5 online -> validate up to ledger 12.
+        for _ in 0..200 {
+            mono_ms += 250;
+            let now_s = start_s + (mono_ms / 1_000) as u32;
+            step_multi_validator_network(
+                &mut engines,
+                &online,
+                &mut known_ledgers,
+                &mut max_signed_seq,
+                now_s,
+                mono_ms,
+            );
+            if engines
+                .iter()
+                .all(|e| e.validated_ledger().is_some_and(|(s, _)| s >= 12))
+            {
+                break;
+            }
+        }
+        let pre_partition_val_seq = engines[0]
+            .validated_ledger()
+            .expect("phase 1 validated ledger")
+            .0;
+        assert!(pre_partition_val_seq >= 12);
+
+        // Phase 2: Partition! Nodes 3 & 4 go offline (only 3/5 remain < quorum 4).
+        online[3] = false;
+        online[4] = false;
+        for _ in 0..400 {
+            mono_ms += 250;
+            let now_s = start_s + (mono_ms / 1_000) as u32;
+            step_multi_validator_network(
+                &mut engines,
+                &online,
+                &mut known_ledgers,
+                &mut max_signed_seq,
+                now_s,
+                mono_ms,
+            );
+            if engines[0].prev_ledger().ledger_seq >= pre_partition_val_seq + 8 {
+                break;
+            }
+        }
+        assert!(
+            engines[0].prev_ledger().ledger_seq >= pre_partition_val_seq + 8,
+            "online partition should advance unvalidated ledgers"
+        );
+        // Watermark MUST remain bounded at <= pre_partition_val_seq + 2 (sub-second cap = 4).
+        for i in 0..3 {
+            assert!(
+                max_signed_seq[i] <= pre_partition_val_seq + 2,
+                "node {i} watermark {} exceeded cap {}",
+                max_signed_seq[i],
+                pre_partition_val_seq + 2
+            );
+        }
+
+        // Phase 3: Node 3 reconnects WITHOUT manual `start_round` injection.
+        // It must automatically discover the active partition's tip via peer proposals,
+        // acquire it via `AcquireLedger`, catch up, and restore 4/5 validated quorum.
+        online[3] = true;
+
+        let target_val_seq = pre_partition_val_seq + 9;
+        let mut recovered = false;
+        for _ in 0..300 {
+            mono_ms += 250;
+            let now_s = start_s + (mono_ms / 1_000) as u32;
+            step_multi_validator_network(
+                &mut engines,
+                &online,
+                &mut known_ledgers,
+                &mut max_signed_seq,
+                now_s,
+                mono_ms,
+            );
+            let vals: Vec<_> = (0..4)
+                .filter_map(|i| engines[i].validated_ledger())
+                .collect();
+            if vals.len() == 4
+                && vals.iter().all(|(s, _)| *s >= target_val_seq)
+                && vals.windows(2).all(|w| w[0] == w[1])
+            {
+                recovered = true;
+                break;
+            }
+        }
+        assert!(
+            recovered,
+            "4/5 validators must resume validating and converge on a common validated ledger after quorum returns; states: {:?}",
+            (0..4)
+                .map(|i| (
+                    i,
+                    engines[i].mode(),
+                    engines[i].phase(),
+                    engines[i].prev_ledger().ledger_seq,
+                    engines[i].prev_ledger_id(),
+                    engines[i].peer_proposals().len(),
+                    max_signed_seq[i],
+                    engines[i].validated_ledger(),
+                ))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn multi_validator_simultaneous_restart_below_watermark_recovers() {
+        let keys: Vec<_> = (0..5)
+            .map(|i| make_key(&format!("mv-restart-wm-{i}")))
+            .collect();
+        let unl: Vec<_> = keys.iter().map(|(pk, _)| *pk).collect();
+        let parms = ConsensusParms {
+            enforce_resolution_idle_floor: false,
+            ledger_min_close_ms: 1_000,
+            ledger_idle_interval_ms: 1_000,
+            ledger_min_consensus_ms: 1_000,
+            ledger_max_consensus_ms: 4_000,
+            av_min_consensus_time_ms: 1_000,
+            av_min_rounds: 1,
+            ..ConsensusParms::rippled_modern()
+        };
+
+        let start_s = 50_000u32;
+        let mut l10 = make_genesis();
+        l10.ledger_seq = 10;
+        l10.validated = true;
+        l10.close_time = start_s;
+        l10.hash = xrpl_crypto::sha512_half(b"mv-restart-wm-l10");
+
+        let mut known_ledgers = BTreeMap::new();
+        known_ledgers.insert(l10.hash256(), l10.clone());
+
+        // Heterogeneous watermarks ahead of durable validated ledger 10.
+        let seeded_watermarks = [14u32, 14, 14, 14, 12];
+        let mut engines: Vec<_> = (0..5)
+            .map(|i| {
+                let mut eng = ConsensusEngine::new(
+                    ConsensusConfig {
+                        validator_keys: Some(keys[i].clone()),
+                        parms: parms.clone(),
+                        trusted_unl: unl.clone(),
+                        proposing: true,
+                        require_trusted_proposals: true,
+                        validation_cookie: (i as u64) + 10,
+                        quorum_override: None,
+                    },
+                    l10.clone(),
+                    start_s,
+                    0,
+                );
+                eng.seed_last_validation(seeded_watermarks[i], start_s);
+                assert_eq!(
+                    eng.mode(),
+                    ConsensusMode::Observing,
+                    "node {i} must boot in Observing when below watermark"
+                );
+                eng
+            })
+            .collect();
+
+        let online = [true; 5];
+        let mut max_signed_seq = seeded_watermarks;
+        let mut mono_ms = 0u64;
+        let mut recovered = false;
+
+        for _ in 0..400 {
+            mono_ms += 250;
+            let now_s = start_s + (mono_ms / 1_000) as u32;
+            step_multi_validator_network(
+                &mut engines,
+                &online,
+                &mut known_ledgers,
+                &mut max_signed_seq,
+                now_s,
+                mono_ms,
+            );
+            let vals: Vec<_> = engines
+                .iter()
+                .filter_map(|e| e.validated_ledger())
+                .collect();
+            if vals.len() == 5
+                && vals.iter().all(|(s, _)| *s >= 16)
+                && vals.windows(2).all(|w| w[0] == w[1])
+                && engines.iter().all(|e| e.mode() == ConsensusMode::Proposing)
+            {
+                recovered = true;
+                break;
+            }
+        }
+        assert!(
+            recovered,
+            "all 5 validators must exit Observing and converge on a common validated ledger > 14; states: {:?}",
+            engines
+                .iter()
+                .map(|e| (e.mode(), e.prev_ledger().ledger_seq, e.validated_ledger()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn proposal_fallback_acquisition_rejects_non_advancing_ledger() {
+        let keys: Vec<_> = (0..5)
+            .map(|i| make_key(&format!("prop-adv-guard-{i}")))
+            .collect();
+        let unl: Vec<_> = keys.iter().map(|(pk, _)| *pk).collect();
+        let start_s = 60_000u32;
+        let mut l9 = make_genesis();
+        l9.ledger_seq = 9;
+        l9.validated = true;
+        l9.close_time = start_s - 4;
+        l9.hash = xrpl_crypto::sha512_half(b"prop-adv-guard-l9");
+
+        let mut engine = ConsensusEngine::new(
+            ConsensusConfig {
+                validator_keys: Some(keys[0].clone()),
+                parms: ConsensusParms::rippled_modern(),
+                trusted_unl: unl,
+                proposing: true,
+                require_trusted_proposals: true,
+                validation_cookie: 99,
+                quorum_override: None,
+            },
+            l9.clone(),
+            start_s - 4,
+            0,
+        );
+
+        // Advance local LCL to unvalidated seq=10 while validated_seq stays at 9,
+        // so `conflicts_with_validated` is false for seq=10 and `fails_proposal_advancement`
+        // is isolated directly.
+        let mut l10 = l9.clone();
+        l10.ledger_seq = 10;
+        l10.parent_hash = l9.hash;
+        l10.validated = false;
+        l10.close_time = start_s;
+        l10.hash = xrpl_crypto::sha512_half(b"prop-adv-guard-l10");
+        let _ = engine.start_round(start_s, 1_000, l10.hash256(), l10.clone(), &[], true);
+
+        // 3/5 trusted peers propose on an unknown ledger hash that turns out to be
+        // same-sequence (seq=10, conflicting fork) when acquired.
+        let mut fake_same_seq = l10.clone();
+        fake_same_seq.ledger_seq = 10;
+        fake_same_seq.validated = false;
+        fake_same_seq.hash = xrpl_crypto::sha512_half(b"prop-adv-guard-fake-same-seq");
+        let fake_hash = fake_same_seq.hash256();
+
+        let empty_tx = TxSet::new().id();
+        for &(ref pk, ref sk) in &keys[1..=3] {
+            let prop = Proposal::new_initial(pk.node_id(), fake_hash, empty_tx, start_s, start_s);
+            let signed = PeerProposal::sign_new(prop, pk, sk).unwrap();
+            let _ = engine.peer_proposal(start_s, signed).unwrap();
+        }
+
+        // check_ledger enters WrongLedger to inspect the unknown hash.
+        let actions = engine.timer_entry(start_s + 1, 1_000);
+        assert_eq!(engine.mode(), ConsensusMode::WrongLedger);
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            ConsensusAction::AcquireLedger { ledger_hash, .. } if *ledger_hash == fake_hash
+        )));
+
+        // Acquiring the non-advancing same-seq header must NOT switch prev_ledger to fake_same_seq.
+        let post = engine.on_ledger_acquired(start_s + 1, 1_100, fake_same_seq);
+        assert!(
+            !post.iter().any(
+                |a| matches!(a, ConsensusAction::SwitchedLedger(h) if h.hash256() == fake_hash)
+            ),
+            "must reject non-advancing proposal-fallback acquisition"
+        );
+        assert_eq!(engine.prev_ledger_id(), l10.hash256());
+        assert_eq!(engine.prev_ledger().ledger_seq, 10);
     }
 }

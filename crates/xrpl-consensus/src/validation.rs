@@ -566,6 +566,12 @@ impl ValidationTracker {
         self.trusted_unl.contains_key(node_id)
     }
 
+    /// Returns `true` if `node_id` is in the trusted UNL and not disabled on the Negative UNL.
+    #[must_use]
+    pub fn is_effective_trusted(&self, node_id: &[u8; 20]) -> bool {
+        self.trusted_unl.contains_key(node_id) && !self.negative_unl.contains(node_id)
+    }
+
     /// Returns the current UNL validation quorum (`>= 80%` effective, `>= 60%` absolute),
     /// or the configured explicit `--quorum` override when set.
     #[must_use]

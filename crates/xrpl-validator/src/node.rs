@@ -247,14 +247,24 @@ impl ValidatorNode {
         let boot_instant = Instant::now();
         let now_s = ripple_epoch_now_u32();
         let initial_header = lcl_header.clone().unwrap_or_default();
+        let boot_seq = initial_header.ledger_seq;
         let mut engine = ConsensusEngine::new(consensus_cfg, initial_header, now_s, 0);
         if let Some((last_seq, last_time)) = load_last_signed_validation(&cfg.resolved_node_db_path)
         {
             engine.seed_last_validation(last_seq, last_time);
-            info!(
-                last_seq,
-                last_time, "seeded anti-double-sign watermark from last_validation.dat"
-            );
+            if boot_seq > 0 && boot_seq < last_seq {
+                warn!(
+                    boot_seq,
+                    last_seq,
+                    last_time,
+                    "persisted validated ledger is below last_validation.dat watermark; observing until synced past watermark"
+                );
+            } else {
+                info!(
+                    last_seq,
+                    last_time, "seeded anti-double-sign watermark from last_validation.dat"
+                );
+            }
         }
         if proposing {
             engine.set_fee_vote(
@@ -1261,7 +1271,7 @@ impl NodeRuntime {
             .await;
         let (first, last) = self.ledger_mgr.validated_seq_bounds();
         let status = build_status_change(
-            self.proposing,
+            self.is_actively_proposing(),
             NodeEvent::NeAcceptedLedger,
             &header,
             self.now_s(),
@@ -1376,7 +1386,7 @@ impl NodeRuntime {
                 if let Some(header) = self.ledger_mgr.get_header(&lcl_hash) {
                     let (first_seq, last_seq) = self.ledger_mgr.validated_seq_bounds();
                     let status = build_status_change(
-                        self.proposing,
+                        self.is_actively_proposing(),
                         NodeEvent::NeAcceptedLedger,
                         &header,
                         self.now_s(),
@@ -2571,7 +2581,7 @@ impl NodeRuntime {
                     )
                     .await;
                 let status = build_status_change(
-                    self.proposing,
+                    self.is_actively_proposing(),
                     NodeEvent::NeAcceptedLedger,
                     &closed,
                     now_s,
@@ -2882,12 +2892,16 @@ impl NodeRuntime {
         }
     }
 
+    fn is_actively_proposing(&self) -> bool {
+        self.proposing && self.engine.mode() == ConsensusMode::Proposing
+    }
+
     pub(crate) fn server_state_str(&self, peer_count: usize, val_seq: u32) -> &'static str {
         if self.bootstrap.is_some() {
             "syncing"
         } else if self.engine.mode() == ConsensusMode::WrongLedger {
             "connected"
-        } else if self.proposing {
+        } else if self.is_actively_proposing() {
             if val_seq > 1 || self.cfg.standalone || peer_count > 0 {
                 "validating"
             } else {
