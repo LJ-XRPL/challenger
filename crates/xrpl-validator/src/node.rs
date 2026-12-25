@@ -111,7 +111,7 @@ impl<T: Eq + std::hash::Hash> RotatingSet<T> {
         self.current.len() + self.previous.len()
     }
 
-    fn contains(&self, key: &T) -> bool {
+    pub(crate) fn contains(&self, key: &T) -> bool {
         self.current.contains(key) || self.previous.contains(key)
     }
 

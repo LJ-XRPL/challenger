@@ -226,6 +226,7 @@ fn requires_admin(method: &str, params: &Value) -> bool {
     if matches!(
         method,
         "submit"
+            | "submit_batch"
             | "submit_multisigned"
             | "sign"
             | "feature"
@@ -515,7 +516,10 @@ impl TelemetryHttpCache {
         self.refresh_lock.lock().await
     }
 
-    async fn get_or_refresh(&self, handle: &ValidatorHandle) -> Result<Arc<CachedTelemetry>, RpcError> {
+    async fn get_or_refresh(
+        &self,
+        handle: &ValidatorHandle,
+    ) -> Result<Arc<CachedTelemetry>, RpcError> {
         if let Some(cached) = handle.cached_telemetry() {
             return Ok(cached);
         }
@@ -544,9 +548,10 @@ impl TelemetryHttpCache {
                 return Err(err);
             }
         };
-        let json_bytes = Arc::new(serde_json::to_vec(&snap).unwrap_or_else(|_| {
-            br#"{"error":"telemetry serialization failed"}"#.to_vec()
-        }));
+        let json_bytes = Arc::new(
+            serde_json::to_vec(&snap)
+                .unwrap_or_else(|_| br#"{"error":"telemetry serialization failed"}"#.to_vec()),
+        );
         let prometheus_bytes = Arc::new(render_prometheus_metrics(&snap).into_bytes());
         let cached = Arc::new(CachedTelemetry {
             json_bytes,

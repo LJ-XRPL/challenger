@@ -317,6 +317,10 @@ pub(crate) enum NodeCommand {
         submit: Box<crate::rpc::handlers::PreverifiedSubmit>,
         reply: oneshot::Sender<Result<Value, RpcError>>,
     },
+    SubmitBatchPreverified {
+        items: Vec<Result<crate::rpc::handlers::PreverifiedSubmit, RpcError>>,
+        reply: oneshot::Sender<Result<Value, RpcError>>,
+    },
     Feature {
         params: Value,
         reply: oneshot::Sender<Result<Value, RpcError>>,
@@ -534,6 +538,7 @@ impl ValidatorHandle {
         let is_write = matches!(
             method,
             "submit"
+                | "submit_batch"
                 | "submit_multisigned"
                 | "feature"
                 | "consensus_info"
@@ -1062,6 +1067,35 @@ impl ValidatorHandle {
                     .map_err(|_| RpcError::bad_syntax("RPC read worker panicked"))?;
                 }
             }
+        }
+        if method == "submit_batch" {
+            let rules = self.validated_tip_rx.borrow().rules.clone();
+            let items = tokio::task::spawn_blocking(move || {
+                crate::rpc::handlers::decode_and_preverify_submit_batch(&params, Some(rules))
+            })
+            .await
+            .map_err(|_| RpcError::bad_syntax("RPC submit_batch preverify worker panicked"))??;
+            let (tx, rx) = oneshot::channel();
+            match self.cmd_tx.try_send(QueuedCommand {
+                enqueued_at: Instant::now(),
+                cmd: NodeCommand::SubmitBatchPreverified { items, reply: tx },
+            }) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    self.rpc_metrics
+                        .rpc_requests_rejected_overload_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(RpcError::too_busy(
+                        "Node command queue is saturated; try again shortly.",
+                    ));
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Err(RpcError::internal("Validator node is shutting down."));
+                }
+            }
+            return rx
+                .await
+                .map_err(|_| RpcError::internal("Validator node dropped RPC reply."))?;
         }
         if method == "submit" && params.get("tx_blob").is_some() {
             let rules = self.validated_tip_rx.borrow().rules.clone();

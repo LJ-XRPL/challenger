@@ -2737,6 +2737,7 @@ mod tests {
             network_time: None,
             instance_cookie: None,
             txrr2_enabled: false,
+            txzstd_enabled: false,
             shared_cookie: Hash256([0x11; 32]),
         };
 

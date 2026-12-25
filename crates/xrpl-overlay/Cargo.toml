@@ -25,6 +25,7 @@ thiserror.workspace = true
 tracing.workspace = true
 openssl.workspace = true
 tokio-openssl.workspace = true
+zstd = "0.13"
 rustls = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
 rcgen = { workspace = true, optional = true }

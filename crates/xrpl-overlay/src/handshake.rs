@@ -454,6 +454,8 @@ pub struct PeerHandshakeInfo {
     pub shared_cookie: Hash256,
     /// Whether both peers negotiated `txrr2=1` (Adaptive Push-Pull Compact Transaction Gossip).
     pub txrr2_enabled: bool,
+    /// Whether both peers negotiated `txzstd=1` (zstd-compressed `TMTransactions` field 2).
+    pub txzstd_enabled: bool,
 }
 
 /// Parses an `X-Protocol-Ctl` header value and returns `true` if `txrr2=1` is advertised.
@@ -462,6 +464,14 @@ pub fn parse_protocol_ctl_txrr2(header: &str) -> bool {
     header
         .split([';', ','])
         .any(|tok| tok.trim().eq_ignore_ascii_case("txrr2=1"))
+}
+
+/// Parses an `X-Protocol-Ctl` header value and returns `true` if `txzstd=1` is advertised.
+#[must_use]
+pub fn parse_protocol_ctl_txzstd(header: &str) -> bool {
+    header
+        .split([';', ','])
+        .any(|tok| tok.trim().eq_ignore_ascii_case("txzstd=1"))
 }
 
 /// Derives the per-link 128-bit SipHash-2-4 key for `txrr2=1` short transaction IDs
@@ -770,7 +780,9 @@ fn format_upgrade_request(
     out.push_str("Connect-As: Peer\r\n");
     out.push_str("Crawl: private\r\n");
     if config.txrr2_enabled {
-        out.push_str("X-Protocol-Ctl: txrr2=1\r\n");
+        out.push_str("X-Protocol-Ctl: txrr2=1;txzstd=1\r\n");
+    } else {
+        out.push_str("X-Protocol-Ctl: txzstd=1\r\n");
     }
     if let Some(net_id) = config.network_id {
         out.push_str(&format!("Network-ID: {net_id}\r\n"));
@@ -801,7 +813,9 @@ fn format_upgrade_response(
     out.push_str(&format!("Server: {}\r\n", config.user_agent));
     out.push_str("Crawl: private\r\n");
     if config.txrr2_enabled {
-        out.push_str("X-Protocol-Ctl: txrr2=1\r\n");
+        out.push_str("X-Protocol-Ctl: txrr2=1;txzstd=1\r\n");
+    } else {
+        out.push_str("X-Protocol-Ctl: txzstd=1\r\n");
     }
     if let Some(net_id) = config.network_id {
         out.push_str(&format!("Network-ID: {net_id}\r\n"));
@@ -1142,6 +1156,8 @@ fn verify_peer_headers(
 
     let txrr2_enabled = config.txrr2_enabled
         && get_header(headers, "x-protocol-ctl").is_some_and(parse_protocol_ctl_txrr2);
+    let txzstd_enabled =
+        get_header(headers, "x-protocol-ctl").is_some_and(parse_protocol_ctl_txzstd);
 
     Ok(PeerHandshakeInfo {
         public_key,
@@ -1154,6 +1170,7 @@ fn verify_peer_headers(
         user_agent,
         shared_cookie,
         txrr2_enabled,
+        txzstd_enabled,
     })
 }
 

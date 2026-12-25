@@ -34,6 +34,7 @@ const MAX_LEDGER_INLINE_TXS: usize = 4096;
 const MAX_LEDGER_INLINE_ACCOUNTS: usize = 2048;
 /// Maximum raw transaction size accepted on JSON-RPC `submit` (`1 MiB`).
 const MAX_SUBMIT_TX_BYTES: usize = 1024 * 1024;
+const MAX_SUBMIT_BATCH_TXS: usize = 256;
 
 /// Off-loop decoded and cryptographically pre-verified `submit` payload handed to `NodeRuntime`.
 pub(crate) struct PreverifiedSubmit {
@@ -106,6 +107,79 @@ pub(crate) fn decode_and_preverify_submit(
         fail_hard,
         preverified_rules,
     })
+}
+
+/// Decodes and cryptographically pre-verifies a batch of `tx_blobs` in parallel via Rayon
+/// off the `NodeRuntime` consensus event loop.
+pub(crate) fn decode_and_preverify_submit_batch(
+    params: &Value,
+    rules: Option<xrpl_tx_engine::Rules>,
+) -> Result<Vec<Result<PreverifiedSubmit, RpcError>>, RpcError> {
+    use rayon::prelude::*;
+
+    let _api_version = crate::rpc::history::parse_api_version(params)?;
+    let blobs = params
+        .get("tx_blobs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| RpcError::invalid_params("Missing array field 'tx_blobs'."))?;
+    if blobs.is_empty() {
+        return Err(RpcError::invalid_params("'tx_blobs' must not be empty."));
+    }
+    if blobs.len() > MAX_SUBMIT_BATCH_TXS {
+        return Err(RpcError::invalid_params(format!(
+            "'tx_blobs' exceeds maximum batch size of {MAX_SUBMIT_BATCH_TXS}."
+        )));
+    }
+    let fail_hard = params
+        .get("fail_hard")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let apply_flags = if fail_hard {
+        ApplyFlags::FAIL_HARD
+    } else {
+        ApplyFlags::NONE
+    };
+    Ok(blobs
+        .par_iter()
+        .map(|val| {
+            let tx_blob_hex = val.as_str().ok_or_else(|| {
+                RpcError::invalid_params("Each entry in 'tx_blobs' must be a hex string.")
+            })?;
+            if tx_blob_hex.is_empty() || !tx_blob_hex.len().is_multiple_of(2) {
+                return Err(RpcError::invalid_params("Invalid tx_blob hex."));
+            }
+            if tx_blob_hex.len() > MAX_SUBMIT_TX_BYTES * 2 {
+                return Err(RpcError::invalid_transaction(
+                    "Transaction blob exceeds maximum size.",
+                ));
+            }
+            let raw_tx = hex::decode(tx_blob_hex)
+                .map_err(|_| RpcError::invalid_params("Invalid hex in tx_blob."))?;
+            let tx_obj = deserialize(&raw_tx)
+                .map_err(|e| RpcError::invalid_transaction(format!("Invalid transaction: {e}")))?;
+            let tx_id = transaction_id(&tx_obj).map_err(|e| {
+                RpcError::invalid_transaction(format!("Invalid transaction ID: {e}"))
+            })?;
+            let preverified_rules = rules.as_ref().and_then(|r| {
+                if xrpl_tx_engine::check_preflight_signatures(&tx_obj, apply_flags, r)
+                    == TER::TesSuccess
+                {
+                    Some(r.clone())
+                } else {
+                    None
+                }
+            });
+            Ok(PreverifiedSubmit {
+                tx_blob_upper: String::new(),
+                raw_tx,
+                tx_obj,
+                tx_id,
+                tx_json: Value::Null,
+                fail_hard,
+                preverified_rules,
+            })
+        })
+        .collect())
 }
 
 impl NodeRuntime {
@@ -709,6 +783,14 @@ impl NodeRuntime {
                     Err(RpcError::lgr_not_found("Waiting for the bootstrap ledger"))
                 } else {
                     self.handle_submit_preverified(*submit).await
+                };
+                let _ = reply.send(res);
+            }
+            NodeCommand::SubmitBatchPreverified { items, reply } => {
+                let res = if self.bootstrap.is_some() {
+                    Err(RpcError::lgr_not_found("Waiting for the bootstrap ledger"))
+                } else {
+                    self.handle_submit_batch_preverified(items).await
                 };
                 let _ = reply.send(res);
             }
@@ -2125,6 +2207,151 @@ impl NodeRuntime {
             "account_sequence_next": acct_seq_next,
             "open_ledger_cost": fee_metrics.open_ledger_fee.to_string(),
             "validated_ledger_index": val_seq,
+        }))
+    }
+
+    async fn handle_submit_batch_preverified(
+        &mut self,
+        items: Vec<Result<PreverifiedSubmit, RpcError>>,
+    ) -> Result<Value, RpcError> {
+        let total = items.len();
+        let mut results = Vec::with_capacity(total);
+        let mut accepted_count = 0usize;
+        let mut applied_count = 0usize;
+        let max_open = self.effective_max_open_txs();
+
+        for item in items {
+            let admit_current_round = self.engine.phase() == xrpl_consensus::ConsensusPhase::Open;
+            let submit = match item {
+                Ok(s) => s,
+                Err(e) => {
+                    let mut entry = json!({
+                        "error": e.error,
+                        "error_message": e.message,
+                        "accepted": false,
+                        "applied": false,
+                    });
+                    if let Some(code) = e.code {
+                        entry["error_code"] = json!(code);
+                    }
+                    results.push(entry);
+                    continue;
+                }
+            };
+            let PreverifiedSubmit {
+                raw_tx,
+                tx_obj,
+                tx_id,
+                fail_hard,
+                preverified_rules,
+                ..
+            } = submit;
+
+            if xrpl_tx_engine::is_pseudo_tx(&tx_obj) {
+                results.push(json!({
+                    "hash": tx_id.to_string(),
+                    "error": "invalidTransaction",
+                    "error_message": "Pseudo-transactions cannot be submitted via RPC.",
+                    "accepted": false,
+                    "applied": false,
+                }));
+                continue;
+            }
+            let (acct, seq_proxy) = tx_account_seq(&tx_obj);
+            let slot_blocked = self.engine.phase() != xrpl_consensus::ConsensusPhase::Open
+                && self.has_deferred_slot(acct, seq_proxy);
+            if self.deferred_txs.len() >= max_open || slot_blocked {
+                let ter = if slot_blocked {
+                    TER::TefPastSeq
+                } else {
+                    TER::TelLocalError
+                };
+                results.push(json!({
+                    "hash": tx_id.to_string(),
+                    "engine_result": ter.token(),
+                    "engine_result_code": ter.code(),
+                    "accepted": false,
+                    "applied": false,
+                }));
+                continue;
+            }
+            let mut apply_flags = if fail_hard {
+                ApplyFlags::FAIL_HARD
+            } else {
+                ApplyFlags::NONE
+            };
+            if preverified_rules
+                .as_ref()
+                .is_some_and(|r| r == self.open_view.rules())
+            {
+                apply_flags |= ApplyFlags::PREVERIFIED_SIG;
+            }
+            let apply_res = match self.admit_transaction(tx_id, &raw_tx, &tx_obj, apply_flags) {
+                Ok(r) => r,
+                Err(e) => {
+                    results.push(json!({
+                        "hash": tx_id.to_string(),
+                        "error": "invalidTransaction",
+                        "error_message": format!("Execution error: {e}"),
+                        "accepted": false,
+                        "applied": false,
+                    }));
+                    continue;
+                }
+            };
+            let mut broadcast = false;
+            let mut kept = apply_res.ter == TER::TerQueued;
+            let enforce_fail_hard = fail_hard && !apply_res.ter.is_tes_success();
+            if apply_res.applied && !enforce_fail_hard && self.deferred_txs.len() < max_open {
+                self.seen_txs.insert(tx_id);
+                self.held_txs.remove(&tx_id);
+                let (acct, seq_proxy) = tx_account_seq(&tx_obj);
+                self.insert_deferred_tx(tx_id, raw_tx.clone(), acct, seq_proxy);
+                if admit_current_round {
+                    let _ = self.engine.submit_open_tx(raw_tx.clone());
+                }
+                kept = true;
+                let sent = self
+                    .overlay
+                    .broadcast_transaction(TMTransaction {
+                        raw_transaction: raw_tx,
+                        status: TransactionStatus::TsNew,
+                        receive_timestamp: Some(u64::from(self.now_s())),
+                        deferred: Some(false),
+                    })
+                    .await;
+                self.inc_tx("mtTRANSACTION", sent as u64);
+                broadcast = sent > 0;
+            } else if !fail_hard && !kept && apply_res.ter.is_ter_retry() {
+                if self.held_txs.len() < max_open {
+                    self.held_txs.entry(tx_id).or_insert_with(|| (raw_tx, 6));
+                }
+                kept = self.held_txs.contains_key(&tx_id);
+            }
+            let accepted = apply_res.applied || broadcast || kept;
+            if accepted {
+                accepted_count += 1;
+            }
+            if apply_res.applied {
+                applied_count += 1;
+            }
+            results.push(json!({
+                "hash": tx_id.to_string(),
+                "engine_result": apply_res.ter.token(),
+                "engine_result_code": apply_res.ter.code(),
+                "accepted": accepted,
+                "applied": apply_res.applied,
+            }));
+        }
+
+        let (val_seq, _) = self.ledger_mgr.validated();
+        Ok(json!({
+            "status": "success",
+            "total": total,
+            "accepted": accepted_count,
+            "applied": applied_count,
+            "validated_ledger_index": val_seq,
+            "results": results,
         }))
     }
 
