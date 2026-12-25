@@ -153,6 +153,7 @@ pub(crate) use definitions::{
 };
 pub(crate) use gateway_balances::{
     fast_parse_directory_node, gateway_scan_pool, record_gateway_ledger_delta,
+    try_acquire_gateway_scan_permit, with_optional_gateway_scan_permit,
 };
 
 use account::{

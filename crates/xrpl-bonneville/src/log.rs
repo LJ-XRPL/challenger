@@ -747,6 +747,50 @@ pub(crate) fn list_segment_files(dir: &Path) -> io::Result<Vec<(u32, PathBuf, u6
     Ok(out)
 }
 
+fn is_rollback_tmp_name(name: &str) -> bool {
+    name.strip_suffix(".rollback.tmp")
+        .is_some_and(|base| parse_segment_name(base).is_some())
+}
+
+/// Removes orphaned `objects-*.log.rollback.tmp` files left behind by an interrupted rollback.
+pub(crate) fn remove_rollback_tmps(dir: &Path) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => {
+            tracing::warn!(
+                dir = %dir.display(),
+                %err,
+                "failed to read directory while cleaning rollback tmp files"
+            );
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    %err,
+                    "failed to read directory entry while cleaning rollback tmp files"
+                );
+                continue;
+            }
+        };
+        if entry.file_name().to_str().is_some_and(is_rollback_tmp_name) {
+            let path = entry.path();
+            if let Err(err) = crate::util::remove_if_exists(&path) {
+                tracing::warn!(
+                    path = %path.display(),
+                    %err,
+                    "failed to remove orphaned rollback tmp file"
+                );
+            }
+        }
+    }
+}
+
 /// The set of segment files making up the object log.
 pub(crate) struct Log {
     dir: PathBuf,

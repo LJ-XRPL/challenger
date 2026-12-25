@@ -39,6 +39,7 @@ pub use crate::handle::ValidatorHandle;
 use crate::handle::{build_published_tip, CachedTelemetry, PublishedTip, QueuedCommand};
 use crate::ledger_store::{
     ExecutedLedgerClose, LedgerManager, PersistedLedger, PreparedLedgerStore, StoreJobKind,
+    SwitchLclResult,
 };
 use crate::rpc::{spawn_rpc_server, RpcRuntimeMetrics};
 use crate::sync::{
@@ -2621,12 +2622,23 @@ impl NodeRuntime {
     async fn apply_lcl_transition(&mut self, header: &LedgerHeader, backfill: bool) {
         let hash = header.hash256();
         let seq = header.ledger_seq;
-        if !self.ledger_mgr.switch_lcl(hash, seq) {
-            let now_ms = self.now_mono_ms();
-            self.sync
-                .start_acquire_ledger(hash, Some(seq), now_ms, &self.ledger_mgr, &self.overlay)
-                .await;
-            return;
+        match self.ledger_mgr.switch_lcl(hash, seq) {
+            SwitchLclResult::Switched | SwitchLclResult::AlreadyCurrent => {}
+            SwitchLclResult::MissingState => {
+                let now_ms = self.now_mono_ms();
+                self.sync
+                    .start_acquire_ledger(hash, Some(seq), now_ms, &self.ledger_mgr, &self.overlay)
+                    .await;
+                return;
+            }
+            SwitchLclResult::ConflictsWithValidated => {
+                warn!(
+                    %hash,
+                    seq,
+                    "ignoring LCL transition conflicting with already-validated ledger"
+                );
+                return;
+            }
         }
         self.overlay
             .update_local_ledger(Some(hash), Some(Hash256(header.parent_hash)), Some(seq))
@@ -2668,7 +2680,7 @@ impl NodeRuntime {
         let mut promoted = Vec::new();
         let prev = self.engine.prev_ledger().clone();
         let prev_hash = prev.hash256();
-        if !self.ledger_mgr.switch_lcl(prev_hash, prev.ledger_seq) {
+        if !self.ledger_mgr.switch_lcl(prev_hash, prev.ledger_seq).is_ok() {
             return promoted;
         }
         if let Ok(view) = self.ledger_mgr.new_open_view() {

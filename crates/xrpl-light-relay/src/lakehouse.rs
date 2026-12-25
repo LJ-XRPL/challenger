@@ -688,9 +688,22 @@ impl LakehouseReader {
             || req
                 .get("queue")
                 .is_some_and(|v| v != &Value::Bool(false) && !v.is_null())
+            || req.get("type").is_some_and(|v| !v.is_null())
         {
             return Ok(None);
         }
+        let parse_opt_bool = |key: &str| match req.get(key) {
+            None | Some(Value::Null) => Some(false),
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => None,
+        };
+        let (Some(include_txs), Some(expand), Some(binary)) = (
+            parse_opt_bool("transactions"),
+            parse_opt_bool("expand"),
+            parse_opt_bool("binary"),
+        ) else {
+            return Ok(None);
+        };
         let _permit = self
             .op_sem
             .try_acquire()
@@ -698,12 +711,6 @@ impl LakehouseReader {
         let Some(bl) = self.get_ledger(seq).await? else {
             return Ok(None);
         };
-        let include_txs = req
-            .get("transactions")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let expand = req.get("expand").and_then(|v| v.as_bool()).unwrap_or(false);
-        let binary = req.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
         let api_version = crate::rpc::parse_api_version(req);
         Ok(Some(format_ledger_rpc_response(
             &bl,
@@ -4295,6 +4302,9 @@ impl LakehouseReader {
                         if hit_ledger_cap {
                             break;
                         }
+                    }
+                    if hit_ledger_cap {
+                        return false;
                     }
 
                     for chunk in candidate_seqs.chunks(8) {
@@ -10890,6 +10900,65 @@ mod local_tests {
     }
 
     #[tokio::test]
+    async fn handle_account_lines_rpc_aborts_before_get_ledger_on_ledger_cap() {
+        use xrpl_codec::{sf, LedgerEntryType, STAmount, STObject, serialize};
+        let cp_seq = 90_000_000u32;
+        let tip_seq = 91_000_000u32;
+        let lh = make_test_reader_with_checkpoint(cp_seq);
+        let acct_str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let acct = AccountId::from_base58(acct_str).unwrap();
+
+        let mut acct_in = [0u8; 22];
+        acct_in[1] = b'a';
+        acct_in[2..22].copy_from_slice(acct.as_bytes());
+        let mut acct_keylet = [0u8; 32];
+        acct_keylet.copy_from_slice(&Sha512::digest(acct_in)[..32]);
+        let mut acct_root = STObject::new();
+        acct_root
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        acct_root.set_account(sf::ACCOUNT, acct).unwrap();
+        acct_root.set_u32(sf::OWNER_COUNT, 0).unwrap();
+        acct_root
+            .set_amount(sf::BALANCE, STAmount::xrp(100_000_000).unwrap())
+            .unwrap();
+        lh.state_entry_cache
+            .write()
+            .await
+            .insert((cp_seq, acct_keylet), Some(serialize(&acct_root).unwrap()));
+
+        // Put 33 ledgers (> MAX_LINES_LEDGERS=32) in acct_idx_cache with zero ledgers cached.
+        // Phase 1 must abort before fetching any ledger from R2.
+        let mut bm = roaring::RoaringBitmap::new();
+        for offset in 1u32..=33 {
+            bm.insert(cp_seq + offset);
+        }
+        let mut bm_bytes = Vec::new();
+        bm.serialize_into(&mut bm_bytes).unwrap();
+        let mut shard = Vec::new();
+        shard.extend_from_slice(b"CHALROAR");
+        shard.extend_from_slice(&1u32.to_le_bytes());
+        shard.extend_from_slice(acct.as_bytes());
+        shard.extend_from_slice(&(bm_bytes.len() as u32).to_le_bytes());
+        shard.extend_from_slice(&bm_bytes);
+        lh.acct_idx_cache
+            .write()
+            .await
+            .insert(cp_seq, Arc::new(shard));
+
+        let res = lh
+            .handle_account_lines_rpc(acct_str, cp_seq + 33, 20, None, tip_seq)
+            .await
+            .unwrap();
+        assert!(res.is_none());
+        assert_eq!(
+            lh.stats.r2_requests.load(Ordering::Relaxed),
+            0,
+            "Phase 1 must abort on hit_ledger_cap with zero get_ledger R2 fetches"
+        );
+    }
+
+    #[tokio::test]
     async fn account_objects_type_filter_ledger_flags_and_offer_seq_validation() {
         assert_eq!(
             map_account_objects_type_filter("mpt_issuance"),
@@ -10910,16 +10979,21 @@ mod local_tests {
         assert_eq!(map_account_objects_type_filter("unknown_type"), None);
 
         let lh = make_test_reader_with_checkpoint(90_000_000);
-        assert!(lh
-            .handle_ledger_rpc(90_000_000, &json!({ "owner_funds": true }))
-            .await
-            .unwrap()
-            .is_none());
-        assert!(lh
-            .handle_ledger_rpc(90_000_000, &json!({ "queue": true }))
-            .await
-            .unwrap()
-            .is_none());
+        for req in [
+            json!({ "owner_funds": true }),
+            json!({ "queue": true }),
+            json!({ "transactions": "true" }),
+            json!({ "expand": 1 }),
+            json!({ "binary": "false" }),
+            json!({ "type": "account" }),
+        ] {
+            assert!(lh
+                .handle_ledger_rpc(90_000_000, &req)
+                .await
+                .unwrap()
+                .is_none());
+        }
+        assert_eq!(lh.stats.r2_requests.load(Ordering::Relaxed), 0);
 
         // Overflowing offer.seq (> u32::MAX) must be rejected instead of truncated.
         let acct = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";

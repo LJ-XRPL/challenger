@@ -130,6 +130,7 @@ impl FlatState {
         let _ = std::fs::remove_file(dir.join("journal.tmp"));
         checkpoint::remove_state_checkpoint_tmps(&dir);
         crate::compact::remove_compact_tmps(&dir);
+        crate::log::remove_rollback_tmps(&dir);
         let seg_files = crate::log::list_segment_files(&dir)?;
         let loaded =
             checkpoint::load(&dir)?.filter(|ck| checkpoint_segments_present(ck, &seg_files));

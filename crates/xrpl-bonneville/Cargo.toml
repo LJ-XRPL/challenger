@@ -18,6 +18,7 @@ rayon.workspace = true
 crc32c.workspace = true
 # `HashTable<u32>`: by-hash index that stores only 4-byte node references (hashes stay in the arena).
 hashbrown.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 rand.workspace = true

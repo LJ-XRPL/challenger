@@ -214,7 +214,11 @@ pub(super) fn cmp_iou_magnitude(a: &STAmount, b: &STAmount) -> std::cmp::Orderin
 }
 
 pub(super) fn account_currencies(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
-    account_currencies_with_limit(view, params, MAX_AGGREGATE_SCAN_ENTRIES)
+    account_currencies_with_limit(
+        view,
+        params,
+        super::gateway_balances::MAX_OPEN_VIEW_AGGREGATE_SCAN_ENTRIES,
+    )
 }
 
 pub(super) fn account_currencies_with_limit(
@@ -225,7 +229,7 @@ pub(super) fn account_currencies_with_limit(
     let account = parse_account_field(params, "account")?;
     let _permit = acquire_gateway_scan_permit()?;
     if view
-        .read(&Keylet::account(&account))
+        .read_uncached(&Keylet::account(&account))
         .ok()
         .flatten()
         .is_none()
@@ -236,7 +240,7 @@ pub(super) fn account_currencies_with_limit(
     let mut recv = BTreeSet::new();
     let mut send = BTreeSet::new();
     let mut scanned = 0usize;
-    dir_for_each(view, &Keylet::owner_dir(&account), |_key, sle| {
+    super::gateway_balances::dir_for_each_uncached(view, &Keylet::owner_dir(&account), |_key, sle| {
         scanned += 1;
         if scanned > max_scan_entries {
             return Ok(false);

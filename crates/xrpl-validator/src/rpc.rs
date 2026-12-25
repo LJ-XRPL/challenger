@@ -1492,7 +1492,7 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
 
     let mut ws_buf = WsReadBuf::new(initial_buf);
     let mut tip_rx = handle.subscribe_validated_tip();
-    let mut proposed_rx = handle.subscribe_proposed_txs();
+    let mut proposed_rx: Option<tokio::sync::broadcast::Receiver<Arc<String>>> = None;
     let mut subscribed_ledger = false;
     let mut subscribed_proposed = false;
     let mut active_path_find: Option<Value> = None;
@@ -1530,6 +1530,11 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                             &mut path_find_gen,
                         )
                         .await;
+                        if subscribed_proposed && proposed_rx.is_none() {
+                            proposed_rx = Some(handle.subscribe_proposed_txs());
+                        } else if !subscribed_proposed && proposed_rx.is_some() {
+                            proposed_rx = None;
+                        }
                         if path_find_gen != prev_pf_gen {
                             while pf_rx.try_recv().is_ok() {}
                             path_find_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1624,7 +1629,12 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                     break;
                 }
             }
-            tx_ev = proposed_rx.recv(), if subscribed_proposed => {
+            tx_ev = async {
+                match proposed_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if proposed_rx.is_some() => {
                 match tx_ev {
                     Ok(json_text) => {
                         if write_ws_frame(stream, 0x01, json_text.as_bytes()).await.is_err() {
@@ -3575,6 +3585,80 @@ mod tests {
             assert!(head.starts_with("HTTP/1.1 200"), "head={head} body={body}");
         }
 
+        running.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn websocket_proposed_tx_subscription_is_lazy_and_releases_on_unsubscribe() {
+        let dir = temp_dir("rpc_ws_lazy_proposed");
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.peer_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.rpc_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg.rpc_admin = vec!["127.0.0.1".to_owned()];
+        cfg.start_fresh = true;
+
+        let running = ValidatorNode::start(cfg).await.unwrap();
+        let handle = running.handle();
+        let addr = handle.rpc_addr().unwrap();
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let upgrade = "GET / HTTP/1.1\r\n\
+Host: 127.0.0.1\r\n\
+Upgrade: websocket\r\n\
+Connection: Upgrade\r\n\
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+Sec-WebSocket-Version: 13\r\n\r\n";
+        stream.write_all(upgrade.as_bytes()).await.unwrap();
+        let mut hdr = vec![0u8; 512];
+        let n = stream.read(&mut hdr).await.unwrap();
+        assert!(std::str::from_utf8(&hdr[..n]).unwrap().contains("101 Switching Protocols"));
+
+        // Connected WebSocket without subscribing to `transactions_proposed` must not create a receiver.
+        assert_eq!(handle.proposed_tx_receiver_count(), 0);
+
+        let encode_masked_text = |msg: &str| -> Vec<u8> {
+            let payload = msg.as_bytes();
+            let mask = [0x12u8, 0x34, 0x56, 0x78];
+            let mut frame = Vec::with_capacity(payload.len() + 10);
+            frame.push(0x81);
+            if payload.len() < 126 {
+                frame.push(0x80 | payload.len() as u8);
+            } else {
+                frame.push(0x80 | 126);
+                frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            }
+            frame.extend_from_slice(&mask);
+            for (i, &b) in payload.iter().enumerate() {
+                frame.push(b ^ mask[i % 4]);
+            }
+            frame
+        };
+
+        // Subscribe to `transactions_proposed` -> receiver count becomes 1.
+        let sub_frame = encode_masked_text(
+            r#"{"id":1,"command":"subscribe","streams":["transactions_proposed"]}"#,
+        );
+        stream.write_all(&sub_frame).await.unwrap();
+        let (op, body) = read_server_ws_frame(&mut stream).await.unwrap();
+        assert_eq!(op, 0x01);
+        let resp: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(resp["status"], "success");
+        assert_eq!(handle.proposed_tx_receiver_count(), 1);
+
+        // Unsubscribe -> receiver is dropped back to 0.
+        let unsub_frame = encode_masked_text(
+            r#"{"id":2,"command":"unsubscribe","streams":["transactions_proposed"]}"#,
+        );
+        stream.write_all(&unsub_frame).await.unwrap();
+        let (op, body) = read_server_ws_frame(&mut stream).await.unwrap();
+        assert_eq!(op, 0x01);
+        let resp: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(resp["status"], "success");
+        assert_eq!(handle.proposed_tx_receiver_count(), 0);
+
+        drop(stream);
         running.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }

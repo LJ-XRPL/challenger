@@ -1565,6 +1565,30 @@ impl OpenView {
         self.lookup_overlay_arc(key).map(|v| v.map(Arc::as_ref))
     }
 
+    /// Returns `true` if `keylet` exists in the base view or overlay without inserting into
+    /// `read_cache`.
+    ///
+    /// Reads and verifies `keylet` from the overlay (active delta, parent layers, and
+    /// speculative overlays) first, then falls through to the underlying state backing
+    /// without inserting into `read_cache`. Prevents large read-only scans (e.g.
+    /// `gateway_balances` / `account_currencies` on the open ledger) from growing
+    /// `read_cache` unboundedly.
+    pub fn read_uncached(&self, keylet: &Keylet) -> Result<Option<STObject>, TxEngineError> {
+        if let Some(cached) = self.lookup_overlay_arc(&keylet.key) {
+            let Some(sle) = cached else {
+                return Ok(None);
+            };
+            check_keylet_type(keylet, sle)?;
+            return Ok(Some((**sle).clone()));
+        }
+        let Some(bytes) = self.base_get(keylet.key.as_bytes())? else {
+            return Ok(None);
+        };
+        let sle = STObject::from_bytes(&bytes)?;
+        check_keylet_type(keylet, &sle)?;
+        Ok(Some(sle))
+    }
+
     /// Deletes an SLE directly from the state `SHAMap` (`rawErase`).
     pub fn raw_erase(&mut self, key: &Hash256) -> Result<bool, TxEngineError> {
         if let Some(log) = &mut self.write_log {
@@ -3061,5 +3085,64 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn open_view_read_uncached_respects_overlay_and_skips_read_cache() {
+        let mut base_map = SHAMap::new(SHAMapKind::State);
+        let acct_a = AccountId::from_bytes([0x11; 20]);
+        let acct_b = AccountId::from_bytes([0x22; 20]);
+        let acct_c = AccountId::from_bytes([0x33; 20]);
+        let kl_a = Keylet::account(&acct_a);
+        let kl_b = Keylet::account(&acct_b);
+        let kl_c = Keylet::account(&acct_c);
+
+        let make_acct = |acct: AccountId, seq: u32| {
+            let mut sle = STObject::new();
+            sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+                .unwrap();
+            sle.set_account(sf::ACCOUNT, acct).unwrap();
+            sle.set_u32(sf::SEQUENCE, seq).unwrap();
+            sle
+        };
+
+        base_map
+            .insert(*kl_a.key.as_bytes(), serialize(&make_acct(acct_a, 1)).unwrap())
+            .unwrap();
+        base_map
+            .insert(*kl_b.key.as_bytes(), serialize(&make_acct(acct_b, 2)).unwrap())
+            .unwrap();
+
+        let header = LedgerHeader::default();
+        let mut view = OpenView::new_open(&header, &base_map, Rules::default(), FeeSettings::default());
+
+        // Reading base entry via read_uncached must not populate read_cache.
+        let got_a = view.read_uncached(&kl_a).unwrap().expect("acct_a present");
+        assert_eq!(got_a.get_u32(&sf::SEQUENCE), Some(1));
+        assert!(view.read_uncached(&kl_c).unwrap().is_none());
+        assert_eq!(view.read_cache.lock().unwrap().len(), 0);
+
+        // Overlay insert, modify, and erase must be reflected immediately.
+        view.raw_insert(kl_c.key, &make_acct(acct_c, 9)).unwrap();
+        view.raw_replace(kl_a.key, &make_acct(acct_a, 42)).unwrap();
+        view.raw_erase(&kl_b.key).unwrap();
+
+        assert_eq!(
+            view.read_uncached(&kl_a).unwrap().unwrap().get_u32(&sf::SEQUENCE),
+            Some(42)
+        );
+        assert!(view.read_uncached(&kl_b).unwrap().is_none());
+        assert_eq!(
+            view.read_uncached(&kl_c).unwrap().unwrap().get_u32(&sf::SEQUENCE),
+            Some(9)
+        );
+        assert_eq!(view.read_cache.lock().unwrap().len(), 0);
+
+        // Type mismatch must still be checked.
+        let wrong_type = Keylet::new(kl_a.key, LedgerEntryType::Offer);
+        assert!(matches!(
+            view.read_uncached(&wrong_type),
+            Err(TxEngineError::LedgerEntryTypeMismatch { .. })
+        ));
     }
 }

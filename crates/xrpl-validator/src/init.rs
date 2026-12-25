@@ -355,6 +355,8 @@ fn init_shielded_validator_topology(args: &InitArgs) -> Result<InitSummary, Vali
 
     let compose = r#"# Before first start, align host data directory ownership for UID 65532:
 #   sudo chown -R 65532:65532 hub-1 hub-2 validator-private && sudo chmod 600 validator-private/xrpld.cfg
+# Access host-only admin RPC directly on the internal bridge IPs (no published RPC ports):
+#   hub-1: http://172.30.2.2:5005  hub-2: http://172.30.2.3:5006  validator-private: http://172.30.1.2:5007
 services:
   hub-1:
     image: ghcr.io/lj-xrpl/challenger:v0.1.9
@@ -373,7 +375,6 @@ services:
     command: ["--conf", "/data/xrpld.cfg", "--net"]
     ports:
       - "51235:51235"
-      - "127.0.0.1:5005:5005"
     volumes:
       - ./hub-1:/data
     networks:
@@ -400,7 +401,6 @@ services:
     command: ["--conf", "/data/xrpld.cfg", "--net"]
     ports:
       - "51236:51236"
-      - "127.0.0.1:5006:5006"
     volumes:
       - ./hub-2:/data
     networks:
@@ -425,8 +425,6 @@ services:
         max-size: "50m"
         max-file: "3"
     command: ["--conf", "/data/xrpld.cfg", "--net"]
-    ports:
-      - "127.0.0.1:5007:5007"
     volumes:
       - ./validator-private:/data
     networks:
@@ -448,6 +446,7 @@ networks:
           gateway: 172.30.1.1
   hub_admin:
     driver: bridge
+    internal: true
     ipam:
       config:
         - subnet: 172.30.2.0/29
@@ -799,6 +798,20 @@ mod tests {
         assert_eq!(compose.matches("validator_admin:").count(), 2);
         // Only hub-1 and hub-2 attach to hub_admin (2 service refs + 1 network definition).
         assert_eq!(compose.matches("hub_admin:").count(), 3);
+        // validator_internal, validator_admin, and hub_admin must all be internal: true,
+        // and admin RPC ports must not be published via Docker `ports:` (host accesses bridge IPs directly).
+        assert_eq!(compose.matches("internal: true").count(), 3);
+        assert_eq!(compose.matches("ports:").count(), 2);
+        for forbidden in [
+            "127.0.0.1:5005:5005",
+            "127.0.0.1:5006:5006",
+            "127.0.0.1:5007:5007",
+        ] {
+            assert!(
+                !compose.contains(forbidden),
+                "admin RPC port `{forbidden}` must not be published in docker-compose.yml"
+            );
+        }
 
         let expected_rpc = [
             (5005u16, "172.30.2.2", "172.30.2.1"),

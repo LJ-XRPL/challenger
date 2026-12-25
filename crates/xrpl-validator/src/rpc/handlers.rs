@@ -494,69 +494,99 @@ impl NodeRuntime {
                 method,
                 params,
                 reply,
-            } => match self.resolve_state_target(&params, "validated") {
-                Ok(ResolvedStateTarget::Bonneville(deferred)) => {
-                    let fallback_rules = self.ledger_mgr.rules();
-                    let fees = self.ledger_mgr.fees();
-                    tokio::task::spawn_blocking(move || {
-                        let result = match deferred.resolve() {
-                            Some((header, snap, validated)) => {
-                                let rules =
-                                    crate::ledger_store::LedgerManager::rules_for_state_snapshot(
-                                        &snap,
+            } => {
+                let scan_permit = if matches!(
+                    method.as_str(),
+                    "gateway_balances" | "account_currencies" | "noripple_check"
+                ) {
+                    match crate::rpc::niche::try_acquire_gateway_scan_permit() {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                match self.resolve_state_target(&params, "validated") {
+                    Ok(ResolvedStateTarget::Bonneville(deferred)) => {
+                        let fallback_rules = self.ledger_mgr.rules();
+                        let fees = self.ledger_mgr.fees();
+                        tokio::task::spawn_blocking(move || {
+                            let result = crate::rpc::niche::with_optional_gateway_scan_permit(
+                                scan_permit,
+                                || match deferred.resolve() {
+                                    Some((header, snap, validated)) => {
+                                        let rules =
+                                            crate::ledger_store::LedgerManager::rules_for_state_snapshot(
+                                                &snap,
+                                            )
+                                            .unwrap_or(fallback_rules);
+                                        crate::rpc::niche::run_niche_from_snapshot(
+                                            &method, &header, snap, rules, fees, validated, &params,
+                                        )
+                                    }
+                                    None => Err(RpcError::lgr_not_found("ledgerNotFound")),
+                                },
+                            );
+                            let _ = reply.send(result);
+                        });
+                    }
+                    Ok(ResolvedStateTarget::OpenView { view, header }) => {
+                        tokio::task::spawn_blocking(move || {
+                            let result = crate::rpc::niche::with_optional_gateway_scan_permit(
+                                scan_permit,
+                                || {
+                                    crate::rpc::niche::run_niche_on_view(
+                                        &method, &view, &header, true, false, &params,
                                     )
-                                    .unwrap_or(fallback_rules);
-                                crate::rpc::niche::run_niche_from_snapshot(
-                                    &method, &header, snap, rules, fees, validated, &params,
-                                )
-                            }
-                            None => Err(RpcError::lgr_not_found("ledgerNotFound")),
-                        };
-                        let _ = reply.send(result);
-                    });
+                                },
+                            );
+                            let _ = reply.send(result);
+                        });
+                    }
+                    Ok(ResolvedStateTarget::LegacySnapshot {
+                        snap,
+                        is_open,
+                        validated,
+                    }) => {
+                        let rules = self
+                            .ledger_mgr
+                            .rules_for_snapshot(&snap)
+                            .unwrap_or_else(|_| self.ledger_mgr.rules());
+                        let fees = self.ledger_mgr.fees();
+                        tokio::task::spawn_blocking(move || {
+                            let result = crate::rpc::niche::with_optional_gateway_scan_permit(
+                                scan_permit,
+                                || {
+                                    let view = OpenView::from_maps(
+                                        snap.header.clone(),
+                                        snap.state_map.clone(),
+                                        snap.tx_map.clone(),
+                                        rules,
+                                        fees,
+                                        true,
+                                    );
+                                    crate::rpc::niche::run_niche_on_view(
+                                        &method,
+                                        &view,
+                                        &snap.header,
+                                        is_open,
+                                        validated,
+                                        &params,
+                                    )
+                                },
+                            );
+                            let _ = reply.send(result);
+                        });
+                    }
+                    Err(e) => {
+                        drop(scan_permit);
+                        let _ = reply.send(Err(e));
+                    }
                 }
-                Ok(ResolvedStateTarget::OpenView { view, header }) => {
-                    tokio::task::spawn_blocking(move || {
-                        let result = crate::rpc::niche::run_niche_on_view(
-                            &method, &view, &header, true, false, &params,
-                        );
-                        let _ = reply.send(result);
-                    });
-                }
-                Ok(ResolvedStateTarget::LegacySnapshot {
-                    snap,
-                    is_open,
-                    validated,
-                }) => {
-                    let rules = self
-                        .ledger_mgr
-                        .rules_for_snapshot(&snap)
-                        .unwrap_or_else(|_| self.ledger_mgr.rules());
-                    let fees = self.ledger_mgr.fees();
-                    tokio::task::spawn_blocking(move || {
-                        let view = OpenView::from_maps(
-                            snap.header.clone(),
-                            snap.state_map.clone(),
-                            snap.tx_map.clone(),
-                            rules,
-                            fees,
-                            true,
-                        );
-                        let result = crate::rpc::niche::run_niche_on_view(
-                            &method,
-                            &view,
-                            &snap.header,
-                            is_open,
-                            validated,
-                            &params,
-                        );
-                        let _ = reply.send(result);
-                    });
-                }
-                Err(e) => {
-                    let _ = reply.send(Err(e));
-                }
-            },
+            }
             NodeCommand::SubmitMultisigned { params, reply } => {
                 let res = if self.bootstrap.is_some() {
                     Err(RpcError::lgr_not_found("Waiting for the bootstrap ledger"))

@@ -2542,6 +2542,7 @@ dependencies = [
  "rand 0.8.8",
  "rayon",
  "thiserror 1.0.69",
+ "tracing",
  "xrpl-shamap",
 ]
 

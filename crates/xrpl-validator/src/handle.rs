@@ -603,13 +603,7 @@ impl ValidatorHandle {
             }
             let tip = self.validated_tip_rx.borrow().clone();
             if let Some(&(min_recent, _)) = tip.recent_validated.first() {
-                let in_window = |field: &str| {
-                    params
-                        .get(field)
-                        .and_then(Value::as_i64)
-                        .is_none_or(|n| n <= 0 || n >= i64::from(min_recent))
-                };
-                if in_window("ledger_index_min") && in_window("ledger_index_max") {
+                if account_tx_in_recent_window(&params, min_recent, tip.validated_seq) {
                     let store = Arc::clone(&tip.tx_store);
                     let recent = Arc::clone(&tip.recent_validated);
                     let tx_cache = Arc::clone(&self.recent_tx_cache);
@@ -1172,6 +1166,12 @@ impl ValidatorHandle {
         self.proposed_tx_tx.subscribe()
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn proposed_tx_receiver_count(&self) -> usize {
+        self.proposed_tx_tx.receiver_count()
+    }
+
     /// Subscribes to instant validated-tip updates (fires immediately on ledger validation, zero telemetry-tick lag).
     #[must_use]
     pub(crate) fn subscribe_validated_tip(
@@ -1548,5 +1548,98 @@ mod tests {
 
         running.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn account_tx_recent_window_requires_effective_start_within_recent_bounds() {
+        let min_recent = 5_000;
+        let validated_seq = 6_023;
+        // Omitted / -1 for both min and max stays in the recent window.
+        assert!(account_tx_in_recent_window(&json!({}), min_recent, validated_seq));
+        assert!(account_tx_in_recent_window(
+            &json!({"ledger_index_min": -1, "ledger_index_max": -1}),
+            min_recent,
+            validated_seq
+        ));
+        // Omitted / -1 min with max >= validated_seq stays in the recent window.
+        assert!(account_tx_in_recent_window(
+            &json!({"ledger_index_min": -1, "ledger_index_max": 6_023}),
+            min_recent,
+            validated_seq
+        ));
+        assert!(account_tx_in_recent_window(
+            &json!({"ledger_index_max": 6_050}),
+            min_recent,
+            validated_seq
+        ));
+        // Omitted / -1 min with max < validated_seq and end - 1023 < min_recent must NOT bypass NodeCommand::AccountTx.
+        assert!(!account_tx_in_recent_window(
+            &json!({"ledger_index_min": -1, "ledger_index_max": 6_022}),
+            min_recent,
+            validated_seq
+        ));
+        assert!(!account_tx_in_recent_window(
+            &json!({"ledger_index_max": 5_500}),
+            min_recent,
+            validated_seq
+        ));
+        // Omitted / -1 min with end.saturating_sub(1023) >= min_recent is safe.
+        assert!(account_tx_in_recent_window(
+            &json!({"ledger_index_min": -1, "ledger_index_max": 6_023}),
+            min_recent,
+            6_500
+        ));
+        // Explicit bounds >= min_recent stay in the recent window; below min_recent fall through.
+        assert!(account_tx_in_recent_window(
+            &json!({"ledger_index_min": 5_000, "ledger_index_max": 5_500}),
+            min_recent,
+            validated_seq
+        ));
+        assert!(!account_tx_in_recent_window(
+            &json!({"ledger_index_min": 4_999, "ledger_index_max": 5_500}),
+            min_recent,
+            validated_seq
+        ));
+        assert!(!account_tx_in_recent_window(
+            &json!({"ledger_index_min": 5_000, "ledger_index_max": 4_999}),
+            min_recent,
+            validated_seq
+        ));
+    }
+}
+
+/// Returns `true` only when `account_tx`'s effective `[start, end]` range is guaranteed to
+/// start at or above `min_recent`, so serving from `tip.recent_validated` cannot silently
+/// truncate older local validated history.
+fn account_tx_in_recent_window(params: &Value, min_recent: u32, validated_seq: u32) -> bool {
+    let parse_opt = |field: &str| -> Result<Option<u32>, ()> {
+        match params.get(field) {
+            None => Ok(None),
+            Some(v) => match v.as_i64() {
+                Some(-1) => Ok(None),
+                Some(n) if n > 0 && n <= i64::from(u32::MAX) => Ok(Some(n as u32)),
+                _ => Err(()),
+            },
+        }
+    };
+    let (Ok(min_opt), Ok(max_opt)) = (
+        parse_opt("ledger_index_min"),
+        parse_opt("ledger_index_max"),
+    ) else {
+        return false;
+    };
+    let max_ok = match max_opt {
+        None => true,
+        Some(end) => end >= min_recent,
+    };
+    if !max_ok {
+        return false;
+    }
+    match min_opt {
+        Some(start) => start >= min_recent,
+        None => match max_opt {
+            None => true,
+            Some(end) => end >= validated_seq || end.saturating_sub(1023) >= min_recent,
+        },
     }
 }

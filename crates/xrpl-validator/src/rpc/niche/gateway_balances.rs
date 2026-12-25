@@ -321,8 +321,7 @@ pub(crate) fn gateway_scan_pool() -> Result<&'static rayon::ThreadPool, RpcError
 }
 
 const MAX_CONCURRENT_GATEWAY_SCANS: usize = 8;
-const MAX_QUEUED_GATEWAY_SCANS: usize = 64;
-const GATEWAY_SCAN_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(super) const MAX_OPEN_VIEW_AGGREGATE_SCAN_ENTRIES: usize = 50_000;
 const MAX_AGGREGATE_DIR_PAGES: usize = 262_144;
 const GATEWAY_BALANCES_CACHE_CAP: usize = 16;
 const ACCOUNT_CURRENCIES_CACHE_CAP: usize = 128;
@@ -1414,102 +1413,124 @@ fn fast_extract_gateway_snapshot_item(
     Some(None)
 }
 
-struct GatewayScanState {
-    in_flight: usize,
-    next_ticket: u64,
-    queue: VecDeque<u64>,
-}
-
 struct GatewayScanGate {
-    state: std::sync::Mutex<GatewayScanState>,
-    cvar: std::sync::Condvar,
+    in_flight: std::sync::atomic::AtomicUsize,
 }
 
 impl GatewayScanGate {
     const fn new() -> Self {
         Self {
-            state: std::sync::Mutex::new(GatewayScanState {
-                in_flight: 0,
-                next_ticket: 0,
-                queue: VecDeque::new(),
-            }),
-            cvar: std::sync::Condvar::new(),
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
-    fn acquire(
-        &'static self,
-        max_concurrent: usize,
-        max_queued: usize,
-        timeout: std::time::Duration,
-    ) -> Result<GatewayScanPermit, RpcError> {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.in_flight < max_concurrent && guard.queue.is_empty() {
-            guard.in_flight += 1;
-            return Ok(GatewayScanPermit(self));
-        }
-        if guard.queue.len() >= max_queued {
-            return Err(RpcError::internal(
-                "gateway_balances concurrency queue full; retry shortly.",
-            ));
-        }
-        let ticket = guard.next_ticket;
-        guard.next_ticket = guard.next_ticket.wrapping_add(1);
-        guard.queue.push_back(ticket);
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            if guard.in_flight < max_concurrent && guard.queue.front() == Some(&ticket) {
-                guard.queue.pop_front();
-                guard.in_flight += 1;
-                if guard.in_flight < max_concurrent && !guard.queue.is_empty() {
-                    self.cvar.notify_all();
-                }
-                return Ok(GatewayScanPermit(self));
-            }
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                if let Some(pos) = guard.queue.iter().position(|&t| t == ticket) {
-                    guard.queue.remove(pos);
-                }
-                self.cvar.notify_all();
-                return Err(RpcError::internal(
-                    "gateway_balances concurrency limit reached; retry shortly.",
-                ));
-            }
-            let remaining = deadline.saturating_duration_since(now);
-            let (new_guard, _) = self
-                .cvar
-                .wait_timeout(guard, remaining)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard = new_guard;
-        }
+    #[allow(deprecated)] // MSRV 1.89: AtomicUsize::try_update requires Rust 1.95
+    fn try_acquire(&'static self, max_concurrent: usize) -> Result<GatewayScanPermit, RpcError> {
+        self.in_flight
+            .fetch_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |cur| (cur < max_concurrent).then_some(cur + 1),
+            )
+            .map(|_| GatewayScanPermit(Some(self)))
+            .map_err(|_| {
+                RpcError::too_busy("gateway scan concurrency limit reached; retry shortly.")
+            })
     }
 }
 
-pub(super) struct GatewayScanPermit(&'static GatewayScanGate);
+pub(crate) struct GatewayScanPermit(Option<&'static GatewayScanGate>);
 
 impl Drop for GatewayScanPermit {
     fn drop(&mut self) {
-        let mut guard = self
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.in_flight = guard.in_flight.saturating_sub(1);
-        self.0.cvar.notify_all();
+        if let Some(gate) = self.0 {
+            gate.in_flight
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
     }
 }
 
-pub(super) fn acquire_gateway_scan_permit() -> Result<GatewayScanPermit, RpcError> {
+thread_local! {
+    static GATEWAY_PERMIT_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn gateway_scan_gate() -> &'static GatewayScanGate {
     static GATE: GatewayScanGate = GatewayScanGate::new();
-    GATE.acquire(
-        MAX_CONCURRENT_GATEWAY_SCANS,
-        MAX_QUEUED_GATEWAY_SCANS,
-        GATEWAY_SCAN_WAIT_TIMEOUT,
-    )
+    &GATE
+}
+
+/// Non-blocking try-acquire for heavy aggregate/directory scans (`gateway_balances`,
+/// `account_currencies`, `noripple_check`). Immediately returns `RpcError::too_busy`
+/// when `MAX_CONCURRENT_GATEWAY_SCANS` are already in flight.
+pub(crate) fn try_acquire_gateway_scan_permit() -> Result<GatewayScanPermit, RpcError> {
+    gateway_scan_gate().try_acquire(MAX_CONCURRENT_GATEWAY_SCANS)
+}
+
+/// Runs `f` on the current thread while holding an optional pre-acquired
+/// [`GatewayScanPermit`], preventing nested `acquire_gateway_scan_permit()` calls on
+/// the same thread from double-acquiring a permit.
+pub(crate) fn with_optional_gateway_scan_permit<R>(
+    permit: Option<GatewayScanPermit>,
+    f: impl FnOnce() -> R,
+) -> R {
+    let Some(_permit) = permit else {
+        return f();
+    };
+    struct ResetHeld(bool);
+    impl Drop for ResetHeld {
+        fn drop(&mut self) {
+            GATEWAY_PERMIT_HELD.with(|c| c.set(self.0));
+        }
+    }
+    let prev = GATEWAY_PERMIT_HELD.with(|c| {
+        let old = c.get();
+        c.set(true);
+        old
+    });
+    let _reset = ResetHeld(prev);
+    f()
+}
+
+pub(super) fn acquire_gateway_scan_permit() -> Result<GatewayScanPermit, RpcError> {
+    if GATEWAY_PERMIT_HELD.with(std::cell::Cell::get) {
+        return Ok(GatewayScanPermit(None));
+    }
+    try_acquire_gateway_scan_permit()
+}
+
+/// Iterates an owner directory on an [`OpenView`] using [`OpenView::read_uncached`] so
+/// large open-ledger scans never pollute or OOM `OpenView::read_cache`.
+pub(super) fn dir_for_each_uncached<F>(
+    view: &OpenView,
+    root: &Keylet,
+    mut f: F,
+) -> Result<(), xrpl_tx_engine::TxEngineError>
+where
+    F: FnMut(&Hash256, &STObject) -> Result<bool, xrpl_tx_engine::TxEngineError>,
+{
+    let mut visited = HashSet::new();
+    let mut page = 0u64;
+    while visited.insert(page) {
+        let page_keylet = Keylet::page(root.key, page);
+        let Some(node) = view.read_uncached(&page_keylet)? else {
+            break;
+        };
+        if let Some(indexes) = node.get_vector256(&sf::INDEXES) {
+            for item_key in indexes {
+                if let Some(sle) = view.read_uncached(&Keylet::child(*item_key))? {
+                    if !f(item_key, &sle)? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let next_page = node.get_u64(&sf::INDEX_NEXT).unwrap_or(0);
+        if next_page == 0 {
+            break;
+        }
+        page = next_page;
+    }
+    Ok(())
 }
 
 /// High-throughput parallel `gateway_balances` directly over a lock-free Bonneville
@@ -1812,7 +1833,7 @@ pub(super) fn gateway_balances_from_snapshot(
 }
 
 pub(super) fn gateway_balances(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
-    gateway_balances_with_limit(view, params, MAX_AGGREGATE_SCAN_ENTRIES)
+    gateway_balances_with_limit(view, params, MAX_OPEN_VIEW_AGGREGATE_SCAN_ENTRIES)
 }
 
 pub(super) fn gateway_balances_with_limit(
@@ -1824,7 +1845,7 @@ pub(super) fn gateway_balances_with_limit(
     let hotwallets = parse_hotwallets(params)?;
     let _permit = acquire_gateway_scan_permit()?;
     if view
-        .read(&Keylet::account(&account))
+        .read_uncached(&Keylet::account(&account))
         .ok()
         .flatten()
         .is_none()
@@ -1835,7 +1856,7 @@ pub(super) fn gateway_balances_with_limit(
     let mut acc = GatewayBalancesAcc::default();
     let mut scanned = 0usize;
 
-    dir_for_each(view, &Keylet::owner_dir(&account), |_key, sle| {
+    dir_for_each_uncached(view, &Keylet::owner_dir(&account), |_key, sle| {
         scanned += 1;
         if scanned > max_scan_entries {
             return Ok(false);
@@ -2087,52 +2108,58 @@ mod tests {
     }
 
     #[test]
-    fn gateway_scan_gate_queues_burst_without_rejections() {
+    fn gateway_scan_gate_caps_concurrency_and_rejects_excess_with_too_busy() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static TEST_GATE: GatewayScanGate = GatewayScanGate::new();
         let active = Arc::new(AtomicUsize::new(0));
         let max_seen = Arc::new(AtomicUsize::new(0));
         let completed = Arc::new(AtomicUsize::new(0));
+        let busy = Arc::new(AtomicUsize::new(0));
         let mut handles = Vec::new();
-        for _ in 0..32 {
+        for _ in 0..16 {
             let active = Arc::clone(&active);
             let max_seen = Arc::clone(&max_seen);
             let completed = Arc::clone(&completed);
-            handles.push(std::thread::spawn(move || {
-                let _permit = TEST_GATE
-                    .acquire(4, 64, std::time::Duration::from_secs(5))
-                    .expect("burst caller should queue and succeed");
-                let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
-                max_seen.fetch_max(cur, Ordering::AcqRel);
-                std::thread::sleep(std::time::Duration::from_millis(5));
-                active.fetch_sub(1, Ordering::AcqRel);
-                completed.fetch_add(1, Ordering::AcqRel);
+            let busy = Arc::clone(&busy);
+            handles.push(std::thread::spawn(move || match TEST_GATE.try_acquire(4) {
+                Ok(_permit) => {
+                    let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
+                    max_seen.fetch_max(cur, Ordering::AcqRel);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    completed.fetch_add(1, Ordering::AcqRel);
+                }
+                Err(err) => {
+                    assert_eq!(err.error, "tooBusy");
+                    busy.fetch_add(1, Ordering::AcqRel);
+                }
             }));
         }
         for h in handles {
             h.join().unwrap();
         }
-        assert_eq!(completed.load(Ordering::Acquire), 32);
+        assert_eq!(
+            completed.load(Ordering::Acquire) + busy.load(Ordering::Acquire),
+            16
+        );
+        assert!(completed.load(Ordering::Acquire) >= 4);
         assert!(max_seen.load(Ordering::Acquire) <= 4);
     }
 
     #[test]
-    fn gateway_scan_gate_rejects_when_queue_full_or_timed_out() {
+    fn gateway_scan_gate_rejects_immediately_when_saturated() {
         static TEST_GATE_FULL: GatewayScanGate = GatewayScanGate::new();
-        let _p1 = TEST_GATE_FULL
-            .acquire(1, 0, std::time::Duration::from_millis(50))
-            .expect("first permit");
+        let p1 = TEST_GATE_FULL.try_acquire(1).expect("first permit");
         let err = TEST_GATE_FULL
-            .acquire(1, 0, std::time::Duration::from_millis(50))
+            .try_acquire(1)
             .err()
-            .expect("queue cap 0 must fail immediately when saturated");
-        assert!(err.message.contains("queue full"));
-
-        let err_timeout = TEST_GATE_FULL
-            .acquire(1, 1, std::time::Duration::from_millis(20))
-            .err()
-            .expect("waiter must time out when permit is held");
-        assert!(err_timeout.message.contains("concurrency limit"));
+            .expect("saturated gate must fail immediately");
+        assert_eq!(err.error, "tooBusy");
+        assert!(err.message.contains("concurrency limit"));
+        drop(p1);
+        let _p2 = TEST_GATE_FULL
+            .try_acquire(1)
+            .expect("permit available after drop");
     }
 
     #[test]
@@ -2245,12 +2272,48 @@ mod tests {
                 gateway_balances_from_snapshot(&header, &snap, true, &params)
             }));
         }
+        let mut ok_count = 0usize;
         for t in threads {
-            let val = t.join().unwrap().expect("incremental gateway_balances ok");
-            assert_eq!(val["obligations"]["USD"], "100");
+            match t.join().unwrap() {
+                Ok(val) => {
+                    assert_eq!(val["obligations"]["USD"], "100");
+                    ok_count += 1;
+                }
+                Err(err) => assert_eq!(err.error, "tooBusy"),
+            }
         }
+        assert!(ok_count >= 1);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gateway_scan_gate_try_acquire_fails_fast_with_too_busy_and_avoids_double_acquire() {
+        static TEST_GATE: GatewayScanGate = GatewayScanGate::new();
+        let p1 = TEST_GATE.try_acquire(2).expect("permit 1");
+        let p2 = TEST_GATE.try_acquire(2).expect("permit 2");
+        let t0 = std::time::Instant::now();
+        let err = TEST_GATE
+            .try_acquire(2)
+            .err()
+            .expect("saturated gate must fail immediately");
+        assert_eq!(err.error, "tooBusy");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(100),
+            "try_acquire must not block"
+        );
+        // Holding a permit via `with_optional_gateway_scan_permit` lets nested
+        // `acquire_gateway_scan_permit` succeed without consuming a second slot.
+        with_optional_gateway_scan_permit(Some(p1), || {
+            let nested = acquire_gateway_scan_permit().expect("nested acquire must reuse permit");
+            assert!(nested.0.is_none());
+        });
+        // `p1` was dropped when `with_optional_gateway_scan_permit` returned, freeing 1 slot.
+        let p3 = TEST_GATE
+            .try_acquire(2)
+            .expect("slot released after permit drop");
+        drop(p2);
+        drop(p3);
     }
 
     #[test]

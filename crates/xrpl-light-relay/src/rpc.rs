@@ -1299,12 +1299,10 @@ async fn try_lakehouse_state_rpc(
         "account_info" => {
             let unsupported = ws_req
                 .get("signer_lists")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
+                .is_some_and(|v| v != &serde_json::Value::Bool(false) && !v.is_null())
                 || ws_req
                     .get("queue")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                    .is_some_and(|v| v != &serde_json::Value::Bool(false) && !v.is_null());
             if unsupported {
                 return None;
             }
@@ -1412,12 +1410,13 @@ async fn try_lakehouse_state_rpc(
             if ws_req.get("type").is_some() {
                 return None;
             }
+            let binary = match ws_req.get("binary") {
+                None | Some(serde_json::Value::Null) => false,
+                Some(serde_json::Value::Bool(b)) => *b,
+                Some(_) => return None,
+            };
             let limit = clamped_limit(64);
             let marker = ws_req.get("marker");
-            let binary = ws_req
-                .get("binary")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
             match lh
                 .handle_ledger_data_rpc(seq, limit, marker, binary, tip_seq)
                 .await
@@ -1553,7 +1552,11 @@ async fn try_lakehouse_state_rpc(
         }
         "nft_info" => {
             let nft_id = ws_req.get("nft_id").and_then(|v| v.as_str())?;
-            let owner_hint = ws_req.get("owner").and_then(|v| v.as_str());
+            let owner_hint = match ws_req.get("owner") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(s)) => Some(s.as_str()),
+                Some(_) => return None,
+            };
             map_res(lh.handle_nft_info_rpc(nft_id, owner_hint, seq, tip_seq).await)
         }
         "nft_buy_offers" | "nft_sell_offers" => {
@@ -6640,5 +6643,40 @@ mod tests {
                 .await
                 .is_none()
         );
+        for req in [
+            serde_json::json!({ "command": "account_info", "account": acct, "ledger_index": cp_seq, "signer_lists": "true" }),
+            serde_json::json!({ "command": "account_info", "account": acct, "ledger_index": cp_seq, "queue": 1 }),
+        ] {
+            assert!(
+                try_lakehouse_state_rpc(&lh, "account_info", &req, cp_seq, tip_seq, &serde_json::json!(4))
+                    .await
+                    .is_none()
+            );
+        }
+        for bad_bin in [serde_json::json!("true"), serde_json::json!(1)] {
+            let req = serde_json::json!({
+                "command": "ledger_data",
+                "ledger_index": cp_seq,
+                "binary": bad_bin,
+            });
+            assert!(
+                try_lakehouse_state_rpc(&lh, "ledger_data", &req, cp_seq, tip_seq, &serde_json::json!(5))
+                    .await
+                    .is_none()
+            );
+        }
+        for bad_owner in [serde_json::json!(123), serde_json::json!(true)] {
+            let req = serde_json::json!({
+                "command": "nft_info",
+                "nft_id": "0008000000000000000000000000000000000000000000000000000000000000",
+                "ledger_index": cp_seq,
+                "owner": bad_owner,
+            });
+            assert!(
+                try_lakehouse_state_rpc(&lh, "nft_info", &req, cp_seq, tip_seq, &serde_json::json!(6))
+                    .await
+                    .is_none()
+            );
+        }
     }
 }
