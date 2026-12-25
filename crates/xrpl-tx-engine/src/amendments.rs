@@ -1428,7 +1428,7 @@ pub const EXTRA_KNOWN_AMENDMENTS: [AmendmentInfo; 18] = [
     AmendmentInfo {
         name: "fixCleanup3_6_0",
         id: feature_ids::FIX_CLEANUP3_6_0,
-        supported: true,
+        supported: false,
         default_vote: VoteBehavior::DefaultNo,
     },
     AmendmentInfo {
@@ -2344,5 +2344,20 @@ mod tests {
                 .as_bool()
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn unimplemented_fix_cleanup_3_6_0_is_marked_unsupported() {
+        let f360 = AmendmentRegistry::by_name("fixCleanup3_6_0").expect("fixCleanup3_6_0 entry");
+        assert!(!f360.supported);
+        assert_eq!(f360.default_vote, VoteBehavior::DefaultNo);
+
+        let f340 = AmendmentRegistry::by_name("fixCleanup3_4_0").expect("fixCleanup3_4_0 entry");
+        assert!(f340.supported);
+        let f350 = AmendmentRegistry::by_name("fixCleanup3_5_0").expect("fixCleanup3_5_0 entry");
+        assert!(f350.supported);
+
+        let amm11 = AmendmentRegistry::by_name("fixAMMv1_1").expect("fixAMMv1_1 entry");
+        assert_eq!(amm11.default_vote, VoteBehavior::Retired);
     }
 }

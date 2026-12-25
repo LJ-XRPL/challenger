@@ -158,11 +158,6 @@ impl Transactor for TrustSet {
             return TER::TerNoAccount;
         };
 
-        let b_set_auth = ctx.tx.is_flag(TF_SET_F_AUTH);
-        if b_set_auth && !sle.is_flag(LSF_REQUIRE_AUTH) {
-            return TER::TefNoAuthRequired;
-        }
-
         let Some(limit) = ctx.tx.get_amount(&sf::LIMIT_AMOUNT) else {
             return TER::TemBadLimit;
         };
@@ -174,20 +169,13 @@ impl Transactor for TrustSet {
             return TER::TemBadLimit;
         };
 
-        if acct == dst_acct {
-            return TER::TemDstIsSrc;
-        }
-
-        let Ok(Some(sle_dst)) = read_account(ctx.view, &dst_acct) else {
-            return TER::TecNoDst;
-        };
-
         let line_keylet = Keylet::ripple_state(&acct, &dst_acct, &currency);
         let existing_line = ctx.view.read(&line_keylet).ok().flatten();
         let line_exists = existing_line.is_some();
 
-        // Enforce granular TrustSet semantics (`TrustSet::checkGranularSemantics`):
-        // delegates without full tx-level TrustSet permission cannot create lines or change LimitAmount.
+        // Enforce granular TrustSet semantics (`TrustSet::checkGranularSemantics`) before
+        // `TrustSet::preclaim` checks, matching rippled's `Transactor::preclaim` call order
+        // (`checkPermission` runs before transactor `preclaim`).
         if let Some(delegate) = ctx.tx.get_account(&sf::DELEGATE) {
             let tx_perm = u32::from(TransactionType::TrustSet.as_u16()) + 1;
             let has_tx_perm = ctx
@@ -222,6 +210,19 @@ impl Transactor for TrustSet {
                 }
             }
         }
+
+        let b_set_auth = ctx.tx.is_flag(TF_SET_F_AUTH);
+        if b_set_auth && !sle.is_flag(LSF_REQUIRE_AUTH) {
+            return TER::TefNoAuthRequired;
+        }
+
+        if acct == dst_acct {
+            return TER::TemDstIsSrc;
+        }
+
+        let Ok(Some(sle_dst)) = read_account(ctx.view, &dst_acct) else {
+            return TER::TecNoDst;
+        };
 
         if sle_dst.is_flag(LSF_DISALLOW_INCOMING_TRUSTLINE) && !line_exists {
             return TER::TecNoPermission;
@@ -616,5 +617,93 @@ impl Transactor for TrustSet {
             }
             Ok(ter)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::amendments::Rules;
+    use crate::fees::FeeSettings;
+    use crate::flags::ApplyFlags;
+    use crate::helpers::create_account_root;
+    use crate::tx::TransactionEngine;
+    use crate::view::OpenView;
+    use xrpl_codec::{Currency, LedgerEntryType, STObject};
+    use xrpl_crypto::{KeyType, Seed};
+
+    /// MEDIUM #12: Delegated `TrustSet` with a missing issuer returns `TerNoDelegatePermission`
+    /// (not `TecNoDst`), matching rippled's `checkPermission` -> `checkGranularSemantics` order.
+    #[test]
+    fn delegated_trust_set_missing_issuer_returns_ter_no_delegate_permission() {
+        let alice = Seed::from_bytes([41u8; 16])
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap()
+            .0
+            .account_id();
+        let (del_apk, _) = Seed::from_bytes([42u8; 16])
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap();
+        let delegate = del_apk.account_id();
+        let missing_issuer = Seed::from_bytes([43u8; 16])
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap()
+            .0
+            .account_id();
+
+        let rules = Rules::from_ids([feature_ids::PERMISSION_DELEGATION_V1_1]);
+        let mut view = OpenView::genesis(rules, FeeSettings::default(), false);
+        view.raw_insert(
+            Keylet::account(&alice).key,
+            &create_account_root(alice, 100_000_000, 1).unwrap(),
+        )
+        .unwrap();
+        view.raw_insert(
+            Keylet::account(&delegate).key,
+            &create_account_root(delegate, 100_000_000, 1).unwrap(),
+        )
+        .unwrap();
+
+        // Delegate holds granular TrustlineAuthorize (65537), not full TrustSet.
+        let mut perm = STObject::new();
+        perm.set_u32(sf::PERMISSION_VALUE, 65537).unwrap();
+        let mut del_sle = STObject::new();
+        del_sle
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Delegate.as_u16())
+            .unwrap();
+        del_sle.set_u32(sf::FLAGS, 0).unwrap();
+        del_sle.set_account(sf::ACCOUNT, alice).unwrap();
+        del_sle.set_account(sf::AUTHORIZE, delegate).unwrap();
+        del_sle
+            .set_array(
+                sf::PERMISSIONS,
+                xrpl_codec::STArray(vec![(sf::PERMISSION, perm)]),
+            )
+            .unwrap();
+        del_sle.set_u64(sf::OWNER_NODE, 0).unwrap();
+        view.raw_insert(Keylet::delegate(&alice, &delegate).key, &del_sle)
+            .unwrap();
+
+        let usd = Currency::from_iso("USD").unwrap();
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::TrustSet.as_u16())
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, alice).unwrap();
+        tx.set_account(sf::DELEGATE, delegate).unwrap();
+        tx.set_amount(
+            sf::LIMIT_AMOUNT,
+            STAmount::iou(100, 0, usd, missing_issuer).unwrap(),
+        )
+        .unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(10).unwrap()).unwrap();
+        tx.set_u32(sf::FLAGS, crate::flags::TF_SET_F_AUTH).unwrap();
+        tx.set_vl(sf::SIGNING_PUB_KEY, del_apk.0.as_bytes().to_vec())
+            .unwrap();
+
+        let res = TransactionEngine::new()
+            .apply(&mut view, &tx, ApplyFlags::PREVERIFIED_SIG)
+            .unwrap();
+        assert_eq!(res.ter, TER::TerNoDelegatePermission);
     }
 }

@@ -787,12 +787,22 @@ impl NodeRuntime {
                 let _ = reply.send(res);
             }
             NodeCommand::SubmitBatchPreverified { items, reply } => {
-                let res = if self.bootstrap.is_some() {
-                    Err(RpcError::lgr_not_found("Waiting for the bootstrap ledger"))
+                if self.bootstrap.is_some() {
+                    let _ = reply.send(Err(RpcError::lgr_not_found(
+                        "Waiting for the bootstrap ledger",
+                    )));
                 } else {
-                    self.handle_submit_batch_preverified(items).await
-                };
-                let _ = reply.send(res);
+                    let total = items.len();
+                    let batch = crate::node::PendingSubmitBatch {
+                        total,
+                        remaining: std::collections::VecDeque::from(items),
+                        results: Vec::with_capacity(total),
+                        accepted_count: 0,
+                        applied_count: 0,
+                        reply,
+                    };
+                    self.step_submit_batch(batch).await;
+                }
             }
             NodeCommand::Feature { params, reply } => {
                 let _ = reply.send(self.handle_feature_rpc(&params));
@@ -2210,17 +2220,14 @@ impl NodeRuntime {
         }))
     }
 
-    async fn handle_submit_batch_preverified(
-        &mut self,
-        items: Vec<Result<PreverifiedSubmit, RpcError>>,
-    ) -> Result<Value, RpcError> {
-        let total = items.len();
-        let mut results = Vec::with_capacity(total);
-        let mut accepted_count = 0usize;
-        let mut applied_count = 0usize;
+    pub(crate) async fn step_submit_batch(&mut self, mut batch: crate::node::PendingSubmitBatch) {
         let max_open = self.effective_max_open_txs();
+        let take = batch.remaining.len().min(crate::node::TX_BATCH_SLICE_CAP);
 
-        for item in items {
+        for _ in 0..take {
+            let Some(item) = batch.remaining.pop_front() else {
+                break;
+            };
             let admit_current_round = self.engine.phase() == xrpl_consensus::ConsensusPhase::Open;
             let submit = match item {
                 Ok(s) => s,
@@ -2234,7 +2241,7 @@ impl NodeRuntime {
                     if let Some(code) = e.code {
                         entry["error_code"] = json!(code);
                     }
-                    results.push(entry);
+                    batch.results.push(entry);
                     continue;
                 }
             };
@@ -2248,7 +2255,7 @@ impl NodeRuntime {
             } = submit;
 
             if xrpl_tx_engine::is_pseudo_tx(&tx_obj) {
-                results.push(json!({
+                batch.results.push(json!({
                     "hash": tx_id.to_string(),
                     "error": "invalidTransaction",
                     "error_message": "Pseudo-transactions cannot be submitted via RPC.",
@@ -2266,7 +2273,7 @@ impl NodeRuntime {
                 } else {
                     TER::TelLocalError
                 };
-                results.push(json!({
+                batch.results.push(json!({
                     "hash": tx_id.to_string(),
                     "engine_result": ter.token(),
                     "engine_result_code": ter.code(),
@@ -2289,7 +2296,7 @@ impl NodeRuntime {
             let apply_res = match self.admit_transaction(tx_id, &raw_tx, &tx_obj, apply_flags) {
                 Ok(r) => r,
                 Err(e) => {
-                    results.push(json!({
+                    batch.results.push(json!({
                         "hash": tx_id.to_string(),
                         "error": "invalidTransaction",
                         "error_message": format!("Execution error: {e}"),
@@ -2330,12 +2337,12 @@ impl NodeRuntime {
             }
             let accepted = apply_res.applied || broadcast || kept;
             if accepted {
-                accepted_count += 1;
+                batch.accepted_count += 1;
             }
             if apply_res.applied {
-                applied_count += 1;
+                batch.applied_count += 1;
             }
-            results.push(json!({
+            batch.results.push(json!({
                 "hash": tx_id.to_string(),
                 "engine_result": apply_res.ter.token(),
                 "engine_result_code": apply_res.ter.code(),
@@ -2344,15 +2351,20 @@ impl NodeRuntime {
             }));
         }
 
+        if !batch.remaining.is_empty() {
+            self.pending_submit_batches.push_back(batch);
+            return;
+        }
+
         let (val_seq, _) = self.ledger_mgr.validated();
-        Ok(json!({
+        let _ = batch.reply.send(Ok(json!({
             "status": "success",
-            "total": total,
-            "accepted": accepted_count,
-            "applied": applied_count,
+            "total": batch.total,
+            "accepted": batch.accepted_count,
+            "applied": batch.applied_count,
             "validated_ledger_index": val_seq,
-            "results": results,
-        }))
+            "results": batch.results,
+        })));
     }
 
     fn handle_feature_rpc(&mut self, params: &Value) -> Result<Value, RpcError> {

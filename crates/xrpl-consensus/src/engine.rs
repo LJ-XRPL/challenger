@@ -859,9 +859,11 @@ impl ConsensusEngine {
             return Err(ConsensusError::UntrustedValidator(canonical_peer_id));
         }
 
-        // 2. Reject wildly skewed proposal close_times before verifying or relaying.
-        if peer_pos.proposal.close_time != 0
-            && !peer_pos.proposal.is_bow_out()
+        // 2. Reject wildly skewed proposal close_times (preserving `close_time == 0`,
+        //    which is the XRPL protocol sentinel for close-time disagreement; `close_time == 0`
+        //    is excluded from `preferred_ledger_from_proposals` so it cannot drive WrongLedger).
+        if !peer_pos.proposal.is_bow_out()
+            && peer_pos.proposal.close_time != 0
             && peer_pos.proposal.close_time.abs_diff(now_s) > MAX_PROPOSAL_CLOSE_TIME_SKEW_S
         {
             return Err(ConsensusError::InvalidProposal(
@@ -880,10 +882,22 @@ impl ConsensusEngine {
         let peer_id = canonical_peer_id;
 
         let recent = self.recent_peer_positions.entry(peer_id).or_default();
-        if recent.len() >= MAX_RECENT_PROPOSALS_PER_PEER {
-            recent.pop_front();
+        let dominated_or_dup = recent.iter().any(|existing| {
+            existing.suppression_id() == peer_pos.suppression_id()
+                || (existing.proposal.prev_ledger == peer_pos.proposal.prev_ledger
+                    && ((existing.proposal.position == peer_pos.proposal.position
+                        && existing.proposal.propose_seq == peer_pos.proposal.propose_seq
+                        && existing.proposal.close_time == peer_pos.proposal.close_time)
+                        || (!peer_pos.proposal.is_bow_out()
+                            && (existing.proposal.close_time, existing.proposal.propose_seq)
+                                > (peer_pos.proposal.close_time, peer_pos.proposal.propose_seq))))
+        });
+        if !dominated_or_dup {
+            if recent.len() >= MAX_RECENT_PROPOSALS_PER_PEER {
+                recent.pop_front();
+            }
+            recent.push_back(peer_pos.clone());
         }
-        recent.push_back(peer_pos.clone());
 
         let mut actions = Vec::new();
         if self.peer_proposal_internal(now_s, peer_pos.clone(), &mut actions) {
@@ -1481,15 +1495,47 @@ impl ConsensusEngine {
             if self_id == Some(peer_id) || !self.validation_tracker.is_effective_trusted(&peer_id) {
                 continue;
             }
-            // Select the highest-ordered proposal for this peer (by `(time_seen, propose_seq)`),
-            // so out-of-order stale proposals cannot supersede a newer position or mask a bow-out.
-            let Some(latest) = history
-                .iter()
-                .max_by_key(|p| (p.proposal.time_seen, p.proposal.propose_seq))
-            else {
+            // Select the highest-ordered proposal for this peer by
+            // `(close_time, known_ledger_seq, propose_seq)` rather than arrival time (`time_seen`),
+            // so replayed older proposals cannot supersede newer positions while subsecond rounds
+            // sharing the same 1-second `close_time` still advance cleanly by `known_ledger_seq`.
+            let Some(latest) = history.iter().max_by_key(|p| {
+                let known_seq = self
+                    .validation_tracker
+                    .get_ledger(&p.proposal.prev_ledger)
+                    .map(|h| h.ledger_seq)
+                    .unwrap_or(0);
+                let non_bow_order = if p.proposal.is_bow_out() { 0u32 } else { 1u32 };
+                (
+                    p.proposal.close_time,
+                    known_seq,
+                    non_bow_order,
+                    p.proposal.propose_seq,
+                )
+            }) else {
                 continue;
             };
-            if latest.proposal.is_bow_out() || latest.proposal.is_stale(peer_cutoff) {
+            let bowed_out_same_ledger = history.iter().any(|p| {
+                p.proposal.prev_ledger == latest.proposal.prev_ledger
+                    && p.proposal.is_bow_out()
+                    && p.proposal.close_time >= latest.proposal.close_time
+            });
+            if latest.proposal.is_bow_out()
+                || bowed_out_same_ledger
+                || latest.proposal.close_time == 0
+                || latest.proposal.is_stale(peer_cutoff)
+                || latest.proposal.close_time <= peer_cutoff
+            {
+                continue;
+            }
+            if latest.proposal.prev_ledger != self.prev_ledger_id
+                && self
+                    .validation_tracker
+                    .get_ledger(&latest.proposal.prev_ledger)
+                    .is_none()
+                && self.prev_ledger.close_time > 0
+                && latest.proposal.close_time < self.prev_ledger.close_time
+            {
                 continue;
             }
             *counts.entry(latest.proposal.prev_ledger).or_insert(0) += 1;
@@ -1559,8 +1605,16 @@ impl ConsensusEngine {
                 .map(|h| h.ledger_seq);
             let no_newer_validated = match (net_seq, proposal_seq) {
                 (Some(v_seq), Some(p_seq)) => p_seq > v_seq && p_seq > self.validated_seq,
-                (Some(_), None) => {
+                (Some(v_seq), None) => {
+                    // Use the unknown-ledger proposal fallback only when validation quorum
+                    // is genuinely missing on `prev_ledger`.
                     (net_lgr == self.prev_ledger_id || net_lgr == self.prev_ledger.hash256())
+                        && self.prev_ledger.ledger_seq > self.validated_seq
+                        && !self.validation_tracker.is_quorum_met(&self.prev_ledger_id)
+                        && !self
+                            .validation_tracker
+                            .is_quorum_met(&self.prev_ledger.hash256())
+                        && v_seq <= self.prev_ledger.ledger_seq
                         && self
                             .validation_tracker
                             .get_nodes_after(&self.prev_ledger, &self.prev_ledger_id)
@@ -4563,6 +4617,163 @@ mod tests {
                 .iter()
                 .map(|e| (e.mode(), e.prev_ledger().ledger_seq, e.validated_ledger()))
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn replayed_proposals_do_not_push_proposing_validator_to_wrong_ledger() {
+        let keys: Vec<_> = (0..5)
+            .map(|i| make_key(&format!("replay-guard-{i}")))
+            .collect();
+        let unl: Vec<_> = keys.iter().map(|(pk, _)| *pk).collect();
+        let start_s = 80_000u32;
+
+        let mut l10 = make_genesis();
+        l10.ledger_seq = 10;
+        l10.validated = true;
+        l10.close_time = start_s;
+        l10.hash = xrpl_crypto::sha512_half(b"replay-guard-l10");
+
+        let mut engine = ConsensusEngine::new(
+            ConsensusConfig {
+                validator_keys: Some(keys[0].clone()),
+                parms: ConsensusParms::rippled_modern(),
+                trusted_unl: unl,
+                proposing: true,
+                require_trusted_proposals: true,
+                validation_cookie: 77,
+                quorum_override: None,
+            },
+            l10.clone(),
+            start_s,
+            0,
+        );
+        let _ = engine.start_round(start_s, 1_000, l10.hash256(), l10.clone(), &[], true);
+        assert_eq!(engine.mode(), ConsensusMode::Proposing);
+
+        // Give l10 full validation quorum from 4/5 validators.
+        for &(ref pk, ref sk) in &keys[1..5] {
+            let mut val = SignedValidation::build_and_sign(
+                &ValidationPayload {
+                    ledger_seq: 10,
+                    ledger_hash: l10.hash256(),
+                    signing_time: start_s,
+                    is_full: true,
+                    consensus_hash: None,
+                    close_time: Some(start_s),
+                    cookie: Some(77),
+                    validated_hash: None,
+                    load_fee: None,
+                    server_version: None,
+                    base_fee_drops: None,
+                    reserve_base_drops: None,
+                    reserve_increment_drops: None,
+                    amendments: None,
+                },
+                pk,
+                sk,
+            )
+            .unwrap();
+            val.seen_time = start_s;
+            let _ = engine.peer_validation(start_s, val).unwrap();
+        }
+
+        let empty_tx = TxSet::new().id();
+        let unknown_old_hash = Hash256(xrpl_crypto::sha512_half(b"replay-guard-old-unknown"));
+
+        // 1. Legitimate current-round proposals on l10 from peers 1..=3.
+        for &(ref pk, ref sk) in &keys[1..=3] {
+            let prop = Proposal::new_initial(pk.node_id(), l10.hash256(), empty_tx, start_s, start_s);
+            let signed = PeerProposal::sign_new(prop, pk, sk).unwrap();
+            let _ = engine.peer_proposal(start_s, signed).unwrap();
+        }
+
+        // 2. Attacker replays 3 proposals on an unknown ledger with `close_time == 0`
+        //    and with an older `close_time` (`start_s - 30`) at `now_s = start_s + 2`.
+        let replay_now = start_s + 2;
+        for &(ref pk, ref sk) in &keys[1..=3] {
+            let zero_ct = Proposal::new_initial(pk.node_id(), unknown_old_hash, empty_tx, 0, replay_now);
+            let signed_zero = PeerProposal::sign_new(zero_ct, pk, sk).unwrap();
+            let _ = engine.peer_proposal(replay_now, signed_zero).unwrap();
+
+            let older_ct = Proposal::new_initial(
+                pk.node_id(),
+                unknown_old_hash,
+                empty_tx,
+                start_s - 30,
+                replay_now,
+            );
+            let signed_older = PeerProposal::sign_new(older_ct, pk, sk).unwrap();
+            let _ = engine.peer_proposal(replay_now, signed_older).unwrap();
+        }
+
+        let _ = engine.timer_entry(replay_now, 3_000);
+        assert_eq!(
+            engine.mode(),
+            ConsensusMode::Proposing,
+            "replayed proposals (close_time == 0 or older close_time) must not push Proposing validator to WrongLedger"
+        );
+        assert_eq!(engine.prev_ledger_id(), l10.hash256());
+
+        // 3. Even if peers had no prior proposals in `recent_peer_positions` and 3 peers
+        //    send proposals on an unknown ledger with `close_time == replay_now`, validation
+        //    quorum on `l10` is present, so unknown-ledger fallback must NOT push to WrongLedger.
+        let mut fresh_engine = ConsensusEngine::new(
+            ConsensusConfig {
+                validator_keys: Some(keys[0].clone()),
+                parms: ConsensusParms::rippled_modern(),
+                trusted_unl: keys.iter().map(|(pk, _)| *pk).collect(),
+                proposing: true,
+                require_trusted_proposals: true,
+                validation_cookie: 77,
+                quorum_override: None,
+            },
+            l10.clone(),
+            start_s,
+            0,
+        );
+        let _ = fresh_engine.start_round(start_s, 1_000, l10.hash256(), l10.clone(), &[], true);
+        for &(ref pk, ref sk) in &keys[1..5] {
+            let mut val = SignedValidation::build_and_sign(
+                &ValidationPayload {
+                    ledger_seq: 10,
+                    ledger_hash: l10.hash256(),
+                    signing_time: start_s,
+                    is_full: true,
+                    consensus_hash: None,
+                    close_time: Some(start_s),
+                    cookie: Some(77),
+                    validated_hash: None,
+                    load_fee: None,
+                    server_version: None,
+                    base_fee_drops: None,
+                    reserve_base_drops: None,
+                    reserve_increment_drops: None,
+                    amendments: None,
+                },
+                pk,
+                sk,
+            )
+            .unwrap();
+            val.seen_time = start_s;
+            let _ = fresh_engine.peer_validation(start_s, val).unwrap();
+        }
+        for &(ref pk, ref sk) in &keys[1..=3] {
+            let prop = Proposal::new_initial(
+                pk.node_id(),
+                unknown_old_hash,
+                empty_tx,
+                replay_now,
+                replay_now,
+            );
+            let signed = PeerProposal::sign_new(prop, pk, sk).unwrap();
+            let _ = fresh_engine.peer_proposal(replay_now, signed).unwrap();
+        }
+        let _ = fresh_engine.timer_entry(replay_now, 3_000);
+        assert_eq!(
+            fresh_engine.mode(),
+            ConsensusMode::Proposing,
+            "unknown-ledger fallback must not trigger when validation quorum on prev_ledger is present"
         );
     }
 }

@@ -465,60 +465,77 @@ impl AmmLiquidity {
                 return Ok(None);
             }
         }
-        if self.amm_ctx.multi_path() {
-            let Some((in_amt, out_amt)) = self.generate_fib_seq_offer(&bal_in, &bal_out)? else {
-                return Ok(None);
-            };
-            let q = Quality::from_amounts(&out_amt, &in_amt);
-            if let Some(cq) = clob_quality {
-                if !q.is_at_least(cq) {
+        let offer = match (|| -> Result<Option<AmmOffer>, TxEngineError> {
+            if self.amm_ctx.multi_path() {
+                let Some((in_amt, out_amt)) = self.generate_fib_seq_offer(&bal_in, &bal_out)?
+                else {
                     return Ok(None);
+                };
+                let q = Quality::from_amounts(&out_amt, &in_amt);
+                if let Some(cq) = clob_quality {
+                    if !q.is_at_least(cq) {
+                        return Ok(None);
+                    }
+                }
+                return Ok(Some(AmmOffer {
+                    amm_account: self.amm_account,
+                    trading_fee: self.trading_fee,
+                    fix_amm_v1_1: self.fix_amm_v1_1,
+                    bal_in,
+                    bal_out,
+                    in_amt,
+                    out_amt,
+                    quality: q,
+                    amm_ctx: self.amm_ctx.clone(),
+                }));
+            }
+            let Some(cq) = clob_quality else {
+                return self.max_offer(&bal_in, &bal_out);
+            };
+            let cq_rate = cq.rate()?;
+            if let Some((in_amt, out_amt)) = change_spot_price_quality(
+                &bal_in,
+                &bal_out,
+                cq.0,
+                &cq_rate,
+                self.trading_fee,
+                self.fix_amm_v1_1,
+            )? {
+                return Ok(Some(AmmOffer {
+                    amm_account: self.amm_account,
+                    trading_fee: self.trading_fee,
+                    fix_amm_v1_1: self.fix_amm_v1_1,
+                    bal_in,
+                    bal_out,
+                    in_amt,
+                    out_amt,
+                    quality: Quality::from_amounts(&out_amt, &in_amt),
+                    amm_ctx: self.amm_ctx.clone(),
+                }));
+            }
+            if view.rules().enabled(&feature_ids::FIX_AM_MV1_2) {
+                if let Some(max_amm) = self.max_offer(&bal_in, &bal_out)? {
+                    // Match `rippled` `AMMLiquidity::getOffer`: compare `Quality{maxAMMOffer->amount()}`
+                    // (actual swap amounts including trading fee), NOT `max_amm.quality` (spot balances).
+                    let max_amm_q = Quality::from_amounts(&max_amm.out_amt, &max_amm.in_amt);
+                    if max_amm_q.is_better_than(cq) {
+                        return Ok(Some(max_amm));
+                    }
                 }
             }
-            return Ok(Some(AmmOffer {
-                amm_account: self.amm_account,
-                trading_fee: self.trading_fee,
-                fix_amm_v1_1: self.fix_amm_v1_1,
-                bal_in,
-                bal_out,
-                in_amt,
-                out_amt,
-                quality: q,
-                amm_ctx: self.amm_ctx.clone(),
-            }));
-        }
-        let Some(cq) = clob_quality else {
-            return self.max_offer(&bal_in, &bal_out);
+            Ok(None)
+        })() {
+            Ok(o) => o,
+            Err(TxEngineError::Codec(_)) => return Ok(None),
+            Err(e) => return Err(e),
         };
-        let cq_rate = cq.rate()?;
-        if let Some((in_amt, out_amt)) = change_spot_price_quality(
-            &bal_in,
-            &bal_out,
-            cq.0,
-            &cq_rate,
-            self.trading_fee,
-            self.fix_amm_v1_1,
-        )? {
-            return Ok(Some(AmmOffer {
-                amm_account: self.amm_account,
-                trading_fee: self.trading_fee,
-                fix_amm_v1_1: self.fix_amm_v1_1,
-                bal_in,
-                bal_out,
-                in_amt,
-                out_amt,
-                quality: Quality::from_amounts(&out_amt, &in_amt),
-                amm_ctx: self.amm_ctx.clone(),
-            }));
-        }
-        if view.rules().enabled(&feature_ids::FIX_AM_MV1_2) {
-            if let Some(max_amm) = self.max_offer(&bal_in, &bal_out)? {
-                // Match `rippled` `AMMLiquidity::getOffer`: compare `Quality{maxAMMOffer->amount()}`
-                // (actual swap amounts including trading fee), NOT `max_amm.quality` (spot balances).
-                let max_amm_q = Quality::from_amounts(&max_amm.out_amt, &max_amm.in_amt);
-                if max_amm_q.is_better_than(cq) {
-                    return Ok(Some(max_amm));
-                }
+        if let Some(ofr) = offer {
+            if !ofr.in_amt.is_zero()
+                && !ofr.in_amt.is_negative()
+                && !ofr.out_amt.is_zero()
+                && !ofr.out_amt.is_negative()
+            {
+                return Ok(Some(ofr));
             }
         }
         Ok(None)
@@ -1440,7 +1457,7 @@ impl BookStep {
                 }
             }
 
-            if adj_ofr_out.is_zero() || adj_ofr_out.is_negative() {
+            if mpt_v2 && (adj_ofr_out.is_zero() || adj_ofr_out.is_negative()) {
                 return Ok(false);
             }
 
@@ -1458,7 +1475,10 @@ impl BookStep {
                 ofr_out_rate,
             )?;
 
-            if fully_consumed {
+            if offer_capped && !fully_consumed {
+                continue_stepping = false;
+            }
+            if fully_consumed || continue_stepping {
                 if let ActiveOffer::Clob {
                     offer_key,
                     offer_sle,
@@ -1467,8 +1487,6 @@ impl BookStep {
                 {
                     *pending_delete = Some((offer_key, offer_sle));
                 }
-            } else if offer_capped {
-                continue_stepping = false;
             }
             Ok(continue_stepping)
         };
@@ -1891,5 +1909,423 @@ impl BookStep {
         self.cache_in = Some(total_in);
         self.cache_out = Some(total_out);
         Ok((total_in, total_out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::amendments::Rules;
+    use crate::directory::{book_dir_add, owner_dir_add};
+    use crate::fees::FeeSettings;
+    use crate::flags::{ApplyFlags, ASF_DEFAULT_RIPPLE, TF_PARTIAL_PAYMENT};
+    use crate::helpers::{account_holds, create_account_root};
+    use crate::tx::flow::flow;
+    use crate::tx::TransactionEngine;
+    use crate::view::OpenView;
+    use xrpl_codec::{STObject, TransactionType, MAX_IOU_EXP, MAX_IOU_MANTISSA, MIN_IOU_EXP, MIN_IOU_MANTISSA};
+    use xrpl_crypto::{KeyType, PublicKey, Seed};
+
+    fn kp(byte: u8) -> (PublicKey, AccountId) {
+        let (apk, _) = Seed::from_bytes([byte; 16])
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap();
+        let id = apk.account_id();
+        (apk.0, id)
+    }
+
+    fn kp_u32(idx: u32) -> (PublicKey, AccountId) {
+        let mut ent = [0u8; 16];
+        ent[0..4].copy_from_slice(&idx.to_be_bytes());
+        ent[15] = 0xAA;
+        let (apk, _) = Seed::from_bytes(ent)
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap();
+        let id = apk.account_id();
+        (apk.0, id)
+    }
+
+    fn add_account(view: &mut OpenView, acct: AccountId, drops: u64, flags: u32, xfer_rate: u32) {
+        let mut sle = create_account_root(acct, drops, 1).unwrap();
+        sle.set_u32(sf::FLAGS, flags).unwrap();
+        if xfer_rate != 0 {
+            sle.set_u32(sf::TRANSFER_RATE, xfer_rate).unwrap();
+        }
+        view.raw_insert(Keylet::account(&acct).key, &sle).unwrap();
+    }
+
+    fn add_trustline(
+        view: &mut OpenView,
+        holder: AccountId,
+        issuer: AccountId,
+        cur: Currency,
+        bal_holder: STAmount,
+        limit: STAmount,
+    ) {
+        let (low, high) = if holder < issuer {
+            (holder, issuer)
+        } else {
+            (issuer, holder)
+        };
+        let raw_bal = if holder < issuer {
+            bal_holder
+        } else {
+            bal_holder.neg()
+        };
+        let bal_sle = match raw_bal {
+            STAmount::Iou { value, currency, .. } => STAmount::Iou {
+                value,
+                currency,
+                issuer: AccountId::NO_ACCOUNT,
+            },
+            other => other,
+        };
+        let zero_lim = STAmount::iou(0, 0, cur, AccountId::NO_ACCOUNT).unwrap();
+        let (low_lim, high_lim) = if holder < issuer {
+            (limit, zero_lim)
+        } else {
+            (zero_lim, limit)
+        };
+        let mut sle = STObject::new();
+        sle.set_u16(
+            sf::LEDGER_ENTRY_TYPE,
+            LedgerEntryType::RippleState.as_u16(),
+        )
+        .unwrap();
+        sle.set_u32(sf::FLAGS, 0).unwrap();
+        sle.set_amount(sf::BALANCE, bal_sle).unwrap();
+        sle.set_amount(sf::LOW_LIMIT, low_lim).unwrap();
+        sle.set_amount(sf::HIGH_LIMIT, high_lim).unwrap();
+        sle.set_u64(sf::LOW_NODE, 0).unwrap();
+        sle.set_u64(sf::HIGH_NODE, 0).unwrap();
+        view.raw_insert(Keylet::ripple_state(&low, &high, &cur).key, &sle)
+            .unwrap();
+    }
+
+    fn insert_offer(
+        view: &mut OpenView,
+        owner: AccountId,
+        seq: u32,
+        taker_pays: STAmount,
+        taker_gets: STAmount,
+    ) {
+        let offer_k = Keylet::offer(&owner, seq);
+        let u_rate = STAmount::get_rate(&taker_gets, &taker_pays);
+        let book_base = Keylet::book(&taker_pays.issue(), &taker_gets.issue(), None);
+        let book_dir = Keylet::quality(&book_base, u_rate);
+
+        let mut sb = crate::view::Sandbox::new(view, ApplyFlags::NONE);
+        let owner_node = owner_dir_add(&mut sb, &owner, offer_k.key)
+            .unwrap()
+            .unwrap();
+        let book_node = book_dir_add(
+            &mut sb,
+            &book_dir,
+            offer_k.key,
+            &taker_pays.issue(),
+            &taker_gets.issue(),
+            u_rate,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let mut sle = STObject::new();
+        sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Offer.as_u16())
+            .unwrap();
+        sle.set_u32(sf::FLAGS, 0).unwrap();
+        sle.set_account(sf::ACCOUNT, owner).unwrap();
+        sle.set_u32(sf::SEQUENCE, seq).unwrap();
+        sle.set_amount(sf::TAKER_PAYS, taker_pays).unwrap();
+        sle.set_amount(sf::TAKER_GETS, taker_gets).unwrap();
+        sle.set_h256(sf::BOOK_DIRECTORY, book_dir.key).unwrap();
+        sle.set_u64(sf::BOOK_NODE, book_node).unwrap();
+        sle.set_u64(sf::OWNER_NODE, owner_node).unwrap();
+        sb.insert(offer_k.key, sle).unwrap();
+        let tx_stub = STObject::new();
+        sb.into_commit()
+            .apply_to_open_view(view, &tx_stub, offer_k.key, TER::TesSuccess, None)
+            .unwrap();
+    }
+
+    /// HIGH #7: Pre-MPTokensV2, a dust-funded front offer whose fee-clipped output rounds to 0
+    /// does not stop the book walk; the payment continues to the next funded offer.
+    #[test]
+    fn dust_funded_front_offer_with_transfer_fee_does_not_stop_book_walk_pre_v2() {
+        let (_, gw) = kp(1);
+        let (_, maker_dust) = kp(2);
+        let (_, maker_full) = kp(3);
+        let (alice_pk, alice) = kp(4);
+        let (_, bob) = kp(5);
+        let usd = Currency::from_iso("USD").unwrap();
+
+        let mut view = OpenView::genesis(Rules::empty(), FeeSettings::default(), false);
+        // Issuer sets 2x TransferRate so dividing MIN_IOU by 2 underflows to 0.
+        add_account(&mut view, gw, 100_000_000, ASF_DEFAULT_RIPPLE, 2_000_000_000);
+        add_account(&mut view, maker_dust, 1_000_000_000, 0, 0);
+        add_account(&mut view, maker_full, 1_000_000_000, 0, 0);
+        add_account(&mut view, alice, 1_000_000_000, 0, 0);
+        add_account(&mut view, bob, 1_000_000_000, 0, 0);
+
+        let lim = STAmount::iou(1_000, 0, usd, AccountId::NO_ACCOUNT).unwrap();
+        let dust_usd = STAmount::iou_from_u64(
+            MIN_IOU_MANTISSA,
+            i32::from(MIN_IOU_EXP),
+            false,
+            usd,
+            AccountId::NO_ACCOUNT,
+        )
+        .unwrap();
+        add_trustline(&mut view, maker_dust, gw, usd, dust_usd, lim);
+        add_trustline(
+            &mut view,
+            maker_full,
+            gw,
+            usd,
+            STAmount::iou(100, 0, usd, AccountId::NO_ACCOUNT).unwrap(),
+            lim,
+        );
+        add_trustline(
+            &mut view,
+            bob,
+            gw,
+            usd,
+            STAmount::iou(0, 0, usd, AccountId::NO_ACCOUNT).unwrap(),
+            lim,
+        );
+
+        // Front offer (dust-funded) and second offer (fully funded) at the same quality.
+        let pays = STAmount::xrp(10_000_000).unwrap();
+        let gets = STAmount::iou(10, 0, usd, gw).unwrap();
+        insert_offer(&mut view, maker_dust, 1, pays, gets);
+        insert_offer(&mut view, maker_full, 1, pays, gets);
+
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, alice).unwrap();
+        tx.set_account(sf::DESTINATION, bob).unwrap();
+        tx.set_amount(sf::AMOUNT, STAmount::iou(5, 0, usd, gw).unwrap())
+            .unwrap();
+        tx.set_amount(sf::SEND_MAX, STAmount::xrp(50_000_000).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(10).unwrap()).unwrap();
+        tx.set_vl(sf::SIGNING_PUB_KEY, alice_pk.as_bytes().to_vec())
+            .unwrap();
+
+        let res = TransactionEngine::new()
+            .apply(&mut view, &tx, ApplyFlags::PREVERIFIED_SIG)
+            .unwrap();
+        assert_eq!(res.ter, TER::TesSuccess);
+
+        let bob_usd = account_holds(
+            &crate::view::Sandbox::new(&view, ApplyFlags::NONE),
+            &bob,
+            &usd,
+            &gw,
+            FreezeHandling::IgnoreFreeze,
+            SpendableHandling::OnlyBalance,
+        )
+        .unwrap();
+        assert_eq!(bob_usd, STAmount::iou(5, 0, usd, gw).unwrap());
+    }
+
+    /// HIGH #8: 505 partially funded offers are each counted once (not twice) toward
+    /// `K_MAX_OFFERS_PER_STEP` (1000), so all 505 are consumed in a single payment.
+    #[test]
+    fn partially_funded_offers_counted_once_toward_step_limit() {
+        let (_, gw) = kp(10);
+        let (alice_pk, alice) = kp(11);
+        let (_, bob) = kp(12);
+        let usd = Currency::from_iso("USD").unwrap();
+
+        let mut view = OpenView::genesis(Rules::empty(), FeeSettings::default(), false);
+        add_account(&mut view, gw, 100_000_000, ASF_DEFAULT_RIPPLE, 0);
+        add_account(&mut view, alice, 10_000_000_000, 0, 0);
+        add_account(&mut view, bob, 100_000_000, 0, 0);
+
+        let big_lim = STAmount::iou(100_000, 0, usd, AccountId::NO_ACCOUNT).unwrap();
+        add_trustline(
+            &mut view,
+            bob,
+            gw,
+            usd,
+            STAmount::iou(0, 0, usd, AccountId::NO_ACCOUNT).unwrap(),
+            big_lim,
+        );
+
+        let n_offers: u32 = 505;
+        let pays = STAmount::xrp(10_000_000).unwrap();
+        let gets = STAmount::iou(10, 0, usd, gw).unwrap();
+        let half_usd = STAmount::iou(5, 0, usd, AccountId::NO_ACCOUNT).unwrap();
+
+        for i in 1..=n_offers {
+            let (_, maker) = kp_u32(i);
+            add_account(&mut view, maker, 100_000_000, 0, 0);
+            add_trustline(&mut view, maker, gw, usd, half_usd, big_lim);
+            insert_offer(&mut view, maker, 1, pays, gets);
+        }
+
+        let target_usd = STAmount::iou(i128::from(n_offers) * 5, 0, usd, gw).unwrap();
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, alice).unwrap();
+        tx.set_account(sf::DESTINATION, bob).unwrap();
+        tx.set_amount(sf::AMOUNT, target_usd).unwrap();
+        tx.set_amount(sf::SEND_MAX, STAmount::xrp(5_000_000_000).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(10).unwrap()).unwrap();
+        tx.set_u32(sf::FLAGS, TF_PARTIAL_PAYMENT).unwrap();
+        tx.set_vl(sf::SIGNING_PUB_KEY, alice_pk.as_bytes().to_vec())
+            .unwrap();
+
+        let res = TransactionEngine::new()
+            .apply(&mut view, &tx, ApplyFlags::PREVERIFIED_SIG)
+            .unwrap();
+        assert_eq!(res.ter, TER::TesSuccess);
+
+        let bob_usd = account_holds(
+            &crate::view::Sandbox::new(&view, ApplyFlags::NONE),
+            &bob,
+            &usd,
+            &gw,
+            FreezeHandling::IgnoreFreeze,
+            SpendableHandling::OnlyBalance,
+        )
+        .unwrap();
+        assert_eq!(bob_usd, target_usd);
+    }
+
+    /// HIGH #9: When an AMM pool hits arithmetic overflow in `get_offer`, `flow()` skips the
+    /// pool (`Ok(None)`) and still fills the CLOB instead of aborting with `TefException`.
+    #[test]
+    fn amm_overflow_skips_pool_instead_of_aborting() {
+        let (_, gw) = kp(20);
+        let (_, amm_acct) = kp(21);
+        let (_, maker) = kp(22);
+        let (_, alice) = kp(23);
+        let (_, bob) = kp(24);
+        let usd = Currency::from_iso("USD").unwrap();
+        let eur = Currency::from_iso("EUR").unwrap();
+
+        let rules = Rules::from_ids([feature_ids::AMM]);
+        let mut view = OpenView::genesis(rules, FeeSettings::default(), false);
+        add_account(&mut view, gw, 100_000_000, ASF_DEFAULT_RIPPLE, 0);
+        add_account(&mut view, amm_acct, 100_000_000, 0, 0);
+        add_account(&mut view, maker, 100_000_000, 0, 0);
+        add_account(&mut view, alice, 100_000_000, 0, 0);
+        add_account(&mut view, bob, 100_000_000, 0, 0);
+
+        let max_usd = STAmount::iou_from_u64(
+            MAX_IOU_MANTISSA,
+            i32::from(MAX_IOU_EXP),
+            false,
+            usd,
+            AccountId::NO_ACCOUNT,
+        )
+        .unwrap();
+        let max_eur = STAmount::iou_from_u64(
+            MAX_IOU_MANTISSA,
+            i32::from(MAX_IOU_EXP),
+            false,
+            eur,
+            AccountId::NO_ACCOUNT,
+        )
+        .unwrap();
+        let lim_usd = max_usd;
+        let lim_eur = max_eur;
+
+        // AMM pool holds max-exponent USD and EUR so `max_offer` / `swap_asset_out` overflows.
+        add_trustline(&mut view, amm_acct, gw, usd, max_usd, lim_usd);
+        add_trustline(&mut view, amm_acct, gw, eur, max_eur, lim_eur);
+
+        let usd_issue = Issue::Iou {
+            currency: usd,
+            issuer: gw,
+        };
+        let eur_issue = Issue::Iou {
+            currency: eur,
+            issuer: gw,
+        };
+        let amm_k = Keylet::amm(&usd_issue, &eur_issue);
+        let mut amm_sle = STObject::new();
+        amm_sle
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Amm.as_u16())
+            .unwrap();
+        amm_sle.set_account(sf::ACCOUNT, amm_acct).unwrap();
+        amm_sle.set_u16(sf::TRADING_FEE, 500).unwrap();
+        amm_sle.set_issue(sf::ASSET, usd_issue).unwrap();
+        amm_sle.set_issue(sf::ASSET2, eur_issue).unwrap();
+        amm_sle
+            .set_amount(
+                sf::LP_TOKEN_BALANCE,
+                STAmount::iou(1_000, 0, usd, amm_acct).unwrap(),
+            )
+            .unwrap();
+        view.raw_insert(amm_k.key, &amm_sle).unwrap();
+
+        // Alice holds 100 USD, maker offers 10 EUR for 10 USD, Bob trusts EUR.
+        add_trustline(
+            &mut view,
+            alice,
+            gw,
+            usd,
+            STAmount::iou(100, 0, usd, AccountId::NO_ACCOUNT).unwrap(),
+            lim_usd,
+        );
+        add_trustline(
+            &mut view,
+            maker,
+            gw,
+            usd,
+            STAmount::iou(0, 0, usd, AccountId::NO_ACCOUNT).unwrap(),
+            lim_usd,
+        );
+        add_trustline(
+            &mut view,
+            maker,
+            gw,
+            eur,
+            STAmount::iou(100, 0, eur, AccountId::NO_ACCOUNT).unwrap(),
+            lim_eur,
+        );
+        add_trustline(
+            &mut view,
+            bob,
+            gw,
+            eur,
+            STAmount::iou(0, 0, eur, AccountId::NO_ACCOUNT).unwrap(),
+            lim_eur,
+        );
+        insert_offer(
+            &mut view,
+            maker,
+            1,
+            STAmount::iou(10, 0, usd, gw).unwrap(),
+            STAmount::iou(10, 0, eur, gw).unwrap(),
+        );
+
+        let mut sb = crate::view::Sandbox::new(&view, ApplyFlags::NONE);
+        let mut psb = PaymentSandbox::new(&sb);
+        let rc = flow(
+            &mut psb,
+            STAmount::iou(10, 0, eur, gw).unwrap(),
+            alice,
+            bob,
+            None,
+            true,
+            false,
+            false,
+            OfferCrossing::No,
+            None,
+            Some(STAmount::iou(20, 0, usd, gw).unwrap()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(rc.ter, TER::TesSuccess);
+        assert_eq!(rc.actual_out, STAmount::iou(10, 0, eur, gw).unwrap());
+        psb.into_commit().apply_to_parent(&mut sb).unwrap();
     }
 }

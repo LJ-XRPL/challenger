@@ -25,6 +25,7 @@ use crate::invariants::{enforce_invariants, InvariantScope, TxInvariantCheck};
 use crate::keylet::Keylet;
 use crate::ter::TER;
 use crate::tx::is_pseudo_tx;
+use crate::tx_formats::{check_tx_format, is_common_tx_field};
 use crate::view::{ApplyResult, ApplyView, OpenView, ReadView, Sandbox};
 
 /// Stateless validation context (`rippled::PreflightContext`).
@@ -267,29 +268,6 @@ fn granular_permitted_flags(perm: u32) -> u32 {
         65548 => TF_UNIVERSAL | TF_MPT_UNLOCK,
         _ => 0,
     }
-}
-
-fn is_common_tx_field(f: &SField) -> bool {
-    *f == sf::TRANSACTION_TYPE
-        || *f == sf::FLAGS
-        || *f == sf::SOURCE_TAG
-        || *f == sf::ACCOUNT
-        || *f == sf::SEQUENCE
-        || *f == sf::PREVIOUS_TXN_ID
-        || *f == sf::LAST_LEDGER_SEQUENCE
-        || *f == sf::ACCOUNT_TXN_ID
-        || *f == sf::FEE
-        || *f == sf::OPERATION_LIMIT
-        || *f == sf::MEMOS
-        || *f == sf::SIGNING_PUB_KEY
-        || *f == sf::TICKET_SEQUENCE
-        || *f == sf::TXN_SIGNATURE
-        || *f == sf::SIGNERS
-        || *f == sf::NETWORK_ID
-        || *f == sf::DELEGATE
-        || *f == sf::SPONSOR
-        || *f == sf::SPONSOR_FLAGS
-        || *f == sf::SPONSOR_SIGNATURE
 }
 
 fn granular_allows_field(perm: u32, f: &SField) -> bool {
@@ -689,6 +667,11 @@ pub fn run_preflight<T: Transactor + ?Sized>(transactor: &T, ctx: &PreflightCont
         return feat_ter;
     }
 
+    let fmt_ter = check_tx_format(ctx.tx);
+    if !fmt_ter.is_tes_success() {
+        return fmt_ter;
+    }
+
     let pseudo = is_pseudo_tx(ctx.tx);
     if pseudo && (ctx.tx.flags() & TF_INNER_BATCH_TXN) != 0 {
         return TER::TemInvalidFlag;
@@ -796,6 +779,28 @@ pub fn run_preflight<T: Transactor + ?Sized>(transactor: &T, ctx: &PreflightCont
     let tx_pf = transactor.preflight(ctx);
     if !tx_pf.is_tes_success() {
         return tx_pf;
+    }
+
+    if matches!(
+        ctx.tx
+            .get_u16(&sf::TRANSACTION_TYPE)
+            .and_then(TransactionType::from_u16),
+        Some(
+            TransactionType::NFTokenCreateOffer
+                | TransactionType::NFTokenMint
+                | TransactionType::NFTokenAcceptOffer
+        )
+    ) {
+        if let Some(amt) = ctx.tx.get_amount(&sf::AMOUNT) {
+            if !amt.is_legal_net() {
+                return TER::TemBadAmount;
+            }
+        }
+        if let Some(bf) = ctx.tx.get_amount(&sf::NFTOKEN_BROKER_FEE) {
+            if !bf.is_legal_net() {
+                return TER::TemBadAmount;
+            }
+        }
     }
 
     // preflight2
@@ -2909,5 +2914,73 @@ mod tests {
             .get_vector256(&sf::INDEXES)
             .unwrap()
             .contains(&offer_k.key));
+    }
+
+    #[test]
+    fn tx_format_rejects_unexpected_field_on_account_set() {
+        let (pk, sk) = Seed::from_bytes([0x41; 16])
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let acct = pk.account_id();
+
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet.as_u16())
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, acct).unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(10).unwrap()).unwrap();
+        // NFTokenTaxon is not a valid AccountSet field.
+        tx.set_u32(sf::NFTOKEN_TAXON, 42).unwrap();
+        sign_transaction(&mut tx, &pk.0, sk.as_secret_key()).unwrap();
+
+        let rules = Rules::mainnet_defaults();
+        let ter = crate::preflight_tx(&rules, &tx, ApplyFlags::NONE, None, None);
+        assert_eq!(ter, TER::TemMalformed);
+
+        // Removing the unexpected field makes the AccountSet pass preflight.
+        tx.remove(&sf::NFTOKEN_TAXON);
+        tx.remove(&sf::TXN_SIGNATURE);
+        sign_transaction(&mut tx, &pk.0, sk.as_secret_key()).unwrap();
+        let ter_ok = crate::preflight_tx(&rules, &tx, ApplyFlags::NONE, None, None);
+        assert_eq!(ter_ok, TER::TesSuccess);
+    }
+
+    #[test]
+    fn nftoken_create_offer_oversized_xrp_amount_returns_tem_bad_amount() {
+        let (pk, sk) = Seed::from_bytes([0x42; 16])
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let acct = pk.account_id();
+
+        let mut tx = STObject::new();
+        tx.set_u16(
+            sf::TRANSACTION_TYPE,
+            TransactionType::NFTokenCreateOffer.as_u16(),
+        )
+        .unwrap();
+        tx.set_account(sf::ACCOUNT, acct).unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        tx.set_u32(sf::FLAGS, 1).unwrap(); // tfSellNFToken
+        tx.set_h256(sf::NFTOKEN_ID, Hash256([0x11; 32])).unwrap();
+        tx.set_amount(sf::AMOUNT, STAmount::xrp(K_MAX_NATIVE_N + 1).unwrap())
+            .unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(10).unwrap()).unwrap();
+        sign_transaction(&mut tx, &pk.0, sk.as_secret_key()).unwrap();
+
+        let rules = Rules::mainnet_defaults();
+        let ter = crate::preflight_tx(&rules, &tx, ApplyFlags::NONE, None, None);
+        assert_eq!(ter, TER::TemBadAmount);
+
+        // Also verify apply_transaction returns TemBadAmount (not TecInvariantFailed).
+        let mut view = OpenView::genesis(rules, FeeSettings::default(), false);
+        view.raw_insert(
+            Keylet::account(&acct).key,
+            &create_account_root(acct, 100_000_000, 1).unwrap(),
+        )
+        .unwrap();
+
+        let res = crate::apply_transaction(&mut view, tx, ApplyFlags::NONE).unwrap();
+        assert_eq!(res.ter, TER::TemBadAmount);
+        assert!(!res.applied);
     }
 }

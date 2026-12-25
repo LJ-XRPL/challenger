@@ -76,14 +76,20 @@ const MAX_SEEN_CACHE: usize = 16_384;
 const TELEMETRY_PUBLISH_INTERVAL_MS: u64 = 500;
 /// Maximum queued consensus-priority overlay events before shedding excess traffic.
 const MAX_CONSENSUS_OVERLAY_QUEUE: usize = 2048;
+/// Maximum queued bytes for consensus-priority overlay events before shedding.
+const MAX_CONSENSUS_OVERLAY_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum consecutive consensus overlay events processed before returning to `tokio::select!`.
 const MAX_CONSENSUS_OVERLAY_BURST: usize = 32;
 /// Maximum queued `LedgerData` replies (TxSet chunks & sync nodes) isolated from tx gossip.
 const MAX_LEDGER_DATA_OVERLAY_QUEUE: usize = 4096;
+/// Maximum queued bytes for `LedgerData` overlay events before shedding.
+const MAX_LEDGER_DATA_OVERLAY_QUEUE_BYTES: usize = 28 * 1024 * 1024;
 /// Maximum consecutive `LedgerData` replies processed before re-checking consensus ticks/messages.
 const MAX_LEDGER_DATA_OVERLAY_BURST: usize = 16;
 /// Maximum queued non-consensus bulk overlay events (`Transaction`, `GetLedger`, etc.) before shedding.
 const MAX_BULK_OVERLAY_QUEUE: usize = 4096;
+/// Maximum queued bytes for non-consensus bulk overlay events before shedding.
+const MAX_BULK_OVERLAY_QUEUE_BYTES: usize = 28 * 1024 * 1024;
 /// Maximum consecutive bulk overlay events processed before re-checking higher-priority lanes.
 const MAX_BULK_OVERLAY_BURST: usize = 16;
 /// Maximum transactions admitted to the open/deferred transaction pool per round.
@@ -449,9 +455,19 @@ impl ValidatorNode {
             compaction_in_flight: false,
             overlay,
             overlay_rx,
-            consensus_overlay_queue: VecDeque::new(),
-            ledger_data_overlay_queue: VecDeque::new(),
-            bulk_overlay_queue: VecDeque::new(),
+            consensus_overlay_queue: BoundedEventQueue::new(
+                MAX_CONSENSUS_OVERLAY_QUEUE,
+                MAX_CONSENSUS_OVERLAY_QUEUE_BYTES,
+            ),
+            ledger_data_overlay_queue: BoundedEventQueue::new(
+                MAX_LEDGER_DATA_OVERLAY_QUEUE,
+                MAX_LEDGER_DATA_OVERLAY_QUEUE_BYTES,
+            ),
+            bulk_overlay_queue: BoundedEventQueue::new(
+                MAX_BULK_OVERLAY_QUEUE,
+                MAX_BULK_OVERLAY_QUEUE_BYTES,
+            ),
+            pending_submit_batches: VecDeque::new(),
             get_ledger_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_GET_LEDGER_READS)),
             cmd_rx,
             admin_cmd_rx,
@@ -515,6 +531,147 @@ struct CompletedLedgerClose {
     result: Result<ExecutedLedgerClose, ConsensusError>,
 }
 
+/// In-progress chunked RPC `submit_batch` request resumed across event-loop turns
+/// (at most [`TX_BATCH_SLICE_CAP`] transactions per turn).
+pub(crate) struct PendingSubmitBatch {
+    pub(crate) total: usize,
+    pub(crate) remaining:
+        VecDeque<Result<crate::rpc::handlers::PreverifiedSubmit, crate::error::RpcError>>,
+    pub(crate) results: Vec<serde_json::Value>,
+    pub(crate) accepted_count: usize,
+    pub(crate) applied_count: usize,
+    pub(crate) reply:
+        tokio::sync::oneshot::Sender<Result<serde_json::Value, crate::error::RpcError>>,
+}
+
+/// Conservative heap-byte estimate for queued [`OverlayEvent`] payloads.
+fn estimate_overlay_event_bytes(event: &OverlayEvent) -> usize {
+    let OverlayEvent::Message { message, .. } = event else {
+        return 0;
+    };
+    match message {
+        PeerMessage::Hello(b) => b.len(),
+        PeerMessage::Endpoints(e) => e.endpoints_v2.len().saturating_mul(64),
+        PeerMessage::Cluster(c) => {
+            c.cluster_nodes.len().saturating_mul(128) + c.load_sources.len().saturating_mul(64)
+        }
+        PeerMessage::GetLedger(g) => g.node_ids.len().saturating_mul(40),
+        PeerMessage::HaveTransactions(h) => h.hashes.len().saturating_mul(32),
+        PeerMessage::HaveShortTxs(h) => h.short_ids.len().saturating_mul(8),
+        PeerMessage::GetShortTxs(g) => g.short_ids.len().saturating_mul(8),
+        PeerMessage::ProposeSet(p) => {
+            p.node_pub_key.len()
+                + p.signature.len()
+                + p.added_transactions.len().saturating_mul(32)
+                + p.removed_transactions.len().saturating_mul(32)
+                + 64
+        }
+        PeerMessage::Transaction(tx) => tx.raw_transaction.len(),
+        PeerMessage::Transactions(batch) => batch
+            .transactions
+            .iter()
+            .map(|t| t.raw_transaction.len().saturating_add(32))
+            .sum(),
+        PeerMessage::LedgerData(ld) => ld
+            .nodes
+            .iter()
+            .map(|n| n.nodedata.len().saturating_add(48))
+            .sum(),
+        PeerMessage::Validation(v) => v.validation.len(),
+        PeerMessage::Manifests(m) => m
+            .list
+            .iter()
+            .map(|b| b.stobject.len().saturating_add(16))
+            .sum(),
+        PeerMessage::ValidatorListCollection(v) => {
+            v.manifest.len()
+                + v.blobs
+                    .iter()
+                    .map(|b| {
+                        b.manifest
+                            .as_deref()
+                            .map_or(0, <[u8]>::len)
+                            .saturating_add(b.blob.len())
+                            .saturating_add(32)
+                    })
+                    .sum::<usize>()
+        }
+        PeerMessage::GetObjectByHash(g) => g
+            .objects
+            .iter()
+            .map(|o| o.data.as_deref().map_or(0, <[u8]>::len).saturating_add(96))
+            .sum(),
+        PeerMessage::ProofPathResponse(p) => {
+            p.ledger_header.as_deref().map_or(0, <[u8]>::len)
+                + p.path
+                    .iter()
+                    .map(|n| n.len().saturating_add(24))
+                    .sum::<usize>()
+        }
+        PeerMessage::ReplayDeltaResponse(r) => {
+            r.ledger_header.as_ref().map_or(0, Vec::len)
+                + r.transactions
+                    .iter()
+                    .map(|t| t.len().saturating_add(24))
+                    .sum::<usize>()
+        }
+        PeerMessage::Unknown { payload, .. } => payload.len(),
+        _ => 256,
+    }
+}
+
+struct BoundedEventQueue {
+    items: VecDeque<(OverlayEvent, usize)>,
+    queued_bytes: usize,
+    max_items: usize,
+    max_bytes: usize,
+}
+
+impl BoundedEventQueue {
+    fn new(max_items: usize, max_bytes: usize) -> Self {
+        Self {
+            items: VecDeque::new(),
+            queued_bytes: 0,
+            max_items,
+            max_bytes,
+        }
+    }
+
+    fn push_back(&mut self, ev: OverlayEvent) -> bool {
+        let bytes = estimate_overlay_event_bytes(&ev);
+        if self.items.len() >= self.max_items
+            || self.queued_bytes.saturating_add(bytes) > self.max_bytes
+        {
+            return false;
+        }
+        self.queued_bytes = self.queued_bytes.saturating_add(bytes);
+        self.items.push_back((ev, bytes));
+        true
+    }
+
+    fn push_front(&mut self, ev: OverlayEvent) {
+        let bytes = estimate_overlay_event_bytes(&ev);
+        self.queued_bytes = self.queued_bytes.saturating_add(bytes);
+        self.items.push_front((ev, bytes));
+    }
+
+    fn pop_front(&mut self) -> Option<OverlayEvent> {
+        let (ev, bytes) = self.items.pop_front()?;
+        self.queued_bytes = self.queued_bytes.saturating_sub(bytes);
+        Some(ev)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[cfg(test)]
+    fn queued_bytes(&self) -> usize {
+        self.queued_bytes
+    }
+}
+
 pub(crate) struct NodeRuntime {
     pub(crate) cfg: ValidatorConfig,
     validator_list: ValidatorList,
@@ -547,9 +704,10 @@ pub(crate) struct NodeRuntime {
     compaction_in_flight: bool,
     pub(crate) overlay: OverlayHandle,
     overlay_rx: OverlayEventReceiver,
-    consensus_overlay_queue: VecDeque<OverlayEvent>,
-    ledger_data_overlay_queue: VecDeque<OverlayEvent>,
-    bulk_overlay_queue: VecDeque<OverlayEvent>,
+    consensus_overlay_queue: BoundedEventQueue,
+    ledger_data_overlay_queue: BoundedEventQueue,
+    bulk_overlay_queue: BoundedEventQueue,
+    pub(crate) pending_submit_batches: VecDeque<PendingSubmitBatch>,
     get_ledger_semaphore: Arc<Semaphore>,
     cmd_rx: mpsc::Receiver<QueuedCommand>,
     admin_cmd_rx: mpsc::Receiver<QueuedCommand>,
@@ -596,7 +754,7 @@ const MAX_CONCURRENT_GET_LEDGER_READS: usize = 64;
 const OVERLAY_CLASSIFY_DRAIN_CAP: usize = 256;
 /// Max transactions processed from a single `TMTransactions` batch before yielding back
 /// to the event loop so consensus proposals/validations can preempt bulk tx floods.
-const TX_BATCH_SLICE_CAP: usize = 16;
+pub(crate) const TX_BATCH_SLICE_CAP: usize = 16;
 /// Max wall-clock time spent replaying `deferred_txs` / `held_txs` / `tx_queue` inside
 /// `sync_open_view_to_engine` so a burst of pending transactions never stalls consensus.
 const OPEN_VIEW_REPLAY_BUDGET_MS: u64 = 20;
@@ -670,9 +828,7 @@ impl NodeRuntime {
             }
         }
         if is_consensus_priority_event(&ev) {
-            if self.consensus_overlay_queue.len() < MAX_CONSENSUS_OVERLAY_QUEUE {
-                self.consensus_overlay_queue.push_back(ev);
-            } else {
+            if !self.consensus_overlay_queue.push_back(ev) {
                 self.rpc_metrics
                     .overlay_bulk_dropped_total
                     .fetch_add(1, Ordering::Relaxed);
@@ -684,16 +840,12 @@ impl NodeRuntime {
                 ..
             }
         ) {
-            if self.ledger_data_overlay_queue.len() < MAX_LEDGER_DATA_OVERLAY_QUEUE {
-                self.ledger_data_overlay_queue.push_back(ev);
-            } else {
+            if !self.ledger_data_overlay_queue.push_back(ev) {
                 self.rpc_metrics
                     .overlay_bulk_dropped_total
                     .fetch_add(1, Ordering::Relaxed);
             }
-        } else if self.bulk_overlay_queue.len() < MAX_BULK_OVERLAY_QUEUE {
-            self.bulk_overlay_queue.push_back(ev);
-        } else {
+        } else if !self.bulk_overlay_queue.push_back(ev) {
             self.rpc_metrics
                 .overlay_bulk_dropped_total
                 .fetch_add(1, Ordering::Relaxed);
@@ -884,6 +1036,15 @@ impl NodeRuntime {
                     self.record_handler_elapsed("overlay_bulk", started);
                     continue;
                 }
+            }
+            if let Some(batch) = self.pending_submit_batches.pop_front() {
+                consensus_burst = 0;
+                ledger_data_burst = 0;
+                bulk_burst = 0;
+                let started = Instant::now();
+                self.step_submit_batch(batch).await;
+                self.record_handler_elapsed("rpc_submit_batch", started);
+                continue;
             }
             consensus_burst = 0;
             ledger_data_burst = 0;
@@ -3913,9 +4074,19 @@ mod tests {
             compaction_in_flight: false,
             overlay,
             overlay_rx,
-            consensus_overlay_queue: VecDeque::new(),
-            ledger_data_overlay_queue: VecDeque::new(),
-            bulk_overlay_queue: VecDeque::new(),
+            consensus_overlay_queue: BoundedEventQueue::new(
+                MAX_CONSENSUS_OVERLAY_QUEUE,
+                MAX_CONSENSUS_OVERLAY_QUEUE_BYTES,
+            ),
+            ledger_data_overlay_queue: BoundedEventQueue::new(
+                MAX_LEDGER_DATA_OVERLAY_QUEUE,
+                MAX_LEDGER_DATA_OVERLAY_QUEUE_BYTES,
+            ),
+            bulk_overlay_queue: BoundedEventQueue::new(
+                MAX_BULK_OVERLAY_QUEUE,
+                MAX_BULK_OVERLAY_QUEUE_BYTES,
+            ),
+            pending_submit_batches: VecDeque::new(),
             get_ledger_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_GET_LEDGER_READS)),
             cmd_rx,
             admin_cmd_rx,
@@ -5376,5 +5547,134 @@ mod tests {
 
         rt.overlay.shutdown().await;
         let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn overlay_event_queues_enforce_hard_byte_caps() {
+        let mut rt = build_test_runtime(false).await;
+        let (pk, _) = Seed::from_passphrase("byte-cap-peer")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+
+        // Build a ~1 MiB Transactions batch (32 txs x 32 KiB each).
+        let make_large_batch = |tag: u8| -> OverlayEvent {
+            let txs = (0..32)
+                .map(|i| TMTransaction {
+                    raw_transaction: vec![tag.wrapping_add(i as u8); 32 * 1024],
+                    status: TransactionStatus::TsNew,
+                    receive_timestamp: None,
+                    deferred: None,
+                })
+                .collect();
+            OverlayEvent::Message {
+                peer_id: PeerId(1),
+                public_key: pk,
+                message: PeerMessage::Transactions(xrpl_overlay::TMTransactions {
+                    transactions: txs,
+                }),
+            }
+        };
+
+        // Enqueue 64 x ~1 MiB batches into bulk queue (would be ~64 MiB uncapped).
+        for i in 0..64u8 {
+            rt.classify_overlay_event(make_large_batch(i));
+        }
+        assert!(
+            rt.bulk_overlay_queue.queued_bytes() <= MAX_BULK_OVERLAY_QUEUE_BYTES,
+            "bulk queue must stay within byte cap (got {})",
+            rt.bulk_overlay_queue.queued_bytes()
+        );
+        assert!(
+            rt.bulk_overlay_queue.len() < 32,
+            "excess batches must be dropped once 28 MiB cap is reached"
+        );
+        assert!(
+            rt.rpc_metrics
+                .overlay_bulk_dropped_total
+                .load(Ordering::Relaxed)
+                > 30,
+            "dropped bulk batches must increment drop metric"
+        );
+
+        // Draining the queue releases tracked bytes back to 0.
+        while rt.bulk_overlay_queue.pop_front().is_some() {}
+        assert_eq!(rt.bulk_overlay_queue.queued_bytes(), 0);
+
+        // Priority queue also enforces its byte cap.
+        let big_prop = |tag: u8| -> OverlayEvent {
+            OverlayEvent::Message {
+                peer_id: PeerId(2),
+                public_key: pk,
+                message: PeerMessage::ProposeSet(xrpl_overlay::TMProposeSet {
+                    propose_seq: u32::from(tag),
+                    current_tx_hash: Hash256([tag; 32]),
+                    node_pub_key: pk.as_bytes().to_vec(),
+                    close_time: 100,
+                    signature: vec![0u8; 72],
+                    previous_ledger: Hash256([1u8; 32]),
+                    added_transactions: vec![Hash256([tag; 32]); 16_384],
+                    removed_transactions: Vec::new(),
+                    checked_signature: None,
+                    hops: None,
+                    sig_preverified: false,
+                }),
+            }
+        };
+        for i in 0..32u8 {
+            rt.classify_overlay_event(big_prop(i));
+        }
+        assert!(
+            rt.consensus_overlay_queue.queued_bytes() <= MAX_CONSENSUS_OVERLAY_QUEUE_BYTES,
+            "priority queue must stay within byte cap (got {})",
+            rt.consensus_overlay_queue.queued_bytes()
+        );
+        assert!(rt.consensus_overlay_queue.len() < 32);
+
+        rt.overlay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn submit_batch_processes_at_most_16_txs_per_turn_and_requeues_remainder() {
+        let mut rt = build_test_runtime(true).await;
+
+        let total = 40usize;
+        let items: Vec<Result<crate::rpc::handlers::PreverifiedSubmit, crate::error::RpcError>> =
+            (0..total)
+                .map(|i| Err(crate::error::RpcError::invalid_params(format!("bad tx {i}"))))
+                .collect();
+        let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
+
+        // Turn 1: processes 16, requeues 24; reply is not ready yet.
+        rt.handle_command(NodeCommand::SubmitBatchPreverified {
+            items,
+            reply: reply_tx,
+        })
+        .await;
+        assert!(reply_rx.try_recv().is_err());
+        assert_eq!(rt.pending_submit_batches.len(), 1);
+        assert_eq!(rt.pending_submit_batches[0].remaining.len(), total - TX_BATCH_SLICE_CAP);
+        assert_eq!(rt.pending_submit_batches[0].results.len(), TX_BATCH_SLICE_CAP);
+
+        // Turn 2: processes 16 more, requeues 8.
+        let batch = rt.pending_submit_batches.pop_front().unwrap();
+        rt.step_submit_batch(batch).await;
+        assert!(reply_rx.try_recv().is_err());
+        assert_eq!(rt.pending_submit_batches.len(), 1);
+        assert_eq!(
+            rt.pending_submit_batches[0].remaining.len(),
+            total - 2 * TX_BATCH_SLICE_CAP
+        );
+
+        // Turn 3: processes final 8 and delivers the full response.
+        let batch = rt.pending_submit_batches.pop_front().unwrap();
+        rt.step_submit_batch(batch).await;
+        assert!(rt.pending_submit_batches.is_empty());
+        let resp = reply_rx.try_recv().expect("reply delivered").unwrap();
+        assert_eq!(resp["total"], total);
+        assert_eq!(resp["results"].as_array().unwrap().len(), total);
+        assert_eq!(resp["results"][0]["error_message"], "bad tx 0");
+        assert_eq!(resp["results"][total - 1]["error_message"], format!("bad tx {}", total - 1));
+
+        rt.overlay.shutdown().await;
     }
 }

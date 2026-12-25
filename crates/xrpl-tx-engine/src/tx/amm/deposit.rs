@@ -628,14 +628,21 @@ impl Transactor for AMMDeposit {
         };
 
         // Check depositor funds for dep1 and dep2 (matches `AMMDeposit::deposit` `checkBalance`:
-        // rejects zero/negative post-adjustment deposit amounts with `temBAD_AMOUNT` before sending).
+        // rejects zero/negative post-adjustment deposit amounts with `temBAD_AMOUNT`, and checks
+        // `xrpLiquid(view, account, !has_lp_line) >= dep` returning `tecUNFUNDED_AMM` if short).
+        let lp_cur = lp_token_currency(&asset1, &asset2);
+        let has_lp_line = ctx
+            .view
+            .read(&Keylet::ripple_state(&account, &amm_acct, &lp_cur))?
+            .is_some();
+        let extra_owners = i32::from(!has_lp_line);
         for amt_dep in [Some(dep1), dep2].into_iter().flatten() {
             if amt_dep.is_zero() || amt_dep.is_negative() {
                 return Ok(TER::TemBadAmount);
             }
             let funds = match amt_dep.issue() {
                 Issue::Xrp => {
-                    let liq = xrp_liquid_apply(ctx.view, &account, 0)?;
+                    let liq = xrp_liquid_apply(ctx.view, &account, extra_owners)?;
                     STAmount::xrp(liq)?
                 }
                 Issue::Mpt { mpt_id } => account_holds_mpt(
@@ -653,20 +660,6 @@ impl Transactor for AMMDeposit {
             if funds < amt_dep {
                 return Ok(TER::TecUnfundedAmm);
             }
-        }
-
-        // Compute total XRP spent to verify new LP trustline reserve
-        let mut xrp_spent = 0u64;
-        if let STAmount::Xrp { drops, .. } = dep1 {
-            xrp_spent = xrp_spent.saturating_add(drops);
-        }
-        if let Some(STAmount::Xrp { drops, .. }) = dep2 {
-            xrp_spent = xrp_spent.saturating_add(drops);
-        }
-        if !create_new_lp_trustline_reserve_ok(
-            ctx.view, &account, &asset1, &asset2, &amm_acct, xrp_spent,
-        )? {
-            return Ok(TER::TecInsufReserveLine);
         }
 
         // Transfer assets depositor -> AMM (waive transfer fee)
@@ -743,21 +736,26 @@ fn solve_deposit_eprice(
         || Ok(f1 * b_num * solve_quadratic_eq(a1, b1, c1, RoundingMode::ToNearest)?),
         bal,
         |rm| {
-            let q = solve_quadratic_eq(a1, b1, c1, rm)?;
-            f1.mul_round(b_num.mul_round(q, rm)?, rm)
+            let q = solve_quadratic_eq(a1, b1, c1, RoundingMode::ToNearest)?;
+            let frac = f1 * q;
+            b_num.mul_round(frac, rm)
         },
         IsDeposit::Yes,
     )?;
     if amt_dep.is_zero() || amt_dep.is_negative() {
         return Ok(Err(TER::TecAmmFailed));
     }
-    let tokens = lp_tokens_out(bal, &amt_dep, lpt_bal, tfee, rules)?;
-    if tokens.is_zero() {
-        return Ok(Err(TER::TecAmmFailed));
-    }
+    let dep_num = Number::from_amount(&amt_dep);
+    let tokens = get_rounded_lp_tokens_cb(
+        rules,
+        || Ok(dep_num / ep_num),
+        lpt_bal,
+        |rm| dep_num.div_round(ep_num, rm),
+        IsDeposit::Yes,
+    )?;
     let (tokens_adj, amt_adj) =
         adjust_asset_in_by_tokens(rules, bal, &amt_dep, lpt_bal, &tokens, tfee)?;
-    if tokens_adj.is_zero() || tokens_adj.is_negative() {
+    if rules.enabled(&feature_ids::FIX_AM_MV1_3) && tokens_adj.is_zero() {
         return Ok(Err(TER::TecAmmInvalidTokens));
     }
     let (amt_adj, tokens_adj) = adjust_single_amount_by_lp_tokens(
@@ -834,5 +832,111 @@ mod tests {
         .unwrap();
         assert_eq!(amt_v13, amt);
         assert_eq!(tok_v13, raw_tokens);
+    }
+
+    #[test]
+    fn solve_deposit_eprice_uses_deposit_div_eprice_matching_xrpld() {
+        // HIGH #10: `AMMDeposit::singleDepositEPrice` computes LP tokens as
+        // `getRoundedLPTokens(..., amountDeposit / ePrice, IsDeposit::Yes)` rather than
+        // `lp_tokens_out(bal, &amt_dep, ...)`, matching `xrpld 3.5.0` exact ULP rounding.
+        let rules = super::super::test_helpers::amm_rules();
+        let amm_acct = AccountId::from_bytes([0x5Bu8; 20]);
+        let gw_acct = AccountId::from_bytes([0x6Cu8; 20]);
+        let usd = Currency::from_iso("USD").unwrap();
+        let lpt_cur = Currency::from_bytes([0x03u8; 20]);
+
+        let bal = STAmount::iou(1_000, 0, usd, gw_acct).unwrap();
+        let lpt_bal = STAmount::iou(1_000, 0, lpt_cur, amm_acct).unwrap();
+        let ep_max = STAmount::iou(2_100_000_000_000_000, -15, usd, gw_acct).unwrap(); // 2.1 USD/LP
+        let tfee = 500;
+
+        let (dep_actual, tok_actual) =
+            solve_deposit_eprice(&bal, &lpt_bal, &ep_max, tfee, &rules)
+                .unwrap()
+                .unwrap();
+
+        // Compute the exact xrpld `deposit / ePrice` LP token count with Downward rounding
+        // and verify `solve_deposit_eprice` matches it.
+        let dep_num = Number::from_amount(&dep_actual);
+        let ep_num = Number::from_amount(&ep_max);
+        let expected_tok = get_rounded_lp_tokens_cb(
+            &rules,
+            || Ok(dep_num / ep_num),
+            &lpt_bal,
+            |rm| dep_num.div_round(ep_num, rm),
+            IsDeposit::Yes,
+        )
+        .unwrap();
+        let (expected_tok_adj, expected_dep_adj) =
+            adjust_asset_in_by_tokens(&rules, &bal, &dep_actual, &lpt_bal, &expected_tok, tfee)
+                .unwrap();
+        assert_eq!(dep_actual, expected_dep_adj);
+        assert_eq!(tok_actual, expected_tok_adj);
+
+        // Effective price of the resulting deposit must respect `ep_max`.
+        let realized_ep = Number::from_amount(&dep_actual) / Number::from_amount(&tok_actual);
+        assert!(realized_ep <= ep_num);
+    }
+
+    #[test]
+    fn amm_deposit_short_on_reserve_in_apply_returns_tec_unfunded_amm() {
+        // MEDIUM #12: When a depositor passes `preclaim` (e.g. `tfLPToken` with positive
+        // `xrpLiquid(1)`), but in `do_apply` does not have enough XRP to cover both the
+        // computed XRP deposit and the +1 reserve for a new LP trust line, `xrpld 3.5.0`
+        // returns `tecUNFUNDED_AMM` (not `tecINSUF_RESERVE_LINE`).
+        use super::super::test_helpers::*;
+        use crate::flags::TF_FULLY_CANONICAL_SIG;
+        use xrpl_codec::TransactionType;
+
+        let gw = acct(111);
+        let alice = acct(112);
+        let bob = acct(113);
+        let usd = Currency::from_iso("USD").unwrap();
+        let (mut view, usd_issue, lp_cur, amm_acct) =
+            setup_xrp_usd_amm(&gw, &alice, &[(&bob, 1_000 * XRP)], 100 * XRP, 1_000, 0);
+        trust_and_fund(&mut view, &bob, &gw, usd, 10_000, 1_000);
+
+        // Set Bob's XRP balance so `xrp_liquid(1) == 1 XRP` (passes `preclaim`),
+        // `xrp_liquid(0) == 1 XRP + inc_reserve`, and deposit needs 2 XRP.
+        let bob_sle = read_account(&view, &bob.id).unwrap().unwrap();
+        let owner_count = bob_sle.get_u32(&sf::OWNER_COUNT).unwrap_or(0);
+        let reserve_plus_one = view.fees().account_reserve(owner_count + 1, 1);
+        let mut bob_updated = bob_sle;
+        bob_updated
+            .set_amount(sf::BALANCE, STAmount::xrp(reserve_plus_one + XRP).unwrap())
+            .unwrap();
+        view.raw_replace(Keylet::account(&bob.id).key, &bob_updated)
+            .unwrap();
+
+        // Request 2% of pool LP tokens -> requires ~2 XRP (> 1 XRP liquid after +1 reserve,
+        // but < 1 XRP + 2 XRP reserve increment so `xrp_liquid(0) >= 2 XRP`).
+        let amm_sle = view
+            .read(&Keylet::amm(&Issue::Xrp, &usd_issue))
+            .unwrap()
+            .unwrap();
+        let lpt_bal = amm_sle.get_amount(&sf::LP_TOKEN_BALANCE).unwrap();
+        let req_lp = (Number::from_amount(&lpt_bal) / Number::from_u64(50))
+            .to_stamount(
+                Issue::Iou {
+                    currency: lp_cur,
+                    issuer: amm_acct,
+                },
+                RoundingMode::ToNearest,
+            )
+            .unwrap();
+
+        let mut dep = base_tx(
+            TransactionType::AMMDeposit,
+            bob.id,
+            next_seq(&view, &bob.id),
+            10,
+        );
+        dep.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_LP_TOKEN)
+            .unwrap();
+        dep.set_issue(sf::ASSET, Issue::Xrp).unwrap();
+        dep.set_issue(sf::ASSET2, usd_issue).unwrap();
+        dep.set_amount(sf::LP_TOKEN_OUT, req_lp).unwrap();
+
+        assert_eq!(sign_and_apply(&mut view, dep, &bob), TER::TecUnfundedAmm);
     }
 }

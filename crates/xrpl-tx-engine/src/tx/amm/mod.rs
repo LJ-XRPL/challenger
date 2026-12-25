@@ -691,46 +691,105 @@ fn set_amm_trading_fee(amm_sle: &mut STObject, trading_fee: u16) -> Result<(), T
     Ok(())
 }
 
+/// Checks if `lp_account` is the only liquidity provider in `amm_issue` by scanning AMM `OwnerDir`,
+/// matching `xrpld` `AMMHelpers.cpp::isOnlyLiquidityProvider` (counting every LP trust line
+/// including zero-balance ones, with a 10-page limit).
+fn is_only_liquidity_provider_checked(
+    view: &dyn ReadView,
+    lp_issue: &Issue,
+    lp_account: &AccountId,
+) -> Result<Result<bool, TER>, TxEngineError> {
+    let Issue::Iou {
+        issuer: amm_acct, ..
+    } = lp_issue
+    else {
+        return Ok(Ok(false));
+    };
+    let mut n_lp_token_trust_lines = 0u8;
+    let mut n_iou_trust_lines = 0u8;
+    let mut n_mpt = 0u8;
+    let mut has_amm = false;
+    let root = Keylet::owner_dir(amm_acct);
+    let mut current_index = root;
+
+    for _ in 0..10u8 {
+        let Some(owner_dir) = view.read(&current_index)? else {
+            return Ok(Err(TER::TecInternal));
+        };
+        if let Some(indexes) = owner_dir.get_vector256(&sf::INDEXES) {
+            for key in indexes {
+                let Some(sle) = view.read(&Keylet::child(*key))? else {
+                    return Ok(Err(TER::TecInternal));
+                };
+                match LedgerEntryType::from_u16(sle.get_u16(&sf::LEDGER_ENTRY_TYPE).unwrap_or(0)) {
+                    Some(LedgerEntryType::Amm) => {
+                        if has_amm {
+                            return Ok(Err(TER::TecInternal));
+                        }
+                        has_amm = true;
+                        continue;
+                    }
+                    Some(LedgerEntryType::MPToken) => {
+                        n_mpt = n_mpt.saturating_add(1);
+                        continue;
+                    }
+                    Some(LedgerEntryType::RippleState) => {}
+                    _ => return Ok(Err(TER::TecInternal)),
+                }
+                let low_limit = sle.get_amount(&sf::LOW_LIMIT);
+                let high_limit = sle.get_amount(&sf::HIGH_LIMIT);
+                let is_lp_trustline = low_limit.and_then(|a| issue_issuer(&a.issue()))
+                    == Some(*lp_account)
+                    || high_limit.and_then(|a| issue_issuer(&a.issue())) == Some(*lp_account);
+                let is_lp_token_trustline = low_limit.map(|a| a.issue()) == Some(*lp_issue)
+                    || high_limit.map(|a| a.issue()) == Some(*lp_issue);
+
+                if is_lp_trustline {
+                    if is_lp_token_trustline {
+                        n_lp_token_trust_lines = n_lp_token_trust_lines.saturating_add(1);
+                        if n_lp_token_trust_lines > 1 {
+                            return Ok(Err(TER::TecInternal));
+                        }
+                    } else {
+                        n_iou_trust_lines = n_iou_trust_lines.saturating_add(1);
+                        if n_iou_trust_lines > 2 {
+                            return Ok(Err(TER::TecInternal));
+                        }
+                    }
+                } else if is_lp_token_trustline {
+                    return Ok(Ok(false));
+                } else {
+                    n_iou_trust_lines = n_iou_trust_lines.saturating_add(1);
+                    if n_iou_trust_lines > 2 {
+                        return Ok(Err(TER::TecInternal));
+                    }
+                }
+            }
+        }
+        let next_page = owner_dir.get_u64(&sf::INDEX_NEXT).unwrap_or(0);
+        if next_page == 0 {
+            if n_lp_token_trust_lines != 1
+                || (n_iou_trust_lines == 0 && n_mpt == 0)
+                || n_iou_trust_lines > 2
+                || n_mpt > 2
+                || n_iou_trust_lines.saturating_add(n_mpt) > 2
+            {
+                return Ok(Err(TER::TecInternal));
+            }
+            return Ok(Ok(true));
+        }
+        current_index = Keylet::page(root.key, next_page);
+    }
+    Ok(Err(TER::TecInternal))
+}
+
 /// Checks if `lp_account` is the only liquidity provider in `amm_issue` by scanning AMM `OwnerDir`.
 pub fn is_only_liquidity_provider(
     view: &dyn ReadView,
     lp_issue: &Issue,
     lp_account: &AccountId,
 ) -> Result<bool, TxEngineError> {
-    let Issue::Iou {
-        currency: lp_cur,
-        issuer: amm_acct,
-    } = lp_issue
-    else {
-        return Ok(false);
-    };
-    let mut lp_lines = 0usize;
-    let mut found_self = false;
-    dir_for_each(view, &Keylet::owner_dir(amm_acct), |_, sle| {
-        if LedgerEntryType::from_u16(sle.get_u16(&sf::LEDGER_ENTRY_TYPE).unwrap_or(0))
-            == Some(LedgerEntryType::RippleState)
-        {
-            let bal = sle.get_amount(&sf::BALANCE);
-            if bal.and_then(|a| a.currency()) == Some(*lp_cur) && bal.is_some_and(|a| !a.is_zero())
-            {
-                lp_lines += 1;
-                let low = sle
-                    .get_amount(&sf::LOW_LIMIT)
-                    .and_then(|a| issue_issuer(&a.issue()));
-                let high = sle
-                    .get_amount(&sf::HIGH_LIMIT)
-                    .and_then(|a| issue_issuer(&a.issue()));
-                if low == Some(*lp_account) || high == Some(*lp_account) {
-                    found_self = true;
-                }
-                if lp_lines > 1 {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
-    })?;
-    Ok(lp_lines == 1 && found_self)
+    Ok(is_only_liquidity_provider_checked(view, lp_issue, lp_account)?.unwrap_or(false))
 }
 
 fn sync_sole_lp_token_balance(
@@ -743,7 +802,11 @@ fn sync_sole_lp_token_balance(
     let Some(lpt_bal) = amm_sle.get_amount(&sf::LP_TOKEN_BALANCE) else {
         return Ok(Err(TER::TecInternal));
     };
-    if is_only_liquidity_provider(view, &lp_holds.issue(), lp_account)? {
+    let is_only = match is_only_liquidity_provider_checked(view, &lp_holds.issue(), lp_account)? {
+        Ok(b) => b,
+        Err(ter) => return Ok(Err(ter)),
+    };
+    if is_only {
         let tol = Number::new(1, -3)?;
         if within_relative_distance(
             Number::from_amount(lp_holds),
@@ -930,31 +993,240 @@ pub(crate) fn delete_amm_account(
     Ok(TER::TesSuccess)
 }
 
-fn create_new_lp_trustline_reserve_ok(
-    view: &dyn ApplyView,
-    lp_acct: &AccountId,
-    asset1: &Issue,
-    asset2: &Issue,
-    amm_acct: &AccountId,
-    xrp_spent_drops: u64,
-) -> Result<bool, TxEngineError> {
-    let lp_cur = lp_token_currency(asset1, asset2);
-    if view
-        .read(&Keylet::ripple_state(lp_acct, amm_acct, &lp_cur))?
-        .is_some()
-    {
-        // Existing trustline: just verify account isn't short for XRP spend
-        if xrp_spent_drops > 0 {
-            let liq = xrp_liquid_apply(view, lp_acct, 0)?;
-            return Ok(liq >= xrp_spent_drops);
-        }
-        return Ok(true);
+#[cfg(test)]
+pub(super) mod test_helpers {
+    use super::*;
+    use crate::amendments::{Rules, AMENDMENTS_96};
+    use crate::fees::FeeSettings;
+    use crate::flags::{ApplyFlags, ASF_DEFAULT_RIPPLE, TF_FULLY_CANONICAL_SIG};
+    use crate::helpers::{create_account_root, read_account};
+    use crate::tx::apply_transaction;
+    use crate::view::OpenView;
+    use xrpl_codec::{Currency, TransactionType};
+    use xrpl_crypto::{Hash256, KeyType, PublicKey, SecretKey, Seed};
+
+    pub const XRP: u64 = 1_000_000;
+
+    pub struct Acct {
+        pub pk: PublicKey,
+        pub sk: SecretKey,
+        pub id: AccountId,
     }
-    let liq = xrp_liquid_apply(view, lp_acct, 1)?;
-    if xrp_spent_drops == 0 {
-        // Matches `AMMDeposit.cpp`: `if (xrpLiquid(view, account, 1) <= beast::kZero) return tecINSUF_RESERVE_LINE`.
-        Ok(liq > 0)
-    } else {
-        Ok(liq >= xrp_spent_drops)
+
+    pub fn acct(byte: u8) -> Acct {
+        let seed = Seed::from_bytes([byte; 16]);
+        let (apk, ask) = seed.derive_account_keypair(KeyType::Ed25519).unwrap();
+        Acct {
+            id: apk.account_id(),
+            pk: apk.0,
+            sk: ask.as_secret_key().clone(),
+        }
+    }
+
+    pub fn amm_rules() -> Rules {
+        let mut ids: Vec<Hash256> = AMENDMENTS_96.iter().map(|a| a.id).collect();
+        for id in [
+            feature_ids::AMM,
+            feature_ids::FIX_AM_MV1_1,
+            feature_ids::FIX_AM_MV1_2,
+            feature_ids::FIX_AM_MV1_3,
+            feature_ids::AMM_CLAWBACK,
+            feature_ids::FIX_AMM_CLAWBACK_ROUNDING,
+            feature_ids::FIX_CLEANUP3_2_0,
+            feature_ids::FIX_CLEANUP3_3_0,
+            feature_ids::FIX_CLEANUP3_4_0,
+            feature_ids::FIX_UNIVERSAL_NUMBER,
+            feature_ids::MP_TOKENS_V2,
+        ] {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        Rules::from_ids(ids)
+    }
+
+    pub fn setup_view(accounts: &[(&Acct, u64)]) -> OpenView {
+        let mut view = OpenView::genesis(amm_rules(), FeeSettings::default(), true);
+        for (a, bal) in accounts {
+            let sle = create_account_root(a.id, *bal, 1).unwrap();
+            view.raw_insert(Keylet::account(&a.id).key, &sle).unwrap();
+        }
+        view
+    }
+
+    pub fn next_seq(view: &OpenView, a: &AccountId) -> u32 {
+        read_account(view, a)
+            .unwrap()
+            .unwrap()
+            .get_u32(&sf::SEQUENCE)
+            .unwrap()
+    }
+
+    pub fn base_tx(tt: TransactionType, acct: AccountId, seq: u32, fee: u64) -> STObject {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, tt.as_u16()).unwrap();
+        tx.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG).unwrap();
+        tx.set_account(sf::ACCOUNT, acct).unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(fee).unwrap()).unwrap();
+        tx
+    }
+
+    pub fn sign_and_apply(view: &mut OpenView, mut tx: STObject, a: &Acct) -> TER {
+        xrpl_codec::sign_transaction(&mut tx, &a.pk, &a.sk).unwrap();
+        apply_transaction(view, tx, ApplyFlags::NONE).unwrap().ter
+    }
+
+    pub fn set_flag(view: &mut OpenView, a: &Acct, flag: u32) {
+        let mut tx = base_tx(TransactionType::AccountSet, a.id, next_seq(view, &a.id), 10);
+        tx.set_u32(sf::SET_FLAG, flag).unwrap();
+        assert_eq!(sign_and_apply(view, tx, a), TER::TesSuccess);
+    }
+
+    pub fn trust_and_fund(
+        view: &mut OpenView,
+        holder: &Acct,
+        issuer: &Acct,
+        cur: Currency,
+        limit: i128,
+        amount: i128,
+    ) {
+        let mut ts = base_tx(
+            TransactionType::TrustSet,
+            holder.id,
+            next_seq(view, &holder.id),
+            10,
+        );
+        ts.set_amount(
+            sf::LIMIT_AMOUNT,
+            STAmount::iou(limit, 0, cur, issuer.id).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sign_and_apply(view, ts, holder), TER::TesSuccess);
+
+        if amount > 0 {
+            let mut pay = base_tx(
+                TransactionType::Payment,
+                issuer.id,
+                next_seq(view, &issuer.id),
+                10,
+            );
+            pay.set_account(sf::DESTINATION, holder.id).unwrap();
+            pay.set_amount(sf::AMOUNT, STAmount::iou(amount, 0, cur, issuer.id).unwrap())
+                .unwrap();
+            assert_eq!(sign_and_apply(view, pay, issuer), TER::TesSuccess);
+        }
+    }
+
+    pub fn setup_xrp_usd_amm(
+        gw: &Acct,
+        alice: &Acct,
+        extra: &[(&Acct, u64)],
+        xrp_drops: u64,
+        usd_amt: i128,
+        tfee: u16,
+    ) -> (OpenView, Issue, Currency, AccountId) {
+        let usd = Currency::from_iso("USD").unwrap();
+        let usd_issue = Issue::Iou {
+            currency: usd,
+            issuer: gw.id,
+        };
+        let mut accts: Vec<(&Acct, u64)> = vec![(gw, 1_000 * XRP), (alice, 5_000 * XRP)];
+        accts.extend_from_slice(extra);
+        let mut view = setup_view(&accts);
+        set_flag(&mut view, gw, ASF_DEFAULT_RIPPLE);
+        trust_and_fund(&mut view, alice, gw, usd, 10_000_000, usd_amt * 2);
+
+        let inc = view.fees().reserve_increment_drops;
+        let mut create = base_tx(
+            TransactionType::AMMCreate,
+            alice.id,
+            next_seq(&view, &alice.id),
+            inc,
+        );
+        create
+            .set_amount(sf::AMOUNT, STAmount::xrp(xrp_drops).unwrap())
+            .unwrap();
+        create
+            .set_amount(sf::AMOUNT2, STAmount::iou(usd_amt, 0, usd, gw.id).unwrap())
+            .unwrap();
+        create.set_u16(sf::TRADING_FEE, tfee).unwrap();
+        assert_eq!(sign_and_apply(&mut view, create, alice), TER::TesSuccess);
+
+        let amm_sle = view
+            .read(&Keylet::amm(&Issue::Xrp, &usd_issue))
+            .unwrap()
+            .unwrap();
+        let amm_acct = amm_sle.get_account(&sf::ACCOUNT).unwrap();
+        let lp_cur = lp_token_currency(&Issue::Xrp, &usd_issue);
+        (view, usd_issue, lp_cur, amm_acct)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_helpers::*;
+    use super::*;
+    use xrpl_codec::TransactionType;
+
+    #[test]
+    fn empty_lp_trustline_is_counted_and_ten_page_limit_enforced() {
+        let gw = acct(101);
+        let alice = acct(102);
+        let bob = acct(103);
+        let (mut view, usd_issue, lp_cur, amm_acct) =
+            setup_xrp_usd_amm(&gw, &alice, &[(&bob, 1_000 * XRP)], 100 * XRP, 1_000, 0);
+        let lp_issue = Issue::Iou {
+            currency: lp_cur,
+            issuer: amm_acct,
+        };
+
+        // Initially alice is the sole LP.
+        assert_eq!(
+            is_only_liquidity_provider_checked(&view, &lp_issue, &alice.id).unwrap(),
+            Ok(true)
+        );
+
+        // Bob creates an empty (zero-balance) LP trust line to the AMM.
+        let mut ts = base_tx(TransactionType::TrustSet, bob.id, next_seq(&view, &bob.id), 10);
+        ts.set_amount(
+            sf::LIMIT_AMOUNT,
+            STAmount::iou(1_000, 0, lp_cur, amm_acct).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sign_and_apply(&mut view, ts, &bob), TER::TesSuccess);
+
+        // xrpld 3.5.0 counts every LP trust line (including zero-balance ones), so alice is
+        // no longer considered the sole LP.
+        assert_eq!(
+            is_only_liquidity_provider_checked(&view, &lp_issue, &alice.id).unwrap(),
+            Ok(false)
+        );
+        assert!(!is_only_liquidity_provider(&view, &lp_issue, &alice.id).unwrap());
+
+        // Verify 10-page limit: chain 11 empty directory pages on a synthetic AMM ownerDir.
+        let fake_amm = acct(104).id;
+        let fake_lp_issue = Issue::Iou {
+            currency: lp_cur,
+            issuer: fake_amm,
+        };
+        let root = Keylet::owner_dir(&fake_amm);
+        for page_idx in 0u64..11 {
+            let mut dir_node = STObject::new();
+            dir_node
+                .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::DirectoryNode.as_u16())
+                .unwrap();
+            dir_node.set_vector256(sf::INDEXES, Vec::new()).unwrap();
+            if page_idx < 10 {
+                dir_node.set_u64(sf::INDEX_NEXT, page_idx + 1).unwrap();
+            }
+            view.raw_insert(Keylet::page(root.key, page_idx).key, &dir_node)
+                .unwrap();
+        }
+        assert_eq!(
+            is_only_liquidity_provider_checked(&view, &fake_lp_issue, &alice.id).unwrap(),
+            Err(TER::TecInternal)
+        );
+        let _ = usd_issue;
     }
 }

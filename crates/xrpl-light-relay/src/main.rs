@@ -4778,13 +4778,30 @@ fn has_unsafe_path_component(rel: &Path) -> bool {
     false
 }
 
+const MAX_CONCURRENT_STATIC_RESPONSES: usize = 64;
+const STATIC_STREAM_CHUNK_BYTES: usize = 16 * 1024;
+static STATIC_RESPONSE_SEM: std::sync::LazyLock<Arc<Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_STATIC_RESPONSES)));
+
 async fn static_handler(uri: Uri, State(state): State<Arc<AppState>>) -> Response {
+    static_handler_with_sem(uri, state, Arc::clone(&STATIC_RESPONSE_SEM)).await
+}
+
+async fn static_handler_with_sem(
+    uri: Uri,
+    state: Arc<AppState>,
+    sem: Arc<Semaphore>,
+) -> Response {
     let Some(root) = &state.config.static_dir else {
         return (
             StatusCode::NOT_FOUND,
             "xrpl-light-relay: connect via WebSocket at /ws, health at /health, UNL at /unl",
         )
             .into_response();
+    };
+
+    let Ok(permit) = sem.try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
 
     let req_path = uri.path().trim_start_matches('/');
@@ -4809,49 +4826,64 @@ async fn static_handler(uri: Uri, State(state): State<Arc<AppState>>) -> Respons
         return StatusCode::FORBIDDEN.into_response();
     }
 
-    let Ok(meta) = tokio::fs::metadata(&canonical_file).await else {
+    let Ok(file) = tokio::fs::File::open(&canonical_file).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(meta) = file.metadata().await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if !meta.is_file() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if meta.len() > MAX_STATIC_FILE_BYTES {
+    let file_len = meta.len();
+    if file_len > MAX_STATIC_FILE_BYTES {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
 
-    match tokio::fs::read(&canonical_file).await {
-        Ok(bytes) => {
-            let mime = mime_for_path(&canonical_file);
-            let cache_ctl = match canonical_file
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-            {
-                "wasm" | "png" | "jpg" | "jpeg" | "webp" | "svg" => {
-                    "public, max-age=3600, s-maxage=3600"
-                }
-                _ => "no-cache, must-revalidate",
-            };
-            let mut headers = HeaderMap::new();
-            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_ctl));
-            headers.insert(
-                header::X_CONTENT_TYPE_OPTIONS,
-                HeaderValue::from_static("nosniff"),
-            );
-            headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-            headers.insert(
-                header::REFERRER_POLICY,
-                HeaderValue::from_static("strict-origin-when-cross-origin"),
-            );
-            headers.insert(
-                header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static(STATIC_CSP),
-            );
-            (StatusCode::OK, headers, bytes).into_response()
+    let mime = mime_for_path(&canonical_file);
+    let cache_ctl = match canonical_file
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+    {
+        "wasm" | "png" | "jpg" | "jpeg" | "webp" | "svg" => {
+            "public, max-age=3600, s-maxage=3600"
         }
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+        _ => "no-cache, must-revalidate",
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    if let Ok(cl) = HeaderValue::from_str(&file_len.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, cl);
     }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_ctl));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(STATIC_CSP),
+    );
+    let limited = tokio::io::AsyncReadExt::take(file, file_len);
+    let stream = futures_util::stream::unfold(Some((limited, permit)), |state| async move {
+        let (mut reader, permit) = state?;
+        let mut buf = vec![0u8; STATIC_STREAM_CHUNK_BYTES];
+        match tokio::io::AsyncReadExt::read(&mut reader, &mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<Vec<u8>, std::io::Error>(buf), Some((reader, permit))))
+            }
+            Err(e) => Some((Err(e), None)),
+        }
+    });
+    (StatusCode::OK, headers, Body::from_stream(stream)).into_response()
 }
 
 fn mime_for_path(path: &Path) -> &'static str {
@@ -5950,6 +5982,10 @@ mod tests {
     async fn build_test_app_state(rpc_fallbacks: Vec<String>) -> Arc<AppState> {
         let mut cfg = parse_args_from(std::iter::empty::<&str>()).unwrap();
         cfg.rpc_fallbacks = rpc_fallbacks;
+        build_test_app_state_with_cfg(cfg).await
+    }
+
+    async fn build_test_app_state_with_cfg(cfg: CliConfig) -> Arc<AppState> {
         let node_sk = NodePrivateKey::from_secret_key(SecretKey::random());
         let node_pk = node_sk.derive_public_key(KeyType::Secp256k1).unwrap();
         let overlay_cfg = OverlayConfig::new(node_pk, node_sk, "127.0.0.1:0".parse().unwrap());
@@ -6201,5 +6237,53 @@ mod tests {
         assert_eq!(state.active_path_find_total.load(Ordering::Relaxed), 0);
         assert!(state.try_acquire_path_find_sub(ip1));
         state.release_path_find_sub(ip1);
+    }
+
+    #[tokio::test]
+    async fn static_handler_streams_with_bounded_concurrency_and_returns_503_when_saturated() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrpl-light-relay-static-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Multi-chunk file (> STATIC_STREAM_CHUNK_BYTES = 16 KiB) to verify streaming chunks.
+        let payload: Vec<u8> = (0..(STATIC_STREAM_CHUNK_BYTES * 3 + 123))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        std::fs::write(dir.join("app.wasm"), &payload).unwrap();
+
+        let mut cfg = parse_args_from(std::iter::empty::<&str>()).unwrap();
+        cfg.static_dir = Some(dir.clone());
+        let state = build_test_app_state_with_cfg(cfg).await;
+
+        let sem = Arc::new(Semaphore::new(1));
+        let uri: Uri = "/app.wasm".parse().unwrap();
+
+        // First response acquires the sole permit and holds it until body is drained/dropped.
+        let resp1 = static_handler_with_sem(uri.clone(), Arc::clone(&state), Arc::clone(&sem)).await;
+        assert_eq!(resp1.status(), StatusCode::OK);
+        assert_eq!(
+            resp1.headers().get(header::CONTENT_LENGTH).unwrap(),
+            &payload.len().to_string()
+        );
+        assert_eq!(sem.available_permits(), 0);
+
+        // Concurrent request while resp1 stream is still open must get 503 Service Unavailable.
+        let resp2 = static_handler_with_sem(uri.clone(), Arc::clone(&state), Arc::clone(&sem)).await;
+        assert_eq!(resp2.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Drain resp1 body and verify exact streamed bytes and permit release.
+        let body = axum::body::to_bytes(resp1.into_body(), payload.len() + 1024)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), payload.as_slice());
+        assert_eq!(sem.available_permits(), 1);
+
+        // Subsequent request succeeds once permit is released.
+        let resp3 = static_handler_with_sem(uri, state, sem).await;
+        assert_eq!(resp3.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

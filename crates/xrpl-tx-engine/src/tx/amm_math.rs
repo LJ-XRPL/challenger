@@ -1859,7 +1859,7 @@ pub fn check_amm_precision_loss(
     if within_relative_distance(sqrt_prod, lpt, tol) {
         TER::TesSuccess
     } else {
-        TER::TecAmmInvalidTokens
+        TER::TecPrecisionLoss
     }
 }
 

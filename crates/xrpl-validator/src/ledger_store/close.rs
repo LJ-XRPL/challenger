@@ -920,9 +920,18 @@ impl CloseLedgerJob {
                             "bonneville flat state lock poisoned".into(),
                         )
                     })?;
+                    let validated_seq = store_metrics
+                        .bonneville_validated_seq
+                        .load(Ordering::Acquire);
                     let header = if flat.latest_seq() == req.parent_header.ledger_seq
                         && flat.root_hash() == req.parent_header.account_hash
                     {
+                        if validated_seq > req.parent_header.ledger_seq {
+                            return Err(ConsensusError::ExecutionFailed(format!(
+                                "refusing stale Bonneville close past validated seq {validated_seq} (parent seq {}, close seq {closed_seq})",
+                                req.parent_header.ledger_seq,
+                            )));
+                        }
                         // Fast path (normal ledger close): single-pass hash, tree update,
                         // header finalization, and durable commit without preview+rollback.
                         let mut built_header = None;
@@ -980,6 +989,12 @@ impl CloseLedgerJob {
                         if flat.root_at(closed_seq) == Some(header.account_hash) {
                             // Already present in Bonneville with the exact same account_hash.
                         } else if flat.latest_seq() > req.parent_header.ledger_seq {
+                            if validated_seq > req.parent_header.ledger_seq {
+                                return Err(ConsensusError::ExecutionFailed(format!(
+                                    "refusing stale Bonneville rollback past validated seq {validated_seq} (parent seq {}, close seq {closed_seq})",
+                                    req.parent_header.ledger_seq,
+                                )));
+                            }
                             // Multi-ledger (or same-seq) fork rollback: rewind Bonneville cleanly
                             // to the validated parent, then apply `closed_seq` on the fast path.
                             let rolled_back = flat

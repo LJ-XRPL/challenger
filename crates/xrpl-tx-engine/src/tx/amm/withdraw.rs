@@ -73,9 +73,6 @@ impl Transactor for AMMWithdraw {
             if invalid_amm_amount(&lp, false) {
                 return TER::TemBadAmmTokens;
             }
-            if lp.currency() != Some(lp_token_currency(&asset1, &asset2)) {
-                return TER::TemBadAmmTokens;
-            }
         }
         if let Some(ep) = eprice {
             if invalid_amm_amount(&ep, false) {
@@ -226,7 +223,7 @@ impl Transactor for AMMWithdraw {
         }
 
         if let Some(lp) = ctx.tx.get_amount(&sf::LP_TOKEN_IN) {
-            if issue_issuer(&lp.issue()) != Some(amm_acct) {
+            if lp.issue() != lp_holds.issue() {
                 return TER::TemBadAmmTokens;
             }
             if lp > lp_holds {
@@ -583,10 +580,10 @@ impl Transactor for AMMWithdraw {
                     .tx
                     .get_amount(&sf::E_PRICE)
                     .ok_or(TxEngineError::MissingField("EPrice"))?;
-                let (bal, other_bal) = if amt_min.issue() == bal1.issue() {
-                    (bal1, bal2)
+                let bal = if amt_min.issue() == bal1.issue() {
+                    bal1
                 } else {
-                    (bal2, bal1)
+                    bal2
                 };
                 let b_num = Number::from_amount(&bal);
                 let lpt_num = Number::from_amount(&lpt_bal);
@@ -606,10 +603,11 @@ impl Transactor for AMMWithdraw {
                     IsDeposit::No,
                 )?;
                 if tok_calc.is_zero() || tok_calc.is_negative() {
-                    return Ok(TER::TecAmmInvalidTokens);
-                }
-                if tok_calc == lpt_bal && !other_bal.is_zero() {
-                    return Ok(TER::TecAmmBalance);
+                    return Ok(if rules.enabled(&feature_ids::FIX_AM_MV1_3) {
+                        TER::TecAmmInvalidTokens
+                    } else {
+                        TER::TecAmmFailed
+                    });
                 }
                 let a_out = get_rounded_asset_cb(
                     &rules,
@@ -618,9 +616,6 @@ impl Transactor for AMMWithdraw {
                     |rm| Number::from_amount(&tok_calc).div_round(ep_num, rm),
                     IsDeposit::No,
                 )?;
-                if a_out > bal {
-                    return Ok(TER::TecAmmBalance);
-                }
                 if !amt_min.is_zero() && a_out < amt_min {
                     return Ok(TER::TecAmmFailed);
                 }
@@ -640,6 +635,45 @@ impl Transactor for AMMWithdraw {
             }
             _ => return Ok(TER::TemMalformed),
         };
+
+        // Match `AMMWithdraw::withdraw` pool balance invariants before transferring assets:
+        // reject draining one side, burning all LP tokens without draining both sides,
+        // withdrawing more than pool balance, or leaving an inconsistent zero/non-zero state.
+        if lp_burn > lpt_bal {
+            return Ok(TER::TecInternal);
+        }
+        let (cur_bal1, cur_bal2) = if w1.issue() == bal1.issue() {
+            (bal1, bal2)
+        } else {
+            (bal2, bal1)
+        };
+        if (w1 == cur_bal1 && w2_opt != Some(cur_bal2))
+            || (w2_opt == Some(cur_bal2) && w1 != cur_bal1)
+        {
+            return Ok(TER::TecAmmBalance);
+        }
+        if lp_burn == lpt_bal && (w1 != cur_bal1 || w2_opt != Some(cur_bal2)) {
+            return Ok(TER::TecAmmBalance);
+        }
+        if w1 > cur_bal1 || w2_opt.is_some_and(|w2| w2 > cur_bal2) {
+            return Ok(TER::TecAmmBalance);
+        }
+        if rules.enabled(&feature_ids::MP_TOKENS_V2) {
+            let new_bal1_zero = cur_bal1.sub(&w1)?.is_zero();
+            let new_bal2_zero = match w2_opt {
+                Some(w2) => cur_bal2.sub(&w2)?.is_zero(),
+                None => cur_bal2.is_zero(),
+            };
+            let new_lpt_zero = lpt_bal.sub(&lp_burn)?.is_zero();
+            let valid = if w2_opt.is_none() {
+                new_bal1_zero == new_lpt_zero
+            } else {
+                new_bal1_zero == new_bal2_zero && new_bal2_zero == new_lpt_zero
+            };
+            if !valid {
+                return Ok(TER::TecAmmBalance);
+            }
+        }
 
         // Match rippled `AMMWithdraw::withdraw`: check reserve per asset right before
         // sending it (so withdrawing XRP first increases the account's XRP balance
@@ -751,5 +785,139 @@ impl Transactor for AMMWithdraw {
         }
 
         Ok(TER::TesSuccess)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_helpers::*;
+    use super::*;
+    use crate::flags::TF_FULLY_CANONICAL_SIG;
+    use xrpl_codec::{Currency, TransactionType};
+
+    #[test]
+    fn non_lp_with_wrong_lp_token_returns_tec_amm_balance() {
+        // MEDIUM #12: Non-LP submitting `AMMWithdraw` with wrong LP token currency
+        // must get `tecAMM_BALANCE` (not `temBAD_AMM_TOKENS`); an actual LP with
+        // wrong LP token currency still gets `temBAD_AMM_TOKENS`.
+        let gw = acct(121);
+        let alice = acct(122);
+        let bob = acct(123);
+        let (mut view, usd_issue, _lp_cur, amm_acct) =
+            setup_xrp_usd_amm(&gw, &alice, &[(&bob, 1_000 * XRP)], 100 * XRP, 1_000, 0);
+        let wrong_cur = Currency::from_bytes([0x03, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+        let mut tx_non_lp = base_tx(
+            TransactionType::AMMWithdraw,
+            bob.id,
+            next_seq(&view, &bob.id),
+            10,
+        );
+        tx_non_lp
+            .set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_LP_TOKEN)
+            .unwrap();
+        tx_non_lp.set_issue(sf::ASSET, Issue::Xrp).unwrap();
+        tx_non_lp.set_issue(sf::ASSET2, usd_issue).unwrap();
+        tx_non_lp
+            .set_amount(
+                sf::LP_TOKEN_IN,
+                STAmount::iou(10, 0, wrong_cur, amm_acct).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            sign_and_apply(&mut view, tx_non_lp, &bob),
+            TER::TecAmmBalance
+        );
+
+        let mut tx_lp = base_tx(
+            TransactionType::AMMWithdraw,
+            alice.id,
+            next_seq(&view, &alice.id),
+            10,
+        );
+        tx_lp
+            .set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_LP_TOKEN)
+            .unwrap();
+        tx_lp.set_issue(sf::ASSET, Issue::Xrp).unwrap();
+        tx_lp.set_issue(sf::ASSET2, usd_issue).unwrap();
+        tx_lp
+            .set_amount(
+                sf::LP_TOKEN_IN,
+                STAmount::iou(10, 0, wrong_cur, amm_acct).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            sign_and_apply(&mut view, tx_lp, &alice),
+            TER::TemBadAmmTokens
+        );
+    }
+
+    #[test]
+    fn draining_one_side_returns_tec_amm_balance_and_precision_loss_returns_tec_precision_loss() {
+        // MEDIUM #12: Draining one side of the pool while the other side remains non-zero
+        // must return `tecAMM_BALANCE` (not `tecAMM_INVALID_TOKENS`).
+        let gw = acct(124);
+        let alice = acct(125);
+        let (mut view, usd_issue, lp_cur, amm_acct) =
+            setup_xrp_usd_amm(&gw, &alice, &[], 100 * XRP, 1_000, 0);
+
+        let mut drain_one = base_tx(
+            TransactionType::AMMWithdraw,
+            alice.id,
+            next_seq(&view, &alice.id),
+            10,
+        );
+        drain_one
+            .set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_SINGLE_ASSET)
+            .unwrap();
+        drain_one.set_issue(sf::ASSET, Issue::Xrp).unwrap();
+        drain_one.set_issue(sf::ASSET2, usd_issue).unwrap();
+        drain_one
+            .set_amount(sf::AMOUNT, STAmount::xrp(100 * XRP).unwrap())
+            .unwrap();
+        assert_eq!(
+            sign_and_apply(&mut view, drain_one, &alice),
+            TER::TecAmmBalance
+        );
+
+        // Also verify `check_amm_precision_loss` returns `tecPRECISION_LOSS` on invariant violation.
+        let pcheck = check_amm_precision_loss(
+            &STAmount::xrp(0).unwrap(),
+            &STAmount::iou(1_000, 0, Currency::from_iso("USD").unwrap(), gw.id).unwrap(),
+            &STAmount::iou(100, 0, lp_cur, amm_acct).unwrap(),
+        );
+        assert_eq!(pcheck, TER::TecPrecisionLoss);
+    }
+
+    #[test]
+    fn withdraw_tiny_eprice_returns_tec_amm_invalid_tokens() {
+        // MEDIUM #12: `AMMWithdraw` (`tfLimitLPToken`) with tiny `EPrice` and non-zero trading fee
+        // computes `tokens > lp_holds` and `amount_out > bal`; `xrpld 3.5.0` checks `tokens > lp_holds`
+        // first and returns `tecAMM_INVALID_TOKENS` (not `tecAMM_BALANCE`).
+        let gw = acct(126);
+        let alice = acct(127);
+        let (mut view, usd_issue, lp_cur, amm_acct) =
+            setup_xrp_usd_amm(&gw, &alice, &[], 100 * XRP, 1_000, 500);
+
+        let mut tx = base_tx(
+            TransactionType::AMMWithdraw,
+            alice.id,
+            next_seq(&view, &alice.id),
+            10,
+        );
+        tx.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_LIMIT_LP_TOKEN)
+            .unwrap();
+        tx.set_issue(sf::ASSET, Issue::Xrp).unwrap();
+        tx.set_issue(sf::ASSET2, usd_issue).unwrap();
+        tx.set_amount(sf::AMOUNT, STAmount::xrp(0).unwrap()).unwrap();
+        tx.set_amount(
+            sf::E_PRICE,
+            STAmount::iou(1, -6, lp_cur, amm_acct).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            sign_and_apply(&mut view, tx, &alice),
+            TER::TecAmmInvalidTokens
+        );
     }
 }

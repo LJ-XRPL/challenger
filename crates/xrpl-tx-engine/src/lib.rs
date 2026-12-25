@@ -14,6 +14,7 @@ pub mod metadata;
 pub mod ter;
 pub mod transactor;
 pub mod tx;
+pub(crate) mod tx_formats;
 pub mod view;
 
 pub use amendments::{

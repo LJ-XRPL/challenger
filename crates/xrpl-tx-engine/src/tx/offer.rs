@@ -465,11 +465,11 @@ impl Transactor for OfferCreate {
         };
         let (mut send_max, threshold_in) = match multiply_rate(&taker_in, gateway_xfer_rate, true) {
             Ok(gross) => (gross, gross),
-            Err(err) => {
+            Err(_) => {
                 if !matches!(taker_in.issue(), Issue::Mpt { .. })
                     || !psb.rules().enabled(&feature_ids::MP_TOKENS_V2)
                 {
-                    return Err(err);
+                    return Ok(TER::TecInternal);
                 }
                 let ratio_base = STAmount::iou_from_u64(
                     taker_in.mantissa(),
@@ -616,7 +616,18 @@ impl Transactor for OfferCreate {
             sb.into_commit().apply_to_parent(ctx.view)?;
             return Ok(TER::TesSuccess);
         }
-        if u_rate == 0 {
+        let mpt_v2 = psb.rules().enabled(&feature_ids::MP_TOKENS_V2);
+        let cannot_rest = if mpt_v2 {
+            if let STAmount::Mpt { mpt_id, .. } = sa_taker_pays {
+                let rate = u32::try_from(mpt_transfer_rate(&psb, &mpt_id)?).unwrap_or(u32::MAX);
+                rate != QUALITY_ONE && multiply_rate(&sa_taker_pays, rate, true).is_err()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if (mpt_v2 && u_rate == 0) || cannot_rest {
             if !crossed {
                 drop(psb);
                 let del_ter = replay_unfunded_deletes(ctx.view, &unfunded_deletes)?;
@@ -1076,5 +1087,107 @@ mod tests {
             run_case(Rules::from_ids([feature_ids::FIX_FILL_OR_KILL])),
             TER::TesSuccess
         );
+    }
+
+    /// MEDIUM #12: Transfer-rate overflow returns `TecInternal` (not `TefException`),
+    /// and zero `u_rate` places the offer pre-`MPTokensV2` (and kills under `MPTokensV2`).
+    #[test]
+    fn offer_transfer_rate_overflow_and_zero_urate_parity() {
+        use crate::flags::ASF_DEFAULT_RIPPLE;
+        use xrpl_codec::{MAX_IOU_EXP, MAX_IOU_MANTISSA};
+        use xrpl_crypto::{KeyType, Seed};
+
+        let (gw_apk, _) = Seed::from_bytes([90u8; 16])
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap();
+        let gw = gw_apk.account_id();
+        let (alice_apk, _) = Seed::from_bytes([91u8; 16])
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap();
+        let alice_pk = alice_apk.0;
+        let alice = alice_apk.account_id();
+        let usd = Currency::from_iso("USD").unwrap();
+        let eur = Currency::from_iso("EUR").unwrap();
+
+        let make_env = |rules: Rules| {
+            let mut view = OpenView::genesis(rules, FeeSettings::default(), false);
+            let mut gw_sle = create_account_root(gw, 100_000_000, 1).unwrap();
+            gw_sle.set_u32(sf::FLAGS, ASF_DEFAULT_RIPPLE).unwrap();
+            gw_sle.set_u32(sf::TRANSFER_RATE, 2_000_000_000).unwrap();
+            view.raw_insert(Keylet::account(&gw).key, &gw_sle).unwrap();
+            view.raw_insert(
+                Keylet::account(&alice).key,
+                &create_account_root(alice, 100_000_000, 1).unwrap(),
+            )
+            .unwrap();
+
+            let max_usd = STAmount::iou_from_u64(
+                MAX_IOU_MANTISSA,
+                i32::from(MAX_IOU_EXP),
+                false,
+                usd,
+                AccountId::NO_ACCOUNT,
+            )
+            .unwrap();
+            set_trustline(&mut view, alice, gw, usd, max_usd);
+            set_trustline(
+                &mut view,
+                alice,
+                gw,
+                eur,
+                STAmount::iou(0, 0, eur, AccountId::NO_ACCOUNT).unwrap(),
+            );
+            view
+        };
+
+        let engine = TransactionEngine::new();
+        let max_usd = STAmount::iou_from_u64(
+            MAX_IOU_MANTISSA,
+            i32::from(MAX_IOU_EXP),
+            false,
+            usd,
+            gw,
+        )
+        .unwrap();
+
+        // 1) Transfer-rate overflow on TakerGets -> TecInternal (claimed).
+        // Note: make_offer_tx takes (pk, acct, seq, taker_gets, taker_pays, flags).
+        let mut view = make_env(Rules::empty());
+        let tx_overflow = make_offer_tx(
+            &alice_pk,
+            alice,
+            1,
+            max_usd,
+            STAmount::xrp(1_000_000).unwrap(),
+            0,
+        );
+        let res = engine
+            .apply(&mut view, &tx_overflow, ApplyFlags::PREVERIFIED_SIG)
+            .unwrap();
+        assert_eq!(res.ter, TER::TecInternal);
+        assert!(res.applied);
+
+        // 2) Zero u_rate pre-MPTokensV2 -> TesSuccess (offer placed); with MPTokensV2 -> TecKilled.
+        let gets_huge = STAmount::iou(1, 80, usd, gw).unwrap();
+        let pays_tiny = STAmount::iou(1, -81, eur, gw).unwrap();
+        assert_eq!(STAmount::get_rate(&gets_huge, &pays_tiny), 0);
+
+        let mut view_pre = make_env(Rules::empty());
+        let tx_zero = make_offer_tx(&alice_pk, alice, 1, gets_huge, pays_tiny, 0);
+        let res_pre = engine
+            .apply(&mut view_pre, &tx_zero, ApplyFlags::PREVERIFIED_SIG)
+            .unwrap();
+        assert_eq!(res_pre.ter, TER::TesSuccess);
+        assert!(view_pre.exists(&Keylet::offer(&alice, 1)).unwrap());
+
+        let mut view_v2 = make_env(Rules::from_ids([
+            feature_ids::MP_TOKENS_V1,
+            feature_ids::MP_TOKENS_V2,
+        ]));
+        let res_v2 = engine
+            .apply(&mut view_v2, &tx_zero, ApplyFlags::PREVERIFIED_SIG)
+            .unwrap();
+        assert_eq!(res_v2.ter, TER::TecKilled);
+        assert!(!view_v2.exists(&Keylet::offer(&alice, 1)).unwrap());
     }
 }

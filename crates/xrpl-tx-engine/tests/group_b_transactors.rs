@@ -3610,21 +3610,22 @@ fn offer_create_extreme_ratio_urate_zero_with_tick_size_does_not_error() {
         TER::TesSuccess
     );
 
-    // Case 1: TakerGets = 1e80 USD, TakerPays = 1e-81 EUR -> u_rate == 0 (underflow) with TickSize=4
+    // Case 1: TakerGets = 1e80 USD, TakerPays = 1e-81 EUR -> u_rate == 0 (underflow) with TickSize=4.
+    // Pre-MPTokensV2, xrpld places the zero-rate offer (tesSUCCESS); under MPTokensV2 it returns tecKILLED.
     let gets_huge = iou(1, 80, usd(), gw);
     let pays_tiny = iou(1, -81, eur(), gw);
     assert_eq!(STAmount::get_rate(&gets_huge, &pays_tiny), 0);
 
     let tx_underflow = offer_create_tx(alice, a_seq, pays_tiny, gets_huge, 0);
     let res1 = apply_signed(&mut view, tx_underflow, &apk, &ask, ApplyFlags::NONE);
-    assert_eq!(res1.ter, TER::TecKilled);
+    assert_eq!(res1.ter, TER::TesSuccess);
     assert!(res1.applied);
     a_seq += 1;
 
     // Case 2: tfSell with extreme ratio (u_rate == 0)
     let tx_sell = offer_create_tx(alice, a_seq, pays_tiny, gets_huge, TF_SELL);
     let res2 = apply_signed(&mut view, tx_sell, &apk, &ask, ApplyFlags::NONE);
-    assert_eq!(res2.ter, TER::TecKilled);
+    assert_eq!(res2.ter, TER::TesSuccess);
     assert!(res2.applied);
     a_seq += 1;
 
@@ -3635,7 +3636,7 @@ fn offer_create_extreme_ratio_urate_zero_with_tick_size_does_not_error() {
 
     let tx_overflow = offer_create_tx(alice, a_seq, pays_huge, gets_tiny, 0);
     let res3 = apply_signed(&mut view, tx_overflow, &apk, &ask, ApplyFlags::NONE);
-    assert_eq!(res3.ter, TER::TecKilled);
+    assert_eq!(res3.ter, TER::TesSuccess);
     assert!(res3.applied);
 }
 
@@ -3695,13 +3696,7 @@ fn offer_create_max_exp_iou_transfer_rate_and_tick_size_overflow_rolls_back_to_t
         TER::TesSuccess
     );
 
-    let bal_before = read_account(&view, &alice)
-        .unwrap()
-        .unwrap()
-        .get_amount(&sf::BALANCE)
-        .unwrap();
-
-    // Case A: TransferRate=2.0 overflow on multiply_rate(max_usd) -> TefException, rolled back.
+    // Case A: TransferRate=2.0 overflow on multiply_rate(max_usd) -> TecInternal (claimed, matches xrpld flowCross).
     let mut offer_xfer =
         offer_create_tx(alice, a_seq, STAmount::xrp(1_000_000).unwrap(), max_usd, 0);
     offer_xfer
@@ -3711,10 +3706,17 @@ fn offer_create_max_exp_iou_transfer_rate_and_tick_size_overflow_rolls_back_to_t
     let res_xfer = TransactionEngine::new()
         .apply(&mut view, &offer_xfer, ApplyFlags::NONE)
         .unwrap();
-    assert_eq!(res_xfer.ter, TER::TefException);
-    assert!(!res_xfer.applied);
+    assert_eq!(res_xfer.ter, TER::TecInternal);
+    assert!(res_xfer.applied);
+    a_seq += 1;
 
-    // Case B: TickSize=3 + TF_SELL overflow on sa_taker_gets.mul(&rate_amt) -> TefException, rolled back.
+    let bal_before = read_account(&view, &alice)
+        .unwrap()
+        .unwrap()
+        .get_amount(&sf::BALANCE)
+        .unwrap();
+
+    // Case B: TickSize=3 + TF_SELL with TransferRate=2.0 overflow on multiply_rate(max_usd) -> TecInternal (claimed).
     let mut offer_tick = offer_create_tx(
         alice,
         a_seq,
@@ -3729,14 +3731,15 @@ fn offer_create_max_exp_iou_transfer_rate_and_tick_size_overflow_rolls_back_to_t
     let res_tick = TransactionEngine::new()
         .apply(&mut view, &offer_tick, ApplyFlags::NONE)
         .unwrap();
-    assert_eq!(res_tick.ter, TER::TefException);
-    assert!(!res_tick.applied);
+    assert_eq!(res_tick.ter, TER::TecInternal);
+    assert!(res_tick.applied);
+    a_seq += 1;
 
-    // Sequence and XRP balance must be completely unchanged.
+    // Sequence advanced for the claimed tecINTERNAL and offer was not placed.
     let alice_after = read_account(&view, &alice).unwrap().unwrap();
     assert_eq!(alice_after.get_u32(&sf::SEQUENCE), Some(a_seq));
-    assert_eq!(alice_after.get_amount(&sf::BALANCE), Some(bal_before));
-    assert!(!view.exists(&Keylet::offer(&alice, a_seq)).unwrap());
+    assert!(alice_after.get_amount(&sf::BALANCE).unwrap() < bal_before);
+    assert!(!view.exists(&Keylet::offer(&alice, a_seq - 1)).unwrap());
 
     // EnableAmendment pseudo-tx is rejected on an open view (`is_open() == true`) with TemInvalid.
     let mut open_view = OpenView::genesis(Rules::default(), FeeSettings::default(), true);

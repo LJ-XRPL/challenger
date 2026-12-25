@@ -162,6 +162,13 @@ impl OverlayEvent {
             }
         )
     }
+
+    /// Returns a conservative heap-byte estimate for this event's payload so downstream
+    /// consumers can enforce byte budgets on internal queues.
+    #[must_use]
+    pub fn estimated_bytes(&self) -> usize {
+        estimate_event_bytes(self)
+    }
 }
 
 /// Maximum consecutive priority-lane events drained before yielding a turn
@@ -525,8 +532,9 @@ pub struct OverlayEventReceiver {
     data_streak: u8,
     /// Single-slot stash used by the post-dequeue lifecycle barrier so a
     /// concurrently enqueued `PeerConnected` is always delivered before any
-    /// message dequeued from `priority_rx`/`data_rx`/`bulk_rx`.
-    stashed_event: Option<OverlayEvent>,
+    /// message dequeued from `priority_rx`/`data_rx`/`bulk_rx`, while keeping
+    /// the stashed event's queue/byte permits held until delivery.
+    stashed_event: Option<QueuedEvent>,
 }
 
 impl OverlayEventReceiver {
@@ -544,12 +552,12 @@ impl OverlayEventReceiver {
         }
     }
 
-    fn try_recv_lane(&mut self, lane: u8) -> Option<OverlayEvent> {
+    fn try_recv_lane(&mut self, lane: u8) -> Option<QueuedEvent> {
         match lane {
             0 if !self.priority_closed => match self.priority_rx.try_recv() {
                 Ok(q) => {
                     self.priority_streak = self.priority_streak.saturating_add(1);
-                    Some(q.event)
+                    Some(q)
                 }
                 Err(mpsc::error::TryRecvError::Empty) => {
                     self.priority_streak = 0;
@@ -565,7 +573,7 @@ impl OverlayEventReceiver {
                 Ok(q) => {
                     self.priority_streak = 0;
                     self.data_streak = self.data_streak.saturating_add(1);
-                    Some(q.event)
+                    Some(q)
                 }
                 Err(mpsc::error::TryRecvError::Empty) => {
                     self.data_streak = 0;
@@ -581,7 +589,7 @@ impl OverlayEventReceiver {
                 Ok(q) => {
                     self.priority_streak = 0;
                     self.data_streak = 0;
-                    Some(q.event)
+                    Some(q)
                 }
                 Err(mpsc::error::TryRecvError::Empty) => None,
                 Err(mpsc::error::TryRecvError::Disconnected) => {
@@ -596,15 +604,15 @@ impl OverlayEventReceiver {
     /// Post-dequeue happens-before barrier: because `run_peer_session` always
     /// enqueues `PeerConnected` into `lifecycle_tx` before enqueuing any peer
     /// message into `priority_tx`/`data_tx`/`bulk_tx`, re-checking `lifecycle_rx`
-    /// *after* dequeuing `ev` guarantees that any `PeerConnected` that happened-before
-    /// `ev` is observed and delivered first.
-    fn apply_lifecycle_barrier(&mut self, ev: OverlayEvent) -> OverlayEvent {
+    /// *after* dequeuing `q` guarantees that any `PeerConnected` that happened-before
+    /// `q` is observed and delivered first.
+    fn apply_lifecycle_barrier(&mut self, q: QueuedEvent) -> OverlayEvent {
         if let Some(lc) = self.try_recv_lifecycle() {
             debug_assert!(self.stashed_event.is_none());
-            self.stashed_event = Some(ev);
+            self.stashed_event = Some(q);
             lc
         } else {
-            ev
+            q.event
         }
     }
 
@@ -612,8 +620,8 @@ impl OverlayEventReceiver {
         if let Some(ev) = self.try_recv_lifecycle() {
             return Some(ev);
         }
-        if let Some(ev) = self.stashed_event.take() {
-            return Some(self.apply_lifecycle_barrier(ev));
+        if let Some(q) = self.stashed_event.take() {
+            return Some(self.apply_lifecycle_barrier(q));
         }
         let order: [u8; 3] = if self.priority_streak >= PRIORITY_BURST_LIMIT {
             if self.data_streak >= DATA_BURST_LIMIT {
@@ -627,8 +635,8 @@ impl OverlayEventReceiver {
             [0, 1, 2]
         };
         for lane in order {
-            if let Some(ev) = self.try_recv_lane(lane) {
-                return Some(self.apply_lifecycle_barrier(ev));
+            if let Some(q) = self.try_recv_lane(lane) {
+                return Some(self.apply_lifecycle_barrier(q));
             }
         }
         None
@@ -659,7 +667,7 @@ impl OverlayEventReceiver {
                 ev = self.priority_rx.recv(), if !self.priority_closed => match ev {
                     Some(q) => {
                         self.priority_streak = self.priority_streak.saturating_add(1);
-                        return Some(self.apply_lifecycle_barrier(q.event));
+                        return Some(self.apply_lifecycle_barrier(q));
                     }
                     None => self.priority_closed = true,
                 },
@@ -667,7 +675,7 @@ impl OverlayEventReceiver {
                     Some(q) => {
                         self.priority_streak = 0;
                         self.data_streak = self.data_streak.saturating_add(1);
-                        return Some(self.apply_lifecycle_barrier(q.event));
+                        return Some(self.apply_lifecycle_barrier(q));
                     }
                     None => self.data_closed = true,
                 },
@@ -675,7 +683,7 @@ impl OverlayEventReceiver {
                     Some(q) => {
                         self.priority_streak = 0;
                         self.data_streak = 0;
-                        return Some(self.apply_lifecycle_barrier(q.event));
+                        return Some(self.apply_lifecycle_barrier(q));
                     }
                     None => self.bulk_closed = true,
                 },
@@ -1008,6 +1016,32 @@ impl PeerControlLimiter {
             16 * 1024 * 1024,
             Duration::from_secs(1),
         )
+    }
+
+    fn charge_transactions_extra_bytes(&mut self, extra_bytes: usize) -> bool {
+        const MAX_BYTES: usize = 16 * 1024 * 1024;
+        if extra_bytes == 0 {
+            return true;
+        }
+        if extra_bytes > MAX_BYTES {
+            return false;
+        }
+        let now = Instant::now();
+        match &mut self.transactions_window {
+            Some((start, _frames, total_bytes))
+                if now.duration_since(*start) < Duration::from_secs(1) =>
+            {
+                if total_bytes.saturating_add(extra_bytes) > MAX_BYTES {
+                    return false;
+                }
+                *total_bytes = total_bytes.saturating_add(extra_bytes);
+                true
+            }
+            _ => {
+                self.transactions_window = Some((now, 1, extra_bytes));
+                true
+            }
+        }
     }
 
     fn take_tx_admit_budget(&mut self, requested: usize) -> usize {
@@ -2943,6 +2977,7 @@ async fn run_peer_session<S>(
         txrr2_reader.as_mut(),
         &trusted_signers,
         Some(&consensus_dedup),
+        peer_supports_txzstd,
     )
     .await
     {
@@ -3043,6 +3078,7 @@ async fn run_peer_session<S>(
                             txrr2_reader.as_mut(),
                             &trusted_signers,
                             Some(&consensus_dedup),
+                            peer_supports_txzstd,
                         ).await {
                             disconnect_reason = reason;
                             break;
@@ -3481,6 +3517,7 @@ async fn process_buffered_frames(
         txrr2_reader,
         trusted_signers,
         None,
+        false,
     )
     .await
 }
@@ -3508,6 +3545,7 @@ async fn process_buffered_frames_with_dedup(
     mut txrr2_reader: Option<&mut Txrr2ReaderState>,
     trusted_signers: &std::sync::RwLock<Option<std::collections::HashSet<Vec<u8>>>>,
     consensus_dedup: Option<&SharedConsensusDedup>,
+    peer_supports_txzstd: bool,
 ) -> Result<(), String> {
     loop {
         if *shutdown_rx.borrow() || *manager_shutdown_rx.borrow() {
@@ -3573,9 +3611,28 @@ async fn process_buffered_frames_with_dedup(
             continue;
         }
 
-        let mut msg = match PeerMessage::decode(msg_type, &payload) {
-            Ok(m) => m,
-            Err(e) => return Err(format!("decode error for {}: {e}", msg_type.name())),
+        let mut msg = if msg_type == MessageType::MtTransactions {
+            let (batch, decompressed_bytes) =
+                match TMTransactions::decode_proto_with_options(&payload, peer_supports_txzstd) {
+                    Ok(res) => res,
+                    Err(e) => return Err(format!("decode error for {}: {e}", msg_type.name())),
+                };
+            let extra_decompressed_bytes = decompressed_bytes.saturating_sub(payload.len());
+            if !control_limiter.charge_transactions_extra_bytes(extra_decompressed_bytes) {
+                tracing::trace!(
+                    %peer_id,
+                    wire_bytes = payload.len(),
+                    decompressed_bytes,
+                    "rate-limiting excess decompressed TMTransactions bytes at peer edge"
+                );
+                continue;
+            }
+            PeerMessage::Transactions(batch)
+        } else {
+            match PeerMessage::decode(msg_type, &payload) {
+                Ok(m) => m,
+                Err(e) => return Err(format!("decode error for {}: {e}", msg_type.name())),
+            }
         };
 
         enum PendingTxAdmit {
@@ -7677,5 +7734,181 @@ mod tests {
         last[0] = 0x11;
         last[1..5].copy_from_slice(&511u32.to_be_bytes());
         assert!(dedup.has_seen(&last));
+    }
+
+    #[tokio::test]
+    async fn zstd_tm_transactions_rejected_without_negotiation_and_charged_decompressed_bytes() {
+        let pk = test_pubkey();
+        let peer_id = PeerId(77);
+        let info = test_peer_info(peer_id, pk);
+        let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
+        let (write_tx, _write_rx) = mpsc::channel(16);
+        let (bulk_write_tx, _bulk_write_rx) = mpsc::channel(16);
+        let (event_tx, mut event_rx) = OverlayEventSender::channel(64, 64);
+        let pings_sent = AtomicU64::new(0);
+        let gossip_stats = GossipStats::default();
+        let (_peer_sd_tx, mut peer_sd_rx) = watch::channel(false);
+        let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
+        let trusted = std::sync::RwLock::new(None);
+
+        // Build a highly compressible ~1.8 MiB TMTransactions batch (4 txs x ~450 KiB)
+        // that compresses down to a few KiB on the wire.
+        let batch = TMTransactions {
+            transactions: (0..4u8)
+                .map(|i| {
+                    let mut raw = vec![0xAA; 450 * 1024];
+                    raw[0] = i;
+                    TMTransaction {
+                        raw_transaction: raw,
+                        status: TransactionStatus::TsNew,
+                        receive_timestamp: Some(851_514_500),
+                        deferred: Some(false),
+                    }
+                })
+                .collect(),
+        };
+        let mut zstd_frame = BytesMut::new();
+        batch.encode_frame_zstd(true, &mut zstd_frame).unwrap();
+        let zstd_wire_bytes = zstd_frame.clone().freeze();
+        assert!(
+            zstd_wire_bytes.len() < 8 * 1024,
+            "expected highly compressible frame, got {} bytes",
+            zstd_wire_bytes.len()
+        );
+
+        // 1. Unnegotiated peer (`peer_supports_txzstd = false`) MUST reject field 2.
+        let mut buf = BytesMut::from(zstd_wire_bytes.as_ref());
+        let mut oversized = false;
+        let mut pending_ping = None;
+        let mut limiter = PeerControlLimiter::default();
+        let err = process_buffered_frames_with_dedup(
+            peer_id,
+            pk,
+            &mut buf,
+            &mut oversized,
+            &mut pending_ping,
+            &mut limiter,
+            &info,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            false,
+            None,
+            None,
+            None,
+            &trusted,
+            None,
+            false,
+        )
+        .await
+        .expect_err("zstd TMTransactions must be rejected when txzstd=1 was not negotiated");
+        assert!(err.contains("txzstd=1"), "unexpected error: {err}");
+
+        // 2. Negotiated peer (`peer_supports_txzstd = true`) MUST be rate-limited by
+        //    decompressed byte volume (16 MiB/s), not just tiny compressed wire size.
+        let mut limiter = PeerControlLimiter::default();
+        let mut forwarded = 0usize;
+        for _ in 0..12 {
+            let mut buf = BytesMut::from(zstd_wire_bytes.as_ref());
+            process_buffered_frames_with_dedup(
+                peer_id,
+                pk,
+                &mut buf,
+                &mut oversized,
+                &mut pending_ping,
+                &mut limiter,
+                &info,
+                &write_tx,
+                &bulk_write_tx,
+                &event_tx,
+                &table,
+                &pings_sent,
+                &gossip_stats,
+                &mut peer_sd_rx,
+                &mut mgr_sd_rx,
+                false,
+                None,
+                None,
+                None,
+                &trusted,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+            while event_rx.try_recv().is_ok() {
+                forwarded += 1;
+            }
+        }
+        // Each batch decompresses to ~1.8 MiB -> at most 9 batches fit in 16 MiB/s.
+        assert!(
+            (1..=9).contains(&forwarded),
+            "expected decompressed byte rate limit to cap forwarded batches to <= 9, got {forwarded}"
+        );
+    }
+
+    #[tokio::test]
+    async fn overlay_event_estimated_bytes_and_stashed_permit_retention() {
+        let pk = test_pubkey();
+        let peer_id = PeerId(88);
+        let info = test_peer_info(peer_id, pk).read().unwrap().clone();
+        assert_eq!(OverlayEvent::PeerConnected(info.clone()).estimated_bytes(), 0);
+        let tx_ev = OverlayEvent::Message {
+            peer_id,
+            public_key: pk,
+            message: PeerMessage::Transaction(TMTransaction {
+                raw_transaction: vec![0x42; 8192],
+                status: TransactionStatus::TsNew,
+                receive_timestamp: None,
+                deferred: None,
+            }),
+        };
+        assert_eq!(tx_ev.estimated_bytes(), 8192);
+
+        // Verify stashed QueuedEvent retains its semaphore permits until actually returned.
+        let (tx, mut rx) = OverlayEventSender::channel_with_byte_budget(16, 16, 64);
+        let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
+        assert_eq!(tx.bulk_byte_budget.available_permits(), 64);
+        assert_eq!(
+            send_event_with_wire_len_or_shutdown(
+                &tx,
+                tx_ev.clone(),
+                8192,
+                None,
+                &mut mgr_sd_rx,
+                false,
+            )
+            .await,
+            SendEventOutcome::Sent
+        );
+        assert_eq!(tx.bulk_byte_budget.available_permits(), 64 - 8);
+
+        // Manually invoke the lifecycle barrier while a PeerConnected is queued in lifecycle_tx.
+        let queued = rx.try_recv_lane(2).expect("queued bulk event");
+        assert_eq!(
+            send_event_with_wire_len_or_shutdown(
+                &tx,
+                OverlayEvent::PeerConnected(info),
+                0,
+                None,
+                &mut mgr_sd_rx,
+                false,
+            )
+            .await,
+            SendEventOutcome::Sent
+        );
+        let delivered = rx.apply_lifecycle_barrier(queued);
+        assert!(matches!(delivered, OverlayEvent::PeerConnected(_)));
+        // Bulk permit MUST still be held while the bulk event is stashed.
+        assert_eq!(tx.bulk_byte_budget.available_permits(), 64 - 8);
+        // Once the stashed event is delivered, its permit is released.
+        let delivered2 = rx.try_recv().expect("stashed bulk event");
+        assert_eq!(delivered2, tx_ev);
+        assert_eq!(tx.bulk_byte_budget.available_permits(), 64);
     }
 }

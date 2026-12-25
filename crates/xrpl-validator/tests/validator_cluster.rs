@@ -1385,26 +1385,32 @@ fn offer_create_max_exp_iou_transfer_rate_and_tick_size_overflow_returns_tef_exc
     let res_a = TransactionEngine::new()
         .apply(&mut open_probe, &obj_a, ApplyFlags::NONE)
         .unwrap();
-    assert_eq!(res_a.ter, TER::TefException);
-    assert!(!res_a.applied);
+    assert_eq!(res_a.ter, TER::TecInternal);
+    assert!(res_a.applied);
+    let mut open_probe_b =
+        OpenView::new_open(&snap4.header, &snap4.state_map, mgr.rules_for_snapshot(&snap4).unwrap(), mgr.fees());
     let res_b = TransactionEngine::new()
-        .apply(&mut open_probe, &obj_b, ApplyFlags::NONE)
+        .apply(&mut open_probe_b, &obj_b, ApplyFlags::NONE)
         .unwrap();
-    assert_eq!(res_b.ter, TER::TefException);
-    assert!(!res_b.applied);
+    assert_eq!(res_b.ter, TER::TecInternal);
+    assert!(res_b.applied);
     assert_eq!(
         read_account(&open_probe, &alice)
             .unwrap()
             .unwrap()
             .get_u32(&sf::SEQUENCE),
-        alice_before.get_u32(&sf::SEQUENCE)
+        Some(4)
     );
+    let alice_before_drops = match alice_before.get_amount(&sf::BALANCE) {
+        Some(STAmount::Xrp { drops, .. }) => drops,
+        other => panic!("expected XRP balance, got {other:?}"),
+    };
     assert_eq!(
         read_account(&open_probe, &alice)
             .unwrap()
             .unwrap()
             .get_amount(&sf::BALANCE),
-        alice_before.get_amount(&sf::BALANCE)
+        Some(STAmount::xrp(alice_before_drops - 10).unwrap())
     );
 
     // LedgerManager::close_ledger_with_outcome must complete cleanly without Err(ExecutionFailed).
@@ -1421,10 +1427,10 @@ fn offer_create_max_exp_iou_transfer_rate_and_tick_size_overflow_returns_tef_exc
                 close_time_resolution: 10,
                 consensus_fail: false,
             })
-            .expect("close_ledger_with_outcome must map overflow to TefException and close ledger");
+            .expect("close_ledger_with_outcome must map overflow to TecInternal and close ledger");
         assert_eq!(out5.header.ledger_seq, 5);
-        assert!(out5.applied_txs.is_empty());
-        assert_eq!(out5.failed_txs, vec![tx_id]);
+        assert_eq!(out5.applied_txs, vec![tx_id]);
+        assert!(out5.failed_txs.is_empty());
         assert!(out5.retried_txs.is_empty());
 
         let snap5 = mgr.get_snapshot(&out5.header.hash256()).unwrap().unwrap();
@@ -1437,10 +1443,10 @@ fn offer_create_max_exp_iou_transfer_rate_and_tick_size_overflow_returns_tef_exc
             false,
         );
         let alice_after = read_account(&view5, &alice).unwrap().unwrap();
-        assert_eq!(alice_after.get_u32(&sf::SEQUENCE), Some(3));
+        assert_eq!(alice_after.get_u32(&sf::SEQUENCE), Some(4));
         assert_eq!(
             alice_after.get_amount(&sf::BALANCE),
-            alice_before.get_amount(&sf::BALANCE)
+            Some(STAmount::xrp(alice_before_drops - 10).unwrap())
         );
         assert!(!view5.exists(&Keylet::offer(&alice, 3)).unwrap());
     }

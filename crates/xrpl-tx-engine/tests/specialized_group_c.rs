@@ -1768,14 +1768,15 @@ fn amm_clawback_single_two_assets_permissions_and_freeze_bypass() {
         &mut view, bob, &bob_pk, &bob_sk, 2, gw, &gw_pk, &gw_sk, 6, eur, 10_000_000, 100_000,
     );
 
-    // Without lsfAllowTrustLineClawback (gw2) -> tecNO_PERMISSION
+    // Without AMM and without lsfAllowTrustLineClawback (gw2) -> terNO_AMM
+    // (matches `AMMClawback.cpp::preclaim`: AMM existence is checked before clawback flag).
     let mut no_perm = base_tx(TransactionType::AMMClawback, gw2, next_seq(&view, &gw2), 10);
     no_perm.set_account(sf::HOLDER, bob).unwrap();
     no_perm.set_issue(sf::ASSET, no_claw_usd).unwrap();
     no_perm.set_issue(sf::ASSET2, Issue::Xrp).unwrap();
     assert_eq!(
         apply(&mut view, &sign_tx(no_perm, &gw2_pk, &gw2_sk)).ter,
-        TER::TecNoPermission
+        TER::TerNoAmm
     );
 
     // Create USD/EUR AMM

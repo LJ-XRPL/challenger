@@ -1832,23 +1832,39 @@ impl SyncEngine {
             return Some(ext);
         }
         let flat_lock = ledger_mgr.flat_state()?;
-        let tip_seq = {
+        let (tip_seq, base_seq) = {
             let g = flat_lock.lock().ok()?;
             let tip = g.latest_seq();
             if tip <= 1 {
                 return None;
             }
-            tip
+            let base = if target_seq < tip {
+                if g.root_at(target_seq).is_some() {
+                    Some(target_seq)
+                } else {
+                    let parent_seq = target_seq.saturating_sub(1);
+                    (parent_seq > 0 && g.root_at(parent_seq).is_some()).then_some(parent_seq)
+                }
+            } else {
+                Some(tip)
+            };
+            (tip, base)
         };
-        // Always prune against `tip_seq` (Bonneville's current tip) so `commit_flat_locked`'s
-        // `flat.diff_to_shamap(state)` (which walks against `flat.current_root()`) never hits a
-        // pruned subtree whose hash matched an older retained `target_seq` instead of `tip_seq`.
+        let base_seq = base_seq?;
+        // For `target_seq < tip_seq`, `commit_flat_locked` diffs against Bonneville's retained
+        // `base_seq` (retained `target_seq` or its parent), NOT `tip_seq`. Only prune a subtree
+        // when it matches BOTH `tip_seq` and `base_seq` so `diff_flat_seq_to_shamap` never hits
+        // an unloaded subtree whose hash matched `tip_seq` but differs from `base_seq`.
         Some(std::sync::Arc::new(
             move |depth: u8, path: &[u8; 32], hash: &[u8; 32]| {
-                flat_lock
-                    .lock()
-                    .ok()
-                    .is_some_and(|g| g.slot_hash_at(tip_seq, depth, path) == Some(*hash))
+                flat_lock.lock().ok().is_some_and(|g| {
+                    let matches_tip = g.slot_hash_at(tip_seq, depth, path) == Some(*hash);
+                    if target_seq < tip_seq {
+                        matches_tip && g.slot_hash_at(base_seq, depth, path) == Some(*hash)
+                    } else {
+                        matches_tip
+                    }
+                })
             },
         ))
     }
@@ -5528,5 +5544,102 @@ mod tests {
             sync.peer_rtt_ms.get(&peer),
             Some(&((u128::from(u64::MAX) * 3 / 4) as u64))
         );
+    }
+
+    #[test]
+    fn bonneville_external_base_below_tip_does_not_prune_tip_only_subtrees() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrpl-sync-fork-below-tip-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = crate::config::ValidatorConfig::default_for_standalone();
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.start_fresh = true;
+        let mut mgr = LedgerManager::open_or_init(&cfg).unwrap();
+        let hdr1 = mgr.lcl_snapshot().unwrap().header;
+        let state1 = mgr.lcl_snapshot().unwrap().state_map;
+
+        // Seq 2: add leaf K = V1.
+        let mut key_k = [0xAAu8; 32];
+        key_k[0] = 0xE0;
+        let mut state2 = state1.snapshot();
+        state2.insert(key_k, vec![0x11u8; 32]).unwrap();
+        state2.set_immutable();
+        let mut tx2 = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        tx2.set_immutable();
+        let mut hdr2 = LedgerHeader {
+            ledger_seq: 2,
+            parent_hash: hdr1.hash,
+            account_hash: state2.root_hash(),
+            tx_hash: tx2.root_hash(),
+            close_time: 120,
+            close_time_resolution: 10,
+            ..LedgerHeader::default()
+        };
+        hdr2.update_hash();
+        mgr.store_acquired_ledger(hdr2.clone(), state2.clone(), tx2)
+            .unwrap();
+
+        // Seq 3 (tip): modify leaf K = V2. Now tip (seq 3) and base (seq 2) differ at K's subtree.
+        let mut state3 = state2.snapshot();
+        state3.update(key_k, vec![0x22u8; 32]).unwrap();
+        state3.set_immutable();
+        let mut tx3 = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        tx3.set_immutable();
+        let mut hdr3 = LedgerHeader {
+            ledger_seq: 3,
+            parent_hash: hdr2.hash,
+            account_hash: state3.root_hash(),
+            tx_hash: tx3.root_hash(),
+            close_time: 130,
+            close_time_resolution: 10,
+            ..LedgerHeader::default()
+        };
+        hdr3.update_hash();
+        mgr.store_acquired_ledger(hdr3.clone(), state3.clone(), tx3)
+            .unwrap();
+
+        // When recovering a fork ledger at target_seq = 2 (< tip_seq = 3) whose subtree at
+        // nibble 0xE matches tip_seq = 3 (K = V2) but NOT base_seq = 2 (K = V1),
+        // `bonneville_external_base(&mgr, 2)` must NOT prune that subtree.
+        let ext = SyncEngine::bonneville_external_base(&mgr, 2).expect("retained base seq 2");
+        let flat = mgr.flat_state().unwrap();
+        let (nibble_path, tip_slot_hash, base_slot_hash) = {
+            let g = flat.lock().unwrap();
+            let mut p = [0u8; 32];
+            p[0] = 0xE0;
+            (
+                p,
+                g.slot_hash_at(3, 1, &p).expect("tip slot at nibble 0xE"),
+                g.slot_hash_at(2, 1, &p).expect("base slot at nibble 0xE"),
+            )
+        };
+        assert_ne!(tip_slot_hash, base_slot_hash);
+        assert!(
+            !ext(1, &nibble_path, &tip_slot_hash),
+            "must not prune subtree matching only tip_seq when fetching target_seq < tip_seq"
+        );
+
+        // And committing a fork ledger at seq 2 with K = V2 (using state3's state) must succeed.
+        let mut fork2_tx = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        fork2_tx.set_immutable();
+        let mut fork2_hdr = LedgerHeader {
+            ledger_seq: 2,
+            parent_hash: hdr1.hash,
+            account_hash: state3.root_hash(),
+            tx_hash: fork2_tx.root_hash(),
+            close_time: 121,
+            close_time_resolution: 10,
+            ..LedgerHeader::default()
+        };
+        fork2_hdr.update_hash();
+        mgr.store_acquired_ledger(fork2_hdr, state3, fork2_tx)
+            .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

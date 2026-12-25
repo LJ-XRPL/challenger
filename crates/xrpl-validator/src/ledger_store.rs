@@ -193,6 +193,7 @@ struct StorageMetrics {
     load_ledger_from_disk_total: AtomicU64,
     last_store_persist_ms: AtomicU64,
     bonneville_latest_seq: AtomicU32,
+    bonneville_validated_seq: AtomicU32,
     bonneville_last_apply_ms: AtomicU64,
     bonneville_last_diff_entries: AtomicUsize,
     close_last_preverify_ms: AtomicU64,
@@ -1099,6 +1100,9 @@ impl LedgerManager {
         tx_map.set_immutable();
 
         let store_metrics = Arc::new(StorageMetrics::default());
+        store_metrics
+            .bonneville_validated_seq
+            .store(1, Ordering::Release);
         let flat_retained = if let Some(flat_lock) = &flat {
             commit_flat_locked(flat_lock, &header, None, &state_map, &store_metrics, true)?.0
         } else {
@@ -1463,7 +1467,14 @@ impl LedgerManager {
                 store_metrics
                     .bonneville_latest_seq
                     .store(g.latest_seq(), Ordering::Relaxed);
+                store_metrics
+                    .bonneville_validated_seq
+                    .store(max_seq, Ordering::Release);
             }
+        } else {
+            store_metrics
+                .bonneville_validated_seq
+                .store(max_seq, Ordering::Release);
         }
         let flat_lookup = flat
             .as_ref()
@@ -2508,6 +2519,20 @@ impl LedgerManager {
         self.install_staged_fork(ledger_hash, ledger_seq);
         let missing_flat_state = self.flat.is_some() && !self.flat_retains_header(&tip_header);
 
+        // Update the shared validated watermark under the Bonneville `flat` lock so a racing
+        // off-loop close job cannot roll back Bonneville past a newly validated sequence.
+        if let Some(flat_lock) = &self.flat {
+            if let Ok(_flat) = flat_lock.lock() {
+                self.store_metrics
+                    .bonneville_validated_seq
+                    .fetch_max(ledger_seq, Ordering::AcqRel);
+            }
+        } else {
+            self.store_metrics
+                .bonneville_validated_seq
+                .fetch_max(ledger_seq, Ordering::AcqRel);
+        }
+
         let is_new_tip = ledger_seq >= self.validated_seq;
         if is_new_tip {
             let changed = ledger_seq != self.validated_seq || ledger_hash != self.validated_hash;
@@ -3368,6 +3393,17 @@ impl LedgerManager {
         self.validated_hashes.clear();
         self.validated_seq = 0;
         self.validated_hash = Hash256::ZERO;
+        if let Some(flat_lock) = &self.flat {
+            if let Ok(_flat) = flat_lock.lock() {
+                self.store_metrics
+                    .bonneville_validated_seq
+                    .store(0, Ordering::Release);
+            }
+        } else {
+            self.store_metrics
+                .bonneville_validated_seq
+                .store(0, Ordering::Release);
+        }
     }
 
     /// Wall-clock milliseconds for the most recent off-loop ledger persistence.
@@ -4316,6 +4352,90 @@ mod h8_tests {
         assert_eq!(mgr.deferred_validated_tip, None);
         assert_eq!(mgr.durable_validated(), (2, hash2));
         assert_eq!(read_validated_tip(&validated_path).unwrap(), Some((2, hash2)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_close_job_refuses_to_rollback_validated_bonneville_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "stale-close-validated-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.start_fresh = true;
+        let mut mgr = LedgerManager::open_or_init(&cfg).unwrap();
+        let hdr1 = mgr.lcl_snapshot().unwrap().header;
+
+        // Close seq 2 cleanly (parent of the racing close).
+        let hdr2 = mgr
+            .close_ledger(&CloseLedgerRequest {
+                parent_header: hdr1,
+                tx_set: TxSet::new(),
+                ordered_txs: Vec::new(),
+                close_time: 120,
+                close_time_agreed: true,
+                close_time_resolution: 10,
+                consensus_fail: false,
+            })
+            .unwrap();
+        assert_eq!(hdr2.ledger_seq, 2);
+        mgr.mark_validated(hdr2.hash256(), 2).unwrap();
+
+        // Prepare an off-loop close job for seq 3 on parent seq 2 (not yet executed).
+        let stale_job = mgr
+            .prepare_close_ledger(CloseLedgerRequest {
+                parent_header: hdr2.clone(),
+                tx_set: TxSet::new(),
+                ordered_txs: Vec::new(),
+                close_time: 130,
+                close_time_agreed: true,
+                close_time_resolution: 10,
+                consensus_fail: false,
+            })
+            .unwrap();
+
+        // While `stale_job` is in flight, acquire and validate a DIFFERENT seq 3 ledger
+        // (with a distinct account_hash) into Bonneville.
+        let state2 = mgr.get_snapshot(&hdr2.hash256()).unwrap().unwrap().state_map;
+        let mut val_state3 = state2.snapshot();
+        val_state3.insert([0x42u8; 32], vec![0x99u8; 32]).unwrap();
+        val_state3.set_immutable();
+        let mut val_tx3 = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        val_tx3.set_immutable();
+        let mut val_hdr3 = LedgerHeader {
+            ledger_seq: 3,
+            parent_hash: hdr2.hash,
+            account_hash: val_state3.root_hash(),
+            tx_hash: val_tx3.root_hash(),
+            close_time: 130,
+            close_time_resolution: 10,
+            ..LedgerHeader::default()
+        };
+        val_hdr3.update_hash();
+        let val_hash3 = val_hdr3.hash256();
+        mgr.store_acquired_ledger(val_hdr3.clone(), val_state3, val_tx3)
+            .unwrap();
+        mgr.mark_validated(val_hash3, 3).unwrap();
+
+        // Execute the stale close job: it must refuse to roll back validated seq 3.
+        let (_req, res) = stale_job.execute();
+        assert!(
+            res.is_err(),
+            "stale close job must refuse to roll back Bonneville past validated seq 3"
+        );
+
+        // Verify Bonneville still holds validated seq 3 intact.
+        let flat = mgr.flat_state().unwrap();
+        let g = flat.lock().unwrap();
+        assert_eq!(g.latest_seq(), 3);
+        assert_eq!(g.root_at(3), Some(val_hdr3.account_hash));
+        drop(g);
 
         let _ = fs::remove_dir_all(&dir);
     }

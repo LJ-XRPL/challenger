@@ -3,8 +3,7 @@
 //! Matches `rippled`'s `CheckCreate.cpp`, `CheckCash.cpp`, and `CheckCancel.cpp`.
 
 use xrpl_codec::{
-    sf, Currency, Hash192, Issue, LedgerEntryType, STAmount, STObject, MAX_IOU_EXP,
-    MAX_IOU_MANTISSA,
+    sf, Hash192, Issue, LedgerEntryType, STAmount, STObject, MAX_IOU_EXP, MAX_IOU_MANTISSA,
 };
 use xrpl_crypto::AccountId;
 
@@ -49,8 +48,11 @@ fn amount_issuer(amt: &STAmount) -> Result<AccountId, TxEngineError> {
 }
 
 fn has_bad_currency(amt: &STAmount) -> bool {
-    amt.currency()
-        .is_some_and(|c| c.is_bad_currency() || c == Currency::NO_CURRENCY)
+    match amt.issue() {
+        Issue::Xrp => false,
+        Issue::Iou { currency, .. } => currency.is_bad_currency(),
+        Issue::Mpt { mpt_id } => mpt_id[4..24] == [0u8; 20],
+    }
 }
 
 fn create_mpt_for_check_cash(
@@ -874,7 +876,7 @@ mod tests {
     use crate::helpers::create_account_root;
     use crate::transactor::SPF_SPONSOR_RESERVE;
     use crate::view::OpenView;
-    use xrpl_codec::{sign_transaction, TransactionType};
+    use xrpl_codec::{sign_transaction, Currency, TransactionType};
     use xrpl_crypto::{KeyType, PublicKey, SecretKey, Seed};
 
     fn acct(tag: u8) -> (PublicKey, SecretKey, AccountId) {
@@ -1081,5 +1083,104 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!agree.contains(&sf::REMAINING_OWNER_COUNT));
+    }
+
+    /// MEDIUM #12: `CheckCreate` / `CheckCash` allow `Currency::NO_CURRENCY`, reject
+    /// `Currency::BAD_CURRENCY`, and reject zero-issuer MPT (`badAsset()` parity).
+    #[test]
+    fn check_bad_asset_vs_no_currency_parity() {
+        use xrpl_codec::Currency;
+        use xrpl_crypto::Hash256;
+
+        let (_, _, alice) = acct(81);
+        let (_, _, bob) = acct(82);
+        let (_, _, issuer) = acct(83);
+        let rules = Rules::from_ids([feature_ids::MP_TOKENS_V1, feature_ids::MP_TOKENS_V2]);
+
+        let mk_create = |amt: STAmount| {
+            let mut tx = STObject::new();
+            tx.set_u16(
+                sf::TRANSACTION_TYPE,
+                xrpl_codec::TransactionType::CheckCreate.as_u16(),
+            )
+            .unwrap();
+            tx.set_account(sf::ACCOUNT, alice).unwrap();
+            tx.set_account(sf::DESTINATION, bob).unwrap();
+            tx.set_amount(sf::SEND_MAX, amt).unwrap();
+            tx
+        };
+
+        let tx_no_cur = mk_create(STAmount::iou(10, 0, Currency::NO_CURRENCY, issuer).unwrap());
+        assert_eq!(
+            CheckCreate.preflight(&PreflightContext {
+                tx: &tx_no_cur,
+                tx_id: Hash256::ZERO,
+                rules: &rules,
+                flags: crate::flags::ApplyFlags::NONE,
+                network_id: None,
+                parent_batch_id: None,
+            }),
+            TER::TesSuccess
+        );
+
+        let bad_cur_amt = match STAmount::iou(10, 0, Currency::from_iso("USD").unwrap(), issuer).unwrap() {
+            STAmount::Iou { value, .. } => STAmount::Iou {
+                value,
+                currency: Currency::BAD_CURRENCY,
+                issuer,
+            },
+            _ => unreachable!(),
+        };
+        let tx_bad_cur = mk_create(bad_cur_amt);
+        assert_eq!(
+            CheckCreate.preflight(&PreflightContext {
+                tx: &tx_bad_cur,
+                tx_id: Hash256::ZERO,
+                rules: &rules,
+                flags: crate::flags::ApplyFlags::NONE,
+                network_id: None,
+                parent_batch_id: None,
+            }),
+            TER::TemBadCurrency
+        );
+
+        let tx_zero_mpt = mk_create(STAmount::mpt(10, false, [0u8; 24]).unwrap());
+        assert_eq!(
+            CheckCreate.preflight(&PreflightContext {
+                tx: &tx_zero_mpt,
+                tx_id: Hash256::ZERO,
+                rules: &rules,
+                flags: crate::flags::ApplyFlags::NONE,
+                network_id: None,
+                parent_batch_id: None,
+            }),
+            TER::TemBadCurrency
+        );
+
+        let mut tx_cash_zero_mpt = STObject::new();
+        tx_cash_zero_mpt
+            .set_u16(
+                sf::TRANSACTION_TYPE,
+                xrpl_codec::TransactionType::CheckCash.as_u16(),
+            )
+            .unwrap();
+        tx_cash_zero_mpt.set_account(sf::ACCOUNT, bob).unwrap();
+        tx_cash_zero_mpt
+            .set_h256(sf::CHECK_ID, Hash256([1u8; 32]))
+            .unwrap();
+        tx_cash_zero_mpt
+            .set_amount(sf::AMOUNT, STAmount::mpt(10, false, [0u8; 24]).unwrap())
+            .unwrap();
+        assert_eq!(
+            CheckCash.preflight(&PreflightContext {
+                tx: &tx_cash_zero_mpt,
+                tx_id: Hash256::ZERO,
+                rules: &rules,
+                flags: crate::flags::ApplyFlags::NONE,
+                network_id: None,
+                parent_batch_id: None,
+            }),
+            TER::TemBadCurrency
+        );
     }
 }

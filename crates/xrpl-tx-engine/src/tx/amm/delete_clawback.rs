@@ -150,6 +150,12 @@ impl Transactor for AMMClawback {
             return TER::TerNoAccount;
         }
 
+        // Match `AMMClawback::preclaim`: check AMM existence (`terNO_AMM`) before
+        // checking issuer clawback permission flags (`tecNO_PERMISSION`).
+        let Ok(Some(amm_sle)) = ctx.view.read(&Keylet::amm(&asset1, &asset2)) else {
+            return TER::TerNoAmm;
+        };
+
         // Check issuer clawback permissions on Asset (and Asset2 if tfClawTwoAssets)
         let mut to_check = vec![asset1];
         if (ctx.tx.flags() & TF_CLAW_TWO_ASSETS) != 0 {
@@ -179,9 +185,6 @@ impl Transactor for AMMClawback {
             }
         }
 
-        let Ok(Some(amm_sle)) = ctx.view.read(&Keylet::amm(&asset1, &asset2)) else {
-            return TER::TerNoAmm;
-        };
         let Some(amm_acct) = amm_sle.get_account(&sf::ACCOUNT) else {
             return TER::TecInternal;
         };
@@ -385,5 +388,38 @@ impl Transactor for AMMClawback {
 
         let _ = trust_delete;
         Ok(TER::TesSuccess)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_helpers::*;
+    use super::*;
+    use xrpl_codec::{Currency, TransactionType};
+
+    #[test]
+    fn clawback_no_amm_and_no_clawback_flag_returns_ter_no_amm() {
+        // MEDIUM #12: `AMMClawback::preclaim` checks AMM existence (`terNO_AMM`)
+        // before checking `lsfAllowTrustLineClawback` (`tecNO_PERMISSION`).
+        let gw = acct(141);
+        let holder = acct(142);
+        let usd = Currency::from_iso("USD").unwrap();
+        let usd_issue = Issue::Iou {
+            currency: usd,
+            issuer: gw.id,
+        };
+        let mut view = setup_view(&[(&gw, 1_000 * XRP), (&holder, 1_000 * XRP)]);
+
+        let mut tx = base_tx(
+            TransactionType::AMMClawback,
+            gw.id,
+            next_seq(&view, &gw.id),
+            10,
+        );
+        tx.set_account(sf::HOLDER, holder.id).unwrap();
+        tx.set_issue(sf::ASSET, usd_issue).unwrap();
+        tx.set_issue(sf::ASSET2, Issue::Xrp).unwrap();
+
+        assert_eq!(sign_and_apply(&mut view, tx, &gw), TER::TerNoAmm);
     }
 }

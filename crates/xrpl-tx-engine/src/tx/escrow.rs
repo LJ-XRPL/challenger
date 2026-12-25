@@ -937,6 +937,11 @@ impl Transactor for EscrowCreate {
                 {
                     return TER::TemBadAmount;
                 }
+                if let STAmount::Iou { currency, .. } = amt {
+                    if currency.is_bad_currency() {
+                        return TER::TemBadCurrency;
+                    }
+                }
             }
             _ => return TER::TemBadAmount,
         }
@@ -2832,5 +2837,57 @@ mod tests {
                 .unwrap();
             assert!(!sp_agree.contains(&sf::REMAINING_OWNER_COUNT));
         }
+    }
+
+    /// MEDIUM #12: `EscrowCreate` with `Currency::BAD_CURRENCY` returns `TemBadCurrency`.
+    #[test]
+    fn escrow_create_bad_currency_returns_tem_bad_currency() {
+        use crate::amendments::Rules;
+        use crate::flags::ApplyFlags;
+        use xrpl_codec::{Currency, TransactionType};
+        use xrpl_crypto::{Hash256, KeyType, Seed};
+
+        let alice = Seed::from_bytes([71u8; 16])
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap()
+            .0
+            .account_id();
+        let bob = Seed::from_bytes([72u8; 16])
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap()
+            .0
+            .account_id();
+        let issuer = Seed::from_bytes([73u8; 16])
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap()
+            .0
+            .account_id();
+        let rules = Rules::from_ids([feature_ids::TOKEN_ESCROW]);
+
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::EscrowCreate.as_u16())
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, alice).unwrap();
+        tx.set_account(sf::DESTINATION, bob).unwrap();
+        let bad_cur_amt = match STAmount::iou(10, 0, Currency::from_iso("USD").unwrap(), issuer).unwrap() {
+            STAmount::Iou { value, .. } => STAmount::Iou {
+                value,
+                currency: Currency::BAD_CURRENCY,
+                issuer,
+            },
+            _ => unreachable!(),
+        };
+        tx.set_amount(sf::AMOUNT, bad_cur_amt).unwrap();
+        tx.set_u32(sf::FINISH_AFTER, 100).unwrap();
+
+        let ctx = PreflightContext {
+            tx: &tx,
+            tx_id: Hash256::ZERO,
+            rules: &rules,
+            flags: ApplyFlags::NONE,
+            network_id: None,
+            parent_batch_id: None,
+        };
+        assert_eq!(EscrowCreate.preflight(&ctx), TER::TemBadCurrency);
     }
 }

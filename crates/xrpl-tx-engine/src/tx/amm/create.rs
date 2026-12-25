@@ -69,40 +69,19 @@ impl Transactor for AMMCreate {
             Err(_) => return TER::TefInternal,
         }
 
-        // Verify reserve for new LP trustline (+1 OwnerCount), matching
-        // `rippled` `AMMCreate::preclaim`:
-        //   if (xrpBalance <= beast::kZero) return tecINSUF_RESERVE_LINE;
-        //   if (isXRP(amount) && xrpBalance < amount) return tecUNFUNDED_AMM;
         let Ok(Some(_)) = read_account(ctx.view, &account) else {
             return TER::TerNoAccount;
         };
-        let mut xrp_needed = 0u64;
-        if let STAmount::Xrp { drops, .. } = amt1 {
-            xrp_needed = xrp_needed.saturating_add(drops);
-        }
-        if let STAmount::Xrp { drops, .. } = amt2 {
-            xrp_needed = xrp_needed.saturating_add(drops);
-        }
-        let Ok(liq_after_line) = xrp_liquid(ctx.view, &account, 1) else {
-            return TER::TefInternal;
-        };
-        if liq_after_line == 0 {
-            return TER::TecInsufReserveLine;
-        }
-        if liq_after_line < xrp_needed {
-            return TER::TecUnfundedAmm;
-        }
 
-        for (issue, amt) in [(&a1, &amt1), (&a2, &amt2)] {
+        // Match `AMMCreate::preclaim` ordering: check auth, freeze, and DefaultRipple
+        // before checking XRP reserve and asset funding (`terNO_RIPPLE` before `tecUNFUNDED_AMM`).
+        for issue in [&a1, &a2] {
             match issue {
                 Issue::Xrp => {}
                 Issue::Iou { currency, issuer } => {
                     let Ok(Some(iss_sle)) = read_account(ctx.view, issuer) else {
                         return TER::TerNoAccount;
                     };
-                    if !iss_sle.is_flag(LSF_DEFAULT_RIPPLE) {
-                        return TER::TerNoRipple;
-                    }
                     match require_auth_asset(ctx.view, issue, &account) {
                         Ok(TER::TesSuccess) => {}
                         Ok(err) => return err,
@@ -125,6 +104,61 @@ impl Transactor for AMMCreate {
                             Err(_) => return TER::TefInternal,
                         }
                     }
+                    if !iss_sle.is_flag(LSF_DEFAULT_RIPPLE) {
+                        return TER::TerNoRipple;
+                    }
+                }
+                Issue::Mpt { mpt_id } => {
+                    let iss_k = Keylet::mptoken_issuance(mpt_id);
+                    let iss_sle = ctx.view.read(&iss_k).ok().flatten();
+                    if let Some(ref iss_obj) = iss_sle {
+                        if iss_obj.is_flag(crate::flags::LSF_MPT_REQUIRE_AUTH) {
+                            return TER::TecNoAuth;
+                        }
+                    }
+                    if let Ok(TER::TesSuccess) =
+                        is_mpt_authorized(ctx.view, &account, mpt_id, false)
+                    {
+                    } else {
+                        return TER::TecNoAuth;
+                    }
+                    match is_mpt_frozen(ctx.view, &account, mpt_id) {
+                        Ok(true) => return TER::TecLocked,
+                        Ok(false) => {}
+                        Err(_) => return TER::TefInternal,
+                    }
+                }
+            }
+        }
+
+        // Verify reserve for new LP trustline (+1 OwnerCount), matching
+        // `rippled` `AMMCreate::preclaim`:
+        //   if (xrpBalance <= beast::kZero) return tecINSUF_RESERVE_LINE;
+        //   if (isXRP(amount) && xrpBalance < amount) return tecUNFUNDED_AMM;
+        let mut xrp_needed = 0u64;
+        if let STAmount::Xrp { drops, .. } = amt1 {
+            xrp_needed = xrp_needed.saturating_add(drops);
+        }
+        if let STAmount::Xrp { drops, .. } = amt2 {
+            xrp_needed = xrp_needed.saturating_add(drops);
+        }
+        let Ok(liq_after_line) = xrp_liquid(ctx.view, &account, 1) else {
+            return TER::TefInternal;
+        };
+        if liq_after_line == 0 {
+            return TER::TecInsufReserveLine;
+        }
+        if liq_after_line < xrp_needed {
+            return TER::TecUnfundedAmm;
+        }
+
+        for (issue, amt) in [(&a1, &amt1), (&a2, &amt2)] {
+            match issue {
+                Issue::Xrp => {}
+                Issue::Iou { issuer, .. } => {
+                    let Ok(Some(iss_sle)) = read_account(ctx.view, issuer) else {
+                        return TER::TerNoAccount;
+                    };
                     if account != *issuer {
                         if let Ok(funds) = amm_pool_holds(ctx.view, &account, issue) {
                             if funds < *amt {
@@ -144,32 +178,6 @@ impl Transactor for AMMCreate {
                     }
                 }
                 Issue::Mpt { mpt_id } => {
-                    match can_mpt_trade(ctx.view, mpt_id) {
-                        Ok(TER::TesSuccess) => {}
-                        Ok(err) => return err,
-                        Err(_) => return TER::TefInternal,
-                    }
-                    let Ok(issuer) = mpt_issuer(mpt_id) else {
-                        return TER::TemBadMpt;
-                    };
-                    let iss_k = Keylet::mptoken_issuance(mpt_id);
-                    let iss_sle = ctx.view.read(&iss_k).ok().flatten();
-                    if let Some(ref iss_obj) = iss_sle {
-                        if iss_obj.is_flag(crate::flags::LSF_MPT_REQUIRE_AUTH) {
-                            return TER::TecNoAuth;
-                        }
-                    }
-                    if let Ok(TER::TesSuccess) =
-                        is_mpt_authorized(ctx.view, &account, mpt_id, false)
-                    {
-                    } else {
-                        return TER::TecNoAuth;
-                    }
-                    match is_mpt_frozen(ctx.view, &account, mpt_id) {
-                        Ok(true) => return TER::TecLocked,
-                        Ok(false) => {}
-                        Err(_) => return TER::TefInternal,
-                    }
                     if let Ok(funds) = account_holds_mpt(
                         ctx.view,
                         &account,
@@ -184,6 +192,9 @@ impl Transactor for AMMCreate {
                     } else {
                         return TER::TefInternal;
                     }
+                    let Ok(issuer) = mpt_issuer(mpt_id) else {
+                        return TER::TemBadMpt;
+                    };
                     if ctx.view.rules().enabled(&feature_ids::SINGLE_ASSET_VAULT) {
                         if pseudo_account_address(ctx.view, &amm_kl.key)
                             .ok()
@@ -200,6 +211,13 @@ impl Transactor for AMMCreate {
                             return TER::TecWrongAsset;
                         }
                     }
+                    match can_mpt_trade(ctx.view, mpt_id) {
+                        Ok(TER::TesSuccess) => {}
+                        Ok(err) => return err,
+                        Err(_) => return TER::TefInternal,
+                    }
+                    let iss_k = Keylet::mptoken_issuance(mpt_id);
+                    let iss_sle = ctx.view.read(&iss_k).ok().flatten();
                     if !ctx.view.rules().enabled(&feature_ids::AMM_CLAWBACK)
                         && iss_sle
                             .as_ref()
@@ -336,5 +354,43 @@ impl Transactor for AMMCreate {
         ctx.view.insert(amm_kl.key, amm_sle)?;
 
         Ok(TER::TesSuccess)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_helpers::*;
+    use super::*;
+    use xrpl_codec::{Currency, TransactionType};
+
+    #[test]
+    fn no_default_ripple_and_underfunded_returns_ter_no_ripple() {
+        // MEDIUM #12: `AMMCreate::preclaim` checks `lsfDefaultRipple` before checking
+        // XRP reserve and asset funding, so an issuer without `DefaultRipple` paired with
+        // an underfunded creator returns `terNO_RIPPLE` (not `tecUNFUNDED_AMM`).
+        let gw = acct(131);
+        let alice = acct(132);
+        let usd = Currency::from_iso("USD").unwrap();
+        let mut view = setup_view(&[(&gw, 1_000 * XRP), (&alice, 100 * XRP)]);
+        // Intentionally do NOT set `ASF_DEFAULT_RIPPLE` on `gw`.
+        trust_and_fund(&mut view, &alice, &gw, usd, 10_000, 10);
+
+        let inc = view.fees().reserve_increment_drops;
+        let mut create = base_tx(
+            TransactionType::AMMCreate,
+            alice.id,
+            next_seq(&view, &alice.id),
+            inc,
+        );
+        // Underfunded on both XRP (needs 500 XRP, has ~100 XRP) and USD (needs 1000, has 10).
+        create
+            .set_amount(sf::AMOUNT, STAmount::xrp(500 * XRP).unwrap())
+            .unwrap();
+        create
+            .set_amount(sf::AMOUNT2, STAmount::iou(1_000, 0, usd, gw.id).unwrap())
+            .unwrap();
+        create.set_u16(sf::TRADING_FEE, 100).unwrap();
+
+        assert_eq!(sign_and_apply(&mut view, create, &alice), TER::TerNoRipple);
     }
 }
