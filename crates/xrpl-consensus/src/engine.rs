@@ -1560,7 +1560,7 @@ impl ConsensusEngine {
             let no_newer_validated = match (net_seq, proposal_seq) {
                 (Some(v_seq), Some(p_seq)) => p_seq > v_seq && p_seq > self.validated_seq,
                 (Some(_), None) => {
-                    net_lgr == self.prev_ledger_id
+                    (net_lgr == self.prev_ledger_id || net_lgr == self.prev_ledger.hash256())
                         && self
                             .validation_tracker
                             .get_nodes_after(&self.prev_ledger, &self.prev_ledger_id)
