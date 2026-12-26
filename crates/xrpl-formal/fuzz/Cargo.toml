@@ -10,13 +10,16 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
-arbitrary = "1"
+arbitrary = { version = "1", features = ["derive"] }
+base64 = "0.22"
 bytes = "1"
 crc32c = "0.6"
+hex = "0.4"
 libfuzzer-sys = "0.4"
 serde_json = "1"
-xrpl-codec = { path = "../../xrpl-codec" }
-xrpl-crypto = { path = "../../xrpl-crypto" }
+xrpl-codec = { path = "../../xrpl-codec", features = ["pq"] }
+xrpl-consensus = { path = "../../xrpl-consensus" }
+xrpl-crypto = { path = "../../xrpl-crypto", features = ["pq"] }
 xrpl-overlay = { path = "../../xrpl-overlay" }
 xrpl-shamap = { path = "../../xrpl-shamap" }
 xrpl-tx-engine = { path = "../../xrpl-tx-engine" }
@@ -77,4 +80,19 @@ doc = false
 [[bin]]
 name = "fuzz_txrr2"
 path = "fuzz_targets/fuzz_txrr2.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_pq_sigs"
+path = "fuzz_targets/fuzz_pq_sigs.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_consensus_subsecond"
+path = "fuzz_targets/fuzz_consensus_subsecond.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_light_quorum_state"
+path = "fuzz_targets/fuzz_light_quorum_state.rs"
 doc = false
