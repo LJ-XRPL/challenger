@@ -1149,4 +1149,74 @@ mod tests {
         };
         assert_eq!(Payment.preflight(&pf_ctx), TER::TemBadCurrency);
     }
+
+    /// Parity with `xrpld 3.5.0` (`Payment.cpp:678-779`): pre-`MPTokensV2` direct MPT partial
+    /// payments do not cap delivery by sender balance or issuer `MaximumAmount`; exceeding either
+    /// returns `TecPathPartial` without modifying balances.
+    #[test]
+    fn direct_mpt_partial_payment_pre_v2_insufficient_balance_or_cap_returns_tec_path_partial() {
+        let (issuer_pk, issuer) = acct_kp(40);
+        let (alice_pk, alice) = acct_kp(41);
+        let (_, bob) = acct_kp(42);
+
+        let mut mpt_id = [0u8; 24];
+        mpt_id[0..4].copy_from_slice(&1u32.to_be_bytes());
+        mpt_id[4..24].copy_from_slice(issuer.as_bytes());
+
+        let mut rules = Rules::empty();
+        rules.enable(feature_ids::MP_TOKENS_V1);
+        rules.enable(feature_ids::FIX_CLEANUP3_5_0);
+        let mut view = OpenView::genesis(rules, FeeSettings::default(), false);
+        add_account(&mut view, issuer, 100_000_000, 1, 0);
+        add_account(&mut view, alice, 100_000_000, 1, 0);
+        add_account(&mut view, bob, 100_000_000, 1, 0);
+
+        let iss_k = Keylet::mptoken_issuance(&mpt_id);
+        let mut iss = STObject::new();
+        iss.set_u16(
+            sf::LEDGER_ENTRY_TYPE,
+            LedgerEntryType::MPTokenIssuance.as_u16(),
+        )
+        .unwrap();
+        iss.set_u32(sf::FLAGS, LSF_MPT_CAN_TRANSFER).unwrap();
+        iss.set_account(sf::ISSUER, issuer).unwrap();
+        iss.set_u32(sf::SEQUENCE, 1).unwrap();
+        iss.set_u64(sf::MAXIMUM_AMOUNT, 100).unwrap();
+        iss.set_u64(sf::OUTSTANDING_AMOUNT, 60).unwrap();
+        iss.set_u64(sf::OWNER_NODE, 0).unwrap();
+        view.raw_insert(iss_k.key, &iss).unwrap();
+
+        for (holder, bal) in [(alice, 60u64), (bob, 0u64)] {
+            let mut tok = STObject::new();
+            tok.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::MPToken.as_u16())
+                .unwrap();
+            tok.set_u32(sf::FLAGS, 0).unwrap();
+            tok.set_account(sf::ACCOUNT, holder).unwrap();
+            tok.set_h192(sf::MPTOKEN_ISSUANCE_ID, Hash192(mpt_id))
+                .unwrap();
+            if bal > 0 {
+                tok.set_u64(sf::MPT_AMOUNT, bal).unwrap();
+            }
+            tok.set_u64(sf::OWNER_NODE, 0).unwrap();
+            view.raw_insert(Keylet::mptoken(&iss_k.key, &holder).key, &tok)
+                .unwrap();
+        }
+
+        let engine = TransactionEngine::new();
+        let amt = STAmount::mpt(100, false, mpt_id).unwrap();
+
+        // Holder with 60 MPT attempting partial payment of 100 -> TecPathPartial.
+        let tx_holder = make_payment_tx(&alice_pk, alice, bob, 1, amt, TF_PARTIAL_PAYMENT);
+        let res = engine
+            .apply(&mut view, &tx_holder, ApplyFlags::PREVERIFIED_SIG)
+            .unwrap();
+        assert_eq!(res.ter, TER::TecPathPartial);
+
+        // Issuer with 40 remaining mint capacity attempting partial payment of 100 -> TecPathPartial.
+        let tx_issuer = make_payment_tx(&issuer_pk, issuer, bob, 1, amt, TF_PARTIAL_PAYMENT);
+        let res = engine
+            .apply(&mut view, &tx_issuer, ApplyFlags::PREVERIFIED_SIG)
+            .unwrap();
+        assert_eq!(res.ter, TER::TecPathPartial);
+    }
 }

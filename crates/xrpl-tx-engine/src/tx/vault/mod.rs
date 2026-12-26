@@ -895,4 +895,57 @@ mod tests {
         assert!(is_on_vault_base_grid(Issue::Xrp, n(5, 0), 0));
         assert!(!is_on_vault_base_grid(Issue::Xrp, n(5, -1), 0));
     }
+
+    #[test]
+    fn vault_preflights_reject_xrp_exceeding_legal_net() {
+        use crate::transactor::run_preflight;
+
+        let oversized = STAmount::Xrp {
+            drops: 100_000_000_000_000_001,
+            negative: false,
+        };
+        let mut r_with_fix = rules(true);
+        r_with_fix.enable(feature_ids::FIX_CLEANUP3_2_0);
+        let mut r_without_fix = rules(true);
+        r_without_fix.disable(&feature_ids::FIX_CLEANUP3_2_0);
+        let vault_id = Hash256([0x11u8; 32]);
+
+        let pf = |tx: &STObject, t: &dyn Transactor, r: &Rules| {
+            run_preflight(
+                t,
+                &PreflightContext {
+                    tx,
+                    tx_id: Hash256([0x99u8; 32]),
+                    rules: r,
+                    flags: ApplyFlags::PREVERIFIED_SIG,
+                    network_id: None,
+                    parent_batch_id: None,
+                },
+            )
+        };
+
+        let mut dep = tx_for(TransactionType::VaultDeposit);
+        dep.set_amount(sf::FEE, STAmount::xrp(10).unwrap()).unwrap();
+        dep.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+        dep.set_h256(sf::VAULT_ID, vault_id).unwrap();
+        dep.set_amount(sf::AMOUNT, oversized).unwrap();
+        assert_eq!(pf(&dep, &VaultDeposit, &r_with_fix), TER::TemBadAmount);
+        assert_eq!(pf(&dep, &VaultDeposit, &r_without_fix), TER::TesSuccess);
+
+        let mut wd = tx_for(TransactionType::VaultWithdraw);
+        wd.set_amount(sf::FEE, STAmount::xrp(10).unwrap()).unwrap();
+        wd.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+        wd.set_h256(sf::VAULT_ID, vault_id).unwrap();
+        wd.set_amount(sf::AMOUNT, oversized).unwrap();
+        assert_eq!(pf(&wd, &VaultWithdraw, &r_with_fix), TER::TemBadAmount);
+        assert_eq!(pf(&wd, &VaultWithdraw, &r_without_fix), TER::TesSuccess);
+
+        let mut cb = tx_for(TransactionType::VaultClawback);
+        cb.set_amount(sf::FEE, STAmount::xrp(10).unwrap()).unwrap();
+        cb.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+        cb.set_h256(sf::VAULT_ID, vault_id).unwrap();
+        cb.set_account(sf::HOLDER, AccountId([2u8; 20])).unwrap();
+        cb.set_amount(sf::AMOUNT, oversized).unwrap();
+        assert_eq!(pf(&cb, &VaultClawback, &r_with_fix), TER::TemBadAmount);
+    }
 }

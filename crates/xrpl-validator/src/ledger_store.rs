@@ -2515,23 +2515,11 @@ impl LedgerManager {
             )));
         }
         // If this validated ledger was staged as a same-seq Bonneville fork candidate,
-        // install it into Bonneville BEFORE writing `validated.dat` on disk.
-        self.install_staged_fork(ledger_hash, ledger_seq);
-        let missing_flat_state = self.flat.is_some() && !self.flat_retains_header(&tip_header);
-
-        // Update the shared validated watermark under the Bonneville `flat` lock so a racing
-        // off-loop close job cannot roll back Bonneville past a newly validated sequence.
-        if let Some(flat_lock) = &self.flat {
-            if let Ok(_flat) = flat_lock.lock() {
-                self.store_metrics
-                    .bonneville_validated_seq
-                    .fetch_max(ledger_seq, Ordering::AcqRel);
-            }
-        } else {
-            self.store_metrics
-                .bonneville_validated_seq
-                .fetch_max(ledger_seq, Ordering::AcqRel);
-        }
+        // install it into Bonneville, check retention, and advance `bonneville_validated_seq`
+        // under ONE `flat.lock()` hold so no racing `CloseLedgerJob` can observe the installed
+        // state with a stale watermark and roll it back.
+        let (_, missing_flat_state) =
+            self.install_staged_fork_inner(ledger_hash, ledger_seq, Some(&tip_header));
 
         let is_new_tip = ledger_seq >= self.validated_seq;
         if is_new_tip {
@@ -2993,64 +2981,163 @@ impl LedgerManager {
     /// still matches Bonneville's retained state. Invalidates obsolete staged candidates
     /// and flushes any deferred validated tip after installation.
     fn install_staged_fork(&mut self, hash: Hash256, seq: u32) -> bool {
-        let Some(fork) = self.staged_flat_forks.remove(&hash) else {
-            return false;
-        };
-        if fork.header.ledger_seq != seq {
-            return false;
-        }
-        if self.fork_conflicts_with_validated(seq, &hash, fork.rollback_to_seq) {
-            tracing::warn!(
-                %hash,
-                seq,
-                rollback_seq = ?fork.rollback_to_seq,
-                "refusing staged Bonneville fork conflicting with validated sequence"
-            );
-            return false;
-        }
-        let Some(flat_lock) = &self.flat else {
-            return false;
-        };
-        let Ok(mut flat) = flat_lock.lock() else {
-            return false;
-        };
-        let matches_base = if let Some(rollback_seq) = fork.rollback_to_seq {
-            flat.latest_seq() >= rollback_seq && flat.root_at(rollback_seq) == Some(fork.base_root)
-        } else {
-            flat.latest_seq() == fork.base_seq && flat.root_hash() == fork.base_root
-        };
-        if !matches_base {
-            return false;
-        }
-        let started = Instant::now();
-        let mut rolled_back = false;
-        if let Some(rollback_seq) = fork.rollback_to_seq {
-            if flat.latest_seq() > rollback_seq {
-                if let Err(err) = flat.rollback_to_seq(rollback_seq, fork.base_root) {
-                    tracing::warn!(
-                        %hash,
-                        seq,
-                        rollback_seq,
-                        %err,
-                        "failed to roll back Bonneville for staged fork"
-                    );
-                    return false;
-                }
-                rolled_back = true;
+        self.install_staged_fork_inner(hash, seq, None).0
+    }
+
+    /// Atomically (under a single `flat.lock()` critical section) installs any matching staged
+    /// Bonneville fork for `(hash, seq)` and, when `validate_header` is `Some`, checks whether
+    /// Bonneville retains that header and raises `bonneville_validated_seq` before releasing the
+    /// lock. Returns `(installed_fork, missing_flat_state)`.
+    fn install_staged_fork_inner(
+        &mut self,
+        hash: Hash256,
+        seq: u32,
+        validate_header: Option<&LedgerHeader>,
+    ) -> (bool, bool) {
+        let fork = self.staged_flat_forks.remove(&hash).filter(|fork| {
+            if fork.header.ledger_seq != seq {
+                return false;
             }
-        }
-        let header_raw = fork.header.encode_raw(false);
-        let count = fork.changes.len();
-        let install_res = if flat.latest_seq() == seq {
-            flat.replace_latest_ledger(seq, &header_raw, &fork.changes)
-        } else {
-            flat.apply_ledger(seq, &header_raw, &fork.changes)
+            if self.fork_conflicts_with_validated(seq, &hash, fork.rollback_to_seq) {
+                tracing::warn!(
+                    %hash,
+                    seq,
+                    rollback_seq = ?fork.rollback_to_seq,
+                    "refusing staged Bonneville fork conflicting with validated sequence"
+                );
+                return false;
+            }
+            true
+        });
+
+        let Some(flat_lock) = self.flat.clone() else {
+            if validate_header.is_some() {
+                self.store_metrics
+                    .bonneville_validated_seq
+                    .fetch_max(seq, Ordering::AcqRel);
+            }
+            return (false, false);
         };
-        match install_res {
-            Ok(_) => {
-                let new_root = flat.root_hash();
-                drop(flat);
-                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        // Fast path for non-validation callers (e.g. `switch_lcl`) when no staged fork exists.
+        if fork.is_none() && validate_header.is_none() {
+            return (false, false);
+        }
+
+        let Ok(mut flat) = flat_lock.lock() else {
+            return (false, validate_header.is_some());
+        };
+
+        enum ForkOutcome {
+            None,
+            Installed {
+                new_root: [u8; 32],
+                rollback_to: Option<u32>,
+                count: usize,
+                elapsed_ms: u64,
+            },
+            FailedAfterRollback {
+                actual_seq: u32,
+                actual_hdr: Option<LedgerHeader>,
+                err: String,
+            },
+            Failed {
+                err: String,
+            },
+        }
+
+        let outcome = if let Some(fork) = fork {
+            let matches_base = if let Some(rollback_seq) = fork.rollback_to_seq {
+                flat.latest_seq() >= rollback_seq
+                    && flat.root_at(rollback_seq) == Some(fork.base_root)
+            } else {
+                flat.latest_seq() == fork.base_seq && flat.root_hash() == fork.base_root
+            };
+            if !matches_base {
+                ForkOutcome::None
+            } else {
+                let started = Instant::now();
+                let mut rolled_back = false;
+                let mut rollback_failed = false;
+                if let Some(rollback_seq) = fork.rollback_to_seq {
+                    if flat.latest_seq() > rollback_seq {
+                        if let Err(err) = flat.rollback_to_seq(rollback_seq, fork.base_root) {
+                            tracing::warn!(
+                                %hash,
+                                seq,
+                                rollback_seq,
+                                %err,
+                                "failed to roll back Bonneville for staged fork"
+                            );
+                            rollback_failed = true;
+                        } else {
+                            rolled_back = true;
+                        }
+                    }
+                }
+                if rollback_failed {
+                    ForkOutcome::None
+                } else {
+                    let header_raw = fork.header.encode_raw(false);
+                    let count = fork.changes.len();
+                    let install_res = if flat.latest_seq() == seq {
+                        flat.replace_latest_ledger(seq, &header_raw, &fork.changes)
+                    } else {
+                        flat.apply_ledger(seq, &header_raw, &fork.changes)
+                    };
+                    match install_res {
+                        Ok(_) => ForkOutcome::Installed {
+                            new_root: flat.root_hash(),
+                            rollback_to: fork.rollback_to_seq,
+                            count,
+                            elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                                .unwrap_or(u64::MAX),
+                        },
+                        Err(err) => {
+                            if rolled_back {
+                                let actual_seq = flat.latest_seq();
+                                let actual_hdr = (actual_seq > 0)
+                                    .then(|| flat.header_at(actual_seq))
+                                    .flatten()
+                                    .and_then(|raw| LedgerHeader::decode_raw(raw, false).ok());
+                                ForkOutcome::FailedAfterRollback {
+                                    actual_seq,
+                                    actual_hdr,
+                                    err: err.to_string(),
+                                }
+                            } else {
+                                ForkOutcome::Failed {
+                                    err: err.to_string(),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            ForkOutcome::None
+        };
+
+        let missing_flat_state = if let Some(tip_header) = validate_header {
+            let missing = flat.root_at(tip_header.ledger_seq) != Some(tip_header.account_hash);
+            self.store_metrics
+                .bonneville_validated_seq
+                .fetch_max(seq, Ordering::AcqRel);
+            missing
+        } else {
+            false
+        };
+
+        drop(flat);
+
+        let installed = match outcome {
+            ForkOutcome::None => false,
+            ForkOutcome::Installed {
+                new_root,
+                rollback_to,
+                count,
+                elapsed_ms,
+            } => {
                 self.store_metrics
                     .bonneville_latest_seq
                     .store(seq, Ordering::Relaxed);
@@ -3073,82 +3160,82 @@ impl LedgerManager {
                 tracing::info!(
                     %hash,
                     seq,
-                    rollback_to = ?fork.rollback_to_seq,
+                    ?rollback_to,
                     diff_entries = count,
                     elapsed_ms,
                     "installed staged Bonneville fork"
                 );
                 true
             }
-            Err(err) => {
-                if rolled_back {
-                    let actual_seq = flat.latest_seq();
-                    let actual_hdr = (actual_seq > 0)
-                        .then(|| flat.header_at(actual_seq))
-                        .flatten()
-                        .and_then(|raw| LedgerHeader::decode_raw(raw, false).ok());
-                    drop(flat);
-                    self.store_metrics
-                        .bonneville_latest_seq
-                        .store(actual_seq, Ordering::Relaxed);
-                    if let Some(hdr) = actual_hdr {
-                        let actual_hash = hdr.hash256();
-                        self.lcl_seq = actual_seq;
-                        self.lcl_hash = actual_hash;
-                        self.seq_to_hash
-                            .retain(|&s, _| s <= actual_seq || self.validated_seqs.contains(&s));
-                        if !self.validated_seqs.contains(&actual_seq) {
-                            self.seq_to_hash.insert(actual_seq, actual_hash);
-                        }
-                        if let Err(sync_err) = self.sync_amendments_and_fees_for(&hdr) {
-                            tracing::warn!(
-                                %actual_hash,
-                                actual_seq,
-                                %sync_err,
-                                "failed to sync amendments/fees after post-rollback LCL resync"
-                            );
-                        }
-                        tracing::error!(
-                            %hash,
-                            seq,
-                            actual_seq,
+            ForkOutcome::FailedAfterRollback {
+                actual_seq,
+                actual_hdr,
+                err,
+            } => {
+                self.store_metrics
+                    .bonneville_latest_seq
+                    .store(actual_seq, Ordering::Relaxed);
+                if let Some(hdr) = actual_hdr {
+                    let actual_hash = hdr.hash256();
+                    self.lcl_seq = actual_seq;
+                    self.lcl_hash = actual_hash;
+                    self.seq_to_hash
+                        .retain(|&s, _| s <= actual_seq || self.validated_seqs.contains(&s));
+                    if !self.validated_seqs.contains(&actual_seq) {
+                        self.seq_to_hash.insert(actual_seq, actual_hash);
+                    }
+                    if let Err(sync_err) = self.sync_amendments_and_fees_for(&hdr) {
+                        tracing::warn!(
                             %actual_hash,
-                            %err,
-                            "staged Bonneville fork install failed after rollback; resynced LCL to post-rollback tip"
-                        );
-                    } else {
-                        self.seq_to_hash
-                            .retain(|&s, _| s <= actual_seq || self.validated_seqs.contains(&s));
-                        self.lcl_seq = actual_seq;
-                        self.lcl_hash = self
-                            .seq_to_hash
-                            .get(&actual_seq)
-                            .copied()
-                            .unwrap_or(if self.validated_seq == actual_seq {
-                                self.validated_hash
-                            } else {
-                                Hash256::ZERO
-                            });
-                        tracing::error!(
-                            %hash,
-                            seq,
                             actual_seq,
-                            lcl_hash = %self.lcl_hash,
-                            %err,
-                            "staged Bonneville fork install failed after rollback; unable to decode post-rollback header, resynced LCL metadata"
+                            %sync_err,
+                            "failed to sync amendments/fees after post-rollback LCL resync"
                         );
                     }
-                } else {
-                    tracing::warn!(
+                    tracing::error!(
                         %hash,
                         seq,
+                        actual_seq,
+                        %actual_hash,
                         %err,
-                        "failed to install staged Bonneville fork"
+                        "staged Bonneville fork install failed after rollback; resynced LCL to post-rollback tip"
+                    );
+                } else {
+                    self.seq_to_hash
+                        .retain(|&s, _| s <= actual_seq || self.validated_seqs.contains(&s));
+                    self.lcl_seq = actual_seq;
+                    self.lcl_hash = self
+                        .seq_to_hash
+                        .get(&actual_seq)
+                        .copied()
+                        .unwrap_or(if self.validated_seq == actual_seq {
+                            self.validated_hash
+                        } else {
+                            Hash256::ZERO
+                        });
+                    tracing::error!(
+                        %hash,
+                        seq,
+                        actual_seq,
+                        lcl_hash = %self.lcl_hash,
+                        %err,
+                        "staged Bonneville fork install failed after rollback; unable to decode post-rollback header, resynced LCL metadata"
                     );
                 }
                 false
             }
-        }
+            ForkOutcome::Failed { err } => {
+                tracing::warn!(
+                    %hash,
+                    seq,
+                    %err,
+                    "failed to install staged Bonneville fork"
+                );
+                false
+            }
+        };
+
+        (installed, missing_flat_state)
     }
 
     /// Returns `true` if `hash` has executable account state available locally
@@ -4436,6 +4523,117 @@ mod h8_tests {
         assert_eq!(g.latest_seq(), 3);
         assert_eq!(g.root_at(3), Some(val_hdr3.account_hash));
         drop(g);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mark_validated_installs_staged_fork_and_updates_watermark_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrpl_mark_validated_atomic_watermark_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.start_fresh = true;
+        let mut mgr = LedgerManager::open_or_init(&cfg).unwrap();
+        let hdr1 = mgr.lcl_snapshot().unwrap().header;
+
+        // Close & validate seq 2.
+        let hdr2 = mgr
+            .close_ledger(&CloseLedgerRequest {
+                parent_header: hdr1,
+                tx_set: TxSet::new(),
+                ordered_txs: Vec::new(),
+                close_time: 120,
+                close_time_agreed: true,
+                close_time_resolution: 10,
+                consensus_fail: false,
+            })
+            .unwrap();
+        mgr.mark_validated(hdr2.hash256(), 2).unwrap();
+
+        // Close an unvalidated seq 3 on Bonneville.
+        let _unval_hdr3 = mgr
+            .close_ledger(&CloseLedgerRequest {
+                parent_header: hdr2.clone(),
+                tx_set: TxSet::new(),
+                ordered_txs: Vec::new(),
+                close_time: 130,
+                close_time_agreed: true,
+                close_time_resolution: 10,
+                consensus_fail: false,
+            })
+            .unwrap();
+
+        // Stage a competing same-seq fork at seq 3 (different account_hash).
+        let state2 = mgr.get_snapshot(&hdr2.hash256()).unwrap().unwrap().state_map;
+        let mut fork_state3 = state2.snapshot();
+        fork_state3.insert([0x77u8; 32], vec![0x55u8; 32]).unwrap();
+        fork_state3.set_immutable();
+        let mut fork_tx3 = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        fork_tx3.set_immutable();
+        let mut fork_hdr3 = LedgerHeader {
+            ledger_seq: 3,
+            parent_hash: hdr2.hash,
+            account_hash: fork_state3.root_hash(),
+            tx_hash: fork_tx3.root_hash(),
+            close_time: 130,
+            close_time_resolution: 10,
+            ..LedgerHeader::default()
+        };
+        fork_hdr3.update_hash();
+        let fork_hash3 = fork_hdr3.hash256();
+        let fork_root3 = fork_hdr3.account_hash;
+        mgr.store_acquired_ledger(fork_hdr3.clone(), fork_state3, fork_tx3)
+            .unwrap();
+        assert!(
+            mgr.staged_flat_forks.contains_key(&fork_hash3),
+            "competing same-seq acquired ledger must be staged in staged_flat_forks"
+        );
+
+        // Spawn a tight observer thread that repeatedly acquires `flat.lock()` and checks
+        // that whenever Bonneville reflects `fork_root3` at seq 3, `bonneville_validated_seq`
+        // is ALREADY >= 3 (zero lock gap between fork installation and watermark update).
+        let flat = mgr.flat_state().unwrap();
+        let metrics = Arc::clone(&mgr.store_metrics);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gap_observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_c = Arc::clone(&done);
+        let gap_c = Arc::clone(&gap_observed);
+        let flat_c = Arc::clone(&flat);
+        let observer = std::thread::spawn(move || {
+            while !done_c.load(Ordering::Acquire) {
+                let g = flat_c.lock().unwrap();
+                if g.root_at(3) == Some(fork_root3)
+                    && metrics.bonneville_validated_seq.load(Ordering::Acquire) < 3
+                {
+                    gap_c.store(true, Ordering::Release);
+                }
+                drop(g);
+                std::thread::yield_now();
+            }
+        });
+
+        mgr.mark_validated(fork_hash3, 3).unwrap();
+        done.store(true, Ordering::Release);
+        observer.join().unwrap();
+
+        assert!(
+            !gap_observed.load(Ordering::Acquire),
+            "observer must never see installed validated fork with stale bonneville_validated_seq"
+        );
+        assert_eq!(
+            mgr.store_metrics
+                .bonneville_validated_seq
+                .load(Ordering::Acquire),
+            3
+        );
+        assert_eq!(flat.lock().unwrap().root_at(3), Some(fork_root3));
 
         let _ = fs::remove_dir_all(&dir);
     }

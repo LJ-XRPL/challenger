@@ -1023,21 +1023,27 @@ impl PeerControlLimiter {
         if extra_bytes == 0 {
             return true;
         }
-        if extra_bytes > MAX_BYTES {
-            return false;
-        }
         let now = Instant::now();
         match &mut self.transactions_window {
             Some((start, _frames, total_bytes))
                 if now.duration_since(*start) < Duration::from_secs(1) =>
             {
-                if total_bytes.saturating_add(extra_bytes) > MAX_BYTES {
+                let next = total_bytes.saturating_add(extra_bytes);
+                if next > MAX_BYTES {
+                    // Saturate the window byte budget so subsequent compressed frames in this
+                    // window are rejected pre-decode by `allow_transactions` instead of
+                    // repeatedly decompressing and failing post-decode.
+                    *total_bytes = MAX_BYTES;
                     return false;
                 }
-                *total_bytes = total_bytes.saturating_add(extra_bytes);
+                *total_bytes = next;
                 true
             }
             _ => {
+                if extra_bytes > MAX_BYTES {
+                    self.transactions_window = Some((now, 1, MAX_BYTES));
+                    return false;
+                }
                 self.transactions_window = Some((now, 1, extra_bytes));
                 true
             }
@@ -7910,5 +7916,33 @@ mod tests {
         let delivered2 = rx.try_recv().expect("stashed bulk event");
         assert_eq!(delivered2, tx_ev);
         assert_eq!(tx.bulk_byte_budget.available_permits(), 64);
+    }
+
+    #[test]
+    fn charge_transactions_extra_bytes_saturates_window_on_overflow() {
+        let mut limiter = PeerControlLimiter::default();
+        // Consume 15 MiB of the 16 MiB/s decompressed budget across 8 small compressed frames.
+        for _ in 0..7 {
+            assert!(limiter.allow_transactions(1024));
+            assert!(limiter.charge_transactions_extra_bytes(2 * 1024 * 1024 - 1024));
+        }
+        assert!(limiter.allow_transactions(1024));
+        assert!(limiter.charge_transactions_extra_bytes(1024 * 1024 - 1024));
+
+        // Next 2 MiB decompressed batch overflows the remaining 1 MiB budget.
+        assert!(limiter.allow_transactions(1024));
+        assert!(!limiter.charge_transactions_extra_bytes(2 * 1024 * 1024 - 1024));
+
+        // Window must now be saturated so even a tiny subsequent wire frame is blocked
+        // pre-decode by `allow_transactions` (preventing repeated decompression DoS).
+        assert!(
+            !limiter.allow_transactions(64),
+            "saturated transactions_window must reject subsequent wire frames pre-decode"
+        );
+
+        // A fresh window receiving a single >16 MiB charge must also saturate immediately.
+        let mut fresh = PeerControlLimiter::default();
+        assert!(!fresh.charge_transactions_extra_bytes(16 * 1024 * 1024 + 1));
+        assert!(!fresh.allow_transactions(64));
     }
 }

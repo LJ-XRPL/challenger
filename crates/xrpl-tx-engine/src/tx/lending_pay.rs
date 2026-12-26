@@ -1644,4 +1644,48 @@ mod tests {
             overpayment_principal_case(rules_without(&[feature_ids::FIX_CLEANUP3_2_0]));
         assert_eq!(principal, expected.add_round(unit, NEAR).unwrap());
     }
+
+    #[test]
+    fn loan_pay_preflight_rejects_xrp_exceeding_legal_net() {
+        use crate::transactor::run_preflight;
+
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::LoanPay.as_u16())
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, AccountId([0x11u8; 20]))
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(10).unwrap()).unwrap();
+        tx.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+        tx.set_h256(sf::LOAN_ID, xrpl_crypto::Hash256([0x22u8; 32]))
+            .unwrap();
+        tx.set_amount(
+            sf::AMOUNT,
+            STAmount::Xrp {
+                drops: 100_000_000_000_000_001,
+                negative: false,
+            },
+        )
+        .unwrap();
+        let rules_with_fix = rules_without(&[]);
+        let rules_without_fix = rules_without(&[feature_ids::FIX_CLEANUP3_2_0]);
+        let ctx_with = PreflightContext {
+            tx: &tx,
+            tx_id: xrpl_crypto::Hash256([0x99u8; 32]),
+            rules: &rules_with_fix,
+            flags: crate::flags::ApplyFlags::PREVERIFIED_SIG,
+            network_id: None,
+            parent_batch_id: None,
+        };
+        assert_eq!(run_preflight(&LoanPay, &ctx_with), TER::TemBadAmount);
+        let ctx_without = PreflightContext {
+            tx: &tx,
+            tx_id: xrpl_crypto::Hash256([0x99u8; 32]),
+            rules: &rules_without_fix,
+            flags: crate::flags::ApplyFlags::PREVERIFIED_SIG,
+            network_id: None,
+            parent_batch_id: None,
+        };
+        assert_eq!(run_preflight(&LoanPay, &ctx_without), TER::TesSuccess);
+    }
 }

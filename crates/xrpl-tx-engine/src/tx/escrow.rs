@@ -2890,4 +2890,145 @@ mod tests {
         };
         assert_eq!(EscrowCreate.preflight(&ctx), TER::TemBadCurrency);
     }
+
+    /// Parity with `xrpld 3.5.0` (`EscrowHelpers.h:502`, `EscrowToken_test.cpp:2843-2877`):
+    /// `EscrowFinish` MPT auto-creation checks reserve unconditionally even when `owner_count == 0`.
+    #[test]
+    fn escrow_finish_mpt_auto_create_enforces_reserve_at_zero_owner_count() {
+        use crate::flags::LSF_MPT_CAN_TRANSFER;
+        use crate::{ApplyFlags, FeeSettings, OpenView, Rules, TransactionEngine};
+        use xrpl_codec::{Hash192, TransactionType};
+        use xrpl_crypto::{KeyType, Seed};
+
+        let mut rules = Rules::empty();
+        rules.enable(feature_ids::MP_TOKENS_V1);
+        rules.enable(feature_ids::TOKEN_ESCROW);
+        let fees = FeeSettings::default();
+        let mut view = OpenView::genesis(rules, fees, false);
+        let engine = TransactionEngine::new();
+
+        let (issuer_pk, _) = Seed::from_bytes([81u8; 16])
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap();
+        let issuer = issuer_pk.account_id();
+        let (alice_pk, _) = Seed::from_bytes([82u8; 16])
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap();
+        let alice = alice_pk.account_id();
+        let (bob_pk, _) = Seed::from_bytes([83u8; 16])
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap();
+        let bob = bob_pk.account_id();
+
+        let add_acct = |v: &mut OpenView, id: AccountId, bal: u64| {
+            let mut sle = STObject::new();
+            sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+                .unwrap();
+            sle.set_u32(sf::FLAGS, 0).unwrap();
+            sle.set_account(sf::ACCOUNT, id).unwrap();
+            sle.set_amount(sf::BALANCE, STAmount::xrp(bal).unwrap())
+                .unwrap();
+            sle.set_u32(sf::SEQUENCE, 1).unwrap();
+            sle.set_u32(sf::OWNER_COUNT, 0).unwrap();
+            v.raw_insert(Keylet::account(&id).key, &sle).unwrap();
+        };
+        add_acct(&mut view, issuer, 100_000_000);
+        add_acct(&mut view, alice, 100_000_000);
+        // Bob has owner_count == 0 and 1 drop less than base + 1 increment reserve.
+        add_acct(
+            &mut view,
+            bob,
+            fees.reserve_base_drops + fees.reserve_increment_drops - 1,
+        );
+
+        let mut iss_tx = STObject::new();
+        iss_tx
+            .set_u16(
+                sf::TRANSACTION_TYPE,
+                TransactionType::MPTokenIssuanceCreate.as_u16(),
+            )
+            .unwrap();
+        iss_tx.set_account(sf::ACCOUNT, issuer).unwrap();
+        iss_tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        iss_tx
+            .set_amount(sf::FEE, STAmount::xrp(10).unwrap())
+            .unwrap();
+        iss_tx
+            .set_vl(sf::SIGNING_PUB_KEY, issuer_pk.as_bytes().to_vec())
+            .unwrap();
+        iss_tx
+            .set_u32(sf::FLAGS, LSF_MPT_CAN_ESCROW | LSF_MPT_CAN_TRANSFER)
+            .unwrap();
+        assert_eq!(
+            engine
+                .apply(&mut view, &iss_tx, ApplyFlags::PREVERIFIED_SIG)
+                .unwrap()
+                .ter,
+            TER::TesSuccess
+        );
+
+        let mut mpt_id = [0u8; 24];
+        mpt_id[0..4].copy_from_slice(&1u32.to_be_bytes());
+        mpt_id[4..24].copy_from_slice(issuer.as_bytes());
+        let iss_k = Keylet::mptoken_issuance(&mpt_id);
+        let mut tok = STObject::new();
+        tok.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::MPToken.as_u16())
+            .unwrap();
+        tok.set_u32(sf::FLAGS, 0).unwrap();
+        tok.set_account(sf::ACCOUNT, alice).unwrap();
+        tok.set_h192(sf::MPTOKEN_ISSUANCE_ID, Hash192(mpt_id))
+            .unwrap();
+        tok.set_u64(sf::MPT_AMOUNT, 100).unwrap();
+        tok.set_u64(sf::OWNER_NODE, 0).unwrap();
+        view.raw_insert(Keylet::mptoken(&iss_k.key, &alice).key, &tok)
+            .unwrap();
+        let mut iss_sle = view.read(&iss_k).unwrap().unwrap();
+        iss_sle.set_u64(sf::OUTSTANDING_AMOUNT, 100).unwrap();
+        view.raw_replace(iss_k.key, &iss_sle).unwrap();
+
+        let mut create = STObject::new();
+        create
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::EscrowCreate.as_u16())
+            .unwrap();
+        create.set_account(sf::ACCOUNT, alice).unwrap();
+        create.set_account(sf::DESTINATION, bob).unwrap();
+        create.set_u32(sf::SEQUENCE, 1).unwrap();
+        create
+            .set_amount(sf::FEE, STAmount::xrp(10).unwrap())
+            .unwrap();
+        create
+            .set_vl(sf::SIGNING_PUB_KEY, alice_pk.as_bytes().to_vec())
+            .unwrap();
+        create
+            .set_amount(sf::AMOUNT, STAmount::mpt(10, false, mpt_id).unwrap())
+            .unwrap();
+        create.set_u32(sf::FINISH_AFTER, 10).unwrap();
+        assert_eq!(
+            engine
+                .apply(&mut view, &create, ApplyFlags::PREVERIFIED_SIG)
+                .unwrap()
+                .ter,
+            TER::TesSuccess
+        );
+
+        view.header_mut().parent_close_time = 20;
+        let mut finish = STObject::new();
+        finish
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::EscrowFinish.as_u16())
+            .unwrap();
+        finish.set_account(sf::ACCOUNT, bob).unwrap();
+        finish.set_account(sf::OWNER, alice).unwrap();
+        finish.set_u32(sf::OFFER_SEQUENCE, 1).unwrap();
+        finish.set_u32(sf::SEQUENCE, 1).unwrap();
+        finish
+            .set_vl(sf::SIGNING_PUB_KEY, bob_pk.as_bytes().to_vec())
+            .unwrap();
+        finish
+            .set_amount(sf::FEE, STAmount::xrp(10).unwrap())
+            .unwrap();
+        let res = engine
+            .apply(&mut view, &finish, ApplyFlags::PREVERIFIED_SIG)
+            .unwrap();
+        assert_eq!(res.ter, TER::TecInsufficientReserve);
+    }
 }

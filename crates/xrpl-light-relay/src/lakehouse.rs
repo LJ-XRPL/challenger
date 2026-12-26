@@ -34,7 +34,14 @@ const MAX_CACHED_ACCT_IDX_SHARDS: usize = 512;
 const ACCT_IDX_NEG_CACHE_TTL_SECS: u64 = 60;
 const MAX_CACHED_ACCT_IDX_NEG: usize = 4096;
 const DEFAULT_MAX_CONCURRENT_LAKEHOUSE_OPS: usize = 24;
+const MAX_CONCURRENT_TX_HINT_RPCS: usize = 24;
 const MAX_SHARD_SCAN: usize = 100;
+const ACCOUNT_TX_MAX_DURATION: std::time::Duration = std::time::Duration::from_secs(5);
+const ACCOUNT_TX_MAX_DECODED_LEDGERS: usize = 64;
+const NFT_HISTORY_MAX_DURATION: std::time::Duration = std::time::Duration::from_secs(5);
+const NFT_HISTORY_MAX_DECODED_LEDGERS: usize = 64;
+const DEFAULT_TX_HINT_UPSTREAMS: &[&str] =
+    &["https://xrplcluster.com", "https://s2.ripple.com:51234"];
 const MAX_LAKEHOUSE_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_R2_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub const XLS20_ACTIVATION_LEDGER: u32 = 75_443_458;
@@ -188,6 +195,7 @@ pub struct LakehouseReader {
         HashMap<u32, Vec<oneshot::Sender<Result<Option<Arc<Vec<u8>>>, String>>>>,
     >,
     pub(crate) op_sem: Arc<Semaphore>,
+    pub(crate) hint_sem: Arc<Semaphore>,
     tx_global_headers: RwLock<HashMap<u8, Arc<Vec<u32>>>>,
     disk_cache_dir: Option<std::path::PathBuf>,
     local_dir: Option<std::path::PathBuf>,
@@ -298,6 +306,7 @@ impl LakehouseReader {
             nft_idx_neg_cache: RwLock::new(HashMap::new()),
             nft_idx_inflight: std::sync::Mutex::new(HashMap::new()),
             op_sem: Arc::new(Semaphore::new(max_ops)),
+            hint_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_TX_HINT_RPCS)),
             tx_global_headers: RwLock::new(HashMap::new()),
             disk_cache_dir: std::env::var("LAKEHOUSE_CACHE_DIR")
                 .ok()
@@ -1049,9 +1058,32 @@ impl LakehouseReader {
         binary: bool,
         api_version: u32,
     ) -> Result<Option<Value>, &'static str> {
-        let Ok(_permit) = self.op_sem.try_acquire() else {
+        self.handle_tx_rpc_fast_with_hint_upstreams(
+            tx_hash_hex,
+            min_ledger,
+            max_ledger,
+            tip_seq,
+            binary,
+            api_version,
+            DEFAULT_TX_HINT_UPSTREAMS,
+        )
+        .await
+    }
+
+    async fn handle_tx_rpc_fast_with_hint_upstreams(
+        &self,
+        tx_hash_hex: &str,
+        min_ledger: Option<u32>,
+        max_ledger: Option<u32>,
+        tip_seq: u32,
+        binary: bool,
+        api_version: u32,
+        hint_upstreams: &[&str],
+    ) -> Result<Option<Value>, &'static str> {
+        let Ok(permit) = self.op_sem.try_acquire() else {
             return Err("lakehouse concurrency limit");
         };
+        let mut permit = Some(permit);
         let cache_key = (tx_hash_hex.trim().to_ascii_uppercase(), binary, api_version);
         if let Some(hit) = self.tx_cache.write().await.get(&cache_key) {
             if min_ledger.is_some() || max_ledger.is_some() {
@@ -1096,8 +1128,16 @@ impl LakehouseReader {
                     // Give local/R2 index a 35ms head start; if it hasn't hit, race the hint
                     // upstream in parallel instead of waiting 300ms+ for 8 shard misses.
                     tokio::time::sleep(std::time::Duration::from_millis(35)).await;
-                    self.resolve_historical_tx_via_hint(tx_hash_hex, binary, api_version)
-                        .await
+                    let Ok(_hint_permit) = self.hint_sem.try_acquire() else {
+                        return None;
+                    };
+                    self.resolve_historical_tx_via_hint_from(
+                        tx_hash_hex,
+                        binary,
+                        api_version,
+                        hint_upstreams,
+                    )
+                    .await
                 };
                 tokio::pin!(global_fut);
                 tokio::pin!(recent_fut);
@@ -1112,11 +1152,17 @@ impl LakehouseReader {
                             if let Some(v) = g {
                                 return Ok(Some(v));
                             }
+                            if r_done {
+                                permit.take();
+                            }
                         }
                         r = &mut recent_fut, if !r_done => {
                             r_done = true;
                             if let Ok(Some(v)) = r {
                                 return Ok(Some(v));
+                            }
+                            if g_done {
+                                permit.take();
                             }
                         }
                         h = &mut hint_fut, if !h_done => {
@@ -1130,19 +1176,35 @@ impl LakehouseReader {
                 return Ok(None);
             }
         }
-        Ok(self
-            .resolve_historical_tx_via_hint(tx_hash_hex, binary, api_version)
-            .await)
+        permit.take();
+        Ok(None)
     }
 
     /// Resolves an unhinted historical `tx` (2013–present) by querying a full-history XRPL
     /// upstream for `ledger_index`, then reading & decoding the canonical binary transaction
     /// from our own R2 Lakehouse (`ledgers_v3/`).
+    #[allow(dead_code)]
     pub async fn resolve_historical_tx_via_hint(
         &self,
         tx_hash_hex: &str,
         binary: bool,
         api_version: u32,
+    ) -> Option<Value> {
+        self.resolve_historical_tx_via_hint_from(
+            tx_hash_hex,
+            binary,
+            api_version,
+            DEFAULT_TX_HINT_UPSTREAMS,
+        )
+        .await
+    }
+
+    async fn resolve_historical_tx_via_hint_from(
+        &self,
+        tx_hash_hex: &str,
+        binary: bool,
+        api_version: u32,
+        upstreams: &[&str],
     ) -> Option<Value> {
         let cache_key = (tx_hash_hex.trim().to_ascii_uppercase(), binary, api_version);
         if let Some(hit) = self.tx_cache.write().await.get(&cache_key) {
@@ -1156,10 +1218,10 @@ impl LakehouseReader {
             "method": "tx",
             "params": [{ "transaction": &cache_key.0, "binary": binary, "api_version": api_version }]
         });
-        for upstream in ["https://xrplcluster.com", "https://s2.ripple.com:51234"] {
+        for upstream in upstreams {
             let Ok(resp) = self
                 .http
-                .post(upstream)
+                .post(*upstream)
                 .json(&body)
                 .timeout(std::time::Duration::from_secs(4))
                 .send()
@@ -1187,12 +1249,14 @@ impl LakehouseReader {
                 .and_then(|n| n.as_u64())
                 .map(|n| n as u32)
             {
-                if let Ok(Some(bl)) = self.get_ledger(seq).await {
-                    if let Ok(Some(res)) =
-                        extract_tx_from_ledger(&bl, &hash_bytes, binary, api_version)
-                    {
-                        self.tx_cache.write().await.insert(cache_key, res.clone());
-                        return Some(res);
+                if let Ok(_ledger_permit) = self.op_sem.try_acquire() {
+                    if let Ok(Some(bl)) = self.get_ledger(seq).await {
+                        if let Ok(Some(res)) =
+                            extract_tx_from_ledger(&bl, &hash_bytes, binary, api_version)
+                        {
+                            self.tx_cache.write().await.insert(cache_key, res.clone());
+                            return Some(res);
+                        }
                     }
                 }
             }
@@ -1329,10 +1393,25 @@ impl LakehouseReader {
         &self,
         q: AccountTxQuery<'_>,
     ) -> Result<Option<Value>, String> {
+        self.handle_account_tx_rpc_with_budget(
+            q,
+            ACCOUNT_TX_MAX_DURATION,
+            ACCOUNT_TX_MAX_DECODED_LEDGERS,
+        )
+        .await
+    }
+
+    async fn handle_account_tx_rpc_with_budget(
+        &self,
+        q: AccountTxQuery<'_>,
+        max_duration: std::time::Duration,
+        max_decoded_ledgers: usize,
+    ) -> Result<Option<Value>, String> {
         let _op_permit = self
             .op_sem
             .try_acquire()
             .map_err(|_| "lakehouse concurrency limit".to_owned())?;
+        let deadline = Instant::now() + max_duration;
         self.stats
             .account_tx_lookups
             .fetch_add(1, Ordering::Relaxed);
@@ -1391,6 +1470,7 @@ impl LakehouseReader {
         let mut base = if q.forward { lo_base } else { hi_base };
         let mut scanned = 0usize;
         let mut open_win_scanned = 0usize;
+        let mut ledgers_decoded = 0usize;
         let mut bloom_skips = 0usize;
         let mut exhausted_range = false;
         const BATCH: usize = 8;
@@ -1412,6 +1492,7 @@ impl LakehouseReader {
         };
 
         'outer: while budget_remaining(scanned, open_win_scanned, txs_out.is_empty(), base)
+            && ledgers_decoded < max_decoded_ledgers
             && if q.forward {
                 base <= hi_base
             } else {
@@ -1424,7 +1505,13 @@ impl LakehouseReader {
             if bloom_skips < MAX_BLOOM_SKIPS {
                 let win_base = (base / BLOOM_WINDOW) * BLOOM_WINDOW;
                 if win_base.saturating_add(BLOOM_WINDOW) <= open_pack_base {
-                    if let Some(bits) = self.get_bloom(win_base).await {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        return Err("lakehouse query deadline exceeded".to_owned());
+                    };
+                    let bloom_opt = tokio::time::timeout(rem, self.get_bloom(win_base))
+                        .await
+                        .map_err(|_| "lakehouse query deadline exceeded".to_owned())?;
+                    if let Some(bits) = bloom_opt {
                         if !Self::bloom_bits_contain(&bits, &acct_bytes) {
                             bloom_skips += 1;
                             if q.forward {
@@ -1518,7 +1605,13 @@ impl LakehouseReader {
                 }
                 Ok(seqs)
             });
-            let shard_results = futures_util::future::join_all(shard_futs).await;
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err("lakehouse query deadline exceeded".to_owned());
+            };
+            let shard_results =
+                tokio::time::timeout(rem, futures_util::future::join_all(shard_futs))
+                    .await
+                    .map_err(|_| "lakehouse query deadline exceeded".to_owned())?;
 
             // Collect candidate ledger seqs in requested order & fetch ledgers in parallel batches.
             // Propagate storage, missing-shard, or corrupt-shard failures as `Err(...)` so callers
@@ -1527,9 +1620,25 @@ impl LakehouseReader {
             for res in shard_results {
                 cand_seqs.extend(res?);
             }
-            for seq_chunk in cand_seqs.chunks(8) {
+            let mut cand_idx = 0usize;
+            while cand_idx < cand_seqs.len() {
+                let ledger_rem = max_decoded_ledgers.saturating_sub(ledgers_decoded);
+                if ledger_rem == 0 {
+                    let resume_seq = cand_seqs[cand_idx];
+                    next_marker = Some((resume_seq, if q.forward { 0 } else { u32::MAX }));
+                    break 'outer;
+                }
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err("lakehouse query deadline exceeded".to_owned());
+                };
+                let chunk_len = 8.min(ledger_rem).min(cand_seqs.len() - cand_idx);
+                let seq_chunk = &cand_seqs[cand_idx..cand_idx + chunk_len];
+                cand_idx += chunk_len;
+                ledgers_decoded += chunk_len;
                 let l_futs = seq_chunk.iter().map(|&s| self.get_ledger(s));
-                let ledgers = futures_util::future::join_all(l_futs).await;
+                let ledgers = tokio::time::timeout(rem, futures_util::future::join_all(l_futs))
+                    .await
+                    .map_err(|_| "lakehouse query deadline exceeded".to_owned())?;
                 for l_res in ledgers {
                     let bl = match l_res {
                         Ok(Some(bl)) => bl,
@@ -1578,7 +1687,8 @@ impl LakehouseReader {
 
         if next_marker.is_none()
             && !exhausted_range
-            && !budget_remaining(scanned, open_win_scanned, txs_out.is_empty(), base)
+            && (!budget_remaining(scanned, open_win_scanned, txs_out.is_empty(), base)
+                || ledgers_decoded >= max_decoded_ledgers)
         {
             if q.forward {
                 if base <= hi_base && base <= hi {
@@ -5547,10 +5657,25 @@ impl LakehouseReader {
         &self,
         q: NftHistoryQuery<'_>,
     ) -> Result<Option<Value>, String> {
+        self.handle_nft_history_rpc_with_budget(
+            q,
+            NFT_HISTORY_MAX_DURATION,
+            NFT_HISTORY_MAX_DECODED_LEDGERS,
+        )
+        .await
+    }
+
+    async fn handle_nft_history_rpc_with_budget(
+        &self,
+        q: NftHistoryQuery<'_>,
+        max_duration: std::time::Duration,
+        max_decoded_ledgers: usize,
+    ) -> Result<Option<Value>, String> {
         let _op_permit = self
             .op_sem
             .try_acquire()
             .map_err(|_| "lakehouse concurrency limit".to_owned())?;
+        let deadline = Instant::now() + max_duration;
         let nft_upper = q.nft_id.trim().to_ascii_uppercase();
         if nft_upper.len() != 64 || !nft_upper.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalidParams".to_owned());
@@ -5605,6 +5730,7 @@ impl LakehouseReader {
         let mut next_marker: Option<(u32, u32)> = None;
         let mut base = if q.forward { lo_base } else { hi_base };
         let mut scanned = 0usize;
+        let mut ledgers_decoded = 0usize;
         let mut bloom_skips = 0usize;
         let mut any_index_present = false;
         let mut exhausted_range = false;
@@ -5624,6 +5750,7 @@ impl LakehouseReader {
         };
 
         'outer: while budget_remaining(scanned, txs_out.is_empty())
+            && ledgers_decoded < max_decoded_ledgers
             && if q.forward {
                 base <= hi_base
             } else {
@@ -5633,7 +5760,13 @@ impl LakehouseReader {
             if bloom_skips < MAX_BLOOM_SKIPS {
                 let win_base = (base / BLOOM_WINDOW) * BLOOM_WINDOW;
                 if win_base.saturating_add(BLOOM_WINDOW) <= open_pack_base {
-                    if let Some(bits) = self.get_nft_bloom(win_base).await {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        return Err("lakehouse query deadline exceeded".to_owned());
+                    };
+                    let bloom_opt = tokio::time::timeout(rem, self.get_nft_bloom(win_base))
+                        .await
+                        .map_err(|_| "lakehouse query deadline exceeded".to_owned())?;
+                    if let Some(bits) = bloom_opt {
                         any_index_present = true;
                         if !bloom_bits_contain_bytes(&bits, &nft_bytes) {
                             bloom_skips += 1;
@@ -5720,7 +5853,13 @@ impl LakehouseReader {
                 };
                 Ok(Some(seqs))
             });
-            let shard_results = futures_util::future::join_all(shard_futs).await;
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err("lakehouse query deadline exceeded".to_owned());
+            };
+            let shard_results =
+                tokio::time::timeout(rem, futures_util::future::join_all(shard_futs))
+                    .await
+                    .map_err(|_| "lakehouse query deadline exceeded".to_owned())?;
 
             // Fail closed if ANY requested `nft_idx_v1` shard errors (propagate Err) or is missing
             // (return Ok(None) so `rpc.rs` can fall back cleanly when not yet uploaded).
@@ -5733,9 +5872,25 @@ impl LakehouseReader {
                 cand_seqs.extend(seqs);
             }
 
-            for seq_chunk in cand_seqs.chunks(8) {
+            let mut cand_idx = 0usize;
+            while cand_idx < cand_seqs.len() {
+                let ledger_rem = max_decoded_ledgers.saturating_sub(ledgers_decoded);
+                if ledger_rem == 0 {
+                    let resume_seq = cand_seqs[cand_idx];
+                    next_marker = Some((resume_seq, if q.forward { 0 } else { u32::MAX }));
+                    break 'outer;
+                }
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err("lakehouse query deadline exceeded".to_owned());
+                };
+                let chunk_len = 8.min(ledger_rem).min(cand_seqs.len() - cand_idx);
+                let seq_chunk = &cand_seqs[cand_idx..cand_idx + chunk_len];
+                cand_idx += chunk_len;
+                ledgers_decoded += chunk_len;
                 let l_futs = seq_chunk.iter().map(|&s| self.get_ledger(s));
-                let ledgers = futures_util::future::join_all(l_futs).await;
+                let ledgers = tokio::time::timeout(rem, futures_util::future::join_all(l_futs))
+                    .await
+                    .map_err(|_| "lakehouse query deadline exceeded".to_owned())?;
                 for l_res in ledgers {
                     let Some(bl) = l_res? else {
                         return Ok(None);
@@ -5782,7 +5937,8 @@ impl LakehouseReader {
             return Ok(None);
         }
 
-        let hit_scan_budget = !budget_remaining(scanned, txs_out.is_empty());
+        let hit_scan_budget = !budget_remaining(scanned, txs_out.is_empty())
+            || ledgers_decoded >= max_decoded_ledgers;
         if next_marker.is_none() && !exhausted_range && hit_scan_budget {
             if q.forward {
                 if base <= hi_base && base <= hi {
@@ -8234,6 +8390,7 @@ mod local_tests {
             nft_idx_neg_cache: RwLock::new(HashMap::new()),
             nft_idx_inflight: std::sync::Mutex::new(HashMap::new()),
             op_sem: Arc::new(Semaphore::new(4)),
+            hint_sem: Arc::new(Semaphore::new(4)),
             tx_global_headers: RwLock::new(HashMap::new()),
             disk_cache_dir: None,
             local_dir: None,
@@ -11005,5 +11162,376 @@ mod local_tests {
             "offer": { "account": acct, "seq": u32::MAX }
         }))
         .is_some());
+    }
+
+    #[tokio::test]
+    async fn account_tx_and_nft_history_enforce_decoded_ledger_cap_and_deadline() {
+        use xrpl_codec::{serialize, sf, STObject};
+
+        let base_seq = 80_000_000u32;
+        let tip_seq = 90_000_500u32;
+        let acct_str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let acct = AccountId::from_base58(acct_str).unwrap();
+        let nft_hex = "000800006203F49C21D5D6E022CB16DE3538F248662FC73C29ABA6A90000000D";
+        let nft_bytes: [u8; 32] = hex::decode(nft_hex).unwrap().try_into().unwrap();
+
+        // 1) Decoded-ledger cap in handle_account_tx_rpc: 80 indexed ledgers, only first 64 cached.
+        //    Must stop at ACCOUNT_TX_MAX_DECODED_LEDGERS (64), emit marker at ledger #65, and do 0 R2 fetches.
+        {
+            let mut lh = make_test_reader_with_checkpoint(base_seq);
+            lh.ledger_cache = RwLock::new(BoundedLru::new(128));
+            let mut bm = roaring::RoaringBitmap::new();
+            for offset in 0u32..80 {
+                let seq = base_seq + offset;
+                bm.insert(seq);
+                if (offset as usize) < ACCOUNT_TX_MAX_DECODED_LEDGERS {
+                    let mut tx = STObject::new();
+                    tx.set_u16(sf::TRANSACTION_TYPE, 3).unwrap(); // AccountSet
+                    tx.set_account(sf::ACCOUNT, acct).unwrap();
+                    tx.set_u32(sf::SEQUENCE, offset + 1).unwrap();
+                    let mut meta = STObject::new();
+                    meta.set_u8(sf::TRANSACTION_RESULT, 0).unwrap();
+                    meta.set_u32(sf::TRANSACTION_INDEX, 1).unwrap();
+                    let mut header = vec![0u8; 118];
+                    header[0..4].copy_from_slice(&seq.to_be_bytes());
+                    header[112..116].copy_from_slice(&850_181_025u32.to_be_bytes());
+                    lh.ledger_cache.write().await.insert(
+                        seq,
+                        Arc::new(BinaryLedger {
+                            seq,
+                            header,
+                            txs: vec![(serialize(&tx).unwrap(), serialize(&meta).unwrap())],
+                        }),
+                    );
+                }
+            }
+            let mut bm_bytes = Vec::new();
+            bm.serialize_into(&mut bm_bytes).unwrap();
+            let mut shard = Vec::new();
+            shard.extend_from_slice(b"CHALROAR");
+            shard.extend_from_slice(&1u32.to_le_bytes());
+            shard.extend_from_slice(acct.as_bytes());
+            shard.extend_from_slice(&(bm_bytes.len() as u32).to_le_bytes());
+            shard.extend_from_slice(&bm_bytes);
+            lh.acct_idx_cache
+                .write()
+                .await
+                .insert(base_seq, Arc::new(shard));
+
+            let resp = lh
+                .handle_account_tx_rpc(AccountTxQuery {
+                    account: acct_str,
+                    ledger_min: Some(base_seq),
+                    ledger_max: Some(base_seq + 999),
+                    limit: 200,
+                    tip_seq,
+                    binary: false,
+                    forward: true,
+                    api_version: 2,
+                    marker: None,
+                })
+                .await
+                .unwrap()
+                .expect("bounded account_tx page");
+            assert_eq!(
+                resp["transactions"].as_array().unwrap().len(),
+                ACCOUNT_TX_MAX_DECODED_LEDGERS
+            );
+            assert_eq!(
+                resp["marker"]["ledger"],
+                base_seq + ACCOUNT_TX_MAX_DECODED_LEDGERS as u32
+            );
+            assert_eq!(resp["marker"]["seq"], 0);
+            assert_eq!(lh.stats.r2_requests.load(Ordering::Relaxed), 0);
+        }
+
+        // 2) Decoded-ledger cap in handle_nft_history_rpc: 80 indexed ledgers, only first 64 cached.
+        {
+            let mut lh = make_test_reader_with_checkpoint(base_seq);
+            lh.ledger_cache = RwLock::new(BoundedLru::new(128));
+            let mut bm = roaring::RoaringBitmap::new();
+            for offset in 0u32..80 {
+                let seq = base_seq + offset;
+                bm.insert(seq);
+                if (offset as usize) < NFT_HISTORY_MAX_DECODED_LEDGERS {
+                    let mut tx = STObject::new();
+                    tx.set_u16(sf::TRANSACTION_TYPE, 26).unwrap(); // NFTokenBurn
+                    tx.set_account(sf::ACCOUNT, acct).unwrap();
+                    tx.set_h256(sf::NFTOKEN_ID, xrpl_crypto::Hash256(nft_bytes))
+                        .unwrap();
+                    let mut meta = STObject::new();
+                    meta.set_u8(sf::TRANSACTION_RESULT, 0).unwrap();
+                    meta.set_u32(sf::TRANSACTION_INDEX, 1).unwrap();
+                    let mut header = vec![0u8; 118];
+                    header[0..4].copy_from_slice(&seq.to_be_bytes());
+                    header[112..116].copy_from_slice(&850_181_025u32.to_be_bytes());
+                    lh.ledger_cache.write().await.insert(
+                        seq,
+                        Arc::new(BinaryLedger {
+                            seq,
+                            header,
+                            txs: vec![(serialize(&tx).unwrap(), serialize(&meta).unwrap())],
+                        }),
+                    );
+                }
+            }
+            let mut bm_bytes = Vec::new();
+            bm.serialize_into(&mut bm_bytes).unwrap();
+            let mut shard = Vec::new();
+            shard.extend_from_slice(b"CHALNFT1");
+            shard.extend_from_slice(&1u32.to_le_bytes());
+            shard.extend_from_slice(&nft_bytes);
+            shard.extend_from_slice(&(bm_bytes.len() as u32).to_le_bytes());
+            shard.extend_from_slice(&bm_bytes);
+            lh.nft_idx_cache
+                .write()
+                .await
+                .insert(base_seq, Arc::new(shard));
+
+            let resp = lh
+                .handle_nft_history_rpc(NftHistoryQuery {
+                    nft_id: nft_hex,
+                    ledger_min: Some(base_seq),
+                    ledger_max: Some(base_seq + 999),
+                    limit: 200,
+                    tip_seq,
+                    binary: false,
+                    forward: true,
+                    api_version: 2,
+                    marker: None,
+                })
+                .await
+                .unwrap()
+                .expect("bounded nft_history page");
+            assert_eq!(
+                resp["transactions"].as_array().unwrap().len(),
+                NFT_HISTORY_MAX_DECODED_LEDGERS
+            );
+            assert_eq!(
+                resp["marker"]["ledger"],
+                base_seq + NFT_HISTORY_MAX_DECODED_LEDGERS as u32
+            );
+            assert_eq!(resp["marker"]["seq"], 0);
+            assert_eq!(lh.stats.r2_requests.load(Ordering::Relaxed), 0);
+        }
+
+        // 3) Wall-clock deadline aborts stalled R2 fetches and releases op_sem immediately.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+
+        let mut lh = make_test_reader_with_checkpoint(base_seq);
+        lh.public_base_url = Some(format!("http://{addr}"));
+        lh.op_sem = Arc::new(Semaphore::new(1));
+
+        let t0 = Instant::now();
+        let acct_err = lh
+            .handle_account_tx_rpc_with_budget(
+                AccountTxQuery {
+                    account: acct_str,
+                    ledger_min: Some(base_seq),
+                    ledger_max: Some(base_seq + 999),
+                    limit: 20,
+                    tip_seq,
+                    binary: false,
+                    forward: true,
+                    api_version: 2,
+                    marker: None,
+                },
+                std::time::Duration::from_millis(80),
+                ACCOUNT_TX_MAX_DECODED_LEDGERS,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(acct_err, "lakehouse query deadline exceeded");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(lh.op_sem.available_permits(), 1);
+
+        let t1 = Instant::now();
+        let nft_err = lh
+            .handle_nft_history_rpc_with_budget(
+                NftHistoryQuery {
+                    nft_id: nft_hex,
+                    ledger_min: Some(base_seq),
+                    ledger_max: Some(base_seq + 999),
+                    limit: 20,
+                    tip_seq,
+                    binary: false,
+                    forward: true,
+                    api_version: 2,
+                    marker: None,
+                },
+                std::time::Duration::from_millis(80),
+                NFT_HISTORY_MAX_DECODED_LEDGERS,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(nft_err, "lakehouse query deadline exceeded");
+        assert!(t1.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(lh.op_sem.available_permits(), 1);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn handle_tx_rpc_fast_releases_op_sem_before_waiting_on_hint_rpc() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            if let Ok((_sock, _)) = listener.accept().await {
+                let _ = accepted_tx.send(());
+                let _ = release_rx.await;
+            }
+        });
+
+        let mut lh = make_test_reader_with_checkpoint(80_000_000);
+        lh.op_sem = Arc::new(Semaphore::new(1));
+        let lh = Arc::new(lh);
+        let lh_clone = Arc::clone(&lh);
+        let hint_url = format!("http://{addr}");
+        let tx_hash = "AB".repeat(32);
+
+        let lookup_task = tokio::spawn(async move {
+            let upstreams = [hint_url.as_str()];
+            lh_clone
+                .handle_tx_rpc_fast_with_hint_upstreams(
+                    &tx_hash,
+                    None,
+                    None,
+                    90_000_000,
+                    false,
+                    2,
+                    &upstreams,
+                )
+                .await
+        });
+
+        // Wait until the external hint RPC request has connected and is stalled.
+        tokio::time::timeout(std::time::Duration::from_secs(2), accepted_rx)
+            .await
+            .expect("hint RPC should have connected")
+            .unwrap();
+
+        // While stalled on the third-party hint RPC, op_sem MUST already be released.
+        assert_eq!(
+            lh.op_sem.available_permits(),
+            1,
+            "op_sem permit must be released before awaiting third-party hint RPC"
+        );
+        let concurrent_permit = lh
+            .op_sem
+            .try_acquire()
+            .expect("concurrent Lakehouse op must not be blocked by slow hint RPC");
+        drop(concurrent_permit);
+
+        // Close the mock hint socket so the lookup finishes cleanly with Ok(None).
+        let _ = release_tx.send(());
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), lookup_task)
+            .await
+            .expect("lookup should finish after hint socket closes")
+            .unwrap();
+        assert_eq!(res, Ok(None));
+        assert_eq!(lh.op_sem.available_permits(), 1);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn handle_tx_rpc_fast_caps_concurrent_hint_rpcs_via_hint_sem() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let accepted_count = Arc::new(AtomicU64::new(0));
+        let accepted_count_srv = Arc::clone(&accepted_count);
+        let server_task = tokio::spawn(async move {
+            let mut accepted_tx = Some(accepted_tx);
+            let mut release_rx = Some(release_rx);
+            loop {
+                let Ok((_sock, _)) = listener.accept().await else {
+                    break;
+                };
+                accepted_count_srv.fetch_add(1, Ordering::SeqCst);
+                if let Some(tx) = accepted_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.take() {
+                    let _ = rx.await;
+                }
+            }
+        });
+
+        let mut lh = make_test_reader_with_checkpoint(80_000_000);
+        lh.op_sem = Arc::new(Semaphore::new(2));
+        lh.hint_sem = Arc::new(Semaphore::new(1));
+        let lh = Arc::new(lh);
+        let lh_clone = Arc::clone(&lh);
+        let hint_url = format!("http://{addr}");
+        let hint_url_1 = hint_url.clone();
+        let tx_hash_1 = "CD".repeat(32);
+        let tx_hash_2 = "EF".repeat(32);
+
+        let first_lookup = tokio::spawn(async move {
+            let upstreams = [hint_url_1.as_str()];
+            lh_clone
+                .handle_tx_rpc_fast_with_hint_upstreams(
+                    &tx_hash_1,
+                    None,
+                    None,
+                    90_000_000,
+                    false,
+                    2,
+                    &upstreams,
+                )
+                .await
+        });
+
+        // Wait until the first hint RPC has acquired hint_sem and stalled on the mock upstream.
+        tokio::time::timeout(std::time::Duration::from_secs(2), accepted_rx)
+            .await
+            .expect("first hint RPC should have connected")
+            .unwrap();
+        assert_eq!(lh.hint_sem.available_permits(), 0);
+
+        // Second lookup must cleanly skip the external hint fallback when hint_sem is saturated.
+        let upstreams_2 = [hint_url.as_str()];
+        let second_res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            lh.handle_tx_rpc_fast_with_hint_upstreams(
+                &tx_hash_2,
+                None,
+                None,
+                90_000_000,
+                false,
+                2,
+                &upstreams_2,
+            ),
+        )
+        .await
+        .expect("second lookup should skip saturated hint fallback without stalling");
+        assert_eq!(second_res, Ok(None));
+        assert_eq!(
+            accepted_count.load(Ordering::SeqCst),
+            1,
+            "saturated hint_sem must prevent a second outbound hint RPC"
+        );
+
+        // Release the first stalled socket and verify hint_sem permit is returned.
+        let _ = release_tx.send(());
+        let first_res = tokio::time::timeout(std::time::Duration::from_secs(2), first_lookup)
+            .await
+            .expect("first lookup should finish after hint socket closes")
+            .unwrap();
+        assert_eq!(first_res, Ok(None));
+        assert_eq!(lh.hint_sem.available_permits(), 1);
+
+        server_task.abort();
     }
 }

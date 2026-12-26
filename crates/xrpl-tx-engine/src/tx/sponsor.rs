@@ -2463,4 +2463,60 @@ mod tests {
         );
         assert!(read_account(&view, &amm_acct.id).unwrap().is_none());
     }
+
+    #[test]
+    fn sponsorship_set_preflight_rejects_xrp_exceeding_legal_net() {
+        use crate::transactor::run_preflight;
+
+        let sponsor = AccountId([210u8; 20]);
+        let sponsee = AccountId([211u8; 20]);
+        let rules_with_fix =
+            Rules::from_ids([feature_ids::SPONSOR, feature_ids::FIX_CLEANUP3_2_0]);
+        let rules_without_fix = Rules::from_ids([feature_ids::SPONSOR]);
+        let oversized = STAmount::Xrp {
+            drops: 100_000_000_000_000_001,
+            negative: false,
+        };
+        let oversized_neg = STAmount::Xrp {
+            drops: 100_000_000_000_000_001,
+            negative: true,
+        };
+
+        for (field, amt) in [
+            (sf::FEE_AMOUNT_DELTA, oversized),
+            (sf::FEE_AMOUNT_DELTA, oversized_neg),
+            (sf::MAX_FEE, oversized),
+        ] {
+            let mut tx = STObject::new();
+            tx.set_u16(
+                sf::TRANSACTION_TYPE,
+                TransactionType::SponsorshipSet.as_u16(),
+            )
+            .unwrap();
+            tx.set_account(sf::ACCOUNT, sponsor).unwrap();
+            tx.set_u32(sf::SEQUENCE, 1).unwrap();
+            tx.set_amount(sf::FEE, STAmount::xrp(10).unwrap()).unwrap();
+            tx.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+            tx.set_account(sf::SPONSEE, sponsee).unwrap();
+            tx.set_amount(field, amt).unwrap();
+            let ctx_with = PreflightContext {
+                tx: &tx,
+                tx_id: xrpl_crypto::Hash256([0x99u8; 32]),
+                rules: &rules_with_fix,
+                flags: ApplyFlags::PREVERIFIED_SIG,
+                network_id: None,
+                parent_batch_id: None,
+            };
+            assert_eq!(run_preflight(&SponsorshipSet, &ctx_with), TER::TemBadAmount);
+            let ctx_without = PreflightContext {
+                tx: &tx,
+                tx_id: xrpl_crypto::Hash256([0x99u8; 32]),
+                rules: &rules_without_fix,
+                flags: ApplyFlags::PREVERIFIED_SIG,
+                network_id: None,
+                parent_batch_id: None,
+            };
+            assert_eq!(run_preflight(&SponsorshipSet, &ctx_without), TER::TesSuccess);
+        }
+    }
 }

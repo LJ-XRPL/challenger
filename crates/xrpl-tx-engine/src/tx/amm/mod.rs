@@ -1229,4 +1229,72 @@ mod tests {
         );
         let _ = usd_issue;
     }
+
+    #[test]
+    fn amm_preflights_reject_xrp_exceeding_legal_net() {
+        use crate::transactor::run_preflight;
+        use crate::ApplyFlags;
+        use xrpl_codec::Currency;
+        use xrpl_crypto::Hash256;
+
+        let oversized = STAmount::Xrp {
+            drops: 100_000_000_000_000_001,
+            negative: false,
+        };
+        let issuer = acct(110).id;
+        let usd_cur = Currency::from_iso("USD").unwrap();
+        let usd_issue = Issue::Iou {
+            currency: usd_cur,
+            issuer,
+        };
+        let usd_amt = STAmount::iou(100, 0, usd_cur, issuer).unwrap();
+        let rules_with_fix = Rules::from_ids([feature_ids::AMM, feature_ids::FIX_CLEANUP3_2_0]);
+        let rules_without_fix = Rules::from_ids([feature_ids::AMM]);
+
+        let pf = |tx: &STObject, t: &dyn Transactor, rules: &Rules| {
+            run_preflight(
+                t,
+                &PreflightContext {
+                    tx,
+                    tx_id: Hash256([0x99u8; 32]),
+                    rules,
+                    flags: ApplyFlags::PREVERIFIED_SIG,
+                    network_id: None,
+                    parent_batch_id: None,
+                },
+            )
+        };
+
+        // AMMCreate with oversized XRP Amount
+        let mut create_tx = base_tx(TransactionType::AMMCreate, acct(111).id, 1, 10);
+        create_tx.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+        create_tx.set_amount(sf::AMOUNT, oversized).unwrap();
+        create_tx.set_amount(sf::AMOUNT2, usd_amt).unwrap();
+        create_tx.set_u16(sf::TRADING_FEE, 100).unwrap();
+        assert_eq!(pf(&create_tx, &AMMCreate, &rules_with_fix), TER::TemBadAmount);
+        assert_eq!(pf(&create_tx, &AMMCreate, &rules_without_fix), TER::TesSuccess);
+
+        // AMMDeposit with oversized XRP Amount / EPrice
+        let mut dep_tx = base_tx(TransactionType::AMMDeposit, acct(111).id, 1, 10);
+        dep_tx.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+        dep_tx.set_u32(sf::FLAGS, TF_LIMIT_LP_TOKEN).unwrap();
+        dep_tx.set_issue(sf::ASSET, Issue::Xrp).unwrap();
+        dep_tx.set_issue(sf::ASSET2, usd_issue).unwrap();
+        dep_tx
+            .set_amount(sf::AMOUNT, STAmount::xrp(100).unwrap())
+            .unwrap();
+        dep_tx.set_amount(sf::E_PRICE, oversized).unwrap();
+        assert_eq!(pf(&dep_tx, &AMMDeposit, &rules_with_fix), TER::TemBadAmount);
+        assert_eq!(pf(&dep_tx, &AMMDeposit, &rules_without_fix), TER::TesSuccess);
+
+        // AMMWithdraw with oversized XRP Amount
+        let mut wd_tx = base_tx(TransactionType::AMMWithdraw, acct(111).id, 1, 10);
+        wd_tx.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+        wd_tx.set_u32(sf::FLAGS, TF_SINGLE_ASSET).unwrap();
+        wd_tx.set_issue(sf::ASSET, Issue::Xrp).unwrap();
+        wd_tx.set_issue(sf::ASSET2, usd_issue).unwrap();
+        wd_tx.set_amount(sf::AMOUNT, oversized).unwrap();
+        assert_eq!(pf(&wd_tx, &AMMWithdraw, &rules_with_fix), TER::TemBadAmount);
+        assert_eq!(pf(&wd_tx, &AMMWithdraw, &rules_without_fix), TER::TesSuccess);
+    }
 }

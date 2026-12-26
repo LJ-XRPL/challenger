@@ -881,22 +881,46 @@ impl ConsensusEngine {
         peer_pos.proposal.node_id = canonical_peer_id;
         let peer_id = canonical_peer_id;
 
-        let recent = self.recent_peer_positions.entry(peer_id).or_default();
-        let dominated_or_dup = recent.iter().any(|existing| {
-            existing.suppression_id() == peer_pos.suppression_id()
-                || (existing.proposal.prev_ledger == peer_pos.proposal.prev_ledger
-                    && ((existing.proposal.position == peer_pos.proposal.position
-                        && existing.proposal.propose_seq == peer_pos.proposal.propose_seq
-                        && existing.proposal.close_time == peer_pos.proposal.close_time)
-                        || (!peer_pos.proposal.is_bow_out()
-                            && (existing.proposal.close_time, existing.proposal.propose_seq)
-                                > (peer_pos.proposal.close_time, peer_pos.proposal.propose_seq))))
-        });
-        if !dominated_or_dup {
-            if recent.len() >= MAX_RECENT_PROPOSALS_PER_PEER {
-                recent.pop_front();
+        let peer_cutoff = now_s.saturating_sub(self.config.parms.propose_freshness_s);
+        let is_stale_replay = peer_pos.proposal.is_stale(peer_cutoff);
+        if !is_stale_replay {
+            let validation_tracker = &self.validation_tracker;
+            let recency_key = |p: &PeerProposal| {
+                let known_seq = validation_tracker
+                    .get_ledger(&p.proposal.prev_ledger)
+                    .map(|h| h.ledger_seq)
+                    .unwrap_or(0);
+                (p.proposal.close_time, known_seq, p.proposal.propose_seq)
+            };
+            let recent = self.recent_peer_positions.entry(peer_id).or_default();
+            let dominated_or_dup = recent.iter().any(|existing| {
+                existing.suppression_id() == peer_pos.suppression_id()
+                    || (existing.proposal.prev_ledger == peer_pos.proposal.prev_ledger
+                        && ((existing.proposal.position == peer_pos.proposal.position
+                            && existing.proposal.propose_seq == peer_pos.proposal.propose_seq
+                            && existing.proposal.close_time == peer_pos.proposal.close_time)
+                            || (!peer_pos.proposal.is_bow_out()
+                                && (existing.proposal.close_time, existing.proposal.propose_seq)
+                                    > (peer_pos.proposal.close_time, peer_pos.proposal.propose_seq))))
+            });
+            if !dominated_or_dup {
+                if recent.len() >= MAX_RECENT_PROPOSALS_PER_PEER {
+                    let incoming_key = recency_key(&peer_pos);
+                    if let Some((min_idx, min_key)) = recent
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, p)| (idx, recency_key(p)))
+                        .min_by_key(|&(_, key)| key)
+                    {
+                        if incoming_key > min_key {
+                            recent.remove(min_idx);
+                            recent.push_back(peer_pos.clone());
+                        }
+                    }
+                } else {
+                    recent.push_back(peer_pos.clone());
+                }
             }
-            recent.push_back(peer_pos.clone());
         }
 
         let mut actions = Vec::new();
@@ -1263,10 +1287,7 @@ impl ConsensusEngine {
         self.maybe_emit_ledger_validated(hash, &mut actions);
 
         if self.mode == ConsensusMode::WrongLedger {
-            let conflicts_with_validated = self.validated_seq > 0
-                && (seq < self.validated_seq
-                    || (seq == self.validated_seq
-                        && self.validated_hash.is_some_and(|vh| vh != hash)));
+            let conflicts_with_validated = self.conflicts_with_validated(hash, seq);
             let max_unvalidated_gap: u32 = if self.config.parms.ledger_min_close_ms < 1_000 {
                 4
             } else {
@@ -1687,6 +1708,13 @@ impl ConsensusEngine {
         }
     }
 
+    fn conflicts_with_validated(&self, hash: Hash256, seq: u32) -> bool {
+        self.validated_seq > 0
+            && (seq < self.validated_seq
+                || (seq == self.validated_seq
+                    && self.validated_hash.is_some_and(|vh| vh != hash)))
+    }
+
     fn handle_wrong_ledger(
         &mut self,
         now_s: u32,
@@ -1695,6 +1723,22 @@ impl ConsensusEngine {
         target_seq: Option<u32>,
         actions: &mut Vec<ConsensusAction>,
     ) {
+        let effective_seq = self
+            .validation_tracker
+            .get_ledger(&target_lgr_id)
+            .map(|h| h.ledger_seq)
+            .or(target_seq);
+        if effective_seq.is_some_and(|seq| self.conflicts_with_validated(target_lgr_id, seq)) {
+            warn!(
+                target = %target_lgr_id,
+                target_seq = ?effective_seq,
+                validated_seq = self.validated_seq,
+                validated_hash = ?self.validated_hash,
+                "refusing handle_wrong_ledger switch to ledger conflicting with validated_seq"
+            );
+            return;
+        }
+
         self.leave_consensus(actions);
 
         let ledger_changed = self.prev_ledger_id != target_lgr_id;
@@ -4774,6 +4818,181 @@ mod tests {
             fresh_engine.mode(),
             ConsensusMode::Proposing,
             "unknown-ledger fallback must not trigger when validation quorum on prev_ledger is present"
+        );
+    }
+
+    #[test]
+    fn replayed_historical_proposals_cannot_evict_live_recent_peer_positions() {
+        let keys: Vec<_> = (0..5)
+            .map(|i| make_key(&format!("recent-evict-{i}")))
+            .collect();
+        let now_s = 1_000u32;
+        let mut l10 = make_genesis();
+        l10.ledger_seq = 10;
+        l10.close_time = now_s - 4;
+        l10.hash = xrpl_crypto::sha512_half(b"recent-evict-l10");
+
+        let mut live_l11 = make_genesis();
+        live_l11.ledger_seq = 11;
+        live_l11.parent_hash = l10.hash;
+        live_l11.close_time = now_s;
+        live_l11.hash = xrpl_crypto::sha512_half(b"recent-evict-l11");
+        let empty_tx = Hash256::from_bytes([0xAA; 32]);
+
+        let mut engine = ConsensusEngine::new(
+            ConsensusConfig {
+                validator_keys: Some(keys[0].clone()),
+                parms: ConsensusParms::rippled_modern(),
+                trusted_unl: keys.iter().map(|(pk, _)| *pk).collect(),
+                proposing: true,
+                require_trusted_proposals: true,
+                validation_cookie: 88,
+                quorum_override: None,
+            },
+            l10.clone(),
+            now_s,
+            0,
+        );
+        let _ = engine.start_round(now_s, 1_000, l10.hash256(), l10.clone(), &[], true);
+
+        let (ref peer_pk, ref peer_sk) = keys[1];
+        let peer_id = peer_pk.node_id();
+
+        // 1. Peer submits a live proposal on `live_l11` at `now_s`.
+        let live_prop = Proposal::new_initial(peer_id, live_l11.hash256(), empty_tx, now_s, now_s);
+        let live_signed = PeerProposal::sign_new(live_prop, peer_pk, peer_sk).unwrap();
+        let _ = engine.peer_proposal(now_s, live_signed).unwrap();
+
+        // 2. Flood stale replayed proposals (`close_time <= peer_cutoff`) AND older in-window
+        //    replays across > MAX_RECENT_PROPOSALS_PER_PEER distinct historical ledgers.
+        let peer_cutoff = now_s.saturating_sub(engine.config.parms.propose_freshness_s);
+        for i in 0..(MAX_RECENT_PROPOSALS_PER_PEER + 5) {
+            let stale_hash = Hash256::from_bytes([(i as u8).wrapping_add(0x40); 32]);
+            let stale_prop = Proposal::new_initial(
+                peer_id,
+                stale_hash,
+                empty_tx,
+                peer_cutoff.saturating_sub(i as u32),
+                now_s,
+            );
+            let stale_signed = PeerProposal::sign_new(stale_prop, peer_pk, peer_sk).unwrap();
+            let _ = engine.peer_proposal(now_s, stale_signed).unwrap();
+        }
+
+        for i in 1..=(MAX_RECENT_PROPOSALS_PER_PEER + 5) {
+            let old_hash = Hash256::from_bytes([(i as u8).wrapping_add(0x80); 32]);
+            let old_ct = now_s - (i as u32).min(engine.config.parms.propose_freshness_s - 1);
+            let old_prop = Proposal::new_initial(peer_id, old_hash, empty_tx, old_ct, now_s);
+            let old_signed = PeerProposal::sign_new(old_prop, peer_pk, peer_sk).unwrap();
+            let _ = engine.peer_proposal(now_s, old_signed).unwrap();
+        }
+
+        let recent = engine
+            .recent_peer_positions
+            .get(&peer_id)
+            .expect("peer should retain live proposal");
+        assert!(
+            recent.len() <= MAX_RECENT_PROPOSALS_PER_PEER,
+            "recent_peer_positions must remain bounded"
+        );
+        assert!(
+            recent
+                .iter()
+                .any(|p| p.proposal.prev_ledger == live_l11.hash256()
+                    && p.proposal.close_time == now_s),
+            "replayed historical proposals must never evict the live peer position"
+        );
+        assert!(
+            recent
+                .iter()
+                .all(|p| p.proposal.close_time == 0 || p.proposal.close_time > peer_cutoff),
+            "stale replayed proposals at or below peer_cutoff must not enter recent_peer_positions"
+        );
+    }
+
+    #[test]
+    fn handle_wrong_ledger_refuses_switch_conflicting_with_validated_seq() {
+        let keys: Vec<_> = (0..5)
+            .map(|i| make_key(&format!("finality-guard-{i}")))
+            .collect();
+        let now_s = 2_000u32;
+        let mut l10 = make_genesis();
+        l10.ledger_seq = 10;
+        l10.close_time = now_s;
+        l10.validated = true;
+        l10.hash = xrpl_crypto::sha512_half(b"finality-guard-l10");
+
+        let mut engine = ConsensusEngine::new(
+            ConsensusConfig {
+                validator_keys: Some(keys[0].clone()),
+                parms: ConsensusParms::rippled_modern(),
+                trusted_unl: keys.iter().map(|(pk, _)| *pk).collect(),
+                proposing: true,
+                require_trusted_proposals: true,
+                validation_cookie: 99,
+                quorum_override: None,
+            },
+            l10.clone(),
+            now_s,
+            0,
+        );
+        let _ = engine.start_round(now_s, 1_000, l10.hash256(), l10.clone(), &[], true);
+        assert_eq!(engine.validated_seq, 10);
+        assert_eq!(engine.validated_hash, Some(l10.hash256()));
+
+        // Cache a conflicting same-seq fork (seq 10, different hash) and an older ledger (seq 9).
+        let mut fork_same_seq = make_genesis();
+        fork_same_seq.ledger_seq = 10;
+        fork_same_seq.close_time = now_s;
+        fork_same_seq.hash = xrpl_crypto::sha512_half(b"finality-guard-fork-10");
+
+        let mut older_seq = make_genesis();
+        older_seq.ledger_seq = 9;
+        older_seq.close_time = now_s - 4;
+        older_seq.hash = xrpl_crypto::sha512_half(b"finality-guard-older-9");
+
+        assert_ne!(fork_same_seq.hash256(), l10.hash256());
+        engine
+            .validation_tracker
+            .register_ledger_header(fork_same_seq.clone());
+        engine
+            .validation_tracker
+            .register_ledger_header(older_seq.clone());
+
+        let mut actions = Vec::new();
+        engine.handle_wrong_ledger(
+            now_s,
+            2_000,
+            fork_same_seq.hash256(),
+            Some(10),
+            &mut actions,
+        );
+        assert_eq!(
+            engine.prev_ledger_id(),
+            l10.hash256(),
+            "handle_wrong_ledger must refuse cached conflicting ledger at validated_seq"
+        );
+        assert_eq!(engine.prev_ledger.hash256(), l10.hash256());
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, ConsensusAction::SwitchedLedger(_))),
+            "must not emit SwitchedLedger for conflicting ledger at validated_seq"
+        );
+
+        let mut actions_old = Vec::new();
+        engine.handle_wrong_ledger(now_s, 2_500, older_seq.hash256(), Some(9), &mut actions_old);
+        assert_eq!(
+            engine.prev_ledger_id(),
+            l10.hash256(),
+            "handle_wrong_ledger must refuse cached ledger below validated_seq"
+        );
+        assert_eq!(engine.prev_ledger.hash256(), l10.hash256());
+        assert!(
+            !actions_old
+                .iter()
+                .any(|a| matches!(a, ConsensusAction::SwitchedLedger(_))),
+            "must not emit SwitchedLedger for ledger below validated_seq"
         );
     }
 }

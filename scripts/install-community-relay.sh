@@ -409,43 +409,84 @@ install_native_cloudflared() {
     return 0
   fi
   mkdir -p "$NATIVE_BIN_DIR"
-  local os_name arch_name cf_arch tmp_cf
+  local os_name arch_name cf_version cf_asset cf_expected_sha cf_actual_sha tmp_cf
   os_name=$(uname -s)
   arch_name=$(detect_effective_arch)
-  echo "  Installing cloudflared (zero-port outbound tunnel)..."
+  cf_version="2025.4.0"
+  cf_asset=""
+  cf_expected_sha=""
+  echo "  Installing cloudflared ${cf_version} (zero-port outbound tunnel)..."
   if [ "$os_name" = "Darwin" ]; then
-    cf_arch="amd64"
-    [ "$arch_name" = "arm64" ] && cf_arch="arm64"
+    case "$arch_name" in
+      arm64)
+        cf_asset="cloudflared-darwin-arm64.tgz"
+        cf_expected_sha="7326d8684d759ff93d728ad35f136f987dd275712ae65b68589f5d544e6e6622"
+        ;;
+      x86_64|amd64)
+        cf_asset="cloudflared-darwin-amd64.tgz"
+        cf_expected_sha="e401a9731a5975d441023c0c0e13184032fcedfda030d7397242025a98efe45d"
+        ;;
+    esac
+  elif [ "$os_name" = "Linux" ]; then
+    case "$arch_name" in
+      x86_64|amd64)
+        cf_asset="cloudflared-linux-amd64"
+        cf_expected_sha="df13e7e0a027f648c410b5cc701fbcff028724d0e93209796cdbb79ec38695d4"
+        ;;
+      aarch64|arm64)
+        cf_asset="cloudflared-linux-arm64"
+        cf_expected_sha="2561391ee9abdc828afcc52f5ac314b6551a9a6a31ff59cbc64efc63aec04615"
+        ;;
+      armv7*|armhf)
+        cf_asset="cloudflared-linux-armhf"
+        cf_expected_sha="1b0890e10c5e8d1c3f683d989261e81174b80f86ab5d98a79dd1e079cc9d207b"
+        ;;
+      armv6*)
+        cf_asset="cloudflared-linux-arm"
+        cf_expected_sha="3269dbcc9302f1732aa490fd0b0b5d2a51b31f687595504ad356e9526049abab"
+        ;;
+    esac
+  fi
+
+  if [ -n "$cf_asset" ] && [ -n "$cf_expected_sha" ]; then
     tmp_cf=$(mktemp -d)
-    if curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-${cf_arch}.tgz" -o "${tmp_cf}/cf.tgz" 2>/dev/null \
-       && tar -xzf "${tmp_cf}/cf.tgz" -C "$tmp_cf" 2>/dev/null \
-       && [ -f "${tmp_cf}/cloudflared" ]; then
-      mv "${tmp_cf}/cloudflared" "${NATIVE_BIN_DIR}/cloudflared"
-      prepare_native_bin "${NATIVE_BIN_DIR}/cloudflared"
-      rm -rf "$tmp_cf"
-      return 0
+    if curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/${cf_version}/${cf_asset}" -o "${tmp_cf}/${cf_asset}" 2>/dev/null; then
+      if ! cf_actual_sha=$(sha256_file "${tmp_cf}/${cf_asset}") || [ -z "$cf_actual_sha" ]; then
+        echo "Error: No SHA-256 tool (sha256sum/shasum/openssl) available to verify ${cf_asset}; refusing to install cloudflared." >&2
+        rm -rf "$tmp_cf"
+        exit 1
+      fi
+      if [ "$cf_actual_sha" != "$cf_expected_sha" ]; then
+        echo "Error: SHA-256 checksum mismatch for ${cf_asset} (expected ${cf_expected_sha}, got ${cf_actual_sha}); refusing to install cloudflared." >&2
+        rm -rf "$tmp_cf"
+        exit 1
+      fi
+      echo "  Verified SHA-256 checksum for ${cf_asset}."
+      if [ "$os_name" = "Darwin" ]; then
+        if tar -xzf "${tmp_cf}/${cf_asset}" -C "$tmp_cf" 2>/dev/null && [ -f "${tmp_cf}/cloudflared" ]; then
+          mv "${tmp_cf}/cloudflared" "${NATIVE_BIN_DIR}/cloudflared"
+          prepare_native_bin "${NATIVE_BIN_DIR}/cloudflared"
+          rm -rf "$tmp_cf"
+          return 0
+        fi
+      else
+        mv "${tmp_cf}/${cf_asset}" "${NATIVE_BIN_DIR}/cloudflared"
+        prepare_native_bin "${NATIVE_BIN_DIR}/cloudflared"
+        rm -rf "$tmp_cf"
+        if "${NATIVE_BIN_DIR}/cloudflared" --version >/dev/null 2>&1; then
+          return 0
+        fi
+        rm -f "${NATIVE_BIN_DIR}/cloudflared"
+        echo "Warning: Verified cloudflared binary failed smoke test on ${os_name}/${arch_name}." >&2
+        return 1
+      fi
     fi
     rm -rf "$tmp_cf"
-    if command -v brew >/dev/null 2>&1; then
-      HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install cloudflared </dev/null >/dev/null 2>&1 && return 0 || true
-    fi
-  elif [ "$os_name" = "Linux" ]; then
-    cf_arch=""
-    case "$arch_name" in
-      x86_64|amd64) cf_arch="amd64" ;;
-      aarch64|arm64) cf_arch="arm64" ;;
-      armv7*|armhf) cf_arch="armhf" ;;
-      armv6*) cf_arch="arm" ;;
-    esac
-    if [ -n "$cf_arch" ] && curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${cf_arch}" -o "${NATIVE_BIN_DIR}/cloudflared" 2>/dev/null; then
-      prepare_native_bin "${NATIVE_BIN_DIR}/cloudflared"
-      if "${NATIVE_BIN_DIR}/cloudflared" --version >/dev/null 2>&1; then
-        return 0
-      fi
-      rm -f "${NATIVE_BIN_DIR}/cloudflared"
-    fi
   fi
-  echo "Warning: Could not auto-install cloudflared for ${os_name}/${arch_name}." >&2
+  if [ "$os_name" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
+    HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install cloudflared </dev/null >/dev/null 2>&1 && return 0 || true
+  fi
+  echo "Warning: Could not auto-install verified cloudflared for ${os_name}/${arch_name}." >&2
   return 1
 }
 
@@ -501,10 +542,8 @@ install_native_challenger_light() {
           exit 1
         fi
         echo "  Verified SHA-256 checksum for ${asset}."
-      elif [ "$sums_http_code" = "404" ]; then
-        echo "  Note: SHA256SUMS.txt not published for ${NATIVE_RELEASE_TAG}; continuing without release checksum."
       else
-        echo "Error: Failed to fetch SHA256SUMS.txt for ${NATIVE_RELEASE_TAG} (HTTP ${sums_http_code}); refusing to extract." >&2
+        echo "Error: Failed to fetch SHA256SUMS.txt for ${NATIVE_RELEASE_TAG} (HTTP ${sums_http_code}); refusing to extract unverified binary." >&2
         rm -rf "$tmp_dl"
         exit 1
       fi

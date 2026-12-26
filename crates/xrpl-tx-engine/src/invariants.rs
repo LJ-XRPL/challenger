@@ -2791,7 +2791,7 @@ fn has_invalid_stvalue(val: &STValue, depth: usize) -> bool {
     }
 }
 
-fn has_invalid_amount_obj(obj: &STObject, depth: usize) -> bool {
+pub(crate) fn has_invalid_amount_obj(obj: &STObject, depth: usize) -> bool {
     if depth > 10 {
         return true;
     }

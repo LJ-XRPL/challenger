@@ -672,6 +672,12 @@ pub fn run_preflight<T: Transactor + ?Sized>(transactor: &T, ctx: &PreflightCont
         return fmt_ter;
     }
 
+    if ctx.rules.enabled(&feature_ids::FIX_CLEANUP3_2_0)
+        && crate::invariants::has_invalid_amount_obj(ctx.tx, 0)
+    {
+        return TER::TemBadAmount;
+    }
+
     let pseudo = is_pseudo_tx(ctx.tx);
     if pseudo && (ctx.tx.flags() & TF_INNER_BATCH_TXN) != 0 {
         return TER::TemInvalidFlag;

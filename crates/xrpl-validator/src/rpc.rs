@@ -27,6 +27,10 @@ use crate::telemetry::render_prometheus_metrics;
 
 const MAX_RPC_HEADER_BYTES: usize = 64 * 1024;
 const MAX_RPC_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PUBLIC_RPC_BODY_BYTES: usize = 256 * 1024;
+const MAX_PUBLIC_JSON_DEPTH: usize = 16;
+const MAX_PUBLIC_JSON_TOKENS: usize = 2_048;
+const MAX_PUBLIC_JSON_PARSE_CONCURRENCY: usize = 64;
 const MAX_RPC_PUBLIC_CONNECTIONS: usize = 448;
 const MAX_RPC_ADMIN_CONNECTIONS: usize = 64;
 const MAX_RPC_CONNECTIONS_PER_IP: usize = 32;
@@ -371,6 +375,7 @@ pub async fn spawn_rpc_server(
     let local_addr = listener.local_addr()?;
     let public_connections = Arc::new(Semaphore::new(MAX_RPC_PUBLIC_CONNECTIONS));
     let admin_connections = Arc::new(Semaphore::new(MAX_RPC_ADMIN_CONNECTIONS));
+    let public_parse_sem = Arc::new(Semaphore::new(MAX_PUBLIC_JSON_PARSE_CONCURRENCY));
     let streams = Arc::new(StreamLimits::new(
         MAX_PUBLIC_STREAM_CONNECTIONS,
         MAX_ADMIN_STREAM_CONNECTIONS,
@@ -424,6 +429,7 @@ pub async fn spawn_rpc_server(
                             let h = handle.clone();
                             let s = Arc::clone(&streams);
                             let tc = Arc::clone(&telemetry_cache);
+                            let pps = Arc::clone(&public_parse_sem);
                             let mut conn_shutdown = shutdown_rx.clone();
                             let peer_ip = peer.ip();
                             let bound_ip = local_addr.ip();
@@ -434,7 +440,7 @@ pub async fn spawn_rpc_server(
                                 tokio::select! {
                                     biased;
                                     _ = conn_shutdown.changed() => {}
-                                    () = handle_http_connection(stream, h, is_admin, peer_ip, bound_ip, s, tc) => {}
+                                    () = handle_http_connection(stream, h, is_admin, peer_ip, bound_ip, s, tc, pps) => {}
                                 }
                             });
                         }
@@ -570,16 +576,24 @@ async fn handle_http_connection(
     bound_ip: IpAddr,
     streams: Arc<StreamLimits>,
     telemetry_cache: Arc<TelemetryHttpCache>,
+    public_parse_sem: Arc<Semaphore>,
 ) {
     let mut buf = Vec::with_capacity(2048);
     let mut resp_buf = Vec::with_capacity(2048);
     let mut write_buf = Vec::with_capacity(2048);
     let mut req_count: usize = 0;
     let metrics = handle.rpc_metrics();
+    let max_body_bytes = if is_admin {
+        MAX_RPC_BODY_BYTES
+    } else {
+        MAX_PUBLIC_RPC_BODY_BYTES
+    };
 
     loop {
         let is_keepalive_next = req_count > 0;
-        let req = match read_http_request(&mut stream, &mut buf, is_keepalive_next).await {
+        let req = match read_http_request(&mut stream, &mut buf, is_keepalive_next, max_body_bytes)
+            .await
+        {
             Ok(r) => r,
             Err(HttpReadError::Closed) => return,
             Err(HttpReadError::Protocol(status, reason, msg)) => {
@@ -665,7 +679,15 @@ async fn handle_http_connection(
                     } else {
                         buf.drain(..req.total_len);
                     }
-                    serve_websocket_rpc(&mut stream, &handle, req_is_admin, &ws_key, buf).await;
+                    serve_websocket_rpc(
+                        &mut stream,
+                        &handle,
+                        req_is_admin,
+                        &ws_key,
+                        buf,
+                        Arc::clone(&public_parse_sem),
+                    )
+                    .await;
                     return;
                 }
             }
@@ -922,13 +944,80 @@ async fn handle_http_connection(
             return;
         }
 
-        let is_overloaded = process_json_rpc_into(
-            &buf[req.body_range.clone()],
-            &handle,
-            req_is_admin,
-            &mut resp_buf,
-        )
-        .await;
+        let body = &buf[req.body_range.clone()];
+        let is_overloaded = if !req_is_admin {
+            if body.len() > MAX_PUBLIC_RPC_BODY_BYTES {
+                let _ = write_http_response(
+                    &mut stream,
+                    413,
+                    "Payload Too Large",
+                    "application/json; charset=utf-8",
+                    None,
+                    br#"{"error":"payload_too_large"}"#,
+                    false,
+                )
+                .await;
+                return;
+            }
+            // Acquire the public parse semaphore strictly around pre-parse validation
+            // and JSON DOM parsing, dropping the permit before dispatching to NodeRuntime.
+            let parse_outcome = {
+                let Ok(_permit) = public_parse_sem.try_acquire() else {
+                    metrics
+                        .rpc_requests_rejected_overload_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    let env = RpcError::too_busy(
+                        "Public RPC parser overloaded; try again later.",
+                    )
+                    .into_envelope();
+                    let bytes = serde_json::to_vec(&env).unwrap_or_default();
+                    let _ = write_http_response(
+                        &mut stream,
+                        429,
+                        "Too Many Requests",
+                        "application/json; charset=utf-8",
+                        None,
+                        &bytes,
+                        false,
+                    )
+                    .await;
+                    return;
+                };
+                match validate_public_json_limits(body) {
+                    Ok(()) => Ok(serde_json::from_slice::<Value>(body)),
+                    Err(msg) => Err(msg),
+                }
+            };
+            match parse_outcome {
+                Err(msg) => {
+                    let env = RpcError::bad_syntax(msg).into_envelope();
+                    let bytes = serde_json::to_vec(&env).unwrap_or_default();
+                    let _ = write_http_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        "application/json; charset=utf-8",
+                        None,
+                        &bytes,
+                        false,
+                    )
+                    .await;
+                    return;
+                }
+                Ok(Err(e)) => {
+                    let env = RpcError::bad_syntax(format!("Invalid JSON: {e}")).into_envelope();
+                    resp_buf.clear();
+                    let _ = serde_json::to_writer(&mut resp_buf, &env);
+                    false
+                }
+                Ok(Ok(parsed)) => {
+                    dispatch_parsed_json_rpc_into(parsed, &handle, req_is_admin, &mut resp_buf)
+                        .await
+                }
+            }
+        } else {
+            process_json_rpc_into(body, &handle, req_is_admin, &mut resp_buf).await
+        };
         if buf.len() == req.total_len {
             buf.clear();
         } else {
@@ -965,6 +1054,55 @@ async fn handle_http_connection(
     }
 }
 
+/// Fast zero-allocation structural pre-check for unprivileged (public) JSON-RPC payloads.
+/// Rejects oversized, deeply nested, or high-element-count JSON bodies before `serde_json`
+/// expands them into a `serde_json::Value` DOM.
+fn validate_public_json_limits(body: &[u8]) -> Result<(), &'static str> {
+    if body.len() > MAX_PUBLIC_RPC_BODY_BYTES {
+        return Err("Public JSON-RPC payload exceeds size limit.");
+    }
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut depth: usize = 0;
+    let mut tokens: usize = 0;
+    for &b in body {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > MAX_PUBLIC_JSON_DEPTH {
+                    return Err("JSON nesting depth exceeds public RPC limit.");
+                }
+                tokens += 1;
+                if tokens > MAX_PUBLIC_JSON_TOKENS {
+                    return Err("JSON structure exceeds public RPC complexity limit.");
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            b',' | b':' => {
+                tokens += 1;
+                if tokens > MAX_PUBLIC_JSON_TOKENS {
+                    return Err("JSON structure exceeds public RPC complexity limit.");
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Parses and dispatches an unprivileged JSON-RPC payload.
 pub async fn process_json_rpc_payload(body: &[u8], handle: &ValidatorHandle) -> Value {
     process_json_rpc_request(body, handle, false).await
@@ -974,6 +1112,110 @@ pub async fn process_json_rpc_payload(body: &[u8], handle: &ValidatorHandle) -> 
 struct BorrowedRpcRequest<'a> {
     method: Option<&'a str>,
     params: Option<Value>,
+}
+
+async fn dispatch_parsed_json_rpc_into(
+    parsed: Value,
+    handle: &ValidatorHandle,
+    is_admin: bool,
+    out: &mut Vec<u8>,
+) -> bool {
+    let write_env = |out: &mut Vec<u8>, env: &Value| {
+        out.clear();
+        if serde_json::to_writer(&mut *out, env).is_err() {
+            out.clear();
+            out.extend_from_slice(
+                br#"{"result":{"status":"error","error":"internal","error_message":"serialize failed"}}"#,
+            );
+        }
+    };
+    let Value::Object(mut obj) = parsed else {
+        write_env(
+            out,
+            &RpcError::bad_syntax("Request body must be a JSON object.").into_envelope(),
+        );
+        return false;
+    };
+    let method = match obj.remove("method") {
+        None | Some(Value::Null) => {
+            write_env(
+                out,
+                &RpcError::command_missing("Missing command entry.").into_envelope(),
+            );
+            return false;
+        }
+        Some(Value::String(m)) if m.is_empty() => {
+            write_env(
+                out,
+                &RpcError::command_missing("Missing command entry.").into_envelope(),
+            );
+            return false;
+        }
+        Some(Value::String(m)) => m,
+        Some(_) => {
+            write_env(
+                out,
+                &RpcError::bad_syntax("Field 'method' must be a string.").into_envelope(),
+            );
+            return false;
+        }
+    };
+    let params = match obj.remove("params") {
+        None | Some(Value::Null) => Value::Null,
+        Some(Value::Array(mut arr)) => {
+            if arr.is_empty() {
+                Value::Null
+            } else if arr.len() == 1 && arr[0].is_object() {
+                arr.swap_remove(0)
+            } else {
+                write_env(
+                    out,
+                    &RpcError::invalid_params(
+                        "Field 'params' must be an array containing a single JSON object.",
+                    )
+                    .into_envelope(),
+                );
+                return false;
+            }
+        }
+        Some(v @ Value::Object(_)) => v,
+        Some(_) => {
+            write_env(
+                out,
+                &RpcError::invalid_params("Field 'params' must be an array or object.")
+                    .into_envelope(),
+            );
+            return false;
+        }
+    };
+    if !is_admin && requires_admin(&method, &params) {
+        write_env(
+            out,
+            &RpcError::no_permission("RPC admin access required.").into_envelope(),
+        );
+        return false;
+    }
+    if let Some(raw_res) = handle.call_rpc_raw(&method, &params, out) {
+        return match raw_res {
+            Ok(()) => false,
+            Err(err) => {
+                let overloaded = err.error == "tooBusy";
+                write_env(out, &err.into_envelope());
+                overloaded
+            }
+        };
+    }
+    let params_obj = if params.is_null() {
+        Value::Object(serde_json::Map::new())
+    } else {
+        params
+    };
+    let (overloaded, env) = match handle.call_rpc(&method, params_obj).await {
+        Ok(result) => (false, json!({ "result": result })),
+        Err(err) => (err.error == "tooBusy", err.into_envelope()),
+    };
+    write_env(out, &env);
+    overloaded
 }
 
 async fn process_json_rpc_into(
@@ -1057,6 +1299,11 @@ async fn process_json_rpc_into(
 }
 
 async fn process_json_rpc_request(body: &[u8], handle: &ValidatorHandle, is_admin: bool) -> Value {
+    if !is_admin {
+        if let Err(msg) = validate_public_json_limits(body) {
+            return RpcError::bad_syntax(msg).into_envelope();
+        }
+    }
     // Fast path: borrow `method` directly from `body` and move `params` without cloning.
     if let Ok(req) = serde_json::from_slice::<BorrowedRpcRequest<'_>>(body) {
         let Some(method) = req.method else {
@@ -1142,6 +1389,7 @@ async fn read_http_request(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
     is_keepalive_next: bool,
+    max_body_bytes: usize,
 ) -> Result<HttpRequestMeta, HttpReadError> {
     let mut chunk = [0u8; 4096];
 
@@ -1353,7 +1601,7 @@ async fn read_http_request(
             !conn_close
         };
 
-        if content_len > MAX_RPC_BODY_BYTES {
+        if content_len > max_body_bytes {
             return Err(HttpReadError::Protocol(
                 413,
                 "Payload Too Large",
@@ -1480,6 +1728,7 @@ async fn serve_websocket_rpc(
     is_admin: bool,
     ws_key: &str,
     initial_buf: Vec<u8>,
+    public_parse_sem: Arc<Semaphore>,
 ) {
     let accept = ws_accept_key(ws_key);
     let handshake = format!(
@@ -1495,7 +1744,12 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
         return;
     }
 
-    let mut ws_buf = WsReadBuf::new(initial_buf);
+    let max_ws_frame_bytes = if is_admin {
+        MAX_WS_FRAME_BYTES
+    } else {
+        MAX_PUBLIC_RPC_BODY_BYTES
+    };
+    let mut ws_buf = WsReadBuf::new(initial_buf, max_ws_frame_bytes);
     let mut tip_rx = handle.subscribe_validated_tip();
     let mut proposed_rx: Option<tokio::sync::broadcast::Receiver<Arc<String>>> = None;
     let mut subscribed_ledger = false;
@@ -1525,16 +1779,49 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                 match opcode {
                     0x01 => {
                         let prev_pf_gen = path_find_gen;
-                        let resp = process_ws_rpc_frame(
-                            &payload,
-                            handle,
-                            is_admin,
-                            &mut subscribed_ledger,
-                            &mut subscribed_proposed,
-                            &mut active_path_find,
-                            &mut path_find_gen,
-                        )
-                        .await;
+                        // Acquire the public parse semaphore strictly around pre-parse
+                        // validation and JSON DOM parsing, dropping the permit before
+                        // dispatching to NodeRuntime / handlers.
+                        let parsed_res = if !is_admin {
+                            let parse_attempt = {
+                                match public_parse_sem.try_acquire() {
+                                    Ok(_permit) => Some(parse_ws_rpc_frame(&payload, false)),
+                                    Err(_) => None,
+                                }
+                            };
+                            match parse_attempt {
+                                Some(res) => res,
+                                None => {
+                                    handle
+                                        .rpc_metrics()
+                                        .rpc_requests_rejected_overload_total
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    Err(json!({
+                                        "status": "error",
+                                        "type": "response",
+                                        "error": "tooBusy",
+                                        "error_message": "Public RPC parser overloaded; try again later.",
+                                    }))
+                                }
+                            }
+                        } else {
+                            parse_ws_rpc_frame(&payload, true)
+                        };
+                        let resp = match parsed_res {
+                            Ok(parsed) => {
+                                dispatch_ws_rpc_value(
+                                    parsed,
+                                    handle,
+                                    is_admin,
+                                    &mut subscribed_ledger,
+                                    &mut subscribed_proposed,
+                                    &mut active_path_find,
+                                    &mut path_find_gen,
+                                )
+                                .await
+                            }
+                            Err(err_resp) => err_resp,
+                        };
                         if subscribed_proposed && proposed_rx.is_none() {
                             proposed_rx = Some(handle.subscribe_proposed_txs());
                         } else if !subscribed_proposed && proposed_rx.is_some() {
@@ -1654,6 +1941,29 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
     }
 }
 
+fn parse_ws_rpc_frame(payload: &[u8], is_admin: bool) -> Result<Value, Value> {
+    if !is_admin {
+        if let Err(msg) = validate_public_json_limits(payload) {
+            return Err(json!({
+                "status": "error",
+                "type": "response",
+                "error": "badSyntax",
+                "error_code": 1,
+                "error_message": msg,
+            }));
+        }
+    }
+    serde_json::from_slice(payload).map_err(|e| {
+        json!({
+            "status": "error",
+            "type": "response",
+            "error": "badSyntax",
+            "error_code": 1,
+            "error_message": format!("Invalid JSON: {e}"),
+        })
+    })
+}
+
 async fn process_ws_rpc_frame(
     payload: &[u8],
     handle: &ValidatorHandle,
@@ -1663,18 +1973,31 @@ async fn process_ws_rpc_frame(
     active_path_find: &mut Option<Value>,
     path_find_gen: &mut u64,
 ) -> Value {
-    let parsed: Value = match serde_json::from_slice(payload) {
+    let parsed = match parse_ws_rpc_frame(payload, is_admin) {
         Ok(v) => v,
-        Err(e) => {
-            return json!({
-                "status": "error",
-                "type": "response",
-                "error": "badSyntax",
-                "error_code": 1,
-                "error_message": format!("Invalid JSON: {e}"),
-            });
-        }
+        Err(err_resp) => return err_resp,
     };
+    dispatch_ws_rpc_value(
+        parsed,
+        handle,
+        is_admin,
+        subscribed_ledger,
+        subscribed_proposed,
+        active_path_find,
+        path_find_gen,
+    )
+    .await
+}
+
+async fn dispatch_ws_rpc_value(
+    parsed: Value,
+    handle: &ValidatorHandle,
+    is_admin: bool,
+    subscribed_ledger: &mut bool,
+    subscribed_proposed: &mut bool,
+    active_path_find: &mut Option<Value>,
+    path_find_gen: &mut u64,
+) -> Value {
     let Some(obj) = parsed.as_object() else {
         return json!({
             "status": "error",
@@ -1902,11 +2225,15 @@ async fn process_ws_rpc_frame(
 
 struct WsReadBuf {
     buf: Vec<u8>,
+    max_frame_bytes: usize,
 }
 
 impl WsReadBuf {
-    fn new(initial: Vec<u8>) -> Self {
-        Self { buf: initial }
+    fn new(initial: Vec<u8>, max_frame_bytes: usize) -> Self {
+        Self {
+            buf: initial,
+            max_frame_bytes,
+        }
     }
 
     fn try_parse_frame(&mut self) -> std::io::Result<Option<(u8, Vec<u8>)>> {
@@ -1960,7 +2287,7 @@ impl WsReadBuf {
                 "WebSocket control frame exceeds 125 bytes",
             ));
         }
-        if payload_len > MAX_WS_FRAME_BYTES {
+        if payload_len > self.max_frame_bytes {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "WebSocket frame exceeds limit",
@@ -2008,7 +2335,7 @@ impl WsReadBuf {
                 ));
             }
             self.buf.extend_from_slice(&chunk[..n]);
-            if self.buf.len() > MAX_WS_FRAME_BYTES + 14 {
+            if self.buf.len() > self.max_frame_bytes + 14 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "WebSocket buffer exceeds limit",
@@ -3009,7 +3336,7 @@ mod tests {
         }
 
         // Feed byte-by-byte to verify partial buffering
-        let mut ws = WsReadBuf::new(Vec::new());
+        let mut ws = WsReadBuf::new(Vec::new(), MAX_WS_FRAME_BYTES);
         for &b in &frame[..frame.len() - 1] {
             ws.buf.push(b);
             assert!(ws.try_parse_frame().unwrap().is_none());
@@ -3021,15 +3348,18 @@ mod tests {
         assert!(ws.buf.is_empty());
 
         // Unmasked client frame rejected
-        let mut unmasked = WsReadBuf::new(vec![0x81, 0x02, b'o', b'k']);
+        let mut unmasked = WsReadBuf::new(vec![0x81, 0x02, b'o', b'k'], MAX_WS_FRAME_BYTES);
         assert!(unmasked.try_parse_frame().is_err());
 
         // Non-zero RSV bits rejected
-        let mut bad_rsv = WsReadBuf::new(vec![0xC1, 0x80, 1, 2, 3, 4]);
+        let mut bad_rsv = WsReadBuf::new(vec![0xC1, 0x80, 1, 2, 3, 4], MAX_WS_FRAME_BYTES);
         assert!(bad_rsv.try_parse_frame().is_err());
 
         // Control frame > 125 bytes rejected
-        let mut big_ping = WsReadBuf::new(vec![0x89, 0x80 | 126, 0x00, 126, 1, 2, 3, 4]);
+        let mut big_ping = WsReadBuf::new(
+            vec![0x89, 0x80 | 126, 0x00, 126, 1, 2, 3, 4],
+            MAX_WS_FRAME_BYTES,
+        );
         assert!(big_ping.try_parse_frame().is_err());
     }
 
@@ -3664,6 +3994,108 @@ Sec-WebSocket-Version: 13\r\n\r\n";
         assert_eq!(handle.proposed_tx_receiver_count(), 0);
 
         drop(stream);
+        running.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn public_json_rpc_rejects_dom_expansion_before_parse_while_preserving_admin() {
+        // 1. Unit-level pre-parse scanner checks: nesting depth, token count, size, and string escapes.
+        let deep_nested = format!("{}{}", "[".repeat(MAX_PUBLIC_JSON_DEPTH + 1), "]".repeat(MAX_PUBLIC_JSON_DEPTH + 1));
+        assert!(validate_public_json_limits(deep_nested.as_bytes()).is_err());
+
+        let wide_array = format!("[{}]", vec!["0"; MAX_PUBLIC_JSON_TOKENS + 2].join(","));
+        assert!(validate_public_json_limits(wide_array.as_bytes()).is_err());
+
+        let oversized = vec![b' '; MAX_PUBLIC_RPC_BODY_BYTES + 1];
+        assert!(validate_public_json_limits(&oversized).is_err());
+
+        // Legitimate public request with quoted brackets/commas inside string values passes.
+        let benign = br#"{"method":"server_info","params":[{"memo":"[[[[[[[[[[[[[[[[[[[[[[[[,:"}]}"#;
+        assert!(validate_public_json_limits(benign).is_ok());
+
+        // 2. Live HTTP server with empty admin allowlist (public client) rejects deep/wide/oversized
+        //    payloads cleanly with 400 / 413 before DOM expansion.
+        let dir = temp_dir("rpc_public_dom_gate");
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.peer_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.rpc_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg.rpc_admin = Vec::new();
+        cfg.start_fresh = true;
+        let running = ValidatorNode::start(cfg).await.unwrap();
+        let addr = running.handle().rpc_addr().unwrap();
+
+        let post_req = |body: &str| {
+            format!(
+                "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        };
+
+        let (deep_hdr, deep_body) = raw_http_call(addr, &post_req(&deep_nested)).await;
+        assert!(
+            deep_hdr.starts_with("HTTP/1.1 400 "),
+            "expected 400 for deeply nested public JSON, got: {deep_hdr}"
+        );
+        let deep_val: Value = serde_json::from_str(&deep_body).unwrap();
+        assert_eq!(deep_val["result"]["error"], "badSyntax");
+
+        let (wide_hdr, wide_body) = raw_http_call(addr, &post_req(&wide_array)).await;
+        assert!(
+            wide_hdr.starts_with("HTTP/1.1 400 "),
+            "expected 400 for wide public JSON array, got: {wide_hdr}"
+        );
+        let wide_val: Value = serde_json::from_str(&wide_body).unwrap();
+        assert_eq!(wide_val["result"]["error"], "badSyntax");
+
+        let huge_body = format!(
+            "{{\"method\":\"server_info\",\"pad\":\"{}\"}}",
+            "a".repeat(MAX_PUBLIC_RPC_BODY_BYTES + 64)
+        );
+        let (huge_hdr, _) = raw_http_call(addr, &post_req(&huge_body)).await;
+        assert!(
+            huge_hdr.starts_with("HTTP/1.1 413 "),
+            "expected 413 for oversized public JSON body, got: {huge_hdr}"
+        );
+
+        // Normal public RPC still succeeds.
+        let (ok_hdr, ok_body) =
+            raw_http_call(addr, &post_req(r#"{"method":"server_info"}"#)).await;
+        assert!(
+            ok_hdr.starts_with("HTTP/1.1 200 "),
+            "expected 200 for normal public RPC, got: {ok_hdr}"
+        );
+        let ok_val: Value = serde_json::from_str(&ok_body).unwrap();
+        assert_eq!(ok_val["result"]["status"], "success");
+
+        // Public WS frame with deep nesting is rejected with badSyntax before DOM expansion.
+        let mut sub_l = false;
+        let mut sub_p = false;
+        let mut pf = None;
+        let mut pf_gen = 0;
+        let ws_resp = process_ws_rpc_frame(
+            deep_nested.as_bytes(),
+            &running.handle(),
+            false,
+            &mut sub_l,
+            &mut sub_p,
+            &mut pf,
+            &mut pf_gen,
+        )
+        .await;
+        assert_eq!(ws_resp["error"], "badSyntax");
+
+        // Admin RPC is NOT blocked by the public body/token cap.
+        let admin_wide_req = format!(
+            r#"{{"method":"server_info","params":[{{"items":[{}]}}]}}"#,
+            vec!["0"; MAX_PUBLIC_JSON_TOKENS + 2].join(",")
+        );
+        let admin_resp =
+            process_json_rpc_request(admin_wide_req.as_bytes(), &running.handle(), true).await;
+        assert_eq!(admin_resp["result"]["status"], "success");
+
         running.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -3170,5 +3170,25 @@ mod repeated_cap_tests {
             TMTransactions::decode_proto_with_options(&payload, true).unwrap();
         assert_eq!(zstd_decoded, batch);
         assert_eq!(zstd_decompressed_bytes, legacy_encoded.len());
+
+        // A zstd frame declaring a window > 2 MiB (window_log > 21, e.g. 27 = 128 MiB)
+        // must be rejected before allocating a huge decompression window.
+        let mut big_window_compressed = Vec::new();
+        {
+            use std::io::Write;
+            let mut enc = zstd::stream::write::Encoder::new(&mut big_window_compressed, 1).unwrap();
+            enc.window_log(27).unwrap();
+            enc.write_all(&legacy_encoded).unwrap();
+            enc.finish().unwrap();
+        }
+        let mut big_win_writer = ProtoWriter::new();
+        big_win_writer.write_bytes(2, &big_window_compressed);
+        let big_win_err =
+            TMTransactions::decode_proto_with_options(&big_win_writer.into_bytes(), true)
+                .unwrap_err();
+        assert!(
+            big_win_err.to_string().contains("failed to decompress zstd"),
+            "expected zstd window_log_max rejection, got: {big_win_err}"
+        );
     }
 }
