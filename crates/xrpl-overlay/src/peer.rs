@@ -1185,8 +1185,9 @@ pub(crate) const TXRR2_ESTIMATED_BYTES_SAVED_PER_SUPPRESSED: u64 = 412;
 
 #[derive(Debug)]
 struct RecentTxCacheInner {
-    order: VecDeque<Hash256>,
-    by_hash: HashMap<Hash256, Bytes>,
+    order: VecDeque<(Hash256, u64)>,
+    by_hash: HashMap<Hash256, (u64, Bytes)>,
+    next_gen: u64,
     cap: usize,
     total_bytes: usize,
     max_bytes: usize,
@@ -1217,6 +1218,7 @@ impl RecentTxCache {
             inner: StdMutex::new(RecentTxCacheInner {
                 order: VecDeque::with_capacity(cap.min(4096)),
                 by_hash: HashMap::with_capacity(cap.min(4096)),
+                next_gen: 1,
                 cap,
                 total_bytes: 0,
                 max_bytes,
@@ -1234,30 +1236,64 @@ impl RecentTxCache {
         if guard.by_hash.contains_key(&hash) {
             return false;
         }
-        while guard.order.len() >= guard.cap
+        while guard.by_hash.len() >= guard.cap
             || guard.total_bytes.saturating_add(len) > guard.max_bytes
         {
-            let Some(evicted) = guard.order.pop_front() else {
+            let Some((evicted, evicted_gen)) = guard.order.pop_front() else {
                 break;
             };
-            if let Some(removed) = guard.by_hash.remove(&evicted) {
-                guard.total_bytes = guard.total_bytes.saturating_sub(removed.len());
+            if guard
+                .by_hash
+                .get(&evicted)
+                .is_some_and(|(g, _)| *g == evicted_gen)
+            {
+                if let Some((_, removed)) = guard.by_hash.remove(&evicted) {
+                    guard.total_bytes = guard.total_bytes.saturating_sub(removed.len());
+                }
             }
         }
+        if guard.order.len() >= guard.cap.saturating_mul(2) {
+            let inner = &mut *guard;
+            inner
+                .order
+                .retain(|(h, g)| inner.by_hash.get(h).is_some_and(|(cur_g, _)| cur_g == g));
+        }
+        let gen = guard.next_gen;
+        guard.next_gen = guard.next_gen.wrapping_add(1).max(1);
         guard.total_bytes = guard.total_bytes.saturating_add(len);
-        guard.order.push_back(hash);
-        guard.by_hash.insert(hash, raw_tx);
+        guard.order.push_back((hash, gen));
+        guard.by_hash.insert(hash, (gen, raw_tx));
         true
     }
 
     pub(crate) fn get(&self, hash: &Hash256) -> Option<Bytes> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.by_hash.get(hash).cloned()
+        guard.by_hash.get(hash).map(|(_, b)| b.clone())
+    }
+
+    pub(crate) fn remove(&self, hash: &Hash256) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_, removed)) = guard.by_hash.remove(hash) else {
+            return false;
+        };
+        guard.total_bytes = guard.total_bytes.saturating_sub(removed.len());
+        // O(1) generation-tagged lazy deletion; stale `order` entries are skipped/compacted.
+        true
     }
 
     pub(crate) fn recent_hashes(&self) -> Vec<Hash256> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.order.iter().copied().collect()
+        guard
+            .order
+            .iter()
+            .filter_map(|(h, g)| {
+                guard
+                    .by_hash
+                    .get(h)
+                    .is_some_and(|(cur_g, _)| cur_g == g)
+                    .then_some(*h)
+            })
+            .collect()
     }
 
     #[cfg(test)]
@@ -1307,6 +1343,11 @@ impl RotatingShortIdSet {
 
     fn contains(&self, short_id: u64) -> bool {
         self.current.contains(&short_id) || self.previous.contains(&short_id)
+    }
+
+    fn remove(&mut self, short_id: u64) {
+        self.current.remove(&short_id);
+        self.previous.remove(&short_id);
     }
 }
 
@@ -1438,6 +1479,14 @@ impl Txrr2PeerState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(short_id)
+    }
+
+    pub(crate) fn unmark_known_tx_hash(&self, tx_hash: &Hash256) {
+        let sid = short_tx_id(&self.key, tx_hash);
+        self.known_short_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(sid);
     }
 }
 
@@ -1648,6 +1697,22 @@ pub(crate) fn record_txs_for_txrr2(
         let hashes: Vec<Hash256> = txs.iter().map(|&(h, _)| h).collect();
         for handle in tbl.by_id.values() {
             handle.mark_known_tx_hashes(&hashes);
+        }
+    }
+}
+
+/// Removes a transaction from the shared `RecentTxCache` and clears its salted short ID
+/// from every connected `txrr2=1` peer's known-short-ID set so a shed or expired tx can
+/// be re-acquired via lazy short-ID announcements.
+pub(crate) fn unmark_tx_for_txrr2(
+    recent_tx_cache: &RecentTxCache,
+    table: &RwLock<PeerTable>,
+    tx_hash: &Hash256,
+) {
+    recent_tx_cache.remove(tx_hash);
+    if let Ok(tbl) = table.read() {
+        for handle in tbl.by_id.values() {
+            handle.unmark_known_tx_hash(tx_hash);
         }
     }
 }
@@ -1977,9 +2042,40 @@ impl PeerHandle {
         }
     }
 
+    pub(crate) fn unmark_known_tx_hash(&self, tx_hash: &Hash256) {
+        if let Some(state) = &self.txrr2 {
+            state.unmark_known_tx_hash(tx_hash);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn txrr2_key(&self) -> Option<[u8; 16]> {
         self.txrr2.as_ref().map(|s| s.key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_latency_for_test(&self, latency: Option<Duration>) {
+        if let Ok(mut guard) = self.info.write() {
+            guard.latency = latency;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn saturate_peer_byte_budget_for_test(&self) -> Option<OwnedSemaphorePermit> {
+        let avail = self.bulk_write_tx.peer_byte_sem.available_permits();
+        if avail == 0 {
+            return None;
+        }
+        self.bulk_write_tx
+            .peer_byte_sem
+            .clone()
+            .try_acquire_many_owned(u32::try_from(avail).unwrap_or(u32::MAX))
+            .ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peer_reserve_available_for_test(&self) -> usize {
+        self.bulk_write_tx.peer_reserve_sem.available_permits()
     }
 
     pub(crate) fn try_send_bytes_for(
@@ -2202,11 +2298,17 @@ impl TxDedupFilter {
     /// drop counter (called only after the transaction has been admitted to the overlay
     /// event queue).
     pub fn mark_seen_from(&self, tx_hash: [u8; 32], peer_id: PeerId) {
+        let _ = self.mark_seen_from_if_new(tx_hash, peer_id);
+    }
+
+    /// Marks `tx_hash` as seen from `peer_id` and returns `true` iff the hash was newly
+    /// inserted (not already present in either generation).
+    pub(crate) fn mark_seen_from_if_new(&self, tx_hash: [u8; 32], peer_id: PeerId) -> bool {
         let shard_idx = (tx_hash[0] as usize) & (TX_DEDUP_SHARDS - 1);
-        let _ = self.shards[shard_idx]
+        self.shards[shard_idx]
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(tx_hash, Some(peer_id));
+            .insert(tx_hash, Some(peer_id))
     }
 
     /// Removes `tx_hash` from the filter so a subsequent relay of the same transaction
@@ -4158,8 +4260,12 @@ async fn process_buffered_frames_with_dedup(
 
         enum PendingTxAdmit {
             None,
-            Single { tx_hash: [u8; 32], raw_bytes: u64 },
-            Batch(Vec<([u8; 32], u64)>),
+            Single {
+                tx_hash: [u8; 32],
+                raw_bytes: u64,
+                marked_new: bool,
+            },
+            Batch(Vec<([u8; 32], u64, bool)>),
         }
         let mut pending_tx_admit = PendingTxAdmit::None;
         let mut pending_consensus_key: Option<[u8; 32]> = None;
@@ -4249,6 +4355,7 @@ async fn process_buffered_frames_with_dedup(
                 pending_tx_admit = PendingTxAdmit::Single {
                     tx_hash: tx_id.0,
                     raw_bytes,
+                    marked_new: false,
                 };
             }
             PeerMessage::Transactions(batch) => {
@@ -4281,7 +4388,7 @@ async fn process_buffered_frames_with_dedup(
                             gossip_stats.record_rx_duplicate(raw_bytes);
                             false
                         } else {
-                            admitted.push((tx_id.0, raw_bytes));
+                            admitted.push((tx_id.0, raw_bytes, false));
                             true
                         }
                     });
@@ -4310,7 +4417,7 @@ async fn process_buffered_frames_with_dedup(
                     let admitted = batch
                         .transactions
                         .iter()
-                        .map(|tx| ([0u8; 32], tx.raw_transaction.len() as u64))
+                        .map(|tx| ([0u8; 32], tx.raw_transaction.len() as u64, false))
                         .collect();
                     pending_tx_admit = PendingTxAdmit::Batch(admitted);
                 }
@@ -4396,6 +4503,21 @@ async fn process_buffered_frames_with_dedup(
                             *bytes = 0;
                             return false;
                         }
+                        // Consume pull-bucket tokens BEFORE encoding/enqueueing and do not
+                        // refund them on send failure so a stalled peer whose bulk byte
+                        // budget is exhausted cannot free-spin uncharged encode/zstd work.
+                        let charged = *bytes;
+                        *bytes = 0;
+                        if !reader.pull_bucket.try_consume(charged) {
+                            txs.clear();
+                            sids.clear();
+                            return false;
+                        }
+                        if bulk_write_tx.remaining_byte_budget() == 0 {
+                            txs.clear();
+                            sids.clear();
+                            return false;
+                        }
                         let reply = TMTransactions {
                             transactions: std::mem::take(txs),
                         };
@@ -4405,14 +4527,11 @@ async fn process_buffered_frames_with_dedup(
                             .is_ok()
                             && bulk_write_tx.try_send(frame.freeze()).is_ok()
                         {
-                            let _ = reader.pull_bucket.try_consume(*bytes);
                             reader.shared.remove_announced_batch(sids);
                             sids.clear();
-                            *bytes = 0;
                             true
                         } else {
                             sids.clear();
-                            *bytes = 0;
                             false
                         }
                     };
@@ -4600,6 +4719,28 @@ async fn process_buffered_frames_with_dedup(
             }
         }
 
+        // Mark transaction hashes in TxDedupFilter BEFORE enqueueing so a fast consumer
+        // that immediately sheds the event and calls `unmark_tx_seen` can never race ahead
+        // of our mark. If enqueue fails (`Shed` or `ClosedOrShutdown`), roll back only the
+        // hashes we newly inserted here.
+        if let Some(dedup) = tx_dedup {
+            match &mut pending_tx_admit {
+                PendingTxAdmit::None => {}
+                PendingTxAdmit::Single {
+                    tx_hash,
+                    marked_new,
+                    ..
+                } => {
+                    *marked_new = dedup.mark_seen_from_if_new(*tx_hash, peer_id);
+                }
+                PendingTxAdmit::Batch(admitted) => {
+                    for (tx_hash, _, marked_new) in admitted.iter_mut() {
+                        *marked_new = dedup.mark_seen_from_if_new(*tx_hash, peer_id);
+                    }
+                }
+            }
+        }
+
         match send_event_with_wire_len_or_shutdown(
             event_tx,
             OverlayEvent::Message {
@@ -4625,23 +4766,38 @@ async fn process_buffered_frames_with_dedup(
                 }
                 match pending_tx_admit {
                     PendingTxAdmit::None => {}
-                    PendingTxAdmit::Single { tx_hash, raw_bytes } => {
-                        if let Some(dedup) = tx_dedup {
-                            dedup.mark_seen_from(tx_hash, peer_id);
-                        }
+                    PendingTxAdmit::Single { raw_bytes, .. } => {
                         gossip_stats.record_rx_unique(raw_bytes);
                     }
                     PendingTxAdmit::Batch(admitted) => {
-                        for (tx_hash, raw_bytes) in admitted {
-                            if let Some(dedup) = tx_dedup {
-                                dedup.mark_seen_from(tx_hash, peer_id);
-                            }
+                        for (_, raw_bytes, _) in admitted {
                             gossip_stats.record_rx_unique(raw_bytes);
                         }
                     }
                 }
             }
             SendEventOutcome::Shed => {
+                if let Some(dedup) = tx_dedup {
+                    match pending_tx_admit {
+                        PendingTxAdmit::None => {}
+                        PendingTxAdmit::Single {
+                            tx_hash,
+                            marked_new,
+                            ..
+                        } => {
+                            if marked_new {
+                                dedup.unmark_seen(&tx_hash);
+                            }
+                        }
+                        PendingTxAdmit::Batch(admitted) => {
+                            for (tx_hash, _, marked_new) in admitted {
+                                if marked_new {
+                                    dedup.unmark_seen(&tx_hash);
+                                }
+                            }
+                        }
+                    }
+                }
                 tracing::trace!(
                     %peer_id,
                     msg_type = msg_type.name(),
@@ -4650,6 +4806,27 @@ async fn process_buffered_frames_with_dedup(
                 );
             }
             SendEventOutcome::ClosedOrShutdown => {
+                if let Some(dedup) = tx_dedup {
+                    match pending_tx_admit {
+                        PendingTxAdmit::None => {}
+                        PendingTxAdmit::Single {
+                            tx_hash,
+                            marked_new,
+                            ..
+                        } => {
+                            if marked_new {
+                                dedup.unmark_seen(&tx_hash);
+                            }
+                        }
+                        PendingTxAdmit::Batch(admitted) => {
+                            for (tx_hash, _, marked_new) in admitted {
+                                if marked_new {
+                                    dedup.unmark_seen(&tx_hash);
+                                }
+                            }
+                        }
+                    }
+                }
                 if *shutdown_rx.borrow() || *manager_shutdown_rx.borrow() {
                     return Err("local shutdown".to_owned());
                 }
@@ -8836,6 +9013,329 @@ mod tests {
         assert!(
             shared.lookup_announced_batch(&sids).is_empty(),
             "all 16 delivered short IDs must be removed from announced"
+        );
+    }
+
+    #[tokio::test]
+    async fn tx_dedup_marked_before_enqueue_and_unmarked_on_shed() {
+        let peer_a = PeerId(910);
+        let peer_b = PeerId(911);
+        let pk = test_pubkey();
+        let (write_tx, _write_rx) = mpsc::channel::<Bytes>(16);
+        let (bulk_write_tx, _bulk_write_rx) = test_bulk_channel(16);
+        let (event_tx, mut event_rx) = OverlayEventSender::channel(4, 1);
+        let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
+        let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
+        let (_peer_sd_tx, mut peer_sd_rx) = watch::channel(false);
+        let pings_sent = AtomicU64::new(0);
+        let gossip_stats = GossipStats::default();
+        let trusted = RwLock::new(None);
+        let info_a = test_peer_info(peer_a, pk);
+        let info_b = test_peer_info(peer_b, pk);
+        let dedup = TxDedupFilter::new(1024);
+        let mut pending_ping = None;
+        let mut limiter_a = PeerControlLimiter::default();
+        let mut limiter_b = PeerControlLimiter::default();
+        let mut oversized = false;
+
+        // 1. Single TMTransaction: dedup mark is already present before the consumer
+        //    dequeues the event, so immediate `unmark_seen` on consumer shed cleanly
+        //    clears it and allows redelivery from peer B.
+        let tx = TMTransaction {
+            raw_transaction: vec![0x4Au8; 128],
+            status: TransactionStatus::TsNew,
+            receive_timestamp: None,
+            deferred: None,
+        };
+        let tx_hash = tx.transaction_id().0;
+        let mut buf = BytesMut::new();
+        PeerMessage::Transaction(tx.clone())
+            .encode_frame(&mut buf)
+            .unwrap();
+        process_buffered_frames_with_dedup(
+            peer_a,
+            pk,
+            &mut buf,
+            &mut oversized,
+            &mut pending_ping,
+            &mut limiter_a,
+            &info_a,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            false,
+            Some(&dedup),
+            None,
+            None,
+            &trusted,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        // Already marked in dedup when event is dequeued.
+        assert!(dedup.known_peers(&tx_hash).contains(peer_a));
+        let ev = event_rx.try_recv().expect("event must be queued");
+        assert!(matches!(
+            ev,
+            OverlayEvent::Message {
+                message: PeerMessage::Transaction(_),
+                ..
+            }
+        ));
+        // Consumer sheds and unmarks: redelivery from peer B must succeed.
+        dedup.unmark_seen(&tx_hash);
+        let mut buf_b = BytesMut::new();
+        PeerMessage::Transaction(tx.clone())
+            .encode_frame(&mut buf_b)
+            .unwrap();
+        process_buffered_frames_with_dedup(
+            peer_b,
+            pk,
+            &mut buf_b,
+            &mut oversized,
+            &mut pending_ping,
+            &mut limiter_b,
+            &info_b,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            false,
+            Some(&dedup),
+            None,
+            None,
+            &trusted,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            event_rx.try_recv().is_ok(),
+            "unmarked tx redelivered by peer B must reach event_rx"
+        );
+
+        // 2. When the data lane is full (capacity=1), shedding a new TMTransactions batch
+        //    must roll back its pre-enqueue dedup marks so a subsequent delivery succeeds.
+        let filler = TMTransaction {
+            raw_transaction: vec![0x99u8; 64],
+            status: TransactionStatus::TsNew,
+            receive_timestamp: None,
+            deferred: None,
+        };
+        let mut filler_buf = BytesMut::new();
+        PeerMessage::Transaction(filler)
+            .encode_frame(&mut filler_buf)
+            .unwrap();
+        process_buffered_frames_with_dedup(
+            peer_a,
+            pk,
+            &mut filler_buf,
+            &mut oversized,
+            &mut pending_ping,
+            &mut limiter_a,
+            &info_a,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            false,
+            Some(&dedup),
+            None,
+            None,
+            &trusted,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let shed_tx = TMTransaction {
+            raw_transaction: vec![0x5Bu8; 128],
+            status: TransactionStatus::TsNew,
+            receive_timestamp: None,
+            deferred: None,
+        };
+        let shed_hash = shed_tx.transaction_id().0;
+        let mut shed_buf = BytesMut::new();
+        PeerMessage::Transactions(TMTransactions {
+            transactions: vec![shed_tx.clone()],
+        })
+        .encode_frame(&mut shed_buf)
+        .unwrap();
+        process_buffered_frames_with_dedup(
+            peer_a,
+            pk,
+            &mut shed_buf,
+            &mut oversized,
+            &mut pending_ping,
+            &mut limiter_a,
+            &info_a,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            false,
+            Some(&dedup),
+            None,
+            None,
+            &trusted,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !dedup.check_seen_from(&shed_hash, peer_b),
+            "shed batch tx must have its pre-enqueue dedup mark rolled back"
+        );
+
+        // Drain the filler and verify redelivery of shed_tx succeeds.
+        let _ = event_rx.try_recv();
+        let mut retry_buf = BytesMut::new();
+        PeerMessage::Transaction(shed_tx)
+            .encode_frame(&mut retry_buf)
+            .unwrap();
+        process_buffered_frames_with_dedup(
+            peer_b,
+            pk,
+            &mut retry_buf,
+            &mut oversized,
+            &mut pending_ping,
+            &mut limiter_b,
+            &info_b,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            false,
+            Some(&dedup),
+            None,
+            None,
+            &trusted,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            event_rx.try_recv().is_ok(),
+            "shed tx must be delivered once the lane drains"
+        );
+    }
+
+    #[tokio::test]
+    async fn txrr2_get_short_txs_consumes_pull_bucket_on_byte_budget_exhaustion() {
+        let peer_id = PeerId(912);
+        let pk = test_pubkey();
+        let (write_tx, _write_rx) = mpsc::channel::<Bytes>(16);
+        let (bulk_raw_tx, mut bulk_write_rx) = mpsc::channel(64);
+        // Free channel slots (cap=64) but ZERO byte permits (simulates a stalled peer
+        // that exhausted its bulk byte budget).
+        let bulk_write_tx = BulkWriteSender::new(
+            bulk_raw_tx,
+            Arc::new(Semaphore::new(0)),
+            Arc::new(Semaphore::new(64 * 1024 * 1024)),
+        );
+        let (event_tx, _event_rx) = OverlayEventSender::channel(16, 16);
+        let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
+        let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
+        let (_peer_sd_tx, mut peer_sd_rx) = watch::channel(false);
+        let pings_sent = AtomicU64::new(0);
+        let gossip_stats = GossipStats::default();
+        let trusted = RwLock::new(None);
+        let info = test_peer_info(peer_id, pk);
+        let (short_id_tx, _short_id_rx) = mpsc::channel::<u64>(64);
+        let key = [0x7Cu8; 16];
+        let shared = Arc::new(Txrr2PeerState::new(key, short_id_tx, &[]));
+        let mut reader = Txrr2ReaderState::new(Arc::clone(&shared));
+        let cache = RecentTxCache::new(64);
+        let mut pending_ping = None;
+        let mut limiter = PeerControlLimiter::default();
+        let mut oversized = false;
+
+        // Announce a 256 KiB cached transaction.
+        let tx_len = 256 * 1024;
+        let hash = Hash256([0xABu8; 32]);
+        let sid = short_tx_id(&key, &hash);
+        assert!(cache.insert(hash, Bytes::from(vec![0x55u8; tx_len])));
+        assert!(shared.enqueue_announcement(hash));
+
+        // Mainnet pull_bucket starts at 1 MiB (4 x 256 KiB).
+        // Each failed attempt must consume 256 KiB of pull_bucket tokens (no free-spinning),
+        // and once exhausted the 5th attempt cannot consume more.
+        let mut prev_avail = reader.pull_bucket.available();
+        for attempt in 0..4 {
+            let mut buf = BytesMut::new();
+            PeerMessage::GetShortTxs(TMGetShortTxs {
+                short_ids: vec![sid],
+            })
+            .encode_frame(&mut buf)
+            .unwrap();
+            process_buffered_frames_with_dedup(
+                peer_id,
+                pk,
+                &mut buf,
+                &mut oversized,
+                &mut pending_ping,
+                &mut limiter,
+                &info,
+                &write_tx,
+                &bulk_write_tx,
+                &event_tx,
+                &table,
+                &pings_sent,
+                &gossip_stats,
+                &mut peer_sd_rx,
+                &mut mgr_sd_rx,
+                false,
+                None,
+                Some(&cache),
+                Some(&mut reader),
+                &trusted,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+            let now_avail = reader.pull_bucket.available();
+            assert!(
+                now_avail < prev_avail,
+                "attempt {attempt}: pull_bucket tokens must fall even when byte budget is exhausted (prev={prev_avail}, now={now_avail})"
+            );
+            prev_avail = now_avail;
+        }
+        assert!(
+            bulk_write_rx.try_recv().is_err(),
+            "no frames should be queued when bulk byte budget is 0"
+        );
+        assert!(
+            reader.pull_bucket.available() < tx_len as f64,
+            "pull_bucket must be exhausted after 4 x 256 KiB failed attempts (avail={})",
+            reader.pull_bucket.available()
         );
     }
 }

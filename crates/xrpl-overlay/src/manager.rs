@@ -26,12 +26,12 @@ use crate::messages::{
 };
 use crate::peer::{
     create_and_spawn_peer, is_global_budget_exempt, is_priority_outbound, record_tx_for_txrr2,
-    record_txs_for_txrr2, GossipStats, GossipStatsSnapshot, OverlayEventReceiver,
-    OverlayEventSender, PeerDirection, PeerHandle, PeerId, PeerInfo, PeerSessionArgs, PeerTable,
-    RecentTxCache, SeenPeers, SharedConsensusDedup, TxDedupFilter, DEFAULT_MAX_TX_ADMIT_PER_SEC,
-    DEFAULT_TX_BATCH_LINGER, DEFAULT_TX_DEDUP_CAPACITY, HIGH_TPS_TXRR2_RECENT_TX_CACHE_CAP,
-    HIGH_TPS_TXRR2_RECENT_TX_CACHE_MAX_BYTES, TXRR2_RECENT_TX_CACHE_CAP,
-    TXRR2_RECENT_TX_MAX_ENTRY_BYTES,
+    record_txs_for_txrr2, unmark_tx_for_txrr2, GossipStats, GossipStatsSnapshot,
+    OverlayEventReceiver, OverlayEventSender, PeerDirection, PeerHandle, PeerId, PeerInfo,
+    PeerSessionArgs, PeerTable, RecentTxCache, SeenPeers, SharedConsensusDedup, TxDedupFilter,
+    DEFAULT_MAX_TX_ADMIT_PER_SEC, DEFAULT_TX_BATCH_LINGER, DEFAULT_TX_DEDUP_CAPACITY,
+    HIGH_TPS_TXRR2_RECENT_TX_CACHE_CAP, HIGH_TPS_TXRR2_RECENT_TX_CACHE_MAX_BYTES,
+    TXRR2_RECENT_TX_CACHE_CAP, TXRR2_RECENT_TX_MAX_ENTRY_BYTES,
 };
 use crate::tls::{
     accept_tls, connect_tls, looks_like_tls_client_hello, PeerStream, TlsMaterial, TransportMode,
@@ -149,9 +149,10 @@ pub struct OverlayConfig {
     /// Per-peer inbound transaction admission budget per second (default `2_048`).
     /// Sub-second high-TPS networks raise this to support multi-thousand TPS fanout.
     pub max_tx_admit_per_sec: u32,
-    /// Enables sub-second high-TPS bulk write queue isolation: scales per-peer reserved
-    /// byte allowance up to 2 MiB (outbound) / 1 MiB (inbound) and caps inbound peers at
-    /// 50% of `global_write_queue_max_bytes` (default `false` for Mainnet parity).
+    /// Enables sub-second high-TPS per-peer bulk write reserves: scales per-peer reserved
+    /// byte allowance up to 2 MiB (outbound) / 1 MiB (inbound), instead of Mainnet's 256 KiB
+    /// reserve (default `false` for Mainnet parity). Note that the 50% shared inbound bulk
+    /// write cap (`inbound_bulk_write_sem`) is always active in both modes.
     pub subsecond_bulk_isolation: bool,
 }
 
@@ -285,6 +286,113 @@ fn select_legacy_relay_peers<T>(
     peers.extend(inbound);
 }
 
+/// Orders `txrr2=1` peers for hybrid eager-push + lazy short-ID announcement without
+/// truncating, mirroring [`select_legacy_relay_peers`]:
+///
+/// - Prioritizes [`PeerDirection::Outbound`] peers ahead of [`PeerDirection::Inbound`] peers
+///   so low-RTT inbound peers cannot monopolize eager-push slots.
+/// - Within outbound peers, keeps the lowest-RTT `(primary_outbound / 2)` peers first and
+///   rotates the remaining outbound peers by `rot_seed`.
+/// - Reserves up to `(eager_k / 4).max(1)` rotating inbound slots in the primary `..eager_k`
+///   prefix when both outbound and inbound peers exist, followed by remaining outbound peers
+///   and remaining inbound peers as fallback on `WriteQueueFull`.
+fn select_txrr2_relay_peers<T>(
+    peers: &mut Vec<(PeerId, PeerDirection, Option<Duration>, T)>,
+    eager_k: usize,
+    rot_seed: usize,
+) {
+    peers.sort_by_key(|(id, dir, latency, _)| {
+        (
+            *dir != PeerDirection::Outbound,
+            latency.unwrap_or(Duration::MAX),
+            *id,
+        )
+    });
+    if eager_k == 0 || peers.is_empty() {
+        return;
+    }
+    let outbound_count = peers
+        .iter()
+        .take_while(|(_, dir, _, _)| *dir == PeerDirection::Outbound)
+        .count();
+    let mut inbound = peers.split_off(outbound_count);
+    let mut outbound = std::mem::take(peers);
+
+    let inbound_reserved = if inbound.is_empty() {
+        0
+    } else if outbound.is_empty() {
+        eager_k.min(inbound.len())
+    } else if eager_k == 1 {
+        0
+    } else {
+        (eager_k / 4).max(1).min(inbound.len())
+    };
+    let primary_outbound = eager_k.saturating_sub(inbound_reserved).min(outbound.len());
+    let primary_inbound = eager_k.saturating_sub(primary_outbound).min(inbound.len());
+
+    let low_rtt_out = (primary_outbound / 2).min(outbound.len());
+    let rest_out = &mut outbound[low_rtt_out..];
+    if !rest_out.is_empty() {
+        let start = rot_seed % rest_out.len();
+        rest_out.rotate_left(start);
+    }
+    if !inbound.is_empty() {
+        let start = rot_seed % inbound.len();
+        inbound.rotate_left(start);
+    }
+
+    peers.reserve(outbound.len() + inbound.len());
+    peers.extend(outbound.drain(..primary_outbound));
+    peers.extend(inbound.drain(..primary_inbound));
+    peers.extend(outbound);
+    peers.extend(inbound);
+}
+
+/// Relays `tx` to `txrr2=1` peers using outbound-first ordering, rotating inbound
+/// reservation, and `WriteQueueFull` fallback: if an eager-push candidate's bulk write queue
+/// is full, it receives a compact `TMHaveShortTxs` announcement instead and the eager slot
+/// rolls over to the next uncongested candidate until `eager_k` full pushes are queued.
+fn relay_tx_to_txrr2_peers<H: std::borrow::Borrow<PeerHandle>>(
+    txrr2_peers: &mut Vec<(PeerId, PeerDirection, Option<Duration>, H)>,
+    tx_hash: Hash256,
+    tx: &TMTransaction,
+    fanout: usize,
+    rot_seed: usize,
+) -> (usize, usize) {
+    if txrr2_peers.is_empty() {
+        return (0, 0);
+    }
+    let eager_k = if fanout > 0 {
+        TXRR2_EAGER_PUSH_K.min(fanout)
+    } else {
+        TXRR2_EAGER_PUSH_K
+    };
+    select_txrr2_relay_peers(txrr2_peers, eager_k, rot_seed);
+    let mut eager_sent = 0usize;
+    let mut announced = 0usize;
+    for (_, _, _, handle) in txrr2_peers.iter() {
+        let handle = handle.borrow();
+        if eager_sent < eager_k {
+            match handle.try_send_tx(tx.clone()) {
+                Ok(()) => {
+                    eager_sent += 1;
+                }
+                Err(OverlayError::WriteQueueFull) => {
+                    if handle.enqueue_short_tx(tx_hash) {
+                        announced += 1;
+                    }
+                }
+                Err(_) => {}
+            }
+        } else if handle.enqueue_short_tx(tx_hash) {
+            announced += 1;
+        } else if handle.try_send_tx(tx.clone()).is_ok() {
+            eager_sent += 1;
+        }
+    }
+    (eager_sent, announced)
+}
+
 #[derive(Debug)]
 struct OverlayInner {
     config: OverlayConfig,
@@ -294,7 +402,7 @@ struct OverlayInner {
     pings_sent: Arc<AtomicU64>,
     gossip_stats: Arc<GossipStats>,
     inbound_sem: Arc<Semaphore>,
-    inbound_bulk_write_sem: Option<Arc<Semaphore>>,
+    inbound_bulk_write_sem: Arc<Semaphore>,
     global_bulk_write_sem: Arc<Semaphore>,
     pending_inbound_by_ip: PendingIpCounts,
     event_tx: OverlayEventSender,
@@ -343,11 +451,9 @@ impl OverlayManager {
         let max_pending_inbound = config.max_peers.clamp(8, 64);
         let global_bulk_write_sem =
             Arc::new(Semaphore::new(config.global_write_queue_max_bytes.max(1)));
-        let inbound_bulk_write_sem = config.subsecond_bulk_isolation.then(|| {
-            Arc::new(Semaphore::new(
-                (config.global_write_queue_max_bytes / 2).max(1),
-            ))
-        });
+        let inbound_bulk_write_sem = Arc::new(Semaphore::new(
+            (config.global_write_queue_max_bytes / 2).max(1),
+        ));
         let tx_dedup = (config.tx_dedup_capacity > 0)
             .then(|| Arc::new(TxDedupFilter::new(config.tx_dedup_capacity)));
         let recent_tx_cache = if config.txrr2_enabled {
@@ -569,12 +675,16 @@ impl OverlayHandle {
             .map_or(0, PeerHandle::remaining_bulk_write_budget)
     }
 
-    /// Removes `tx_hash` from the wire-level transaction deduplication filter so a
-    /// subsequent relay from another peer is not suppressed (e.g., if the consumer
-    /// shed the transaction from its own queue before processing it).
+    /// Removes `tx_hash` from the wire-level transaction deduplication filter and any
+    /// `txrr2=1` known-short-ID / recent-tx cache state so a subsequent relay or short-ID
+    /// announcement from another peer is not suppressed (e.g., if the consumer shed the
+    /// transaction from its own queue before processing it).
     pub fn unmark_tx_seen(&self, tx_hash: [u8; 32]) {
         if let Some(dedup) = &self.inner.tx_dedup {
             dedup.unmark_seen(&tx_hash);
+        }
+        if let Some(cache) = &self.inner.recent_tx_cache {
+            unmark_tx_for_txrr2(cache, &self.inner.table, &Hash256(tx_hash));
         }
     }
 
@@ -729,7 +839,8 @@ impl OverlayHandle {
         }
 
         let mut connected_peers = 0usize;
-        let mut txrr2_peers: Vec<(PeerId, Option<Duration>, PeerHandle)> = Vec::new();
+        let mut txrr2_peers: Vec<(PeerId, PeerDirection, Option<Duration>, PeerHandle)> =
+            Vec::new();
         let mut legacy_peers: Vec<(PeerId, PeerDirection, PeerHandle)> = Vec::new();
         {
             let tbl = self.inner.table.read().expect("peer table lock poisoned");
@@ -742,7 +853,7 @@ impl OverlayHandle {
                     continue;
                 }
                 if handle.is_txrr2() {
-                    txrr2_peers.push((id, handle.latency(), handle.clone()));
+                    txrr2_peers.push((id, handle.direction(), handle.latency(), handle.clone()));
                 } else {
                     legacy_peers.push((id, handle.direction(), handle.clone()));
                 }
@@ -754,7 +865,6 @@ impl OverlayHandle {
         let fanout = self.inner.config.tx_relay_fanout;
         let rot_seed = u64::from_le_bytes(tx_id[..8].try_into().unwrap_or([0; 8])) as usize;
         let mut sent = 0usize;
-        let mut announced = 0usize;
 
         // 1. Legacy non-txrr2 peers: outbound-first eager push with reserved inbound
         //    slots and fallback on WriteQueueFull up to tx_relay_fanout.
@@ -770,43 +880,12 @@ impl OverlayHandle {
             }
         }
 
-        // 2. txrr2=1 peers: hybrid eager-push (up to k=4: 2 lowest-RTT + 2 rotated) + lazy short-ID.
-        if !txrr2_peers.is_empty() {
-            let eager_k = if fanout > 0 {
-                TXRR2_EAGER_PUSH_K.min(fanout)
-            } else {
-                TXRR2_EAGER_PUSH_K
-            };
-            if txrr2_peers.len() <= eager_k {
-                for (_, _, handle) in txrr2_peers {
-                    if handle.try_send_tx(tx.clone()).is_ok() {
-                        sent += 1;
-                    }
-                }
-            } else {
-                txrr2_peers.sort_by_key(|(id, latency, _)| (latency.unwrap_or(Duration::MAX), *id));
-                let low_rtt_count = (eager_k / 2).min(txrr2_peers.len());
-                let rotated_count = eager_k.saturating_sub(low_rtt_count);
-                let rest = &mut txrr2_peers[low_rtt_count..];
-                if !rest.is_empty() {
-                    let start = rot_seed % rest.len();
-                    rest.rotate_left(start);
-                }
-                let eager_split = low_rtt_count + rotated_count;
-                for (_, _, handle) in &txrr2_peers[..eager_split] {
-                    if handle.try_send_tx(tx.clone()).is_ok() {
-                        sent += 1;
-                    }
-                }
-                for (_, _, handle) in &txrr2_peers[eager_split..] {
-                    if handle.enqueue_short_tx(tx_hash) {
-                        announced += 1;
-                    } else if handle.try_send_tx(tx.clone()).is_ok() {
-                        sent += 1;
-                    }
-                }
-            }
-        }
+        // 2. txrr2=1 peers: outbound-first eager-push with rotating inbound reservation,
+        //    WriteQueueFull fallback to compact short-ID announcement, and lazy short-ID
+        //    announcements for the remainder.
+        let (txrr2_sent, announced) =
+            relay_tx_to_txrr2_peers(&mut txrr2_peers, tx_hash, &tx, fanout, rot_seed);
+        sent += txrr2_sent;
 
         TxRelayOutcome {
             sent,
@@ -880,14 +959,15 @@ impl OverlayHandle {
         let mut total_sent = 0usize;
         for (tx_hash, tx, known_peers) in prepared {
             let rot_seed = u64::from_le_bytes(tx_hash.0[..8].try_into().unwrap_or([0; 8])) as usize;
-            let mut txrr2_peers: Vec<(PeerId, Option<Duration>, &PeerHandle)> = Vec::new();
+            let mut txrr2_peers: Vec<(PeerId, PeerDirection, Option<Duration>, &PeerHandle)> =
+                Vec::new();
             let mut legacy_peers: Vec<(PeerId, PeerDirection, &PeerHandle)> = Vec::new();
             for (id, dir, is_txrr2, lat, handle) in &all_peers {
                 if known_peers.contains(*id) {
                     continue;
                 }
                 if *is_txrr2 {
-                    txrr2_peers.push((*id, *lat, handle));
+                    txrr2_peers.push((*id, *dir, *lat, handle));
                 } else {
                     legacy_peers.push((*id, *dir, handle));
                 }
@@ -903,43 +983,9 @@ impl OverlayHandle {
                     total_sent += 1;
                 }
             }
-            if !txrr2_peers.is_empty() {
-                let eager_k = if fanout > 0 {
-                    TXRR2_EAGER_PUSH_K.min(fanout)
-                } else {
-                    TXRR2_EAGER_PUSH_K
-                };
-                if txrr2_peers.len() <= eager_k {
-                    for (_, _, handle) in txrr2_peers {
-                        if handle.try_send_tx(tx.clone()).is_ok() {
-                            total_sent += 1;
-                        }
-                    }
-                } else {
-                    txrr2_peers
-                        .sort_by_key(|(id, latency, _)| (latency.unwrap_or(Duration::MAX), *id));
-                    let low_rtt_count = (eager_k / 2).min(txrr2_peers.len());
-                    let rotated_count = eager_k.saturating_sub(low_rtt_count);
-                    let rest = &mut txrr2_peers[low_rtt_count..];
-                    if !rest.is_empty() {
-                        let start = rot_seed % rest.len();
-                        rest.rotate_left(start);
-                    }
-                    let eager_split = low_rtt_count + rotated_count;
-                    for (_, _, handle) in &txrr2_peers[..eager_split] {
-                        if handle.try_send_tx(tx.clone()).is_ok() {
-                            total_sent += 1;
-                        }
-                    }
-                    for (_, _, handle) in &txrr2_peers[eager_split..] {
-                        if !handle.enqueue_short_tx(tx_hash)
-                            && handle.try_send_tx(tx.clone()).is_ok()
-                        {
-                            total_sent += 1;
-                        }
-                    }
-                }
-            }
+            let (txrr2_sent, _) =
+                relay_tx_to_txrr2_peers(&mut txrr2_peers, tx_hash, &tx, fanout, rot_seed);
+            total_sent += txrr2_sent;
         }
         total_sent
     }
@@ -1632,8 +1678,7 @@ async fn register_authenticated_peer(
                 write_queue_max_bytes: inner.config.write_queue_max_bytes,
                 subsecond_bulk_isolation: inner.config.subsecond_bulk_isolation,
                 inbound_bulk_write_sem: (direction == PeerDirection::Inbound)
-                    .then(|| inner.inbound_bulk_write_sem.clone())
-                    .flatten(),
+                    .then(|| Arc::clone(&inner.inbound_bulk_write_sem)),
                 global_bulk_write_sem: Arc::clone(&inner.global_bulk_write_sem),
                 tx_batch_linger: inner.config.tx_batch_linger,
                 max_tx_admit_per_sec: inner.config.max_tx_admit_per_sec,
@@ -3649,20 +3694,12 @@ mod tests {
                 deferred: None,
             };
             let _ = node_a.relay_transaction(None, tx).await;
-            let inbound_sem = node_a
-                .inner
-                .inbound_bulk_write_sem
-                .as_ref()
-                .expect("subsecond_bulk_isolation should enable inbound bulk semaphore");
+            let inbound_sem = &node_a.inner.inbound_bulk_write_sem;
             if inbound_sem.available_permits() < 512 * 1024 {
                 break;
             }
         }
-        let inbound_sem = node_a
-            .inner
-            .inbound_bulk_write_sem
-            .as_ref()
-            .expect("subsecond_bulk_isolation should enable inbound bulk semaphore");
+        let inbound_sem = &node_a.inner.inbound_bulk_write_sem;
         assert!(
             inbound_sem.available_permits() < 512 * 1024,
             "5 slow inbound peers should saturate the inbound bulk write cap"
@@ -3846,5 +3883,409 @@ mod tests {
         assert_eq!(cache.len(), 2);
         assert_eq!(cache.total_bytes(), 512);
         node_en.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn txrr2_relay_prioritizes_outbound_and_falls_back_on_write_queue_full() {
+        // 1. Unit-check select_txrr2_relay_peers ordering: 2 low-RTT inbound peers must not
+        //    displace 4 higher-RTT outbound peers from the primary outbound slots.
+        let mut ordered = vec![
+            (
+                PeerId(1),
+                PeerDirection::Inbound,
+                Some(Duration::from_millis(1)),
+                "in-1",
+            ),
+            (
+                PeerId(2),
+                PeerDirection::Inbound,
+                Some(Duration::from_millis(2)),
+                "in-2",
+            ),
+            (
+                PeerId(3),
+                PeerDirection::Outbound,
+                Some(Duration::from_millis(50)),
+                "out-1",
+            ),
+            (
+                PeerId(4),
+                PeerDirection::Outbound,
+                Some(Duration::from_millis(60)),
+                "out-2",
+            ),
+            (
+                PeerId(5),
+                PeerDirection::Outbound,
+                Some(Duration::from_millis(70)),
+                "out-3",
+            ),
+            (
+                PeerId(6),
+                PeerDirection::Outbound,
+                Some(Duration::from_millis(80)),
+                "out-4",
+            ),
+        ];
+        select_txrr2_relay_peers(&mut ordered, TXRR2_EAGER_PUSH_K, 0);
+        let primary_out = ordered[..TXRR2_EAGER_PUSH_K]
+            .iter()
+            .filter(|(_, d, _, _)| *d == PeerDirection::Outbound)
+            .count();
+        let primary_in = ordered[..TXRR2_EAGER_PUSH_K]
+            .iter()
+            .filter(|(_, d, _, _)| *d == PeerDirection::Inbound)
+            .count();
+        assert_eq!(
+            primary_out, 3,
+            "3 of 4 eager slots must go to outbound peers"
+        );
+        assert_eq!(
+            primary_in, 1,
+            "1 of 4 eager slots is reserved for rotating inbound"
+        );
+        assert_eq!(
+            ordered[0].0,
+            PeerId(3),
+            "lowest-RTT outbound peer must be first"
+        );
+        assert_eq!(
+            ordered[TXRR2_EAGER_PUSH_K].1,
+            PeerDirection::Outbound,
+            "remaining outbound peer must precede remaining inbound peer as fallback"
+        );
+
+        // 2. End-to-end relay_transaction_outcome + broadcast_transactions with 2 low-RTT
+        //    inbound txrr2 peers (one with a saturated bulk write queue) and 4 higher-RTT
+        //    outbound txrr2 peers.
+        let (pk_a, sk_a) = Seed::from_passphrase("txrr2-order-a")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let mut cfg_a = OverlayConfig::new(pk_a, sk_a, "127.0.0.1:0".parse().unwrap());
+        cfg_a.txrr2_enabled = true;
+        cfg_a.tx_batch_linger = Duration::from_millis(5);
+        let (node_a, _rx_a) = OverlayManager::start(cfg_a).await.unwrap();
+        let addr_a = node_a.local_addr();
+
+        let mut out_nodes = Vec::new();
+        let mut out_rxs = Vec::new();
+        let mut out_ids = Vec::new();
+        for i in 0..4u8 {
+            let (pk, sk) = Seed::from_passphrase(&format!("txrr2-order-out-{i}"))
+                .derive_node_keypair(KeyType::Secp256k1)
+                .unwrap();
+            let mut cfg = OverlayConfig::new(pk, sk, "127.0.0.1:0".parse().unwrap());
+            cfg.txrr2_enabled = true;
+            let (node, rx) = OverlayManager::start(cfg).await.unwrap();
+            let pid = node_a.connect(node.local_addr()).await.unwrap();
+            out_nodes.push(node);
+            out_rxs.push(rx);
+            out_ids.push(pid);
+        }
+
+        let mut in_nodes = Vec::new();
+        let mut in_rxs = Vec::new();
+        for i in 0..2u8 {
+            let (pk, sk) = Seed::from_passphrase(&format!("txrr2-order-in-{i}"))
+                .derive_node_keypair(KeyType::Secp256k1)
+                .unwrap();
+            let mut cfg = OverlayConfig::new(pk, sk, "127.0.0.1:0".parse().unwrap());
+            cfg.txrr2_enabled = true;
+            let (node, rx) = OverlayManager::start(cfg).await.unwrap();
+            let _ = node.connect(addr_a).await.unwrap();
+            in_nodes.push(node);
+            in_rxs.push(rx);
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while node_a.peer_count().await < 6 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(node_a.peer_count().await, 6);
+
+        // Assign low RTT (1-2ms) to inbound peers, higher RTT (50-80ms) to outbound peers,
+        // and saturate BOTH inbound peers' bulk write queues (so whichever inbound peer is
+        // selected for the reserved slot hits WriteQueueFull and falls back to short-ID
+        // announcement while promoting the 4th outbound peer into the eager_k=4 quota!).
+        let mut held_permits = Vec::new();
+        {
+            let tbl = node_a.inner.table.read().unwrap();
+            for (idx, pid) in out_ids.iter().enumerate() {
+                let h = tbl.by_id.get(pid).unwrap();
+                h.set_latency_for_test(Some(Duration::from_millis(50 + idx as u64 * 10)));
+            }
+            let mut in_idx = 0u64;
+            for (pid, h) in &tbl.by_id {
+                if !out_ids.contains(pid) {
+                    h.set_latency_for_test(Some(Duration::from_millis(1 + in_idx)));
+                    if let Some(p) = h.saturate_peer_byte_budget_for_test() {
+                        held_permits.push(p);
+                    }
+                    in_idx += 1;
+                }
+            }
+        }
+
+        let tx1 = TMTransaction {
+            raw_transaction: vec![0x31u8; 256],
+            status: crate::messages::TransactionStatus::TsNew,
+            receive_timestamp: None,
+            deferred: None,
+        };
+        let outcome = node_a.relay_transaction_outcome(None, tx1).await;
+        assert_eq!(
+            outcome.sent, TXRR2_EAGER_PUSH_K,
+            "eager full-tx fanout must still reach eager_k=4 via outbound fallback"
+        );
+        assert_eq!(
+            outcome.announced, 2,
+            "congested inbound peers must fall back to compact TMHaveShortTxs announcements"
+        );
+
+        let tx2 = TMTransaction {
+            raw_transaction: vec![0x32u8; 256],
+            status: crate::messages::TransactionStatus::TsNew,
+            receive_timestamp: None,
+            deferred: None,
+        };
+        let batch_sent = node_a.broadcast_transactions(vec![tx2]).await;
+        assert_eq!(
+            batch_sent, TXRR2_EAGER_PUSH_K,
+            "broadcast_transactions must also reach eager_k=4 via outbound fallback"
+        );
+
+        drop(held_permits);
+        node_a.shutdown().await;
+        for n in out_nodes {
+            n.shutdown().await;
+        }
+        for n in in_nodes {
+            n.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn mainnet_slow_inbound_peers_cannot_exhaust_global_bulk_write_pool() {
+        let (pk_a, sk_a) = Seed::from_passphrase("mainnet-inbound-cap-a")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (pk_out, sk_out) = Seed::from_passphrase("mainnet-inbound-cap-out")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+
+        // Mainnet mode (`subsecond_bulk_isolation = false`), scaled down to 8 MiB global /
+        // 2 MiB per-peer so the test finishes in milliseconds while preserving Mainnet's
+        // exact 256 KiB per-peer reserve and 50% inbound cap ratio.
+        let mut cfg_a = OverlayConfig::new(pk_a, sk_a, "127.0.0.1:0".parse().unwrap());
+        cfg_a.txrr2_enabled = false;
+        cfg_a.tx_relay_fanout = 0;
+        cfg_a.subsecond_bulk_isolation = false;
+        cfg_a.write_queue_max_bytes = 2 * 1024 * 1024;
+        cfg_a.global_write_queue_max_bytes = 8 * 1024 * 1024;
+        let (node_a, _rx_a) = OverlayManager::start(cfg_a).await.unwrap();
+        let addr_a = node_a.local_addr();
+
+        // Connect 3 slow/non-reading inbound peers.
+        let mut slow_drops = Vec::new();
+        let mut slow_tasks = Vec::new();
+        for i in 0..3u8 {
+            let (pk, sk) = Seed::from_passphrase(&format!("mainnet-slow-in-{i}"))
+                .derive_node_keypair(KeyType::Secp256k1)
+                .unwrap();
+            let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+            let task = tokio::spawn(async move {
+                let mut s = TcpStream::connect(addr_a).await.unwrap();
+                let local = s.local_addr().unwrap();
+                let remote = s.peer_addr().unwrap();
+                let mut hs = HandshakeConfig::new(pk, sk);
+                hs.txrr2_enabled = false;
+                let _ = perform_outbound_handshake(&mut s, local, remote, &hs)
+                    .await
+                    .unwrap();
+                let _ = drop_rx.await;
+                drop(s);
+            });
+            slow_drops.push(drop_tx);
+            slow_tasks.push(task);
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while node_a.peer_count().await < 3 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(node_a.peer_count().await, 3);
+
+        // Verify Mainnet's exact 256 KiB per-peer reserve is unchanged.
+        {
+            let tbl = node_a.inner.table.read().unwrap();
+            for handle in tbl.by_id.values() {
+                assert_eq!(
+                    handle.peer_reserve_available_for_test(),
+                    crate::peer::DEFAULT_PEER_RESERVED_WRITE_QUEUE_BYTES,
+                    "Mainnet per-peer reserve must remain exactly 256 KiB"
+                );
+            }
+        }
+
+        // Flood transactions until the 3 slow inbound peers saturate the 50% inbound cap (4 MiB).
+        for i in 0..128u32 {
+            let mut raw = vec![0x42u8; 256 * 1024];
+            raw[..4].copy_from_slice(&i.to_le_bytes());
+            let tx = TMTransaction {
+                raw_transaction: raw,
+                status: crate::messages::TransactionStatus::TsNew,
+                receive_timestamp: None,
+                deferred: None,
+            };
+            let _ = node_a.relay_transaction(None, tx).await;
+            if node_a.inner.inbound_bulk_write_sem.available_permits() < 512 * 1024 {
+                break;
+            }
+        }
+        assert!(
+            node_a.inner.inbound_bulk_write_sem.available_permits() < 512 * 1024,
+            "slow inbound peers should saturate the 50% Mainnet inbound bulk cap"
+        );
+        assert!(
+            node_a.inner.global_bulk_write_sem.available_permits() >= 4 * 1024 * 1024,
+            "Mainnet slow inbound peers must never consume more than 50% of global_bulk_write_sem; remaining = {}",
+            node_a.inner.global_bulk_write_sem.available_permits()
+        );
+
+        // Connect an honest outbound peer and verify a 1 MiB (>256 KiB reserve) frame succeeds.
+        let out_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let out_addr = out_listener.local_addr().unwrap();
+        let (out_drop_tx, out_drop_rx) = tokio::sync::oneshot::channel::<()>();
+        let out_task = tokio::spawn(async move {
+            let (mut s, remote) = out_listener.accept().await.unwrap();
+            let local = s.local_addr().unwrap();
+            let mut hs = HandshakeConfig::new(pk_out, sk_out);
+            hs.txrr2_enabled = false;
+            let _ = crate::handshake::perform_inbound_handshake(&mut s, local, remote, &hs)
+                .await
+                .unwrap();
+            let _ = out_drop_rx.await;
+            drop(s);
+        });
+        let honest_out_id = node_a.connect(out_addr).await.unwrap();
+
+        let large_tx = PeerMessage::Transaction(TMTransaction {
+            raw_transaction: vec![0x77u8; 512 * 1024],
+            status: crate::messages::TransactionStatus::TsNew,
+            receive_timestamp: None,
+            deferred: None,
+        });
+        node_a
+            .send_to(honest_out_id, &large_tx)
+            .await
+            .expect("512 KiB frame (>256 KiB reserve) to honest Mainnet outbound peer must succeed despite saturated inbound pool");
+
+        for tx in slow_drops {
+            let _ = tx.send(());
+        }
+        let _ = out_drop_tx.send(());
+        node_a.shutdown().await;
+        for t in slow_tasks {
+            let _ = t.await;
+        }
+        let _ = out_task.await;
+    }
+
+    #[tokio::test]
+    async fn unmark_tx_seen_clears_txrr2_known_short_ids_and_recent_cache() {
+        let (pk_a, sk_a) = Seed::from_passphrase("txrr2-unmark-a")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (pk_b, sk_b) = Seed::from_passphrase("txrr2-unmark-b")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+
+        let mut cfg_a = OverlayConfig::new(pk_a, sk_a, "127.0.0.1:0".parse().unwrap());
+        cfg_a.txrr2_enabled = true;
+        let (node_a, _rx_a) = OverlayManager::start(cfg_a).await.unwrap();
+
+        let mut cfg_b = OverlayConfig::new(pk_b, sk_b, "127.0.0.1:0".parse().unwrap());
+        cfg_b.txrr2_enabled = true;
+        let (node_b, mut rx_b) = OverlayManager::start(cfg_b).await.unwrap();
+
+        let pid_a_to_b = node_a.connect(node_b.local_addr()).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while node_b.peer_count().await < 1 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Drain PeerConnected on node_b.
+        let _ = tokio::time::timeout(Duration::from_secs(1), rx_b.recv()).await;
+
+        let tx = TMTransaction {
+            raw_transaction: vec![0x5Au8; 192],
+            status: crate::messages::TransactionStatus::TsNew,
+            receive_timestamp: None,
+            deferred: None,
+        };
+        let tx_hash = tx.transaction_id();
+
+        // Node B relays tx -> populates B's tx_dedup, recent_tx_cache, and peer known_short_ids.
+        let _ = node_b.relay_transaction(None, tx.clone()).await;
+        let cache_b = node_b.inner.recent_tx_cache.as_ref().unwrap();
+        assert!(cache_b.get(&tx_hash).is_some());
+
+        // Node B later sheds/expires tx and calls unmark_tx_seen.
+        node_b.unmark_tx_seen(tx_hash.0);
+        assert!(
+            cache_b.get(&tx_hash).is_none(),
+            "unmark_tx_seen must evict tx from RecentTxCache"
+        );
+        assert!(
+            !cache_b.recent_hashes().contains(&tx_hash),
+            "evicted tx must not be seeded to newly connected peers"
+        );
+
+        // Node A caches tx and announces it to Node B via TMHaveShortTxs.
+        let cache_a = node_a.inner.recent_tx_cache.as_ref().unwrap();
+        record_tx_for_txrr2(cache_a, &node_a.inner.table, tx_hash, &tx.raw_transaction);
+        {
+            let tbl = node_a.inner.table.read().unwrap();
+            let handle = tbl.by_id.get(&pid_a_to_b).unwrap();
+            assert!(handle.enqueue_short_tx(tx_hash));
+        }
+
+        // Node B must NOT suppress the short ID; it must pull via TMGetShortTxs and deliver tx.
+        let mut delivered = false;
+        let pull_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < pull_deadline {
+            if let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_millis(200), rx_b.recv()).await
+            {
+                match ev {
+                    crate::peer::OverlayEvent::Message {
+                        message: PeerMessage::Transaction(got),
+                        ..
+                    } if got.transaction_id() == tx_hash => {
+                        delivered = true;
+                        break;
+                    }
+                    crate::peer::OverlayEvent::Message {
+                        message: PeerMessage::Transactions(batch),
+                        ..
+                    } if batch
+                        .transactions
+                        .iter()
+                        .any(|t| t.transaction_id() == tx_hash) =>
+                    {
+                        delivered = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            delivered,
+            "node B must pull and deliver unmarked tx when re-announced via TMHaveShortTxs"
+        );
+
+        node_a.shutdown().await;
+        node_b.shutdown().await;
     }
 }

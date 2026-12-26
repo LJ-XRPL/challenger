@@ -1,7 +1,6 @@
 //! On-loop JSON-RPC and [`NodeCommand`] handlers for [`NodeRuntime`].
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use serde_json::{json, Value};
 use xrpl_codec::{deserialize, sf, stobject_to_json, transaction_id};
@@ -15,6 +14,48 @@ use xrpl_tx_engine::{ApplyFlags, Keylet, OpenView, ReadView, TER};
 use crate::error::{RpcError, ValidatorError};
 use crate::handle::NodeCommand;
 use crate::node::{tx_account_seq, NodeRuntime};
+
+/// Bounds concurrent off-loop `ledger` RPC transaction/state expansions on the
+/// `NodeCommand::Ledger` fallback path (`current`, unvalidated `closed`, historical
+/// ledgers outside `tip.recent_validated`, or `full`/`accounts`). Mirrors
+/// `MAX_CONCURRENT_LEDGER_TX_EXPANDS` in `handle.rs`.
+const MAX_CONCURRENT_FALLBACK_LEDGER_EXPANDS: usize = 8;
+
+fn fallback_ledger_expand_sem() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| {
+        Arc::new(tokio::sync::Semaphore::new(
+            MAX_CONCURRENT_FALLBACK_LEDGER_EXPANDS,
+        ))
+    })
+}
+
+fn try_acquire_fallback_ledger_expand_permit(
+    sem: &Arc<tokio::sync::Semaphore>,
+    params: &Value,
+) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, RpcError> {
+    let full = params.get("full").and_then(Value::as_bool).unwrap_or(false);
+    let wants_expand = full
+        || params
+            .get("accounts")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || params
+            .get("transactions")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || params
+            .get("expand")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    if !wants_expand {
+        return Ok(None);
+    }
+    Arc::clone(sem)
+        .try_acquire_owned()
+        .map(Some)
+        .map_err(|_| RpcError::too_busy("Server is busy; too many concurrent ledger expansions."))
+}
 
 enum ResolvedStateTarget {
     /// Lazy off-loop Bonneville `StateSnapshot` handle (no consensus-loop disk I/O or mutex lock).
@@ -33,38 +74,39 @@ enum ResolvedStateTarget {
     },
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct OpenViewFingerprint {
-    node_public_key: [u8; 33],
-    ledger_seq: u32,
-    parent_hash: [u8; 32],
-    account_hash: [u8; 32],
-    close_time: u32,
-    parent_close_time: u32,
-    drops: u64,
-    tx_count: u32,
-    tx_root_hash: [u8; 32],
-    state_root_hash: [u8; 32],
-    fees: xrpl_tx_engine::FeeSettings,
-    is_open: bool,
-    is_externally_backed: bool,
+fn open_view_cache_key(view: &OpenView, node_public_key: &[u8; 33]) -> (Hash256, u32, usize, u64) {
+    let header = view.header();
+    let is_externally_backed = view.is_externally_backed();
+    let fees = view.fees();
+    let mut buf = Vec::with_capacity(200);
+    buf.extend_from_slice(node_public_key);
+    buf.extend_from_slice(&header.ledger_seq.to_be_bytes());
+    buf.extend_from_slice(&header.parent_hash);
+    buf.extend_from_slice(&header.account_hash);
+    buf.extend_from_slice(&header.close_time.to_be_bytes());
+    buf.extend_from_slice(&header.parent_close_time.to_be_bytes());
+    buf.extend_from_slice(&header.drops.to_be_bytes());
+    buf.extend_from_slice(&view.tx_count().to_be_bytes());
+    buf.extend_from_slice(&view.tx_map().root_hash());
+    if is_externally_backed {
+        buf.extend_from_slice(&[0u8; 32]);
+    } else {
+        buf.extend_from_slice(&view.state_map().root_hash());
+    }
+    buf.extend_from_slice(&fees.base_drops.to_be_bytes());
+    buf.extend_from_slice(&fees.reserve_base_drops.to_be_bytes());
+    buf.extend_from_slice(&fees.reserve_increment_drops.to_be_bytes());
+    buf.extend_from_slice(&fees.reference_fee_units.to_be_bytes());
+    buf.push(u8::from(view.is_open()));
+    buf.push(u8::from(is_externally_backed));
+    let digest = Hash256(xrpl_crypto::sha512_half(&buf));
+    (
+        digest,
+        header.ledger_seq,
+        view.tx_count() as usize,
+        fees.base_drops,
+    )
 }
-
-struct CachedOpenViewEntry {
-    fingerprint: OpenViewFingerprint,
-    view: Arc<OpenView>,
-}
-
-const MAX_CACHED_NODE_OPEN_VIEWS: usize = 16;
-
-fn open_view_snapshot_cache() -> &'static Mutex<HashMap<usize, CachedOpenViewEntry>> {
-    static CACHE: OnceLock<Mutex<HashMap<usize, CachedOpenViewEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-#[cfg(test)]
-static OPEN_VIEW_SNAPSHOT_CLONES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
 
 const MAX_LEDGER_INLINE_TXS: usize = 4096;
 const MAX_LEDGER_INLINE_ACCOUNTS: usize = 2048;
@@ -1306,52 +1348,15 @@ impl NodeRuntime {
         })
     }
 
-    fn cached_open_view_snapshot(&self) -> Arc<OpenView> {
-        let header = self.open_view.header();
-        let is_externally_backed = self.open_view.is_externally_backed();
-        let fingerprint = OpenViewFingerprint {
-            node_public_key: *self.cfg.node_public_key.as_bytes(),
-            ledger_seq: header.ledger_seq,
-            parent_hash: header.parent_hash,
-            account_hash: header.account_hash,
-            close_time: header.close_time,
-            parent_close_time: header.parent_close_time,
-            drops: header.drops,
-            tx_count: self.open_view.tx_count(),
-            tx_root_hash: self.open_view.tx_map().root_hash(),
-            state_root_hash: if is_externally_backed {
-                [0u8; 32]
-            } else {
-                self.open_view.state_map().root_hash()
-            },
-            fees: *self.open_view.fees(),
-            is_open: self.open_view.is_open(),
-            is_externally_backed,
-        };
-        let key = std::ptr::from_ref(self) as usize;
-        let cache = open_view_snapshot_cache();
-        if let Ok(guard) = cache.lock() {
-            if let Some(entry) = guard.get(&key) {
-                if entry.fingerprint == fingerprint {
-                    return Arc::clone(&entry.view);
-                }
+    fn cached_open_view_snapshot(&mut self) -> Arc<OpenView> {
+        let key = open_view_cache_key(&self.open_view, self.cfg.node_public_key.as_bytes());
+        if let Some((cached_key, cached_view)) = &self.open_view_snapshot_cache {
+            if *cached_key == key {
+                return Arc::clone(cached_view);
             }
         }
-        #[cfg(test)]
-        OPEN_VIEW_SNAPSHOT_CLONES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let snap = Arc::new(self.open_view.clone());
-        if let Ok(mut guard) = cache.lock() {
-            if guard.len() >= MAX_CACHED_NODE_OPEN_VIEWS && !guard.contains_key(&key) {
-                guard.clear();
-            }
-            guard.insert(
-                key,
-                CachedOpenViewEntry {
-                    fingerprint,
-                    view: Arc::clone(&snap),
-                },
-            );
-        }
+        self.open_view_snapshot_cache = Some((key, Arc::clone(&snap)));
         snap
     }
 
@@ -1557,6 +1562,15 @@ impl NodeRuntime {
         params: Value,
         reply: tokio::sync::oneshot::Sender<Result<Value, RpcError>>,
     ) {
+        self.dispatch_ledger_rpc_with_sem(params, reply, fallback_ledger_expand_sem());
+    }
+
+    fn dispatch_ledger_rpc_with_sem(
+        &mut self,
+        params: Value,
+        reply: tokio::sync::oneshot::Sender<Result<Value, RpcError>>,
+        expand_sem: &Arc<tokio::sync::Semaphore>,
+    ) {
         let full = params.get("full").and_then(Value::as_bool).unwrap_or(false);
         let accounts = full
             || params
@@ -1566,6 +1580,14 @@ impl NodeRuntime {
         if accounts {
             let api_version = match crate::rpc::history::parse_api_version(&params) {
                 Ok(v) => v,
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+            };
+            let expand_permit = match try_acquire_fallback_ledger_expand_permit(expand_sem, &params)
+            {
+                Ok(p) => p,
                 Err(e) => {
                     let _ = reply.send(Err(e));
                     return;
@@ -1600,6 +1622,7 @@ impl NodeRuntime {
                     };
                     let store = self.ledger_mgr.tx_store();
                     tokio::task::spawn_blocking(move || {
+                        let _permit = expand_permit;
                         let res = (|| -> Result<Value, RpcError> {
                             let (header, snap, validated) = deferred
                                 .resolve()
@@ -1653,6 +1676,7 @@ impl NodeRuntime {
                 }
                 Ok(ResolvedStateTarget::OpenView { view, header }) => {
                     tokio::task::spawn_blocking(move || {
+                        let _permit = expand_permit;
                         let res = (|| -> Result<Value, RpcError> {
                             let (leaves, has_more) = crate::rpc::history::collect_open_view_leaves(
                                 &view,
@@ -1686,6 +1710,7 @@ impl NodeRuntime {
                     validated,
                 }) => {
                     tokio::task::spawn_blocking(move || {
+                        let _permit = expand_permit;
                         let res = (|| -> Result<Value, RpcError> {
                             let mut leaves = Vec::new();
                             for (k, v) in snap.state_map.iter() {
@@ -1782,26 +1807,41 @@ impl NodeRuntime {
             }
         };
 
-        match target {
+        let target = match target {
+            Ok(t) => t,
             Err(e) => {
                 let _ = reply.send(Err(e));
+                return;
             }
-            Ok(None) => {
+        };
+
+        let expand_permit = match try_acquire_fallback_ledger_expand_permit(expand_sem, &params) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                return;
+            }
+        };
+
+        match target {
+            None => {
                 // Clone open ledger header + tx_map and format off the consensus event loop.
                 let header = self.open_view.header().clone();
                 let tx_map = self.open_view.tx_map().clone();
                 let net_id = self.cfg.network_id.unwrap_or(0);
                 tokio::task::spawn_blocking(move || {
+                    let _permit = expand_permit;
                     let _ = reply.send(crate::rpc::history::format_open_ledger_with_txs(
                         &header, &tx_map, net_id, &params,
                     ));
                 });
             }
-            Ok(Some((hash, validated))) => {
+            Some((hash, validated)) => {
                 let net_id = self.cfg.network_id.unwrap_or(0);
                 if let Some((header, tx_map)) = self.ledger_mgr.get_cached_header_and_tx_map(&hash)
                 {
                     tokio::task::spawn_blocking(move || {
+                        let _permit = expand_permit;
                         let _ = reply.send(crate::rpc::history::format_ledger_with_txs(
                             &header, &tx_map, validated, net_id, &params,
                         ));
@@ -1810,6 +1850,7 @@ impl NodeRuntime {
                     let store = self.ledger_mgr.tx_store();
                     let cache = std::sync::Arc::clone(&self.recent_tx_cache);
                     tokio::task::spawn_blocking(move || {
+                        let _permit = expand_permit;
                         let res = crate::rpc::history::ledger_with_txs_from_store(
                             store.as_ref(),
                             hash,
@@ -2938,49 +2979,18 @@ mod submit_multisigned_tests {
         }
 
         let node_key = [0x42u8; 33];
-        let cache_key = 0xDEAD_BEEF_usize;
+        let mut cache: Option<((Hash256, u32, usize, u64), Arc<OpenView>)> = None;
         let local_clones = std::sync::atomic::AtomicUsize::new(0);
-        let snapshot_for = |v: &OpenView| -> Arc<OpenView> {
-            let header = v.header();
-            let is_externally_backed = v.is_externally_backed();
-            let fingerprint = OpenViewFingerprint {
-                node_public_key: node_key,
-                ledger_seq: header.ledger_seq,
-                parent_hash: header.parent_hash,
-                account_hash: header.account_hash,
-                close_time: header.close_time,
-                parent_close_time: header.parent_close_time,
-                drops: header.drops,
-                tx_count: v.tx_count(),
-                tx_root_hash: v.tx_map().root_hash(),
-                state_root_hash: if is_externally_backed {
-                    [0u8; 32]
-                } else {
-                    v.state_map().root_hash()
-                },
-                fees: *v.fees(),
-                is_open: v.is_open(),
-                is_externally_backed,
-            };
-            let cache = open_view_snapshot_cache();
-            if let Ok(guard) = cache.lock() {
-                if let Some(entry) = guard.get(&cache_key) {
-                    if entry.fingerprint == fingerprint {
-                        return Arc::clone(&entry.view);
-                    }
+        let mut snapshot_for = |v: &OpenView| -> Arc<OpenView> {
+            let key = open_view_cache_key(v, &node_key);
+            if let Some((cached_key, cached_view)) = &cache {
+                if *cached_key == key {
+                    return Arc::clone(cached_view);
                 }
             }
             local_clones.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let snap = Arc::new(v.clone());
-            if let Ok(mut guard) = cache.lock() {
-                guard.insert(
-                    cache_key,
-                    CachedOpenViewEntry {
-                        fingerprint,
-                        view: Arc::clone(&snap),
-                    },
-                );
-            }
+            cache = Some((key, Arc::clone(&snap)));
             snap
         };
 
@@ -3010,8 +3020,122 @@ mod submit_multisigned_tests {
             "mutated OpenView must miss the cache and clone once"
         );
         assert_eq!(updated.tx_count(), 2_001);
-        let _ = open_view_snapshot_cache()
-            .lock()
-            .map(|mut g| g.remove(&cache_key));
+    }
+
+    #[test]
+    fn fallback_ledger_expand_sem_gates_tx_expansions_and_allows_header_only() {
+        let sem = Arc::new(tokio::sync::Semaphore::new(
+            MAX_CONCURRENT_FALLBACK_LEDGER_EXPANDS,
+        ));
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_FALLBACK_LEDGER_EXPANDS {
+            let permit = try_acquire_fallback_ledger_expand_permit(
+                &sem,
+                &json!({"ledger_index": "current", "transactions": true, "expand": true}),
+            )
+            .expect("available permit must succeed")
+            .expect("transactions=true must acquire a permit");
+            held.push(permit);
+        }
+
+        // Saturated semaphore must reject current/closed/historical tx expansions with tooBusy.
+        for params in [
+            json!({"ledger_index": "current", "transactions": true, "expand": true}),
+            json!({"ledger_index": "closed", "transactions": true}),
+            json!({"ledger_index": 1, "expand": true}),
+            json!({"ledger_index": "current", "full": true}),
+        ] {
+            let err = try_acquire_fallback_ledger_expand_permit(&sem, &params)
+                .expect_err("saturated fallback ledger expand sem must reject with tooBusy");
+            assert_eq!(err.error, "tooBusy");
+        }
+
+        // Header-only requests must not consume or block on the expand semaphore.
+        assert!(try_acquire_fallback_ledger_expand_permit(
+            &sem,
+            &json!({"ledger_index": "current"})
+        )
+        .expect("header-only ledger request must bypass expand sem")
+        .is_none());
+
+        // Dropping one permit immediately allows the next expansion.
+        held.pop();
+        assert!(try_acquire_fallback_ledger_expand_permit(
+            &sem,
+            &json!({"ledger_index": "current", "transactions": true, "expand": true})
+        )
+        .expect("released permit must allow expansion")
+        .is_some());
+    }
+
+    #[tokio::test]
+    async fn dispatch_ledger_rpc_fallback_enforces_expand_semaphore() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrpl_handlers_ledger_expand_sem_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = crate::config::ValidatorConfig::default_for_standalone();
+        cfg.node_db.path = Some(dir.clone());
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.peer_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.rpc_addr = None;
+
+        let running = crate::ValidatorNode::start(cfg).await.unwrap();
+        let handle = running.handle();
+
+        // Saturate the fallback ledger expansion semaphore.
+        let sem = fallback_ledger_expand_sem();
+        let mut held = Vec::new();
+        while let Ok(permit) = Arc::clone(sem).try_acquire_owned() {
+            held.push(permit);
+        }
+        assert!(
+            !held.is_empty(),
+            "fallback_ledger_expand_sem must have permits available"
+        );
+
+        // 1. Current ledger with transactions=true & expand=true fails immediately with tooBusy.
+        let err1 = handle
+            .call_rpc(
+                "ledger",
+                json!({"ledger_index": "current", "transactions": true, "expand": true}),
+            )
+            .await
+            .expect_err("saturated fallback sem must reject current ledger expansion");
+        assert_eq!(err1.error, "tooBusy");
+
+        // 2. Full ledger expansion on closed ledger (always falls back to dispatch_ledger_rpc)
+        //    fails immediately with tooBusy.
+        let err2 = handle
+            .call_rpc("ledger", json!({"ledger_index": "closed", "full": true}))
+            .await
+            .expect_err("saturated fallback sem must reject full closed ledger expansion");
+        assert_eq!(err2.error, "tooBusy");
+
+        // 3. Header-only current ledger still succeeds even while expand sem is saturated.
+        let ok3 = handle
+            .call_rpc("ledger", json!({"ledger_index": "current"}))
+            .await
+            .expect("header-only current ledger must succeed while saturated");
+        assert!(ok3.get("ledger").is_some());
+
+        // 4. Releasing a permit allows current ledger expansion to succeed again.
+        held.pop();
+        let ok4 = handle
+            .call_rpc(
+                "ledger",
+                json!({"ledger_index": "current", "transactions": true, "expand": true}),
+            )
+            .await
+            .expect("current ledger expansion must succeed after permit release");
+        assert!(ok4.get("ledger").is_some());
+
+        drop(held);
+        let _ = running.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

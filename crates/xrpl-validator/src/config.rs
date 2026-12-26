@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -1084,7 +1084,9 @@ impl ValidatorConfig {
         };
 
         if let (Some(rpc), Some(ws)) = (rpc_addr, ws_addr) {
-            if rpc == ws && rpc_admin != ws_admin {
+            if rpc == ws
+                && normalize_admin_allowlist(&rpc_admin) != normalize_admin_allowlist(&ws_admin)
+            {
                 return Err(ValidatorError::Config(format!(
                     "HTTP RPC and WebSocket ports share {rpc} with conflicting `admin` allowlists"
                 )));
@@ -1374,6 +1376,59 @@ fn parse_kv_line<'a>(section: &str, line: &'a str) -> Result<(&'a str, &'a str),
         )));
     }
     Ok((key, val))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum NormalizedAdminEntry {
+    Network(IpAddr, u8),
+    Raw(String),
+}
+
+/// Normalize an `admin` allowlist into a canonical, deduplicated, order-independent set
+/// matching `rpc::parse_admin_network` / `rpc::is_rpc_admin` CIDR semantics.
+fn normalize_admin_allowlist(entries: &[String]) -> BTreeSet<NormalizedAdminEntry> {
+    entries
+        .iter()
+        .map(|entry| {
+            let trimmed = entry.trim();
+            let (host, prefix) = trimmed
+                .split_once('/')
+                .map_or((trimmed, None), |(h, p)| (h, Some(p)));
+            let parsed = host.parse::<IpAddr>().ok().and_then(|raw_ip| {
+                let raw_bits = if raw_ip.is_ipv4() { 32 } else { 128 };
+                let raw_prefix = match prefix {
+                    Some(p) => p.parse::<u8>().ok().filter(|n| *n <= raw_bits)?,
+                    None => raw_bits,
+                };
+                let ip = raw_ip.to_canonical();
+                let prefix = if raw_ip.is_ipv6() && ip.is_ipv4() {
+                    raw_prefix.saturating_sub(96)
+                } else {
+                    raw_prefix
+                };
+                let masked = match ip {
+                    IpAddr::V4(v4) => {
+                        let bits = if prefix == 0 {
+                            0
+                        } else {
+                            u32::from(v4) & (!0u32 << (32 - prefix))
+                        };
+                        IpAddr::V4(Ipv4Addr::from(bits))
+                    }
+                    IpAddr::V6(v6) => {
+                        let bits = if prefix == 0 {
+                            0
+                        } else {
+                            u128::from(v6) & (!0u128 << (128 - prefix))
+                        };
+                        IpAddr::V6(Ipv6Addr::from(bits))
+                    }
+                };
+                Some(NormalizedAdminEntry::Network(masked, prefix))
+            });
+            parsed.unwrap_or_else(|| NormalizedAdminEntry::Raw(trimmed.to_owned()))
+        })
+        .collect()
 }
 
 fn parse_port_section(name: &str, lines: &[String]) -> Result<PortConfig, ValidatorError> {
@@ -2787,5 +2842,91 @@ ip = 127.0.0.1
 protocol = ws
 ";
         assert!(ValidatorConfig::from_ini_str(same_addr_diff_admin, Path::new(".")).is_err());
+
+        // Equivalent allowlists in opposite order must be accepted.
+        let same_addr_reordered_admin = "\
+[server]
+port_peer
+port_rpc_admin_local
+port_ws_admin_local
+
+[port_peer]
+port = 51235
+ip = 127.0.0.1
+protocol = peer
+
+[port_rpc_admin_local]
+port = 5005
+ip = 127.0.0.1
+admin = 127.0.0.1, 10.0.0.2
+protocol = http
+
+[port_ws_admin_local]
+port = 5005
+ip = 127.0.0.1
+admin = 10.0.0.2, 127.0.0.1
+protocol = ws
+";
+        let cfg_reordered =
+            ValidatorConfig::from_ini_str(same_addr_reordered_admin, Path::new("."))
+                .expect("shared listener with reordered equivalent admin allowlists must succeed");
+        assert_eq!(cfg_reordered.rpc_addr, cfg_reordered.ws_addr);
+
+        // Equivalent allowlists with duplicates and canonical CIDR forms must be accepted.
+        let same_addr_dup_and_cidr_admin = "\
+[server]
+port_peer
+port_rpc_admin_local
+port_ws_admin_local
+
+[port_peer]
+port = 51235
+ip = 127.0.0.1
+protocol = peer
+
+[port_rpc_admin_local]
+port = 5005
+ip = 127.0.0.1
+admin = 127.0.0.1, 127.0.0.1, 10.0.0.5/24
+protocol = http
+
+[port_ws_admin_local]
+port = 5005
+ip = 127.0.0.1
+admin = 10.0.0.0/24, ::ffff:127.0.0.1/128
+protocol = ws
+";
+        assert!(
+            ValidatorConfig::from_ini_str(same_addr_dup_and_cidr_admin, Path::new(".")).is_ok()
+        );
+
+        // Genuinely different non-empty allowlists must still be rejected.
+        let same_addr_different_nonempty_admin = "\
+[server]
+port_peer
+port_rpc_admin_local
+port_ws_admin_local
+
+[port_peer]
+port = 51235
+ip = 127.0.0.1
+protocol = peer
+
+[port_rpc_admin_local]
+port = 5005
+ip = 127.0.0.1
+admin = 127.0.0.1, 10.0.0.2
+protocol = http
+
+[port_ws_admin_local]
+port = 5005
+ip = 127.0.0.1
+admin = 127.0.0.1, 10.0.0.3
+protocol = ws
+";
+        assert!(
+            ValidatorConfig::from_ini_str(same_addr_different_nonempty_admin, Path::new("."))
+                .is_err()
+        );
     }
 }

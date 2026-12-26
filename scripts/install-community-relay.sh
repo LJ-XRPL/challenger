@@ -183,6 +183,8 @@ DOCKER_HB_LOG_FILE="${NATIVE_DIR}/docker-heartbeat.log"
 DOCKER_HB_PLIST="${HOME}/Library/LaunchAgents/com.challenger.relay.heartbeat.plist"
 DOCKER_HB_USER_UNIT="${HOME}/.config/systemd/user/challenger-relay-heartbeat.service"
 DOCKER_HB_SYS_UNIT="/etc/systemd/system/challenger-relay-heartbeat.service"
+DOCKER_HB_SYS_DIR="/opt/challenger-relay"
+DOCKER_HB_SYS_LOG_DIR="/var/log/challenger-relay"
 NATIVE_PLIST="${HOME}/Library/LaunchAgents/com.challenger.relay.plist"
 NATIVE_USER_UNIT="${HOME}/.config/systemd/user/challenger-relay.service"
 NATIVE_SYS_UNIT="/etc/systemd/system/challenger-relay.service"
@@ -349,6 +351,7 @@ stop_docker_heartbeat() {
   if systemd_system_ready && [ -f "$DOCKER_HB_SYS_UNIT" ]; then
     systemctl disable --now challenger-relay-heartbeat.service >/dev/null 2>&1 || true
     rm -f "$DOCKER_HB_SYS_UNIT"
+    rm -f "${DOCKER_HB_SYS_DIR}/docker-heartbeat.sh"
     systemctl daemon-reload >/dev/null 2>&1 || true
   fi
   if systemd_user_ready && [ -f "$DOCKER_HB_USER_UNIT" ]; then
@@ -1017,8 +1020,10 @@ for _ in $(seq 1 30); do
 done
 
 ensure_node_identity() {
-  mkdir -p "$NATIVE_DIR"
-  chmod 700 "$NATIVE_DIR" 2>/dev/null || true
+  local key_dir
+  key_dir=$(dirname "$IDENTITY_KEY_FILE")
+  mkdir -p "$key_dir"
+  chmod 700 "$key_dir" 2>/dev/null || true
   if [ ! -f "$IDENTITY_KEY_FILE" ]; then
     if command -v openssl >/dev/null 2>&1 && openssl genpkey -algorithm ED25519 -out "$IDENTITY_KEY_FILE" >/dev/null 2>&1; then
       chmod 600 "$IDENTITY_KEY_FILE" 2>/dev/null || true
@@ -1048,6 +1053,16 @@ build_register_payload() {
   fi
 }
 
+if [ "$(uname -s)" != "Darwin" ] && systemd_system_ready; then
+  OLD_IDENTITY_KEY_FILE="$IDENTITY_KEY_FILE"
+  IDENTITY_KEY_FILE="${DOCKER_HB_SYS_DIR}/node_identity.pem"
+  mkdir -p "$DOCKER_HB_SYS_DIR"
+  chown 0:0 "$DOCKER_HB_SYS_DIR" 2>/dev/null || true
+  chmod 700 "$DOCKER_HB_SYS_DIR"
+  if [ ! -e "$IDENTITY_KEY_FILE" ] && [ -f "$OLD_IDENTITY_KEY_FILE" ] && [ ! -L "$OLD_IDENTITY_KEY_FILE" ] && [ "$OLD_IDENTITY_KEY_FILE" != "$IDENTITY_KEY_FILE" ]; then
+    install -m 600 -o 0 -g 0 "$OLD_IDENTITY_KEY_FILE" "$IDENTITY_KEY_FILE"
+  fi
+fi
 ensure_node_identity
 if [ -f "$IDENTITY_KEY_FILE" ]; then
   echo "  Persistent Ed25519 node identity: ${IDENTITY_KEY_FILE}"
@@ -1060,8 +1075,36 @@ FIRST_RESP=$(curl -sS --max-time 8 -X POST "$REGISTER_URL" \
 echo "  Initial register -> ${FIRST_RESP}"
 
 start_host_docker_heartbeat() {
-  mkdir -p "$NATIVE_DIR"
-  chmod 700 "$NATIVE_DIR" 2>/dev/null || true
+  local os_name
+  os_name=$(uname -s)
+
+  local hb_use_sys=0
+  local hb_dir="$NATIVE_DIR"
+  local hb_log_dir="$NATIVE_DIR"
+  local hb_script="$DOCKER_HB_SCRIPT"
+  local hb_log="$DOCKER_HB_LOG_FILE"
+  local hb_key="$IDENTITY_KEY_FILE"
+
+  if [ "$os_name" != "Darwin" ] && systemd_system_ready; then
+    hb_use_sys=1
+    hb_dir="$DOCKER_HB_SYS_DIR"
+    hb_log_dir="$DOCKER_HB_SYS_LOG_DIR"
+    hb_script="${hb_dir}/docker-heartbeat.sh"
+    hb_log="${hb_log_dir}/docker-heartbeat.log"
+    hb_key="${hb_dir}/node_identity.pem"
+
+    mkdir -p "$hb_dir" "$hb_log_dir"
+    chown 0:0 "$hb_dir" "$hb_log_dir" 2>/dev/null || true
+    chmod 700 "$hb_dir" "$hb_log_dir"
+    if [ "$IDENTITY_KEY_FILE" != "$hb_key" ] && [ -f "$IDENTITY_KEY_FILE" ]; then
+      cp -f "$IDENTITY_KEY_FILE" "$hb_key"
+      chown 0:0 "$hb_key" 2>/dev/null || true
+      chmod 600 "$hb_key"
+    fi
+  else
+    mkdir -p "$hb_dir"
+    chmod 700 "$hb_dir" 2>/dev/null || true
+  fi
 
   local q_net q_tctr q_cimg q_rurl q_reg q_lbl q_key q_turl
   q_net=$(printf '%q' "$NET")
@@ -1070,10 +1113,10 @@ start_host_docker_heartbeat() {
   q_rurl=$(printf '%q' "$REGISTER_URL")
   q_reg=$(printf '%q' "$REGION")
   q_lbl=$(printf '%q' "$LABEL")
-  q_key=$(printf '%q' "$IDENTITY_KEY_FILE")
+  q_key=$(printf '%q' "$hb_key")
   q_turl=$(printf '%q' "$TUNNEL_URL")
 
-  cat > "$DOCKER_HB_SCRIPT" <<EOF
+  cat > "$hb_script" <<EOF
 #!/usr/bin/env bash
 set -uo pipefail
 NET=${q_net}
@@ -1118,20 +1161,21 @@ while true; do
   fi
 done
 EOF
-  chmod 700 "$DOCKER_HB_SCRIPT"
-  : > "$DOCKER_HB_LOG_FILE"
-  chmod 600 "$DOCKER_HB_LOG_FILE" 2>/dev/null || true
+  chmod 700 "$hb_script"
+  : > "$hb_log"
+  chmod 600 "$hb_log" 2>/dev/null || true
+  if [ "$hb_use_sys" = "1" ]; then
+    chown 0:0 "$hb_script" "$hb_log" 2>/dev/null || true
+  fi
 
   local hb_started=0
-  local os_name
-  os_name=$(uname -s)
 
   if [ "$os_name" = "Darwin" ]; then
     mkdir -p "$(dirname "$DOCKER_HB_PLIST")"
     local x_scr x_path x_log
-    x_scr=$(xml_escape "$DOCKER_HB_SCRIPT")
+    x_scr=$(xml_escape "$hb_script")
     x_path=$(xml_escape "${NATIVE_BIN_DIR}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
-    x_log=$(xml_escape "$DOCKER_HB_LOG_FILE")
+    x_log=$(xml_escape "$hb_log")
     cat > "$DOCKER_HB_PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1163,7 +1207,7 @@ EOF
     else
       rm -f "$DOCKER_HB_PLIST"
     fi
-  elif systemd_system_ready; then
+  elif [ "$hb_use_sys" = "1" ]; then
     cat > "$DOCKER_HB_SYS_UNIT" <<EOF
 [Unit]
 Description=Challenger Mesh Signed Host-Side Docker Relay Heartbeat
@@ -1173,13 +1217,16 @@ Wants=network-online.target
 [Service]
 Type=simple
 NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
 PrivateTmp=yes
+ReadWritePaths=${hb_log_dir}
 Environment="PATH=/usr/local/bin:/usr/bin:/bin"
-ExecStart=/usr/bin/env bash "${DOCKER_HB_SCRIPT}"
+ExecStart=/usr/bin/env bash "${hb_script}"
 Restart=always
 RestartSec=5
-StandardOutput=append:${DOCKER_HB_LOG_FILE}
-StandardError=append:${DOCKER_HB_LOG_FILE}
+StandardOutput=append:${hb_log}
+StandardError=append:${hb_log}
 
 [Install]
 WantedBy=multi-user.target
@@ -1198,11 +1245,11 @@ After=network-online.target
 [Service]
 Type=simple
 Environment="PATH=${NATIVE_BIN_DIR}:/usr/local/bin:/usr/bin:/bin"
-ExecStart=/usr/bin/env bash "${DOCKER_HB_SCRIPT}"
+ExecStart=/usr/bin/env bash "${hb_script}"
 Restart=always
 RestartSec=5
-StandardOutput=append:${DOCKER_HB_LOG_FILE}
-StandardError=append:${DOCKER_HB_LOG_FILE}
+StandardOutput=append:${hb_log}
+StandardError=append:${hb_log}
 
 [Install]
 WantedBy=default.target
@@ -1217,7 +1264,7 @@ EOF
   fi
 
   if [ "$hb_started" != "1" ]; then
-    nohup /usr/bin/env bash "$DOCKER_HB_SCRIPT" </dev/null >> "$DOCKER_HB_LOG_FILE" 2>&1 &
+    nohup /usr/bin/env bash "$hb_script" </dev/null >> "$hb_log" 2>&1 &
     echo $! > "$DOCKER_HB_PID_FILE"
     disown 2>/dev/null || true
     echo "  Started signed host-side heartbeat loop (PID $(cat "$DOCKER_HB_PID_FILE"); key stays host-only)."

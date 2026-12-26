@@ -30,6 +30,16 @@ pub(crate) struct QueuedTx {
     level: u128,
 }
 
+impl QueuedTx {
+    pub(crate) fn account(&self) -> AccountId {
+        self.identity.0
+    }
+
+    pub(crate) fn is_ticket(&self) -> bool {
+        self.identity.1.is_ticket
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FeeQueueMetrics {
     pub(crate) current_ledger_size: usize,
@@ -63,6 +73,7 @@ pub(crate) struct TxQueue {
     max_per_account: usize,
     ledgers_in_queue: usize,
     median_level: u128,
+    last_fees: Option<(u64, u64, u64, u32)>,
 }
 
 impl TxQueue {
@@ -109,6 +120,56 @@ impl TxQueue {
             max_per_account: cfg.maximum_txn_per_account.max(1),
             ledgers_in_queue: cfg.ledgers_in_queue.max(1),
             median_level: min_escalation,
+            last_fees: None,
+        }
+    }
+
+    fn fees_key(view: &OpenView) -> (u64, u64, u64, u32) {
+        let f = view.fees();
+        (
+            f.base_drops,
+            f.reserve_base_drops,
+            f.reserve_increment_drops,
+            f.reference_fee_units,
+        )
+    }
+
+    /// Recomputes stored fee levels and rebuilds `eligible_heads`/`eligible_tails` only when
+    /// the open view's fee settings have changed since the last queue operation.
+    pub(crate) fn refresh_fee_levels_if_changed(&mut self, view: &OpenView) {
+        let key = Self::fees_key(view);
+        if self.last_fees == Some(key) {
+            return;
+        }
+        self.last_fees = Some(key);
+        if self.txs.is_empty() {
+            return;
+        }
+        self.eligible_heads.clear();
+        self.eligible_tails.clear();
+        for (&id, item) in &mut self.txs {
+            if let Ok(tx) = deserialize(&item.raw) {
+                if let Some(level) = Self::fee_level(view, &tx) {
+                    item.level = level;
+                }
+            }
+            if item.identity.1.is_ticket {
+                self.eligible_heads.insert((item.level, Reverse(id)));
+                self.eligible_tails.insert((item.level, id));
+            }
+        }
+        for seqs in self.acct_seqs.values() {
+            if let Some((_, &head_id)) = seqs.first_key_value() {
+                if let Some(head_tx) = self.txs.get(&head_id) {
+                    self.eligible_heads
+                        .insert((head_tx.level, Reverse(head_id)));
+                }
+            }
+            if let Some((_, &tail_id)) = seqs.last_key_value() {
+                if let Some(tail_tx) = self.txs.get(&tail_id) {
+                    self.eligible_tails.insert((tail_tx.level, tail_id));
+                }
+            }
         }
     }
 
@@ -350,6 +411,7 @@ impl TxQueue {
         tx: &STObject,
         raw: Vec<u8>,
     ) -> (TER, Vec<Hash256>) {
+        self.refresh_fee_levels_if_changed(view);
         if self.txs.contains_key(&id) {
             return (TER::TerQueued, Vec::new());
         }
@@ -388,7 +450,7 @@ impl TxQueue {
         }
         .min(self.max_bytes);
         if new_len > single_tx_cap {
-            return (TER::TelCanNotQueue, Vec::new());
+            return (TER::TelCanNotQueueFull, Vec::new());
         }
 
         let cap = self.capacity();
@@ -518,6 +580,7 @@ impl TxQueue {
 
     #[allow(dead_code)]
     pub(crate) fn drain(&mut self, view: &OpenView) -> Vec<(Hash256, QueuedTx, STObject)> {
+        self.refresh_fee_levels_if_changed(view);
         let mut ready = Vec::new();
         while let Some((id, mut item)) = self.pop_next_eligible() {
             if let Some(tx) = Self::decode_eligible(view, &mut item) {
@@ -1114,5 +1177,89 @@ mod tests {
         assert!(tail_q.txs.contains_key(&s1_id));
         assert!(tail_q.txs.contains_key(&s2_id));
         assert!(tail_q.txs.contains_key(&ok_id));
+    }
+
+    #[test]
+    fn single_tx_byte_cap_returns_tel_can_not_queue_full() {
+        let view = OpenView::genesis(Rules::default(), FeeSettings::default(), false);
+        let (id, obj, _) = make_tx(1, 1, 100);
+
+        // Mainnet mode (16 KiB single-tx cap)
+        let mut mainnet_q =
+            TxQueue::with_config_and_mode(false, &TransactionQueueConfig::default(), false);
+        assert_eq!(
+            mainnet_q.enqueue(&view, id, &obj, vec![0u8; 16 * 1024 + 1]),
+            TER::TelCanNotQueueFull
+        );
+
+        // Sub-second mode (64 KiB single-tx cap)
+        let mut subsec_q =
+            TxQueue::with_config_and_mode(false, &TransactionQueueConfig::default(), true);
+        assert_eq!(
+            subsec_q.enqueue(&view, id, &obj, vec![0u8; 64 * 1024 + 1]),
+            TER::TelCanNotQueueFull
+        );
+    }
+
+    #[test]
+    fn fee_setting_change_refreshes_indexed_tx_queue_ordering() {
+        for is_subsecond in [false, true] {
+            let fees_before = FeeSettings {
+                base_drops: 10,
+                reserve_increment_drops: 2_000_000,
+                ..FeeSettings::default()
+            };
+            let view_before = OpenView::genesis(Rules::default(), fees_before, false);
+            let mut q = TxQueue::with_config_and_mode(
+                false,
+                &TransactionQueueConfig::default(),
+                is_subsecond,
+            );
+
+            // Account 1: ordinary AccountSet with fee=100 drops -> level = 100*256/10 = 2560.
+            let (pay_id, pay_obj, pay_raw) = make_tx(1, 1, 100);
+            // Account 2: AccountDelete with fee=2_000_000 drops -> base fee = reserve_increment_drops
+            // (2_000_000) -> initial level = 256 (< 2560).
+            let mut del_obj = STObject::new();
+            del_obj
+                .set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountDelete as u16)
+                .unwrap();
+            del_obj
+                .set_account(sf::ACCOUNT, AccountId([2u8; 20]))
+                .unwrap();
+            del_obj.set_u32(sf::SEQUENCE, 1).unwrap();
+            del_obj
+                .set_amount(sf::FEE, STAmount::xrp(2_000_000).unwrap())
+                .unwrap();
+            let del_raw = serialize(&del_obj).unwrap();
+            let del_id = Hash256([2u8; 32]);
+
+            assert_eq!(
+                q.enqueue(&view_before, pay_id, &pay_obj, pay_raw),
+                TER::TerQueued
+            );
+            assert_eq!(
+                q.enqueue(&view_before, del_id, &del_obj, del_raw),
+                TER::TerQueued
+            );
+
+            // Lower reserve_increment_drops while retaining base_drops=10 so AccountDelete
+            // becomes the higher-level candidate (2_000_000*256/100_000 = 5120 > 2560).
+            let fees_after = FeeSettings {
+                base_drops: 10,
+                reserve_increment_drops: 100_000,
+                ..FeeSettings::default()
+            };
+            let view_after = OpenView::genesis(Rules::default(), fees_after, false);
+            q.refresh_fee_levels_if_changed(&view_after);
+
+            let (first_id, _) = q.pop_next_eligible().expect("first candidate");
+            assert_eq!(
+                first_id, del_id,
+                "AccountDelete must be selected first after reserve_increment_drops change (subsecond={is_subsecond})"
+            );
+            let (second_id, _) = q.pop_next_eligible().expect("second candidate");
+            assert_eq!(second_id, pay_id);
+        }
     }
 }

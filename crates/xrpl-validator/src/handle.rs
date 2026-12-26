@@ -30,6 +30,10 @@ pub(crate) const MAINNET_VALIDATED_TX_BROADCAST_CAP: usize = 16_384;
 /// Broadcast ring capacity for validated transactions in sub-second high-TPS mode
 /// (2x `SUBSECOND_MAX_OPEN_TXS` = 32,768 so back-to-back max-size ledgers never lag).
 pub(crate) const SUBSECOND_VALIDATED_TX_BROADCAST_CAP: usize = 65_536;
+/// Maximum approximate retained bytes across the validated-tx broadcast ring on Mainnet (64 MiB).
+pub(crate) const MAINNET_VALIDATED_TX_BROADCAST_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum approximate retained bytes across the validated-tx broadcast ring in sub-second mode (256 MiB).
+pub(crate) const SUBSECOND_VALIDATED_TX_BROADCAST_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 /// Pre-serialized telemetry payload published off the validator loop onto a lock-free `watch`
 /// channel so unlimited HTTP dashboard / Prometheus readers incur zero consensus-loop load.
@@ -360,13 +364,48 @@ pub(crate) struct ProposedTxEvent {
     pub accounts: Arc<[xrpl_crypto::AccountId]>,
 }
 
+/// Lock-free byte-budgeted JSON payload for validated transaction WebSocket broadcasts.
+///
+/// Tracks approximate retained bytes across the broadcast ring and live subscribers via a shared
+/// `Arc<AtomicUsize>`. Incremented on admission and decremented exactly once when the last
+/// `Arc<TrackedValidatedTxJson>` drops.
+#[derive(Debug)]
+pub(crate) struct TrackedValidatedTxJson {
+    text: String,
+    accounted_bytes: usize,
+    end_pos: u64,
+    retained_bytes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl TrackedValidatedTxJson {
+    #[must_use]
+    pub(crate) const fn end_pos(&self) -> u64 {
+        self.end_pos
+    }
+}
+
+impl std::ops::Deref for TrackedValidatedTxJson {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.text
+    }
+}
+
+impl Drop for TrackedValidatedTxJson {
+    fn drop(&mut self) {
+        self.retained_bytes
+            .fetch_sub(self.accounted_bytes, Ordering::AcqRel);
+    }
+}
+
 /// Pre-formatted validated transaction WebSocket item with pre-extracted affected accounts
 /// and touched orderbook pairs (or a `Gap` sentinel when a validated ledger could not be
 /// queued for streaming, signaling subscribers to disconnect and resync).
 #[derive(Debug, Clone)]
 pub(crate) enum ValidatedTxStreamItem {
     Event {
-        json: Arc<String>,
+        json: Arc<TrackedValidatedTxJson>,
         accounts: Arc<[xrpl_crypto::AccountId]>,
         books: Arc<[(xrpl_codec::Issue, xrpl_codec::Issue)]>,
     },
@@ -379,6 +418,10 @@ pub(crate) struct WsBroadcastChannels {
     pub proposed_tx_tx: tokio::sync::broadcast::Sender<ProposedTxEvent>,
     pub validation_tx: tokio::sync::broadcast::Sender<Arc<String>>,
     pub validated_tx_tx: tokio::sync::broadcast::Sender<ValidatedTxStreamItem>,
+    pub validated_tx_retained_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    pub validated_tx_max_bytes: usize,
+    pub validated_tx_published_bytes: Arc<std::sync::atomic::AtomicU64>,
+    pub validated_tx_evict_before: watch::Sender<u64>,
     pub consensus_phase_tx: tokio::sync::broadcast::Sender<Arc<String>>,
     pub server_status_tx: tokio::sync::broadcast::Sender<Arc<String>>,
     pub manifest_tx: tokio::sync::broadcast::Sender<Arc<String>>,
@@ -392,15 +435,22 @@ impl WsBroadcastChannels {
 
     pub(crate) fn new_for_mode(is_subsecond: bool) -> Self {
         let proposed_cap = if is_subsecond { 16_384 } else { 2048 };
-        let validated_cap = if is_subsecond {
-            SUBSECOND_VALIDATED_TX_BROADCAST_CAP
+        let (validated_cap, validated_tx_max_bytes) = if is_subsecond {
+            (
+                SUBSECOND_VALIDATED_TX_BROADCAST_CAP,
+                SUBSECOND_VALIDATED_TX_BROADCAST_MAX_BYTES,
+            )
         } else {
-            MAINNET_VALIDATED_TX_BROADCAST_CAP
+            (
+                MAINNET_VALIDATED_TX_BROADCAST_CAP,
+                MAINNET_VALIDATED_TX_BROADCAST_MAX_BYTES,
+            )
         };
         let (proposed_tx_tx, _) = tokio::sync::broadcast::channel::<ProposedTxEvent>(proposed_cap);
         let (validation_tx, _) = tokio::sync::broadcast::channel::<Arc<String>>(512);
         let (validated_tx_tx, _) =
             tokio::sync::broadcast::channel::<ValidatedTxStreamItem>(validated_cap);
+        let (validated_tx_evict_before, _) = watch::channel::<u64>(0);
         let (consensus_phase_tx, _) = tokio::sync::broadcast::channel::<Arc<String>>(128);
         let (server_status_tx, _) = tokio::sync::broadcast::channel::<Arc<String>>(64);
         let (manifest_tx, _) = tokio::sync::broadcast::channel::<Arc<String>>(128);
@@ -408,10 +458,92 @@ impl WsBroadcastChannels {
             proposed_tx_tx,
             validation_tx,
             validated_tx_tx,
+            validated_tx_retained_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            validated_tx_max_bytes,
+            validated_tx_published_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            validated_tx_evict_before,
             consensus_phase_tx,
             server_status_tx,
             manifest_tx,
         }
+    }
+
+    /// Returns the current cumulative published byte cursor and a watch receiver that
+    /// advances when retained bytes cross half the budget so slow subscribers are evicted
+    /// before the shared hard `Gap` backstop trips.
+    #[must_use]
+    pub(crate) fn subscribe_validated_tx_evict(&self) -> (u64, watch::Receiver<u64>) {
+        (
+            self.validated_tx_published_bytes.load(Ordering::Acquire),
+            self.validated_tx_evict_before.subscribe(),
+        )
+    }
+
+    /// Publishes a validated transaction event if doing so stays within `validated_tx_max_bytes`.
+    /// Returns `true` if published, or `false` (after emitting `ValidatedTxStreamItem::Gap`) if
+    /// the byte budget would be exceeded.
+    pub(crate) fn send_validated_tx_budgeted(
+        &self,
+        text: String,
+        accounts: Arc<[xrpl_crypto::AccountId]>,
+        books: Arc<[(xrpl_codec::Issue, xrpl_codec::Issue)]>,
+    ) -> bool {
+        let accounted_bytes = text
+            .len()
+            .saturating_add(
+                accounts
+                    .len()
+                    .saturating_mul(std::mem::size_of::<xrpl_crypto::AccountId>()),
+            )
+            .saturating_add(
+                books
+                    .len()
+                    .saturating_mul(std::mem::size_of::<(xrpl_codec::Issue, xrpl_codec::Issue)>()),
+            );
+        let mut cur = self.validated_tx_retained_bytes.load(Ordering::Acquire);
+        let queued_bytes = loop {
+            let next = cur.saturating_add(accounted_bytes);
+            if next > self.validated_tx_max_bytes {
+                let _ = self.validated_tx_tx.send(ValidatedTxStreamItem::Gap);
+                return false;
+            }
+            match self.validated_tx_retained_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break next,
+                Err(actual) => cur = actual,
+            }
+        };
+        let end_pos = self
+            .validated_tx_published_bytes
+            .fetch_add(accounted_bytes as u64, Ordering::AcqRel)
+            .saturating_add(accounted_bytes as u64);
+        let json = Arc::new(TrackedValidatedTxJson {
+            text,
+            accounted_bytes,
+            end_pos,
+            retained_bytes: Arc::clone(&self.validated_tx_retained_bytes),
+        });
+        let _ = self.validated_tx_tx.send(ValidatedTxStreamItem::Event {
+            json,
+            accounts,
+            books,
+        });
+        if queued_bytes >= self.validated_tx_max_bytes / 2 {
+            let threshold = end_pos.saturating_sub((self.validated_tx_max_bytes / 4) as u64);
+            self.validated_tx_evict_before.send_if_modified(|cur| {
+                if threshold > *cur {
+                    *cur = threshold;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        true
     }
 }
 
@@ -1385,6 +1517,12 @@ impl ValidatorHandle {
         self.ws_streams.validated_tx_tx.subscribe()
     }
 
+    /// Subscribes to proactive slow-consumer eviction watermarks for the validated-tx stream.
+    #[must_use]
+    pub(crate) fn subscribe_validated_tx_evict(&self) -> (u64, watch::Receiver<u64>) {
+        self.ws_streams.subscribe_validated_tx_evict()
+    }
+
     /// Subscribes to `consensusPhase` transitions (`consensus` stream).
     #[must_use]
     pub(crate) fn subscribe_consensus_phase(
@@ -1959,6 +2097,149 @@ mod tests {
         drop(held_permits);
         running.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn validated_tx_broadcast_enforces_byte_budget_and_emits_gap() {
+        let mainnet = WsBroadcastChannels::new_for_mode(false);
+        assert_eq!(
+            mainnet.validated_tx_max_bytes,
+            MAINNET_VALIDATED_TX_BROADCAST_MAX_BYTES
+        );
+        let subsec = WsBroadcastChannels::new_for_mode(true);
+        assert_eq!(
+            subsec.validated_tx_max_bytes,
+            SUBSECOND_VALIDATED_TX_BROADCAST_MAX_BYTES
+        );
+
+        for is_subsecond in [false, true] {
+            let mut ws = WsBroadcastChannels::new_for_mode(is_subsecond);
+            ws.validated_tx_max_bytes = 200 * 1024;
+            let mut sub = ws.validated_tx_tx.subscribe();
+            let accounts: Arc<[xrpl_crypto::AccountId]> = Arc::from([]);
+            let books: Arc<[(xrpl_codec::Issue, xrpl_codec::Issue)]> = Arc::from([]);
+
+            let mut published = 0usize;
+            let mut hit_gap = false;
+            for _ in 0..20 {
+                let payload = "x".repeat(40 * 1024);
+                let ok = ws.send_validated_tx_budgeted(
+                    payload,
+                    Arc::clone(&accounts),
+                    Arc::clone(&books),
+                );
+                assert!(
+                    ws.validated_tx_retained_bytes.load(Ordering::Acquire)
+                        <= ws.validated_tx_max_bytes,
+                    "retained bytes must never exceed validated_tx_max_bytes"
+                );
+                if ok {
+                    published += 1;
+                } else {
+                    hit_gap = true;
+                    break;
+                }
+            }
+            assert!(published >= 1);
+            assert!(
+                hit_gap,
+                "exceeding byte budget must return false and emit Gap"
+            );
+
+            let mut seen_events = 0usize;
+            let mut seen_gap = false;
+            while let Ok(item) = sub.try_recv() {
+                match item {
+                    ValidatedTxStreamItem::Event { .. } => seen_events += 1,
+                    ValidatedTxStreamItem::Gap => seen_gap = true,
+                }
+            }
+            assert_eq!(seen_events, published);
+            assert!(seen_gap);
+
+            // Dropping the channel + subscriber drops all ring-buffered items, returning bytes to 0.
+            let retained_counter = Arc::clone(&ws.validated_tx_retained_bytes);
+            drop(sub);
+            drop(ws);
+            assert_eq!(retained_counter.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn validated_tx_proactive_eviction_isolates_stalled_subscriber_without_gap() {
+        let mut ws = WsBroadcastChannels::new_for_mode(false);
+        ws.validated_tx_max_bytes = 200 * 1024;
+        let accounts: Arc<[xrpl_crypto::AccountId]> = Arc::from([]);
+        let books: Arc<[(xrpl_codec::Issue, xrpl_codec::Issue)]> = Arc::from([]);
+
+        let stalled_rx = ws.validated_tx_tx.subscribe();
+        let (stalled_pos, stalled_evict_rx) = ws.subscribe_validated_tx_evict();
+
+        let mut healthy_rx = ws.validated_tx_tx.subscribe();
+        let (mut healthy_pos, healthy_evict_rx) = ws.subscribe_validated_tx_evict();
+
+        // Publish 5 x 20 KiB = 100 KiB (50% of 200 KiB budget).
+        // Healthy subscriber drains every event; stalled subscriber reads nothing.
+        for _ in 0..5 {
+            let ok = ws.send_validated_tx_budgeted(
+                "x".repeat(20 * 1024),
+                Arc::clone(&accounts),
+                Arc::clone(&books),
+            );
+            assert!(ok, "publish below budget must succeed without Gap");
+            match healthy_rx.try_recv().expect("healthy must receive event") {
+                ValidatedTxStreamItem::Event { json, .. } => {
+                    healthy_pos = healthy_pos.max(json.end_pos());
+                }
+                ValidatedTxStreamItem::Gap => {
+                    panic!("healthy subscriber must never see Gap");
+                }
+            }
+            let evict_before = *healthy_evict_rx.borrow();
+            assert!(
+                healthy_pos >= evict_before,
+                "healthy consumed_pos ({healthy_pos}) must stay >= evict_before ({evict_before})"
+            );
+        }
+
+        // Retained bytes reached 50% (100 KiB), so evict_before must advance to
+        // end_pos - max_bytes/4 = 50 KiB > stalled_pos (0).
+        let evict_before = *stalled_evict_rx.borrow();
+        assert_eq!(evict_before, 50 * 1024);
+        assert!(
+            stalled_pos < evict_before,
+            "stalled subscriber ({stalled_pos}) must be below evict_before ({evict_before})"
+        );
+        assert!(
+            healthy_pos >= evict_before,
+            "healthy subscriber ({healthy_pos}) must remain >= evict_before ({evict_before})"
+        );
+
+        // Evicting (dropping) the stalled subscriber immediately frees its retained ring bytes.
+        drop(stalled_rx);
+        drop(stalled_evict_rx);
+        assert_eq!(ws.validated_tx_retained_bytes.load(Ordering::Acquire), 0);
+
+        // Continuing to publish well beyond the original 200 KiB budget never trips Gap
+        // for the healthy subscriber.
+        for _ in 0..10 {
+            let ok = ws.send_validated_tx_budgeted(
+                "y".repeat(20 * 1024),
+                Arc::clone(&accounts),
+                Arc::clone(&books),
+            );
+            assert!(ok, "healthy-only publishing must never trip Gap");
+            match healthy_rx.try_recv().expect("healthy must receive event") {
+                ValidatedTxStreamItem::Event { json, .. } => {
+                    healthy_pos = healthy_pos.max(json.end_pos());
+                }
+                ValidatedTxStreamItem::Gap => {
+                    panic!("healthy subscriber must never see Gap after stalled eviction");
+                }
+            }
+            let evict_before = *healthy_evict_rx.borrow();
+            assert!(healthy_pos >= evict_before);
+        }
     }
 }
 

@@ -1757,6 +1757,8 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
     let mut validated_tx_rx: Option<
         tokio::sync::broadcast::Receiver<crate::handle::ValidatedTxStreamItem>,
     > = None;
+    let mut validated_tx_evict_rx: Option<tokio::sync::watch::Receiver<u64>> = None;
+    let mut validated_tx_consumed_pos: u64 = 0;
     let mut consensus_rx: Option<tokio::sync::broadcast::Receiver<Arc<String>>> = None;
     let mut server_rx: Option<tokio::sync::broadcast::Receiver<Arc<String>>> = None;
     let mut manifest_rx: Option<tokio::sync::broadcast::Receiver<Arc<String>>> = None;
@@ -1774,6 +1776,18 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
     loop {
         tokio::select! {
             () = &mut idle_sleep => {
+                break;
+            }
+            evicted = async {
+                match validated_tx_evict_rx.as_mut() {
+                    Some(rx) => rx
+                        .wait_for(|&min| validated_tx_consumed_pos < min)
+                        .await
+                        .map(|_| ()),
+                    None => std::future::pending().await,
+                }
+            }, if validated_tx_evict_rx.is_some() => {
+                let _ = evicted;
                 break;
             }
             frame = ws_buf.next_frame(stream) => {
@@ -1845,8 +1859,13 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                             || !subs.books.is_empty();
                         if need_validated_txs && validated_tx_rx.is_none() {
                             validated_tx_rx = Some(handle.subscribe_validated_txs());
+                            let (init_pos, evict_rx) = handle.subscribe_validated_tx_evict();
+                            validated_tx_consumed_pos = init_pos;
+                            validated_tx_evict_rx = Some(evict_rx);
                         } else if !need_validated_txs && validated_tx_rx.is_some() {
                             validated_tx_rx = None;
+                            validated_tx_evict_rx = None;
+                            validated_tx_consumed_pos = 0;
                         }
                         if subs.consensus && consensus_rx.is_none() {
                             consensus_rx = Some(handle.subscribe_consensus_phase());
@@ -1868,20 +1887,45 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                             path_find_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
                         }
                         let bytes = serde_json::to_vec(&resp).unwrap_or_default();
-                        if write_ws_frame(stream, 0x01, &bytes).await.is_err() {
+                        if write_ws_frame_or_evict(
+                            stream,
+                            0x01,
+                            &bytes,
+                            &mut validated_tx_evict_rx,
+                            validated_tx_consumed_pos,
+                        )
+                        .await
+                        .is_err()
+                        {
                             break;
                         }
                     }
                     0x09 => {
                         // Ping -> Pong
-                        if write_ws_frame(stream, 0x0A, &payload).await.is_err() {
+                        if write_ws_frame_or_evict(
+                            stream,
+                            0x0A,
+                            &payload,
+                            &mut validated_tx_evict_rx,
+                            validated_tx_consumed_pos,
+                        )
+                        .await
+                        .is_err()
+                        {
                             break;
                         }
                     }
                     0x0A => {} // Pong
                     0x08 => {
                         // Close
-                        let _ = write_ws_frame(stream, 0x08, &[]).await;
+                        let _ = write_ws_frame_or_evict(
+                            stream,
+                            0x08,
+                            &[],
+                            &mut validated_tx_evict_rx,
+                            validated_tx_consumed_pos,
+                        )
+                        .await;
                         break;
                     }
                     _ => {}
@@ -1898,7 +1942,16 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                     if subs.ledger {
                         let event = build_ledger_closed_event(&tip);
                         let bytes = serde_json::to_vec(&event).unwrap_or_default();
-                        if write_ws_frame(stream, 0x01, &bytes).await.is_err() {
+                        if write_ws_frame_or_evict(
+                            stream,
+                            0x01,
+                            &bytes,
+                            &mut validated_tx_evict_rx,
+                            validated_tx_consumed_pos,
+                        )
+                        .await
+                        .is_err()
+                        {
                             break;
                         }
                     }
@@ -1939,7 +1992,15 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
             Some((pf_gen, pf_bytes)) = pf_rx.recv() => {
                 if active_path_find.is_some()
                     && pf_gen == path_find_gen
-                    && write_ws_frame(stream, 0x01, &pf_bytes).await.is_err()
+                    && write_ws_frame_or_evict(
+                        stream,
+                        0x01,
+                        &pf_bytes,
+                        &mut validated_tx_evict_rx,
+                        validated_tx_consumed_pos,
+                    )
+                    .await
+                    .is_err()
                 {
                     break;
                 }
@@ -1954,7 +2015,15 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                     Ok(ev) => {
                         if (subs.transactions_proposed
                             || ws_accounts_match(&ev.accounts, &subs.accounts_proposed))
-                            && write_ws_frame(stream, 0x01, ev.json.as_bytes()).await.is_err()
+                            && write_ws_frame_or_evict(
+                                stream,
+                                0x01,
+                                ev.json.as_bytes(),
+                                &mut validated_tx_evict_rx,
+                                validated_tx_consumed_pos,
+                            )
+                            .await
+                            .is_err()
                         {
                             break;
                         }
@@ -1971,7 +2040,16 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
             }, if validation_rx.is_some() => {
                 match val_ev {
                     Ok(json_text) => {
-                        if write_ws_frame(stream, 0x01, json_text.as_bytes()).await.is_err() {
+                        if write_ws_frame_or_evict(
+                            stream,
+                            0x01,
+                            json_text.as_bytes(),
+                            &mut validated_tx_evict_rx,
+                            validated_tx_consumed_pos,
+                        )
+                        .await
+                        .is_err()
+                        {
                             break;
                         }
                     }
@@ -1991,10 +2069,19 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                         accounts,
                         books,
                     }) => {
+                        validated_tx_consumed_pos = validated_tx_consumed_pos.max(json.end_pos());
                         if (subs.transactions
                             || ws_accounts_match(&accounts, &subs.accounts)
                             || ws_books_match(&books, &subs.books))
-                            && write_ws_frame(stream, 0x01, json.as_bytes()).await.is_err()
+                            && write_ws_frame_or_evict(
+                                stream,
+                                0x01,
+                                json.as_bytes(),
+                                &mut validated_tx_evict_rx,
+                                validated_tx_consumed_pos,
+                            )
+                            .await
+                            .is_err()
                         {
                             break;
                         }
@@ -2003,7 +2090,14 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                     | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         // Disconnect lagging or gap-affected validated-tx clients so watchers
                         // never silently miss a validated transaction.
-                        let _ = write_ws_frame(stream, 0x08, &[]).await;
+                        let _ = write_ws_frame_or_evict(
+                            stream,
+                            0x08,
+                            &[],
+                            &mut validated_tx_evict_rx,
+                            validated_tx_consumed_pos,
+                        )
+                        .await;
                         break;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -2017,7 +2111,16 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
             }, if consensus_rx.is_some() => {
                 match phase_ev {
                     Ok(json_text) => {
-                        if write_ws_frame(stream, 0x01, json_text.as_bytes()).await.is_err() {
+                        if write_ws_frame_or_evict(
+                            stream,
+                            0x01,
+                            json_text.as_bytes(),
+                            &mut validated_tx_evict_rx,
+                            validated_tx_consumed_pos,
+                        )
+                        .await
+                        .is_err()
+                        {
                             break;
                         }
                     }
@@ -2033,7 +2136,16 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
             }, if server_rx.is_some() => {
                 match srv_ev {
                     Ok(json_text) => {
-                        if write_ws_frame(stream, 0x01, json_text.as_bytes()).await.is_err() {
+                        if write_ws_frame_or_evict(
+                            stream,
+                            0x01,
+                            json_text.as_bytes(),
+                            &mut validated_tx_evict_rx,
+                            validated_tx_consumed_pos,
+                        )
+                        .await
+                        .is_err()
+                        {
                             break;
                         }
                     }
@@ -2049,7 +2161,16 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
             }, if manifest_rx.is_some() => {
                 match man_ev {
                     Ok(json_text) => {
-                        if write_ws_frame(stream, 0x01, json_text.as_bytes()).await.is_err() {
+                        if write_ws_frame_or_evict(
+                            stream,
+                            0x01,
+                            json_text.as_bytes(),
+                            &mut validated_tx_evict_rx,
+                            validated_tx_consumed_pos,
+                        )
+                        .await
+                        .is_err()
+                        {
                             break;
                         }
                     }
@@ -2837,6 +2958,30 @@ impl WsReadBuf {
                 ));
             }
         }
+    }
+}
+
+async fn write_ws_frame_or_evict(
+    stream: &mut TcpStream,
+    opcode: u8,
+    payload: &[u8],
+    evict_rx: &mut Option<tokio::sync::watch::Receiver<u64>>,
+    consumed_pos: u64,
+) -> std::io::Result<()> {
+    if let Some(rx) = evict_rx.as_mut() {
+        tokio::select! {
+            biased;
+            evicted = rx.wait_for(|&min| consumed_pos < min) => {
+                let _ = evicted;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "WS slow validated-tx consumer evicted",
+                ))
+            }
+            res = write_ws_frame(stream, opcode, payload) => res,
+        }
+    } else {
+        write_ws_frame(stream, opcode, payload).await
     }
 }
 
