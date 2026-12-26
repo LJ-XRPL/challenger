@@ -168,12 +168,8 @@ pub(crate) fn decode_and_preverify_submit(
     } else {
         ApplyFlags::NONE
     };
-    let preverified_rules = rules.and_then(|r| {
-        if xrpl_tx_engine::check_preflight_signatures(&tx_obj, apply_flags, &r) == TER::TesSuccess {
-            Some(r)
-        } else {
-            None
-        }
+    let preverified_rules = rules.filter(|r| {
+        xrpl_tx_engine::check_preflight_signatures(&tx_obj, apply_flags, r) == TER::TesSuccess
     });
 
     Ok(PreverifiedSubmit {
@@ -2979,6 +2975,7 @@ mod submit_multisigned_tests {
         }
 
         let node_key = [0x42u8; 33];
+        #[allow(clippy::type_complexity)]
         let mut cache: Option<((Hash256, u32, usize, u64), Arc<OpenView>)> = None;
         let local_clones = std::sync::atomic::AtomicUsize::new(0);
         let mut snapshot_for = |v: &OpenView| -> Arc<OpenView> {

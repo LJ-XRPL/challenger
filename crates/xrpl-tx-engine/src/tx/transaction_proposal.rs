@@ -458,6 +458,7 @@ mod tests {
     use xrpl_codec::{sign_transaction, STAmount, STArray};
     use xrpl_crypto::{AccountId, KeyType, PublicKey, SecretKey, Seed};
 
+    #[allow(clippy::type_complexity)]
     fn cosign_view() -> (
         OpenView,
         (AccountId, PublicKey, SecretKey),

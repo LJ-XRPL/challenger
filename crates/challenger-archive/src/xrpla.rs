@@ -503,6 +503,7 @@ impl<'a> XtcColumn<'a> {
 }
 
 /// Decodes `XTC1` columnar transaction page into canonical flat tx-page bytes.
+#[cfg(test)]
 fn decode_transaction_columns(data: &[u8]) -> Result<Vec<u8>, String> {
     decode_transaction_columns_with_limit(data, SECTION_MAX)
 }

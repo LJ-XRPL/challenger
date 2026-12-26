@@ -2072,6 +2072,7 @@ impl RecentTxCache {
     /// Inserts a validated ledger into the cache only if its sequence is within
     /// `RECENT_TX_CACHE_CAP` of `max_validated_seq` under the write lock, avoiding
     /// TOCTOU eviction when the validated tip advances concurrently.
+    #[allow(clippy::result_large_err)]
     pub(super) fn insert_if_recent_validated(
         &self,
         ledger_hash: Hash256,
