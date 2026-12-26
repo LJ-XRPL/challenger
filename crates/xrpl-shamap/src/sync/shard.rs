@@ -176,7 +176,7 @@ impl SyncShard {
     /// Returns [`SHAMapError::HashMismatch`] if a node's hash is not the hash
     /// its parent holds, and [`SHAMapError::InvalidState`] if a node is the
     /// root, belongs to another branch, or is a leaf of the wrong kind or
-    /// position. Nothing is linked from a node that returned an error.
+    /// position. On error, no nodes from the batch remain linked.
     pub fn apply(
         &mut self,
         mut nodes: Vec<(SHAMapNodeID, Vec<u8>)>,
@@ -188,6 +188,19 @@ impl SyncShard {
             ));
         }
         nodes.sort_by_key(|(id, _)| id.depth());
+        let snapshot = self.slot.clone();
+        let result = self.apply_batch(nodes, encoding);
+        if result.is_err() {
+            self.slot = snapshot;
+        }
+        result
+    }
+
+    fn apply_batch(
+        &mut self,
+        nodes: Vec<(SHAMapNodeID, Vec<u8>)>,
+        encoding: NodeEncoding,
+    ) -> Result<ShardApply, SHAMapError> {
         let mut out = ShardApply::default();
         let mut deferred: Vec<(SHAMapNodeID, Vec<u8>)> = Vec::new();
         for (id, bytes) in nodes {
