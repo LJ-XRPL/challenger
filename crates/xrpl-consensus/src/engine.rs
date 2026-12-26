@@ -1695,8 +1695,30 @@ impl ConsensusEngine {
     }
 
     fn check_ledger(&mut self, now_s: u32, now_mono_ms: u64, actions: &mut Vec<ConsensusAction>) {
-        let preferred = self.validation_tracker.get_preferred(&self.prev_ledger);
-        let mut net_lgr = preferred.map_or(self.prev_ledger_id, |(_, h)| h);
+        // Ignore any stale `get_preferred` candidate that conflicts with our irreversible
+        // `validated_seq` / `validated_hash` watermark (e.g., an older ancestor ledger whose
+        // validations lingered after fast-forward sync). Also inspect `raw_preferred` before
+        // filtering so an unacquired `prev_ledger_id` whose sequence is known via validations
+        // to conflict with `validated_seq` is cleanly abandoned instead of re-requested forever.
+        let raw_preferred = self.validation_tracker.get_preferred(&self.prev_ledger);
+        let prev_id_conflicts = self
+            .validation_tracker
+            .get_ledger(&self.prev_ledger_id)
+            .is_some_and(|h| self.conflicts_with_validated(self.prev_ledger_id, h.ledger_seq))
+            || raw_preferred.is_some_and(|(seq, hash)| {
+                hash == self.prev_ledger_id && self.conflicts_with_validated(hash, seq)
+            });
+        let fallback_lgr = if prev_id_conflicts
+            && !self
+                .conflicts_with_validated(self.prev_ledger.hash256(), self.prev_ledger.ledger_seq)
+        {
+            self.prev_ledger.hash256()
+        } else {
+            self.prev_ledger_id
+        };
+        let preferred =
+            raw_preferred.filter(|&(seq, hash)| !self.conflicts_with_validated(hash, seq));
+        let mut net_lgr = preferred.map_or(fallback_lgr, |(_, h)| h);
         let mut net_seq = preferred.map(|(s, _)| s);
 
         // When validation quorum is absent (or `get_preferred` only reflects a stale
@@ -1705,11 +1727,19 @@ impl ConsensusEngine {
         // proposing on. Never override a newer quorum-backed validation preference.
         let mut from_proposal_fallback = false;
         if let Some(proposal_lgr) = self.preferred_ledger_from_proposals(now_s) {
-            let proposal_seq = self
+            let proposal_header_seq = self
                 .validation_tracker
                 .get_ledger(&proposal_lgr)
                 .map(|h| h.ledger_seq);
-            let no_newer_validated = match (net_seq, proposal_seq) {
+            let proposal_pref_seq =
+                raw_preferred.and_then(|(s, h)| (h == proposal_lgr).then_some(s));
+            let proposal_conflicts = proposal_header_seq
+                .is_some_and(|p_seq| self.conflicts_with_validated(proposal_lgr, p_seq))
+                || proposal_pref_seq
+                    .is_some_and(|p_seq| self.conflicts_with_validated(proposal_lgr, p_seq));
+            let proposal_seq = proposal_header_seq.or(proposal_pref_seq);
+            let no_newer_validated = !proposal_conflicts
+                && match (net_seq, proposal_seq) {
                 (Some(v_seq), Some(p_seq)) => p_seq > v_seq && p_seq > self.validated_seq,
                 (Some(v_seq), None) => {
                     // Use the unknown-ledger proposal fallback only when validation quorum
@@ -1726,7 +1756,14 @@ impl ConsensusEngine {
                             .get_nodes_after(&self.prev_ledger, &self.prev_ledger_id)
                             == 0
                 }
-                (None, _) => true,
+                (None, _) => {
+                    // Do not cancel an active unacquired target (`net_lgr != prev_ledger`)
+                    // in favor of an unknown-sequence proposal hash; only allow when we are
+                    // already on `prev_ledger` or the proposal target is known to advance past
+                    // `validated_seq`.
+                    net_lgr == self.prev_ledger.hash256()
+                        || proposal_seq.is_some_and(|p_seq| p_seq > self.validated_seq)
+                }
             };
             if no_newer_validated {
                 from_proposal_fallback = proposal_lgr != self.prev_ledger_id;
@@ -5584,5 +5621,85 @@ mod tests {
                 "restarted proposers must be counted by preferred_ledger_from_proposals (bow_out={prior_bow_out})"
             );
         }
+    }
+
+    #[test]
+    fn check_ledger_ignores_stale_preferred_below_validated_seq_and_exits_wrong_ledger() {
+        let keys: Vec<_> = (0..5)
+            .map(|i| make_key(&format!("stale-pref-{i}")))
+            .collect();
+        let now_s = 2_000u32;
+        let mut l10 = make_genesis();
+        l10.ledger_seq = 10;
+        l10.close_time = now_s;
+        l10.validated = true;
+        l10.hash = xrpl_crypto::sha512_half(b"stale-pref-l10");
+
+        let mut engine = ConsensusEngine::new(
+            ConsensusConfig {
+                validator_keys: Some(keys[0].clone()),
+                parms: ConsensusParms::rippled_modern(),
+                trusted_unl: keys.iter().map(|(pk, _)| *pk).collect(),
+                proposing: true,
+                require_trusted_proposals: true,
+                validation_cookie: 77,
+                quorum_override: None,
+            },
+            l10.clone(),
+            now_s,
+            0,
+        );
+        let _ = engine.start_round(now_s, 1_000, l10.hash256(), l10.clone(), &[], true);
+        assert_eq!(engine.validated_seq, 10);
+
+        // Register a stale older ledger (seq 5) and populate trusted validations for it so
+        // `validation_tracker.get_preferred(&l10)` returns `Some((5, l5.hash256()))`.
+        let mut l5 = make_genesis();
+        l5.ledger_seq = 5;
+        l5.close_time = now_s - 20;
+        l5.hash = xrpl_crypto::sha512_half(b"stale-pref-l5");
+        engine.validation_tracker.register_ledger_header(l5.clone());
+        for (idx, (pk, sk)) in keys.iter().enumerate().skip(1) {
+            let mut v = SignedValidation::build_and_sign(
+                &ValidationPayload {
+                    ledger_seq: 5,
+                    ledger_hash: l5.hash256(),
+                    signing_time: now_s - 1,
+                    is_full: true,
+                    consensus_hash: None,
+                    close_time: Some(l5.close_time),
+                    cookie: Some(idx as u64 + 1),
+                    validated_hash: None,
+                    load_fee: None,
+                    server_version: None,
+                    base_fee_drops: None,
+                    reserve_base_drops: None,
+                    reserve_increment_drops: None,
+                    amendments: None,
+                },
+                pk,
+                sk,
+            )
+            .unwrap();
+            v.seen_time = now_s;
+            let _ = engine.validation_tracker.add(now_s, v);
+        }
+        assert_eq!(
+            engine.validation_tracker.get_preferred(&l10),
+            Some((5, l5.hash256())),
+            "test setup requires get_preferred to return the stale seq=5 ledger"
+        );
+
+        // Put engine into WrongLedger while already holding validated l10.
+        engine.mode = ConsensusMode::WrongLedger;
+        let mut actions = Vec::new();
+        engine.check_ledger(now_s, 2_000, &mut actions);
+
+        // check_ledger must ignore stale seq=5 (< validated_seq=10) and exit WrongLedger onto l10.
+        assert_eq!(engine.mode, ConsensusMode::SwitchedLedger);
+        assert_eq!(engine.prev_ledger_id(), l10.hash256());
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, ConsensusAction::SwitchedLedger(h) if h.ledger_seq == 10)));
     }
 }
