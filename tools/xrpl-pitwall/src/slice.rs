@@ -10,7 +10,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use tracing::{info, warn};
-use xrpl_codec::{deserialize, deserialize_with_options, sf, STObject, TransactionType};
+use xrpl_codec::{
+    deserialize, deserialize_with_options, sf, LedgerEntryType, STObject, TransactionType,
+};
 use xrpl_crypto::Hash256;
 use xrpl_shamap::{LedgerHeader, SHAMap, SHAMapKind};
 use xrpl_tx_engine::amendments::{read_enabled_amendments, retired_amendment_ids, Rules};
@@ -289,8 +291,7 @@ impl PitwallReplayer {
             if let Some(Some(nunl_bytes)) = ledger_state.get(&nunl_key) {
                 let mut pre = BTreeMap::new();
                 pre.insert(nunl_key, nunl_bytes.clone());
-                let (mut nunl_view, _) =
-                    build_tx_view(&parent, seq, 0, &pre, rules.clone(), fees)?;
+                let (mut nunl_view, _) = build_tx_view(&parent, seq, 0, &pre, rules.clone(), fees)?;
                 xrpl_tx_engine::update_negative_unl(&mut nunl_view)?;
                 let updated = nunl_view
                     .state_map()
@@ -417,6 +418,30 @@ impl PitwallReplayer {
                 }
             }
 
+            // Walk `PreviousPageMin` links from any `NFTokenPage` already seeded via metadata
+            // (e.g. a Batch where inner tx #1 modified page N while inner tx #2 failed reserve
+            // trying to split page N-1). Without this, `succ()` can skip missing earlier pages
+            // and land directly on the already-probed seeded page N.
+            const MAX_NFTOKEN_PAGE_WALK_PER_TX: usize = 4096;
+            let mut prev_page_walk_remaining = MAX_NFTOKEN_PAGE_WALK_PER_TX;
+            let mut seed_prev_pages: Vec<Hash256> = Vec::new();
+            for bytes in tx_pre_state.values() {
+                collect_prev_page_min(bytes, &probed, &mut seed_prev_pages);
+            }
+            if !seed_prev_pages.is_empty() {
+                self.walk_nftoken_prev_pages(
+                    parent_seq,
+                    BATCH_CONCURRENCY,
+                    seed_prev_pages,
+                    &mut prev_page_walk_remaining,
+                    &mut probed,
+                    &mut ledger_state,
+                    &mut tx_pre_state,
+                    &mut rpc_entry_fetches,
+                )
+                .await?;
+            }
+
             // Lazy read-tracking discovery loop: converge on the exact minimal pre-state slice.
             for pass in 0..128 {
                 let (mut view, tracker) = build_tx_view(
@@ -451,13 +476,7 @@ impl PitwallReplayer {
                     probed.insert(key);
                     match ledger_state.get(&key) {
                         Some(Some(bytes)) => {
-                            if let Ok(sle) = deserialize(bytes) {
-                                if let Some(prev) = sle.get_h256(&sf::PREVIOUS_PAGE_MIN) {
-                                    if !probed.contains(&prev) {
-                                        next_prev_pages.push(prev);
-                                    }
-                                }
-                            }
+                            collect_prev_page_min(bytes, &probed, &mut next_prev_pages);
                             tx_pre_state.insert(key, bytes.clone());
                         }
                         Some(None) => {}
@@ -476,62 +495,23 @@ impl PitwallReplayer {
                             // If we fetched an NFTokenPage that links to an earlier page via
                             // `PreviousPageMin`, walk the chain so range-lookup `succ()` finds
                             // NFTs stored on non-tail pages.
-                            if let Ok(sle) = deserialize(&bytes) {
-                                if let Some(prev) = sle.get_h256(&sf::PREVIOUS_PAGE_MIN) {
-                                    if !probed.contains(&prev) {
-                                        next_prev_pages.push(prev);
-                                    }
-                                }
-                            }
+                            collect_prev_page_min(&bytes, &probed, &mut next_prev_pages);
                             tx_pre_state.insert(k, bytes);
                         }
                     }
                 }
-                while !next_prev_pages.is_empty() {
-                    let batch: Vec<Hash256> = next_prev_pages
-                        .drain(..)
-                        .filter(|k| probed.insert(*k))
-                        .collect();
-                    if batch.is_empty() {
-                        break;
-                    }
-                    let mut rpc_batch = Vec::new();
-                    for k in batch {
-                        match ledger_state.get(&k) {
-                            Some(Some(bytes)) => {
-                                if let Ok(sle) = deserialize(bytes) {
-                                    if let Some(prev) = sle.get_h256(&sf::PREVIOUS_PAGE_MIN) {
-                                        if !probed.contains(&prev) {
-                                            next_prev_pages.push(prev);
-                                        }
-                                    }
-                                }
-                                tx_pre_state.insert(k, bytes.clone());
-                            }
-                            Some(None) => {}
-                            None => rpc_batch.push(k),
-                        }
-                    }
-                    if !rpc_batch.is_empty() {
-                        let fetched = self
-                            .rpc
-                            .ledger_entries_binary_batch(parent_seq, &rpc_batch, BATCH_CONCURRENCY)
-                            .await?;
-                        rpc_entry_fetches += fetched.len();
-                        for (k, v) in fetched {
-                            ledger_state.insert(k, v.clone());
-                            if let Some(bytes) = v {
-                                if let Ok(sle) = deserialize(&bytes) {
-                                    if let Some(prev) = sle.get_h256(&sf::PREVIOUS_PAGE_MIN) {
-                                        if !probed.contains(&prev) {
-                                            next_prev_pages.push(prev);
-                                        }
-                                    }
-                                }
-                                tx_pre_state.insert(k, bytes);
-                            }
-                        }
-                    }
+                if !next_prev_pages.is_empty() {
+                    self.walk_nftoken_prev_pages(
+                        parent_seq,
+                        BATCH_CONCURRENCY,
+                        next_prev_pages,
+                        &mut prev_page_walk_remaining,
+                        &mut probed,
+                        &mut ledger_state,
+                        &mut tx_pre_state,
+                        &mut rpc_entry_fetches,
+                    )
+                    .await?;
                 }
             }
 
@@ -769,10 +749,12 @@ impl PitwallReplayer {
                                 break;
                             }
                             let mut to_fetch = Vec::new();
+                            let mut next_prev_pages = Vec::new();
                             for k in missing {
                                 probed.insert(k);
                                 match ledger_state.get(&k) {
                                     Some(Some(bytes)) => {
+                                        collect_prev_page_min(bytes, &probed, &mut next_prev_pages);
                                         tx_pre_state.insert(k, bytes.clone());
                                     }
                                     Some(None) => {}
@@ -792,9 +774,27 @@ impl PitwallReplayer {
                                 for (k, v) in more {
                                     ledger_state.insert(k, v.clone());
                                     if let Some(bytes) = v {
+                                        collect_prev_page_min(
+                                            &bytes,
+                                            &probed,
+                                            &mut next_prev_pages,
+                                        );
                                         tx_pre_state.insert(k, bytes);
                                     }
                                 }
+                            }
+                            if !next_prev_pages.is_empty() {
+                                self.walk_nftoken_prev_pages(
+                                    parent_seq,
+                                    BATCH_CONCURRENCY,
+                                    next_prev_pages,
+                                    &mut prev_page_walk_remaining,
+                                    &mut probed,
+                                    &mut ledger_state,
+                                    &mut tx_pre_state,
+                                    &mut rpc_entry_fetches,
+                                )
+                                .await?;
                             }
                         }
                         repro.pre_state = tx_pre_state
@@ -908,10 +908,83 @@ impl PitwallReplayer {
         })
     }
 
+    /// Walks `PreviousPageMin` links of `NFTokenPage` entries so `succ()` range lookups in
+    /// sparse pre-state views never skip over earlier pages that were not touched by metadata.
+    #[allow(clippy::too_many_arguments)]
+    async fn walk_nftoken_prev_pages(
+        &self,
+        parent_seq: u32,
+        batch_concurrency: usize,
+        mut next_prev_pages: Vec<Hash256>,
+        remaining_budget: &mut usize,
+        probed: &mut BTreeSet<Hash256>,
+        ledger_state: &mut HashMap<Hash256, Option<Vec<u8>>>,
+        tx_pre_state: &mut BTreeMap<Hash256, Vec<u8>>,
+        rpc_entry_fetches: &mut usize,
+    ) -> Result<(), PitwallError> {
+        let chunk_size = batch_concurrency.max(1) * 4;
+        while !next_prev_pages.is_empty() {
+            let batch: Vec<Hash256> = next_prev_pages
+                .drain(..)
+                .filter(|k| probed.insert(*k))
+                .collect();
+            if batch.is_empty() {
+                break;
+            }
+            if batch.len() > *remaining_budget {
+                return Err(PitwallError::Rpc(format!(
+                    "NFTokenPage PreviousPageMin walk exceeded per-tx page budget (need {}, remaining {})",
+                    batch.len(),
+                    *remaining_budget
+                )));
+            }
+            *remaining_budget -= batch.len();
+
+            let mut rpc_batch = Vec::new();
+            for k in batch {
+                match ledger_state.get(&k) {
+                    Some(Some(bytes)) => {
+                        collect_prev_page_min(bytes, probed, &mut next_prev_pages);
+                        tx_pre_state.insert(k, bytes.clone());
+                    }
+                    Some(None) => {}
+                    None => rpc_batch.push(k),
+                }
+            }
+            for chunk in rpc_batch.chunks(chunk_size) {
+                let fetched = self
+                    .rpc
+                    .ledger_entries_binary_batch(parent_seq, chunk, batch_concurrency)
+                    .await?;
+                *rpc_entry_fetches += fetched.len();
+                for (k, v) in fetched {
+                    ledger_state.insert(k, v.clone());
+                    if let Some(bytes) = v {
+                        collect_prev_page_min(&bytes, probed, &mut next_prev_pages);
+                        tx_pre_state.insert(k, bytes);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Replays a single already-fetched [`RippledTx`] helper (exposes `rpc` reference).
     #[must_use]
     pub fn rpc(&self) -> &RippledRpcClient {
         &self.rpc
+    }
+}
+
+fn collect_prev_page_min(bytes: &[u8], probed: &BTreeSet<Hash256>, out: &mut Vec<Hash256>) {
+    if let Ok(sle) = deserialize(bytes) {
+        if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::NFTokenPage.as_u16()) {
+            if let Some(prev) = sle.get_h256(&sf::PREVIOUS_PAGE_MIN) {
+                if !probed.contains(&prev) {
+                    out.push(prev);
+                }
+            }
+        }
     }
 }
 
@@ -1166,5 +1239,39 @@ mod tests {
     fn parse_amendments_list_rejects_bad_hex_or_length() {
         assert!(parse_amendments_list("deadbeef\n").is_err());
         assert!(parse_amendments_list(&format!("{}\n", "Z".repeat(64))).is_err());
+    }
+
+    #[test]
+    fn collect_prev_page_min_extracts_unprobed_link() {
+        let prev = Hash256([0xAB; 32]);
+        let mut page = STObject::new();
+        page.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::NFTokenPage.as_u16())
+            .unwrap();
+        page.set_h256(sf::PREVIOUS_PAGE_MIN, prev).unwrap();
+        let bytes = xrpl_codec::serialize(&page).unwrap();
+
+        let mut probed = BTreeSet::new();
+        let mut out = Vec::new();
+        collect_prev_page_min(&bytes, &probed, &mut out);
+        assert_eq!(out, vec![prev]);
+
+        // Already-probed keys are not queued again.
+        probed.insert(prev);
+        out.clear();
+        collect_prev_page_min(&bytes, &probed, &mut out);
+        assert!(out.is_empty());
+
+        // Non-NFTokenPage entries are ignored even if malformed with PreviousPageMin.
+        let mut non_nft = STObject::new();
+        non_nft
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        non_nft
+            .set_h256(sf::PREVIOUS_PAGE_MIN, Hash256([0xCD; 32]))
+            .unwrap();
+        let non_nft_bytes = xrpl_codec::serialize(&non_nft).unwrap();
+        out.clear();
+        collect_prev_page_min(&non_nft_bytes, &BTreeSet::new(), &mut out);
+        assert!(out.is_empty());
     }
 }
