@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::shard::{
-    DetachedBranch, DetachedSync, NodeEncoding, SealError, SealedBranch, SyncShard,
+    DetachedBranch, DetachedSync, NodeEncoding, SealError, SealedBranch, ShardApply, SyncShard,
 };
 use crate::error::SHAMapError;
 use crate::map::SHAMap;
@@ -567,5 +567,173 @@ fn verify_deep_agrees_with_a_map_built_by_insert() {
     assert!(matches!(
         partial.verify_deep(),
         Err(SHAMapError::MissingNode { .. })
+    ));
+}
+
+#[test]
+fn apply_rolls_back_valid_node_when_later_node_has_hash_mismatch() {
+    let full = tree(&[key(3, 1), key(7, 2)]);
+    let other = tree(&[key(3, 9), key(7, 2)]);
+    let nodes = wire_nodes(&full);
+    let wrong = wire_nodes(&other);
+    let mut detached = detach(&full, &nodes);
+    let mut three = owned(&mut detached, 3);
+
+    let id_1 = SHAMapNodeID::root().child(3).unwrap();
+    let expected_hash = three.expected_hash();
+    let valid_wire = nodes[&id_1].clone();
+    let corrupt_wire = wrong[&id_1].clone();
+
+    // Peer sends the valid missing node followed by a corrupt node in the same batch.
+    let err = three.apply(
+        vec![(id_1, valid_wire.clone()), (id_1, corrupt_wire)],
+        NodeEncoding::Wire,
+    );
+    assert!(matches!(err, Err(SHAMapError::HashMismatch { .. })));
+    assert!(!three.has_failed());
+    assert!(!three.is_complete());
+    assert_eq!(
+        three.frontier(16, None).missing,
+        vec![(id_1, expected_hash)],
+        "failed apply must not leave earlier nodes from the batch linked"
+    );
+
+    // Subsequent honest retry must apply the node and allow sealing.
+    let applied = three
+        .apply(vec![(id_1, valid_wire)], NodeEncoding::Wire)
+        .unwrap();
+    assert_eq!(
+        applied,
+        ShardApply {
+            applied: 1,
+            duplicates: 0,
+            orphaned: 0,
+            rejected: 0,
+        }
+    );
+    assert!(three.is_complete());
+    assert!(three.seal().is_ok());
+}
+
+#[test]
+fn apply_rolls_back_cow_inner_mutations_on_hash_mismatch() {
+    let full = tree(&[key(3, 1), key(3, 2), key(7, 3)]);
+    let other = tree(&[key(3, 9), key(3, 10), key(7, 3)]);
+    let nodes = wire_nodes(&full);
+    let wrong = wire_nodes(&other);
+    let mut detached = detach(&full, &nodes);
+    let mut three = owned(&mut detached, 3);
+
+    let top = SHAMapNodeID::root().child(3).unwrap();
+    three
+        .apply(vec![(top, nodes[&top].clone())], NodeEncoding::Wire)
+        .unwrap();
+    let missing_before = three.frontier(16, None).missing;
+    assert_eq!(missing_before.len(), 2);
+
+    let (id_a, _) = missing_before[0];
+    let (id_b, _) = missing_before[1];
+    let valid_a = nodes[&id_a].clone();
+    let valid_b = nodes[&id_b].clone();
+    // Any well-formed wire node whose hash differs from id_b's expected hash.
+    let corrupt_b = wrong[&top].clone();
+
+    let err = three.apply(
+        vec![(id_a, valid_a.clone()), (id_b, corrupt_b)],
+        NodeEncoding::Wire,
+    );
+    assert!(matches!(err, Err(SHAMapError::HashMismatch { .. })));
+    assert!(!three.has_failed());
+    assert!(!three.is_complete());
+    assert_eq!(
+        three.frontier(16, None).missing,
+        missing_before,
+        "CoW inner-node mutation from id_a must be rolled back when id_b fails"
+    );
+
+    let applied = three
+        .apply(vec![(id_a, valid_a), (id_b, valid_b)], NodeEncoding::Wire)
+        .unwrap();
+    assert_eq!(
+        applied,
+        ShardApply {
+            applied: 2,
+            duplicates: 0,
+            orphaned: 0,
+            rejected: 0,
+        }
+    );
+    assert!(three.is_complete());
+    assert!(three.seal().is_ok());
+}
+
+#[test]
+fn apply_rolls_back_slot_but_preserves_failed_latch_on_structural_corruption() {
+    let full = tree(&[key(3, 1), key(9, 2)]);
+    let nodes = wire_nodes(&full);
+    let leaf_id = SHAMapNodeID::root().child(3).unwrap();
+    let leaf_wire = nodes[&leaf_id].clone();
+    let leaf_hash = {
+        let mut d = detach(&full, &nodes);
+        owned(&mut d, 3).expected_hash()
+    };
+    let leaf_sub_branch = select_branch(1, &key(3, 1));
+    let wrong_sub_branch = (leaf_sub_branch + 1) % 16;
+
+    // Craft a depth-1 inner node under branch 3 that commits `leaf_hash` at both its
+    // true sub-branch and a mismatched sub-branch.
+    let mut inner_children = [[0u8; 32]; BRANCH_FACTOR];
+    inner_children[leaf_sub_branch as usize] = leaf_hash;
+    inner_children[wrong_sub_branch as usize] = leaf_hash;
+    let inner_hash = compute_inner_hash(&inner_children);
+    let mut inner_wire = Vec::new();
+    for (idx, h) in inner_children.iter().enumerate() {
+        if *h != [0u8; 32] {
+            inner_wire.extend_from_slice(h);
+            inner_wire.push(idx as u8);
+        }
+    }
+    inner_wire.push(WIRE_TYPE_COMPRESSED_INNER);
+
+    let mut root_children = [[0u8; 32]; BRANCH_FACTOR];
+    root_children[3] = inner_hash;
+    let root_hash = compute_inner_hash(&root_children);
+    let mut root_wire = inner_hash.to_vec();
+    root_wire.push(3);
+    root_wire.push(WIRE_TYPE_COMPRESSED_INNER);
+
+    let mut sync = SHAMap::new_syncing(SHAMapKind::State, root_hash);
+    sync.add_root_node_wire(&root_wire).unwrap();
+    let mut detached = sync.detach_for_sync(None).unwrap();
+    let mut three = owned(&mut detached, 3);
+
+    let top_id = SHAMapNodeID::root().child(3).unwrap();
+    let good_child = top_id.child(leaf_sub_branch).unwrap();
+    let bad_child = top_id.child(wrong_sub_branch).unwrap();
+
+    // Valid inner + valid leaf followed by structurally corrupt (prefix-mismatched) leaf.
+    let err = three.apply(
+        vec![
+            (top_id, inner_wire),
+            (good_child, leaf_wire.clone()),
+            (bad_child, leaf_wire),
+        ],
+        NodeEncoding::Wire,
+    );
+    assert!(
+        matches!(err, Err(SHAMapError::InvalidState(msg)) if msg.contains("prefix")),
+        "{err:?}"
+    );
+    assert!(
+        three.has_failed(),
+        "structural corruption must remain latched"
+    );
+    assert!(
+        matches!(three.slot_mut(), BranchSlot::Unloaded(_)),
+        "slot must be rolled back to unloaded"
+    );
+    assert!(matches!(
+        three.apply(Vec::new(), NodeEncoding::Wire),
+        Err(SHAMapError::InvalidState(_))
     ));
 }
