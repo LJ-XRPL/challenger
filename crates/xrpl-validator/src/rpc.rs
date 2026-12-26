@@ -570,6 +570,7 @@ impl TelemetryHttpCache {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_http_connection(
     mut stream: TcpStream,
     handle: ValidatorHandle,

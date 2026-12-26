@@ -1121,7 +1121,7 @@ impl ValidatorConfig {
             .map_or(15_000, |p| p.ledger_idle_interval_ms);
         let enforce_resolution_idle_floor = consensus_parms_override
             .as_ref()
-            .map_or(true, |p| p.enforce_resolution_idle_floor);
+            .is_none_or(|p| p.enforce_resolution_idle_floor);
 
         Ok(Self {
             rpc_addr,

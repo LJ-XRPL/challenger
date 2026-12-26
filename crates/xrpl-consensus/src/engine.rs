@@ -4577,11 +4577,11 @@ mod tests {
             "online partition should advance unvalidated ledgers"
         );
         // Watermark MUST remain bounded at <= pre_partition_val_seq + 2 (sub-second cap = 4).
-        for i in 0..3 {
+        for (i, signed_seq) in max_signed_seq.iter().enumerate().take(3) {
             assert!(
-                max_signed_seq[i] <= pre_partition_val_seq + 2,
+                *signed_seq <= pre_partition_val_seq + 2,
                 "node {i} watermark {} exceeded cap {}",
-                max_signed_seq[i],
+                signed_seq,
                 pre_partition_val_seq + 2
             );
         }
@@ -4775,7 +4775,7 @@ mod tests {
         let fake_hash = fake_same_seq.hash256();
 
         let empty_tx = TxSet::new().id();
-        for &(ref pk, ref sk) in &keys[1..=3] {
+        for (pk, sk) in &keys[1..=3] {
             let prop = Proposal::new_initial(pk.node_id(), fake_hash, empty_tx, start_s, start_s);
             let signed = PeerProposal::sign_new(prop, pk, sk).unwrap();
             let _ = engine.peer_proposal(start_s, signed).unwrap();
@@ -4939,7 +4939,7 @@ mod tests {
         assert_eq!(engine.mode(), ConsensusMode::Proposing);
 
         // Give l10 full validation quorum from 4/5 validators.
-        for &(ref pk, ref sk) in &keys[1..5] {
+        for (pk, sk) in &keys[1..5] {
             let mut val = SignedValidation::build_and_sign(
                 &ValidationPayload {
                     ledger_seq: 10,
@@ -4969,7 +4969,7 @@ mod tests {
         let unknown_old_hash = Hash256(xrpl_crypto::sha512_half(b"replay-guard-old-unknown"));
 
         // 1. Legitimate current-round proposals on l10 from peers 1..=3.
-        for &(ref pk, ref sk) in &keys[1..=3] {
+        for (pk, sk) in &keys[1..=3] {
             let prop =
                 Proposal::new_initial(pk.node_id(), l10.hash256(), empty_tx, start_s, start_s);
             let signed = PeerProposal::sign_new(prop, pk, sk).unwrap();
@@ -4979,7 +4979,7 @@ mod tests {
         // 2. Attacker replays 3 proposals on an unknown ledger with `close_time == 0`
         //    and with an older `close_time` (`start_s - 30`) at `now_s = start_s + 2`.
         let replay_now = start_s + 2;
-        for &(ref pk, ref sk) in &keys[1..=3] {
+        for (pk, sk) in &keys[1..=3] {
             let zero_ct =
                 Proposal::new_initial(pk.node_id(), unknown_old_hash, empty_tx, 0, replay_now);
             let signed_zero = PeerProposal::sign_new(zero_ct, pk, sk).unwrap();
@@ -5022,7 +5022,7 @@ mod tests {
             0,
         );
         let _ = fresh_engine.start_round(start_s, 1_000, l10.hash256(), l10.clone(), &[], true);
-        for &(ref pk, ref sk) in &keys[1..5] {
+        for (pk, sk) in &keys[1..5] {
             let mut val = SignedValidation::build_and_sign(
                 &ValidationPayload {
                     ledger_seq: 10,
@@ -5047,7 +5047,7 @@ mod tests {
             val.seen_time = start_s;
             let _ = fresh_engine.peer_validation(start_s, val).unwrap();
         }
-        for &(ref pk, ref sk) in &keys[1..=3] {
+        for (pk, sk) in &keys[1..=3] {
             let prop = Proposal::new_initial(
                 pk.node_id(),
                 unknown_old_hash,

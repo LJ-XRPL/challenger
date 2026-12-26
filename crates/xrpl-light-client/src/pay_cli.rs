@@ -794,6 +794,9 @@ mod tests {
         }
     }
 
+    // `HOME_LOCK` must cover the whole test: it serialises tests that rewrite `$HOME`, and the
+    // test runs on a current-thread runtime, so the guard never moves between threads.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn pay_init_refuses_overwrite_without_force_and_backs_up_with_force() {
         let _lock = HOME_LOCK.lock().unwrap();
@@ -919,17 +922,19 @@ mod tests {
             err.contains("500"),
             "error must include LastLedgerSequence: {err}"
         );
-        let reqs = recorded.lock().unwrap();
-        assert!(
-            reqs.iter()
-                .any(|r| r.contains("\"method\":\"submit\"") && r.contains(&tx_blob)),
-            "mock should have received submit request"
-        );
-        assert!(
-            reqs.iter()
-                .any(|r| r.contains("\"method\":\"tx\"") && r.contains(&tx_hash)),
-            "pay send should have polled tx after ambiguous submit error"
-        );
+        {
+            let reqs = recorded.lock().unwrap();
+            assert!(
+                reqs.iter()
+                    .any(|r| r.contains("\"method\":\"submit\"") && r.contains(&tx_blob)),
+                "mock should have received submit request"
+            );
+            assert!(
+                reqs.iter()
+                    .any(|r| r.contains("\"method\":\"tx\"") && r.contains(&tx_hash)),
+                "pay send should have polled tx after ambiguous submit error"
+            );
+        }
 
         // Case 2: Mock RPC drops `submit` without responding, then returns a locally verified
         // tesSUCCESS proof on the `tx` poll -> must succeed instead of failing.

@@ -181,6 +181,8 @@ async fn run_ws_tx_worker(
                 // Reset continuity and clear only gaps from at or before this Idle generation,
                 // preserving any genuine newer gap signaled after a new subscriber joined.
                 last_emitted_seq = None;
+                // `try_update` (the non-deprecated name) is only stable since 1.95; MSRV is 1.89.
+                #[allow(deprecated)]
                 let _ = pending_gap.fetch_update(Ordering::AcqRel, Ordering::Acquire, |g| {
                     (g != 0 && g <= idle_gen).then_some(0)
                 });
@@ -960,6 +962,7 @@ impl BoundedEventQueue {
         self.try_push_back(ev).is_ok()
     }
 
+    #[allow(clippy::result_large_err)]
     fn try_push_back(&mut self, ev: OverlayEvent) -> Result<(), OverlayEvent> {
         let bytes = estimate_overlay_event_bytes(&ev);
         if self.items.len() >= self.max_items
@@ -1006,6 +1009,7 @@ pub(crate) struct NodeRuntime {
     pub(crate) ledger_mgr: LedgerManager,
     pub(crate) engine: ConsensusEngine,
     pub(crate) open_view: OpenView,
+    #[allow(clippy::type_complexity)]
     pub(crate) open_view_snapshot_cache:
         Option<((Hash256, u32, usize, u64), Arc<xrpl_tx_engine::OpenView>)>,
     sync: SyncEngine,
@@ -6418,7 +6422,7 @@ mod tests {
     #[tokio::test]
     async fn share_disputed_tx_suppresses_already_seen_tx() {
         let mut rt = build_test_runtime(false).await;
-        let db_dir = rt.cfg.resolved_node_db_path.clone();
+        let _db_dir = rt.cfg.resolved_node_db_path.clone();
 
         // Connect one peer so any outbound mtTRANSACTION broadcast increments overlay_tx_counts.
         let (peer_pk, peer_sk) = Seed::from_passphrase("share-disputed-peer")
@@ -7633,7 +7637,7 @@ mod tests {
     #[tokio::test]
     async fn deferred_rebroadcast_retries_after_zero_peer_outage_then_fires_once() {
         let mut rt = build_test_runtime(false).await;
-        let db_dir = rt.cfg.resolved_node_db_path.clone();
+        let _db_dir = rt.cfg.resolved_node_db_path.clone();
 
         let dst = Seed::from_passphrase("dst-deferred-retry")
             .derive_account_keypair(KeyType::Secp256k1)
@@ -8192,10 +8196,12 @@ mod tests {
     #[tokio::test]
     async fn adaptive_cutover_latches_only_at_new_open_round() {
         let mut rt = build_test_runtime(true).await;
-        let mut parms = ConsensusParms::default();
-        parms.tx_cutover_before_close_ms = 95;
-        parms.ledger_idle_interval_ms = 10_000;
-        parms.ledger_min_close_ms = 10_000;
+        let parms = ConsensusParms {
+            tx_cutover_before_close_ms: 95,
+            ledger_idle_interval_ms: 10_000,
+            ledger_min_close_ms: 10_000,
+            ..ConsensusParms::default()
+        };
         let lcl_header = rt.ledger_mgr.lcl_snapshot().unwrap().header;
         rt.engine = ConsensusEngine::new(
             ConsensusConfig {
@@ -8971,29 +8977,37 @@ mod tests {
         let mainnet = xrpl_consensus::ConsensusParms::default();
         assert!(!is_subsecond_parms(&mainnet));
 
-        let mut alphanet = xrpl_consensus::ConsensusParms::default();
-        alphanet.ledger_idle_interval_ms = 170;
-        alphanet.ledger_min_close_ms = 166;
-        alphanet.ledger_min_consensus_ms = 180;
+        let alphanet = xrpl_consensus::ConsensusParms {
+            ledger_idle_interval_ms: 170,
+            ledger_min_close_ms: 166,
+            ledger_min_consensus_ms: 180,
+            ..xrpl_consensus::ConsensusParms::default()
+        };
         assert!(is_subsecond_parms(&alphanet));
 
         // 500ms close + 600ms consensus = 1,100ms >= 1,000ms -> NOT sub-second.
-        let mut slow_close = xrpl_consensus::ConsensusParms::default();
-        slow_close.ledger_idle_interval_ms = 2_000;
-        slow_close.ledger_min_close_ms = 500;
-        slow_close.ledger_min_consensus_ms = 600;
+        let slow_close = xrpl_consensus::ConsensusParms {
+            ledger_idle_interval_ms: 2_000,
+            ledger_min_close_ms: 500,
+            ledger_min_consensus_ms: 600,
+            ..xrpl_consensus::ConsensusParms::default()
+        };
         assert!(!is_subsecond_parms(&slow_close));
 
         // 900ms close + default 1,950ms consensus -> NOT sub-second.
-        let mut close_900 = xrpl_consensus::ConsensusParms::default();
-        close_900.ledger_min_close_ms = 900;
+        let close_900 = xrpl_consensus::ConsensusParms {
+            ledger_min_close_ms: 900,
+            ..xrpl_consensus::ConsensusParms::default()
+        };
         assert!(!is_subsecond_parms(&close_900));
 
         // 200ms idle (< 1,000ms close) + 200ms consensus = 400ms < 1,000ms -> sub-second.
-        let mut fast_idle = xrpl_consensus::ConsensusParms::default();
-        fast_idle.ledger_idle_interval_ms = 200;
-        fast_idle.ledger_min_close_ms = 1_000;
-        fast_idle.ledger_min_consensus_ms = 200;
+        let fast_idle = xrpl_consensus::ConsensusParms {
+            ledger_idle_interval_ms: 200,
+            ledger_min_close_ms: 1_000,
+            ledger_min_consensus_ms: 200,
+            ..xrpl_consensus::ConsensusParms::default()
+        };
         assert!(is_subsecond_parms(&fast_idle));
 
         // Verify sub-second overlay tuning bounds eager fanout and scales global write budget,
@@ -9119,10 +9133,12 @@ mod tests {
             .account_id();
 
         // Force fee escalation with maximum_txn_per_account = 1.
-        let mut tx_cfg = crate::config::TransactionQueueConfig::default();
-        tx_cfg.minimum_txn_in_ledger = 1;
-        tx_cfg.minimum_txn_in_ledger_standalone = 1;
-        tx_cfg.maximum_txn_per_account = 1;
+        let tx_cfg = crate::config::TransactionQueueConfig {
+            minimum_txn_in_ledger: 1,
+            minimum_txn_in_ledger_standalone: 1,
+            maximum_txn_per_account: 1,
+            ..crate::config::TransactionQueueConfig::default()
+        };
         rt.tx_queue = TxQueue::with_config_and_mode(true, &tx_cfg, false);
 
         // Apply two txs so open_view.tx_count() > target (1) and fee escalation activates.
@@ -9249,9 +9265,11 @@ mod tests {
         };
 
         // Configure target=1 so applying 2 deferred txs activates fee escalation on open_view.
-        let mut tx_cfg = crate::config::TransactionQueueConfig::default();
-        tx_cfg.minimum_txn_in_ledger = 1;
-        tx_cfg.minimum_txn_in_ledger_standalone = 1;
+        let tx_cfg = crate::config::TransactionQueueConfig {
+            minimum_txn_in_ledger: 1,
+            minimum_txn_in_ledger_standalone: 1,
+            ..crate::config::TransactionQueueConfig::default()
+        };
         rt.tx_queue = TxQueue::with_config_and_mode(true, &tx_cfg, false);
 
         // Seed deferred_txs with seq=1 and seq=2 so sync_open_view_to_engine applies them and

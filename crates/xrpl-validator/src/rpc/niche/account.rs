@@ -788,10 +788,7 @@ pub(super) fn noripple_check(view: &OpenView, params: &Value) -> Result<Value, R
                 }
             }
         }
-        if problems.len() >= limit {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(problems.len() < limit)
     })
     .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?;
 

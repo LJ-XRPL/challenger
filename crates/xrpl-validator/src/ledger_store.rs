@@ -492,6 +492,7 @@ fn load_snapshot_preferring_flat(
 
 /// Computes the leaf delta transforming Bonneville's retained ledger `base_seq` into `target`,
 /// pruning identical subtrees in `O(1)` via `slot_hash_at`.
+#[allow(clippy::type_complexity)]
 fn diff_flat_seq_to_shamap(
     flat: &FlatState,
     base_seq: u32,

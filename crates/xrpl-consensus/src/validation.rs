@@ -2101,20 +2101,20 @@ mod tests {
 
         let now = 500u32;
         // 3 validators on L_105, 2 on L_100, 1 on L_102
-        for i in 0..3 {
+        for (i, (pk, sk)) in keys.iter().enumerate().take(3) {
             let v = SignedValidation::build_and_sign(
                 &make_payload(105, l105.hash256(), now, true, i as u64),
-                &keys[i].0,
-                &keys[i].1,
+                pk,
+                sk,
             )
             .unwrap();
             assert_eq!(tracker.add(now, v), ValStatus::Current);
         }
-        for i in 3..5 {
+        for (i, (pk, sk)) in keys.iter().enumerate().take(5).skip(3) {
             let v = SignedValidation::build_and_sign(
                 &make_payload(100, l100.hash256(), now, true, i as u64),
-                &keys[i].0,
-                &keys[i].1,
+                pk,
+                sk,
             )
             .unwrap();
             assert_eq!(tracker.add(now, v), ValStatus::Current);

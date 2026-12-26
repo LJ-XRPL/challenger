@@ -2499,6 +2499,7 @@ pub(crate) fn book_offers_from_view(
 
 /// Collects up to `limit` state leaves from an [`OpenView`] without hydrating a `SHAMap`.
 /// Returns `(entries, has_more)`.
+#[allow(clippy::type_complexity)]
 pub(crate) fn collect_open_view_leaves(
     view: &xrpl_tx_engine::OpenView,
     limit: usize,

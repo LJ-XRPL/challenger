@@ -425,10 +425,7 @@ mod tests {
 
         let err = j
             .rewrite_with_dir_sync(&[sample(2)], true, |_| {
-                Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "injected sync_dir failure",
-                ))
+                Err(io::Error::other("injected sync_dir failure"))
             })
             .unwrap_err();
         assert!(matches!(err, FlatStateError::Io(_)));
