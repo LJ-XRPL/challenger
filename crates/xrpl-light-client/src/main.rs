@@ -56,8 +56,12 @@ const UNL_RETRY_BASE_SECS: u64 = 5;
 const UNL_RETRY_MAX_SECS: u64 = 60;
 /// Minimum gap before the same peer is asked again for the same ledger header.
 const HEADER_REREQUEST_INTERVAL: Duration = Duration::from_millis(500);
-/// Ledger hashes remembered by the header-request tracker before it resets.
+/// Background retry cadence for an in-flight quorum ledger header if no further validations arrive.
+const HEADER_RETRY_TICK_INTERVAL: Duration = Duration::from_millis(250);
+/// Ledger hashes remembered by the header-request tracker before FIFO eviction.
 const MAX_TRACKED_HEADER_REQUESTS: usize = 512;
+/// Maximum distinct peers remembered per tracked ledger hash.
+const MAX_TRACKED_PEERS_PER_HASH: usize = 16;
 const DEFAULT_MAX_PEERS: usize = 2;
 const DEFAULT_MESH_MAX_PEERS: usize = 6;
 const MAX_UNL_BYTES: usize = 2 * 1024 * 1024;
@@ -1186,7 +1190,38 @@ async fn run_overlay_loop(
 ) {
     let mut header_requests = HeaderRequestTracker::default();
     let mut first_quorum_logged = false;
-    while let Some(event) = event_rx.recv().await {
+    let mut retry_tick = tokio::time::interval(HEADER_RETRY_TICK_INTERVAL);
+    retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let event = tokio::select! {
+            ev = event_rx.recv() => match ev {
+                Some(ev) => ev,
+                None => break,
+            },
+            _ = retry_tick.tick() => {
+                let missing_tip = {
+                    let v = state.verifier.read().await;
+                    v.latest_quorum_tip()
+                        .map(|(h, _)| h)
+                        .filter(|h| v.header_by_hash(h).is_none())
+                };
+                if let Some(arr) = missing_tip {
+                    let lh = Hash256(arr);
+                    let peers = state.overlay.peers().await;
+                    let now = Instant::now();
+                    for peer in peers {
+                        if header_requests.can_request(lh, peer.id, true, now)
+                            && request_ledger_header(&state.overlay, peer.id, lh).await
+                        {
+                            header_requests.record_request(lh, peer.id, now);
+                            state.header_requests.sent.fetch_add(1, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+        };
         match event {
             OverlayEvent::PeerConnected(info) => {
                 if let Some(hash) = info.closed_ledger {
@@ -1233,56 +1268,66 @@ async fn run_overlay_loop(
                                 "80% UNL quorum reached — ready for zero-trust JSON-RPC queries"
                             );
                         }
-                        if let Ok(lh_bytes) = hex::decode(&vr.ledger_hash) {
-                            if let Ok(arr) = <[u8; 32]>::try_from(lh_bytes) {
-                                let lh = Hash256(arr);
-                                let need_header =
-                                    state.verifier.read().await.header_by_hash(&arr).is_none();
-                                if need_header {
-                                    if header_requests.should_request(
-                                        lh,
-                                        peer_id,
-                                        vr.quorum_met,
-                                        Instant::now(),
-                                    ) {
-                                        state.header_requests.sent.fetch_add(1, Ordering::Relaxed);
-                                        request_ledger_header(&state.overlay, peer_id, lh).await;
-                                    } else if vr.quorum_met {
-                                        state
-                                            .header_requests
-                                            .deduplicated
-                                            .fetch_add(1, Ordering::Relaxed);
-                                    }
-                                } else if vr.quorum_met {
-                                    maybe_broadcast_quorum_ledger(&state).await;
-                                    if state.config.stateless_verify {
-                                        maybe_spawn_stateless_verify(&state).await;
-                                    }
-                                }
-                                if vr.quorum_met && state.config.stateless_propose {
-                                    let prop_res = state
-                                        .proposer
-                                        .lock()
-                                        .await
-                                        .build_and_sign_proposal(arr, ripple_epoch_now());
-                                    match prop_res {
-                                        Ok(Some(prop)) => {
-                                            let tx_hash =
-                                                hex::encode(prop.current_tx_hash.as_bytes());
-                                            let sent = state
-                                                .overlay
-                                                .broadcast(&PeerMessage::ProposeSet(prop))
-                                                .await;
-                                            info!(
-                                                parent_seq = vr.ledger_seq,
-                                                tx_set = %tx_hash,
-                                                peers_sent = sent,
-                                                "broadcast on-device stateless PRP\\0 proposal directly to P2P peers"
-                                            );
+                        if vr.valid_sig && vr.on_unl {
+                            if let Ok(lh_bytes) = hex::decode(&vr.ledger_hash) {
+                                if let Ok(arr) = <[u8; 32]>::try_from(lh_bytes) {
+                                    let lh = Hash256(arr);
+                                    let need_header =
+                                        state.verifier.read().await.header_by_hash(&arr).is_none();
+                                    if need_header {
+                                        let now = Instant::now();
+                                        if header_requests.can_request(
+                                            lh,
+                                            peer_id,
+                                            vr.quorum_met,
+                                            now,
+                                        ) {
+                                            if request_ledger_header(&state.overlay, peer_id, lh)
+                                                .await
+                                            {
+                                                header_requests.record_request(lh, peer_id, now);
+                                                state
+                                                    .header_requests
+                                                    .sent
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                            }
+                                        } else if vr.quorum_met {
+                                            state
+                                                .header_requests
+                                                .deduplicated
+                                                .fetch_add(1, Ordering::Relaxed);
                                         }
-                                        Ok(None) => {}
-                                        Err(e) => {
-                                            warn!(error = %e, "stateless proposal build failed")
+                                    } else if vr.quorum_met {
+                                        maybe_broadcast_quorum_ledger(&state).await;
+                                        if state.config.stateless_verify {
+                                            maybe_spawn_stateless_verify(&state).await;
+                                        }
+                                    }
+                                    if vr.quorum_met && state.config.stateless_propose {
+                                        let prop_res = state
+                                            .proposer
+                                            .lock()
+                                            .await
+                                            .build_and_sign_proposal(arr, ripple_epoch_now());
+                                        match prop_res {
+                                            Ok(Some(prop)) => {
+                                                let tx_hash =
+                                                    hex::encode(prop.current_tx_hash.as_bytes());
+                                                let sent = state
+                                                    .overlay
+                                                    .broadcast(&PeerMessage::ProposeSet(prop))
+                                                    .await;
+                                                info!(
+                                                    parent_seq = vr.ledger_seq,
+                                                    tx_set = %tx_hash,
+                                                    peers_sent = sent,
+                                                    "broadcast on-device stateless PRP\\0 proposal directly to P2P peers"
+                                                );
+                                            }
+                                            Ok(None) => {}
+                                            Err(e) => {
+                                                warn!(error = %e, "stateless proposal build failed")
+                                            }
                                         }
                                     }
                                 }
@@ -1292,9 +1337,21 @@ async fn run_overlay_loop(
                 }
                 PeerMessage::StatusChange(st) => {
                     if let Some(lh) = st.ledger_hash {
-                        if header_requests.should_request(lh, peer_id, false, Instant::now()) {
-                            state.header_requests.sent.fetch_add(1, Ordering::Relaxed);
-                            request_ledger_header(&state.overlay, peer_id, lh).await;
+                        let (need_header, quorum_met) = {
+                            let v = state.verifier.read().await;
+                            (
+                                v.header_by_hash(&lh.0).is_none(),
+                                v.is_quorum_validated(&lh.0),
+                            )
+                        };
+                        if need_header {
+                            let now = Instant::now();
+                            if header_requests.can_request(lh, peer_id, quorum_met, now)
+                                && request_ledger_header(&state.overlay, peer_id, lh).await
+                            {
+                                header_requests.record_request(lh, peer_id, now);
+                                state.header_requests.sent.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
                 }
@@ -1407,6 +1464,9 @@ async fn run_overlay_loop(
 }
 
 /// Counters for ledger-header requests, reported by `/health`.
+///
+/// `sent` counts successfully dispatched `TMGetLedger(liBase)` requests; `deduplicated` counts
+/// post-quorum validation bursts suppressed by the per-peer cooldown.
 #[derive(Default)]
 struct HeaderRequestStats {
     sent: AtomicU64,
@@ -1417,15 +1477,55 @@ struct HeaderRequestStats {
 #[derive(Default)]
 struct HeaderRequestTracker {
     asked: HashMap<Hash256, Vec<(PeerId, Instant)>>,
+    order: VecDeque<Hash256>,
 }
 
 impl HeaderRequestTracker {
-    /// Returns `true` if `peer` should be asked for the header of `hash` now.
+    /// Returns `true` if `peer` is permitted to be asked for the header of `hash` at `now`.
     ///
-    /// The first sighting of a hash always asks. After that nothing is sent until the ledger
-    /// reaches quorum; from then on each peer is asked at most once per
-    /// [`HEADER_REREQUEST_INTERVAL`], so a burst of validations that lands while the header is
-    /// still in flight no longer turns into a burst of identical requests.
+    /// Call [`Self::record_request`] only after the overlay dispatch succeeds so failed sends do
+    /// not consume the cooldown window.
+    fn can_request(&self, hash: Hash256, peer: PeerId, quorum_met: bool, now: Instant) -> bool {
+        let Some(asked) = self.asked.get(&hash) else {
+            return true;
+        };
+        if asked.is_empty() {
+            return true;
+        }
+        if !quorum_met {
+            return false;
+        }
+        match asked.iter().find(|(p, _)| *p == peer) {
+            Some((_, last)) => now.saturating_duration_since(*last) >= HEADER_REREQUEST_INTERVAL,
+            None => true,
+        }
+    }
+
+    /// Records a successfully dispatched header request for `(hash, peer)` at `now`, enforcing
+    /// FIFO hash eviction at [`MAX_TRACKED_HEADER_REQUESTS`] and a per-hash peer cap of
+    /// [`MAX_TRACKED_PEERS_PER_HASH`].
+    fn record_request(&mut self, hash: Hash256, peer: PeerId, now: Instant) {
+        if !self.asked.contains_key(&hash) {
+            while self.asked.len() >= MAX_TRACKED_HEADER_REQUESTS {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.asked.remove(&oldest);
+            }
+            self.order.push_back(hash);
+        }
+        let asked = self.asked.entry(hash).or_default();
+        if let Some((_, last)) = asked.iter_mut().find(|(p, _)| *p == peer) {
+            *last = now;
+            return;
+        }
+        if asked.len() >= MAX_TRACKED_PEERS_PER_HASH {
+            asked.remove(0);
+        }
+        asked.push((peer, now));
+    }
+
+    #[cfg(test)]
     fn should_request(
         &mut self,
         hash: Hash256,
@@ -1433,30 +1533,11 @@ impl HeaderRequestTracker {
         quorum_met: bool,
         now: Instant,
     ) -> bool {
-        if self.asked.len() >= MAX_TRACKED_HEADER_REQUESTS && !self.asked.contains_key(&hash) {
-            self.asked.clear();
-        }
-        let asked = self.asked.entry(hash).or_default();
-        if asked.is_empty() {
-            asked.push((peer, now));
-            return true;
-        }
-        if !quorum_met {
+        if !self.can_request(hash, peer, quorum_met, now) {
             return false;
         }
-        match asked.iter_mut().find(|(p, _)| *p == peer) {
-            Some((_, last)) if now.saturating_duration_since(*last) < HEADER_REREQUEST_INTERVAL => {
-                false
-            }
-            Some((_, last)) => {
-                *last = now;
-                true
-            }
-            None => {
-                asked.push((peer, now));
-                true
-            }
-        }
+        self.record_request(hash, peer, now);
+        true
     }
 }
 
@@ -1838,7 +1919,11 @@ async fn verify_closed_ledger_stateless(
     }
 }
 
-async fn request_ledger_header(overlay: &OverlayHandle, peer_id: PeerId, ledger_hash: Hash256) {
+async fn request_ledger_header(
+    overlay: &OverlayHandle,
+    peer_id: PeerId,
+    ledger_hash: Hash256,
+) -> bool {
     let req = TMGetLedger {
         itype: TMLedgerInfoType::LiBase,
         ltype: Some(TMLedgerType::LtClosed),
@@ -1851,6 +1936,9 @@ async fn request_ledger_header(overlay: &OverlayHandle, peer_id: PeerId, ledger_
     };
     if let Err(e) = overlay.request_ledger(peer_id, req).await {
         debug!(peer_id = %peer_id, error = %e, "ledger header request failed");
+        false
+    } else {
+        true
     }
 }
 
@@ -3545,7 +3633,30 @@ mod tests {
             b[..4].copy_from_slice(&i.to_be_bytes());
             assert!(t.should_request(Hash256(b), PeerId(1), false, now));
         }
-        assert!(t.asked.len() <= MAX_TRACKED_HEADER_REQUESTS + 1);
+        assert_eq!(t.asked.len(), MAX_TRACKED_HEADER_REQUESTS);
+        assert_eq!(t.order.len(), MAX_TRACKED_HEADER_REQUESTS);
+
+        // Most recent hash stays tracked (FIFO eviction does not wipe active cooldowns).
+        let mut newest = [0u8; 32];
+        newest[..4].copy_from_slice(&(MAX_TRACKED_HEADER_REQUESTS as u32 * 3 - 1).to_be_bytes());
+        assert!(!t.can_request(Hash256(newest), PeerId(1), true, now));
+
+        // Per-hash peer list is capped under peer churn.
+        let churn_hash = Hash256([0xEE; 32]);
+        for p in 0..(MAX_TRACKED_PEERS_PER_HASH as u64 * 2) {
+            assert!(t.should_request(churn_hash, PeerId(p), true, now));
+        }
+        assert_eq!(
+            t.asked.get(&churn_hash).map(Vec::len),
+            Some(MAX_TRACKED_PEERS_PER_HASH)
+        );
+
+        // Unrecorded (failed) send does not burn the cooldown window.
+        let retry_hash = Hash256([0xDD; 32]);
+        assert!(t.can_request(retry_hash, PeerId(1), true, now));
+        assert!(t.can_request(retry_hash, PeerId(1), true, now));
+        t.record_request(retry_hash, PeerId(1), now);
+        assert!(!t.can_request(retry_hash, PeerId(1), true, now));
     }
 
     #[tokio::test]
@@ -4568,6 +4679,7 @@ mod tests {
             proof_rr: AtomicUsize::new(0),
             discovered_peers: Mutex::new(VecDeque::new()),
             rpc_requests: AtomicU64::new(0),
+            header_requests: HeaderRequestStats::default(),
             started_at: Instant::now(),
             ledger_tx: tokio::sync::broadcast::channel(16).0,
             last_broadcast_seq: AtomicU32::new(0),

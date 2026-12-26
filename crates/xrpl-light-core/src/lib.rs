@@ -1142,7 +1142,7 @@ impl LightVerifier {
                         &mut self.quorum_ledgers,
                         &mut self.quorum_order,
                         256,
-                        self.latest_quorum_hash,
+                        &[self.latest_quorum_hash, self.latest_quorum_header_hash],
                     );
                     self.quorum_ledgers.insert(lh);
                     self.quorum_order.push_back(lh);
@@ -1153,7 +1153,7 @@ impl LightVerifier {
                             &mut self.headers,
                             &mut self.headers_order,
                             256,
-                            self.latest_quorum_hash,
+                            &[self.latest_quorum_hash, self.latest_quorum_header_hash],
                         );
                         self.headers_order.push_back(lh);
                     }
@@ -1213,7 +1213,7 @@ impl LightVerifier {
                     &mut self.headers,
                     &mut self.headers_order,
                     256,
-                    self.latest_quorum_hash,
+                    &[self.latest_quorum_hash, self.latest_quorum_header_hash],
                 );
                 self.headers_order.push_back(header.hash);
             }
@@ -1648,14 +1648,22 @@ impl LightVerifier {
     /// Returns the latest verified `LedgerHeader` that has achieved >= 80% UNL quorum (if available).
     ///
     /// While the newest quorum ledger's header is still in flight from a peer, this keeps
-    /// returning the previous quorum-validated header instead of `None`.
+    /// returning the previous quorum-validated header instead of `None`, bounded to at most
+    /// [`MAX_FALLBACK_HEADER_LAG`] ledgers behind `latest_quorum_seq` so withheld headers
+    /// fail closed rather than serving an indefinitely stale tip.
     #[must_use]
     pub fn latest_quorum_header(&self) -> Option<&LedgerHeader> {
+        const MAX_FALLBACK_HEADER_LAG: u32 = 2;
         self.latest_quorum_hash
             .and_then(|h| self.headers.get(&h))
             .or_else(|| {
                 self.latest_quorum_header_hash
+                    .filter(|h| self.quorum_ledgers.contains(h))
                     .and_then(|h| self.headers.get(&h))
+                    .filter(|hdr| {
+                        self.latest_quorum_seq.saturating_sub(hdr.ledger_seq)
+                            <= MAX_FALLBACK_HEADER_LAG
+                    })
             })
     }
 
@@ -2028,19 +2036,22 @@ fn evict_fifo_map<V>(
     map: &mut HashMap<[u8; 32], V>,
     order: &mut VecDeque<[u8; 32]>,
     cap: usize,
-    keep: Option<[u8; 32]>,
+    keep: &[Option<[u8; 32]>],
 ) {
+    let mut skipped = 0usize;
     while map.len() >= cap {
         let Some(oldest) = order.pop_front() else {
             break;
         };
-        if keep == Some(oldest) {
+        if keep.contains(&Some(oldest)) {
             order.push_back(oldest);
-            if order.len() <= 1 {
+            skipped += 1;
+            if skipped >= order.len() {
                 break;
             }
             continue;
         }
+        skipped = 0;
         map.remove(&oldest);
     }
 }
@@ -2049,19 +2060,22 @@ fn evict_fifo_set(
     set: &mut HashSet<[u8; 32]>,
     order: &mut VecDeque<[u8; 32]>,
     cap: usize,
-    keep: Option<[u8; 32]>,
+    keep: &[Option<[u8; 32]>],
 ) {
+    let mut skipped = 0usize;
     while set.len() >= cap {
         let Some(oldest) = order.pop_front() else {
             break;
         };
-        if keep == Some(oldest) {
+        if keep.contains(&Some(oldest)) {
             order.push_back(oldest);
-            if order.len() <= 1 {
+            skipped += 1;
+            if skipped >= order.len() {
                 break;
             }
             continue;
         }
+        skipped = 0;
         set.remove(&oldest);
     }
 }
@@ -3028,6 +3042,37 @@ mod tests {
             verifier.latest_quorum_header().map(|h| h.hash),
             Some(hdr_b.hash)
         );
+
+        // If peers withhold headers for > 2 consecutive quorum ledgers, fallback must fail closed.
+        for seq in 502..=504 {
+            let (hdr, _raw) = make_test_header(seq, [seq as u8; 32], [seq as u8; 32], 214 + seq);
+            let v = make_validation_bytes(
+                &val.1 .0,
+                &val.1 .1,
+                hdr.hash,
+                seq,
+                VF_FULL_VALIDATION,
+                214 + seq,
+            );
+            assert!(
+                verifier
+                    .verify_validation_bytes_at(&v, 300 + seq)
+                    .unwrap()
+                    .quorum_met
+            );
+            if seq <= 503 {
+                assert_eq!(
+                    verifier.latest_quorum_header().map(|h| h.hash),
+                    Some(hdr_b.hash),
+                    "lag <= 2 should keep serving previous quorum header"
+                );
+            } else {
+                assert!(
+                    verifier.latest_quorum_header().is_none(),
+                    "lag > 2 must fail closed instead of serving an indefinitely stale tip"
+                );
+            }
+        }
     }
 
     #[test]
