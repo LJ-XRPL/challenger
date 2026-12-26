@@ -6134,7 +6134,7 @@ mod tests {
             }
         }
         assert!(
-            queued_get_frames <= 4 && queued_get_frames >= 1,
+            (1..=4).contains(&queued_get_frames),
             "expected 1..=4 rate-limited TMGetShortTxs frames, got {queued_get_frames}"
         );
         assert_eq!(pulled_ids.len(), txrr2_reader.inflight_pulls.set.len());

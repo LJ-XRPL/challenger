@@ -2274,8 +2274,8 @@ mod tests {
 
         // 1. Valid 2-of-2 multisig (Ed25519 + secp256k1) in canonical ascending AccountId order passes
         let mut ordered = vec![
-            (s1_acct, s1_pk.clone(), sig1.as_bytes().to_vec()),
-            (s2_acct, s2_pk.clone(), sig2.as_bytes().to_vec()),
+            (s1_acct, s1_pk, sig1.as_bytes().to_vec()),
+            (s2_acct, s2_pk, sig2.as_bytes().to_vec()),
         ];
         ordered.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
 
@@ -2331,8 +2331,8 @@ mod tests {
         let lf_sig1 = multisign_transaction(&low_fee_tx, &s1_acct, &s1_pk, &s1_sk).unwrap();
         let lf_sig2 = multisign_transaction(&low_fee_tx, &s2_acct, &s2_pk, &s2_sk).unwrap();
         let mut lf_ordered = vec![
-            (s1_acct, s1_pk.clone(), lf_sig1.as_bytes().to_vec()),
-            (s2_acct, s2_pk.clone(), lf_sig2.as_bytes().to_vec()),
+            (s1_acct, s1_pk, lf_sig1.as_bytes().to_vec()),
+            (s2_acct, s2_pk, lf_sig2.as_bytes().to_vec()),
         ];
         lf_ordered.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
         let mut lf_arr = STArray::new();

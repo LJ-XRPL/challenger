@@ -470,6 +470,7 @@ fn collect_tx_affected_accounts(
     Ok(())
 }
 
+#[cfg(test)]
 fn ledger_json_to_binary(
     val: &Value,
     seq: u32,
@@ -2412,7 +2413,7 @@ mod tests {
         let bl = ledger_json_to_struct(&valid_val, 100).unwrap();
         assert_eq!(bl.txs.len(), 1);
         assert!(ledger_json_to_binary(&valid_val, 100, &mut roar_idx).is_ok());
-        assert!(verify_binary_header_chain(&[bl.clone()]).is_ok());
+        assert!(verify_binary_header_chain(std::slice::from_ref(&bl)).is_ok());
 
         // 3. Malformed tx_blob or meta hex must return Err (no unwrap_or_default).
         let bad_tx_hex = json!({
@@ -2617,11 +2618,13 @@ mod tests {
         .await
         .expect("retry flush should upload all 4 objects and advance cursor");
 
-        let objs = store.objects.lock().unwrap();
-        assert!(objs.contains_key(&format!("ledgers_v3/{base:09}.cpack")));
-        assert!(objs.contains_key(&format!("acct_idx_v3/{base:09}.roar.zst")));
-        assert!(objs.contains_key(&format!("tx_idx_v3/{base:09}.txfp.zst")));
-        assert!(objs.contains_key(&format!("nft_idx_v1/{base:09}.roar.zst")));
+        {
+            let objs = store.objects.lock().unwrap();
+            assert!(objs.contains_key(&format!("ledgers_v3/{base:09}.cpack")));
+            assert!(objs.contains_key(&format!("acct_idx_v3/{base:09}.roar.zst")));
+            assert!(objs.contains_key(&format!("tx_idx_v3/{base:09}.txfp.zst")));
+            assert!(objs.contains_key(&format!("nft_idx_v1/{base:09}.roar.zst")));
+        }
         assert_eq!(
             tokio::fs::read_to_string(&cursor_path)
                 .await

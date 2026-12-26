@@ -1183,6 +1183,7 @@ fn materialize_destination_nodes(state: &mut HashMap<[u8; 32], Vec<u8>>) -> usiz
 /// node fields as page `0` (XRPL's `soeDEFAULT` omission in `NewFields`), while preserving
 /// existing `Indexes` on directory types not covered by the scanner and preserving insertion
 /// order on order-book directories.
+#[cfg(test)]
 pub fn populate_directory_indexes(state: &mut HashMap<[u8; 32], Vec<u8>>) -> usize {
     populate_directory_indexes_with_order(state, None).0
 }

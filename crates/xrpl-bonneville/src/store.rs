@@ -4587,7 +4587,6 @@ mod tests {
                 min_dead_ratio: 0.0,
                 min_reclaim_bytes: 0,
                 include_active_segment: false,
-                ..crate::CompactOptions::default()
             })
             .unwrap()
             .expect("compaction job should be prepared across sealed segments");

@@ -64,7 +64,7 @@ const FORBIDDEN_SECRET_KEYS: &[&str] = &[
 const MAX_DECIMAL_LEN: usize = 128;
 const MAX_JSON_INSPECT_DEPTH: usize = 32;
 
-fn find_forbidden_secret_key<'a>(val: &'a Value, depth: usize) -> Option<&'a str> {
+fn find_forbidden_secret_key(val: &Value, depth: usize) -> Option<&str> {
     if depth > MAX_JSON_INSPECT_DEPTH {
         return Some("<nesting_depth_exceeded>");
     }

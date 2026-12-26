@@ -5711,13 +5711,12 @@ mod tests {
         let param_obj = sanitize_forwarded_rpc_params(&req);
         let cache_key = hub_read_cache_key("account_tx", &param_obj, 100_000_500).unwrap();
         assert!(
-            state
+            !state
                 .hub_read_cache
                 .read()
                 .await
                 .entries
-                .get(&cache_key)
-                .is_none(),
+                .contains_key(&cache_key),
             "failed Lakehouse lookup must never cache truncated empty success"
         );
 
@@ -5970,7 +5969,7 @@ mod tests {
         let param_obj = sanitize_forwarded_rpc_params(&req);
         let cache_key = hub_read_cache_key("account_tx", &param_obj, 100_000_500).unwrap();
         assert!(
-            state.hub_read_cache.read().await.entries.get(&cache_key).is_none(),
+            !state.hub_read_cache.read().await.entries.contains_key(&cache_key),
             "nonempty retention-truncated hub response must not be cached on Lakehouse stitch error"
         );
 
@@ -6117,13 +6116,12 @@ mod tests {
             100_000_500,
         )
         .unwrap();
-        assert!(state
+        assert!(!state
             .hub_read_cache
             .read()
             .await
             .entries
-            .get(&fwd_key)
-            .is_none());
+            .contains_key(&fwd_key));
         h_acct.abort();
 
         let (nft_url, _h2, h_nft) = spawn_mock_hub(
@@ -6162,13 +6160,12 @@ mod tests {
             100_000_500,
         )
         .unwrap();
-        assert!(state2
+        assert!(!state2
             .hub_read_cache
             .read()
             .await
             .entries
-            .get(&nft_key)
-            .is_none());
+            .contains_key(&nft_key));
 
         // Reverse marker is an upper bound, not a lower bound: must still fail closed on LH error
         let rev_marker_req = serde_json::json!({
@@ -6196,13 +6193,12 @@ mod tests {
             100_000_500,
         )
         .unwrap();
-        assert!(state2
+        assert!(!state2
             .hub_read_cache
             .read()
             .await
             .entries
-            .get(&rev_key)
-            .is_none());
+            .contains_key(&rev_key));
         h_nft.abort();
     }
 
@@ -6539,8 +6535,7 @@ mod tests {
                     .read()
                     .await
                     .entries
-                    .get(&cache_key)
-                    .is_some(),
+                    .contains_key(&cache_key),
                 "{cmd} Stage 2 Lakehouse fallback must populate hub_read_cache"
             );
         }

@@ -901,6 +901,7 @@ impl LakehouseReader {
     }
 
     /// Serves a historical XRPL `tx` RPC request from R2 `tx_idx_v3/` + `ledgers_v3/` (API v1 and v2).
+    #[cfg(test)]
     pub async fn handle_tx_rpc(
         &self,
         tx_hash_hex: &str,
@@ -1240,6 +1241,7 @@ impl LakehouseReader {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_tx_rpc_fast_with_hint_upstreams(
         &self,
         tx_hash_hex: &str,
@@ -2602,6 +2604,7 @@ impl LakehouseReader {
     }
 
     /// Serves a historical XRPL `ledger_entry` lookup from the nearest `CHALSTATE v1` checkpoint `<= target_seq`.
+    #[cfg(test)]
     pub async fn handle_ledger_entry_rpc(
         &self,
         index_hex: &str,
@@ -4757,7 +4760,7 @@ impl LakehouseReader {
                     extra_lines.push(((cur_str.clone(), peer_str.clone()), val.clone()));
                 }
             }
-            candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            candidates.sort_unstable_by_key(|a| a.0);
 
             let lookup_res = tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 for chunk in candidates.chunks(8) {
@@ -10506,7 +10509,7 @@ mod local_tests {
             .set_amount(
                 sf::BALANCE,
                 STAmount::iou(
-                    500_000_000_000_0000,
+                    5_000_000_000_000_000,
                     -13,
                     usd,
                     AccountId([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
@@ -10517,13 +10520,13 @@ mod local_tests {
         final_fields
             .set_amount(
                 sf::LOW_LIMIT,
-                STAmount::iou(1_000_000_000_000_0000, -12, usd, low_acct).unwrap(),
+                STAmount::iou(10_000_000_000_000_000, -12, usd, low_acct).unwrap(),
             )
             .unwrap();
         final_fields
             .set_amount(
                 sf::HIGH_LIMIT,
-                STAmount::iou(2_000_000_000_000_0000, -12, usd, high_acct).unwrap(),
+                STAmount::iou(20_000_000_000_000_000, -12, usd, high_acct).unwrap(),
             )
             .unwrap();
         // LSF_LOW_NO_RIPPLE (0x0010_0000) | LSF_LOW_FREEZE (0x0040_0000)
