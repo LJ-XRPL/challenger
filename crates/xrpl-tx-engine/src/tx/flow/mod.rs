@@ -1753,7 +1753,10 @@ mod tests {
         let pre_out = book::swap_asset_in(&p_in, &p_out, &a_in, 500, false).unwrap();
         assert_eq!(pre_out.mantissa(), 2_899_616_104_511_625);
         assert_eq!(pre_out.exponent(), -14);
-        assert_eq!(p_out.sub(&pre_out).unwrap().mantissa(), 4_458_706_170_756_569);
+        assert_eq!(
+            p_out.sub(&pre_out).unwrap().mantissa(),
+            4_458_706_170_756_569
+        );
 
         let post_out = book::swap_asset_in(&p_in, &p_out, &a_in, 500, true).unwrap();
         assert_eq!(post_out.mantissa(), 2_899_616_104_511_624);
@@ -1767,9 +1770,15 @@ mod tests {
         let a_out2 = STAmount::xrp(1).unwrap();
 
         let pre_in = book::swap_asset_out(&p_in2, &p_out2, &a_out2, 98, false).unwrap();
-        assert_eq!(p_in2.add(&pre_in).unwrap().mantissa(), 3_284_500_522_426_933);
+        assert_eq!(
+            p_in2.add(&pre_in).unwrap().mantissa(),
+            3_284_500_522_426_933
+        );
 
         let post_in = book::swap_asset_out(&p_in2, &p_out2, &a_out2, 98, true).unwrap();
-        assert_eq!(p_in2.add(&post_in).unwrap().mantissa(), 3_284_500_522_426_934);
+        assert_eq!(
+            p_in2.add(&post_in).unwrap().mantissa(),
+            3_284_500_522_426_934
+        );
     }
 }

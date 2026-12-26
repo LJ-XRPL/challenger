@@ -395,7 +395,9 @@ mod tests {
             m.record_reply(peer_id, 10, false, false);
         }
         let sk = xrpl_crypto::NodePrivateKey::from_secret_key(xrpl_crypto::SecretKey::random());
-        let pk = sk.derive_public_key(xrpl_crypto::KeyType::Secp256k1).unwrap();
+        let pk = sk
+            .derive_public_key(xrpl_crypto::KeyType::Secp256k1)
+            .unwrap();
         let info = PeerInfo {
             id: peer_id,
             addr: "203.0.113.1:51235".parse().unwrap(),
@@ -442,9 +444,10 @@ mod tests {
         }
 
         let make_info = |id: PeerId, octet: u8| {
-            let sk =
-                xrpl_crypto::NodePrivateKey::from_secret_key(xrpl_crypto::SecretKey::random());
-            let pk = sk.derive_public_key(xrpl_crypto::KeyType::Secp256k1).unwrap();
+            let sk = xrpl_crypto::NodePrivateKey::from_secret_key(xrpl_crypto::SecretKey::random());
+            let pk = sk
+                .derive_public_key(xrpl_crypto::KeyType::Secp256k1)
+                .unwrap();
             PeerInfo {
                 id,
                 addr: format!("203.0.113.{octet}:51235").parse().unwrap(),

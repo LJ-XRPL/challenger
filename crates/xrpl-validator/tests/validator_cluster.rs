@@ -1387,8 +1387,12 @@ fn offer_create_max_exp_iou_transfer_rate_and_tick_size_overflow_returns_tef_exc
         .unwrap();
     assert_eq!(res_a.ter, TER::TecInternal);
     assert!(res_a.applied);
-    let mut open_probe_b =
-        OpenView::new_open(&snap4.header, &snap4.state_map, mgr.rules_for_snapshot(&snap4).unwrap(), mgr.fees());
+    let mut open_probe_b = OpenView::new_open(
+        &snap4.header,
+        &snap4.state_map,
+        mgr.rules_for_snapshot(&snap4).unwrap(),
+        mgr.fees(),
+    );
     let res_b = TransactionEngine::new()
         .apply(&mut open_probe_b, &obj_b, ApplyFlags::NONE)
         .unwrap();

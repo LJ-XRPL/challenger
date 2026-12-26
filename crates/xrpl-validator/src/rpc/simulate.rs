@@ -36,7 +36,9 @@ pub(crate) fn simulate_from_snapshot_with_permit(
     permit: &SimulatePermit<'_>,
 ) -> Result<Value, RpcError> {
     let mut view = open_view_from_bonneville(header, snap, rules, fees);
-    simulate_on_view_with_permit(&mut view, header, false, validated, network_id, params, permit)
+    simulate_on_view_with_permit(
+        &mut view, header, false, validated, network_id, params, permit,
+    )
 }
 
 /// Runs `simulate` against a resolved [`LedgerSnapshot`] (open, closed, or historical).
@@ -192,7 +194,9 @@ fn simulate_on_view_with_gate(
 ) -> Result<Value, RpcError> {
     validate_simulate_tx_blob_cap(params)?;
     let permit = gate.try_acquire(MAX_CONCURRENT_SIMULATES)?;
-    simulate_on_view_with_permit(view, header, is_open, validated, network_id, params, &permit)
+    simulate_on_view_with_permit(
+        view, header, is_open, validated, network_id, params, &permit,
+    )
 }
 
 /// Core XLS-69 dry-run executor operating on a throwaway [`OpenView`] while holding
@@ -344,10 +348,10 @@ fn has_sig_or_signers(obj: &STObject) -> bool {
         return true;
     }
     if let Some(signers) = obj.get_array(&sf::SIGNERS) {
-        if signers
-            .iter()
-            .any(|(_, s)| s.get_vl(&sf::TXN_SIGNATURE).is_some_and(|sig| !sig.is_empty()))
-        {
+        if signers.iter().any(|(_, s)| {
+            s.get_vl(&sf::TXN_SIGNATURE)
+                .is_some_and(|sig| !sig.is_empty())
+        }) {
             return true;
         }
     }
@@ -762,16 +766,9 @@ mod tests {
         let permits: Vec<_> = (0..MAX_CONCURRENT_SIMULATES)
             .map(|_| gate.try_acquire(MAX_CONCURRENT_SIMULATES).unwrap())
             .collect();
-        let busy = simulate_on_view_with_gate(
-            &mut view,
-            &header,
-            false,
-            true,
-            None,
-            &valid_params,
-            &gate,
-        )
-        .expect_err("saturated SimulateGate must reject with tooBusy");
+        let busy =
+            simulate_on_view_with_gate(&mut view, &header, false, true, None, &valid_params, &gate)
+                .expect_err("saturated SimulateGate must reject with tooBusy");
         assert_eq!(busy.error, "tooBusy");
         drop(permits);
 
@@ -860,8 +857,9 @@ mod tests {
         ];
 
         for (idx, params) in signed_cases.into_iter().enumerate() {
-            let err = simulate_on_view(&mut view, &header, false, true, None, &params)
-                .expect_err(&format!("signed case {idx} must fail with transactionSigned"));
+            let err = simulate_on_view(&mut view, &header, false, true, None, &params).expect_err(
+                &format!("signed case {idx} must fail with transactionSigned"),
+            );
             assert_eq!(err.error, "transactionSigned", "case {idx}");
             assert_eq!(err.code, Some(96), "case {idx}");
         }

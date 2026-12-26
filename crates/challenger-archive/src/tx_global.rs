@@ -289,7 +289,9 @@ pub async fn run_build_tx_global(
             let mut handles = Vec::with_capacity(BATCH as usize);
             for i in 0..BATCH {
                 let Some(b) = i.checked_mul(1000).and_then(|d| base.checked_add(d)) else {
-                    return Err(format!("tx_global pack base overflow at base={base}, i={i}"));
+                    return Err(format!(
+                        "tx_global pack base overflow at base={base}, i={i}"
+                    ));
                 };
                 if b > end_base {
                     break;
@@ -629,7 +631,11 @@ mod tests {
         valid_raw.extend_from_slice(&32_570u32.to_le_bytes());
         let valid_zst = zstd::encode_all(valid_raw.as_slice(), 1).unwrap();
         store
-            .put("tx_idx_v3/000032000.txfp.zst", valid_zst, "application/zstd")
+            .put(
+                "tx_idx_v3/000032000.txfp.zst",
+                valid_zst,
+                "application/zstd",
+            )
             .await
             .unwrap();
 
@@ -664,7 +670,11 @@ mod tests {
         trunc_raw.extend_from_slice(&33_001u32.to_le_bytes());
         let trunc_zst = zstd::encode_all(trunc_raw.as_slice(), 1).unwrap();
         store
-            .put("tx_idx_v3/000033000.txfp.zst", trunc_zst, "application/zstd")
+            .put(
+                "tx_idx_v3/000033000.txfp.zst",
+                trunc_zst,
+                "application/zstd",
+            )
             .await
             .unwrap();
 
@@ -711,15 +721,10 @@ mod tests {
         .to_string();
         fs::write(work_dir.join(".scatter_done"), &wrong_marker).unwrap();
 
-        let err_mismatch = run_build_tx_global(
-            Arc::clone(&store),
-            32_000,
-            33_999,
-            work_dir.clone(),
-            false,
-        )
-        .await
-        .unwrap_err();
+        let err_mismatch =
+            run_build_tx_global(Arc::clone(&store), 32_000, 33_999, work_dir.clone(), false)
+                .await
+                .unwrap_err();
         assert!(
             err_mismatch.contains("range mismatch"),
             "expected scatter_done mismatch error, got: {err_mismatch}"
@@ -736,15 +741,10 @@ mod tests {
         .to_string();
         fs::write(work_dir.join(".scatter_done"), &matching_marker).unwrap();
 
-        let err_bucket = run_build_tx_global(
-            Arc::clone(&store),
-            32_000,
-            33_999,
-            work_dir.clone(),
-            false,
-        )
-        .await
-        .unwrap_err();
+        let err_bucket =
+            run_build_tx_global(Arc::clone(&store), 32_000, 33_999, work_dir.clone(), false)
+                .await
+                .unwrap_err();
         assert!(
             err_bucket.contains("missing local scatter bucket"),
             "expected missing bucket error, got: {err_bucket}"

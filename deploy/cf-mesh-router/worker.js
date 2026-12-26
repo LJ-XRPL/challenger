@@ -5,6 +5,8 @@
 
 const MANIFEST_URL = "https://challenger.sh/network.json";
 const MANIFEST_TTL_MS = 15_000;
+const MANIFEST_TIMEOUT_MS = 5_000;
+const MANIFEST_INFLIGHT_MAX_MS = 10_000;
 
 // Mini-Jev contextual-bandit hyperparameters (ported from xrpl-light-relay/src/peer_model.rs)
 const EWMA_ALPHA = 0.25;
@@ -41,6 +43,7 @@ const FALLBACK_NODES = [
 let cachedNodes = FALLBACK_NODES;
 let cachedAt = 0;
 let manifestInFlight = null;
+let manifestInFlightStartedAt = 0;
 
 // [bias, normGeoDist, normRttEwma, normLag, errEwma, loadRatio]
 const banditWeights = [0.25, -1.40, -0.55, -0.80, -1.20, -0.20];
@@ -228,6 +231,7 @@ async function refreshManifest() {
     const resp = await fetch(MANIFEST_URL, {
       cf: { cacheTtl: 15, cacheEverything: true },
       headers: { "User-Agent": "challenger-mesh-edge-bandit/1" },
+      signal: AbortSignal.timeout(MANIFEST_TIMEOUT_MS),
     });
     if (!resp.ok) return;
     const data = await resp.json();
@@ -242,13 +246,20 @@ async function refreshManifest() {
 
 async function getNodes(ctx) {
   const now = Date.now();
-  if (now - cachedAt > MANIFEST_TTL_MS && !manifestInFlight) {
+  const staleInFlight =
+    manifestInFlight && now - manifestInFlightStartedAt > MANIFEST_INFLIGHT_MAX_MS;
+  if (now - cachedAt > MANIFEST_TTL_MS && (!manifestInFlight || staleInFlight)) {
     // Route immediately on baked-in 5-region FALLBACK_NODES (or last manifest) with 0 ms wait,
     // and refresh /network.json asynchronously in the background.
-    manifestInFlight = refreshManifest().finally(() => {
-      manifestInFlight = null;
+    manifestInFlightStartedAt = now;
+    const p = refreshManifest().finally(() => {
+      if (manifestInFlight === p) {
+        manifestInFlight = null;
+        manifestInFlightStartedAt = 0;
+      }
     });
-    if (ctx?.waitUntil) ctx.waitUntil(manifestInFlight);
+    manifestInFlight = p;
+    if (ctx?.waitUntil) ctx.waitUntil(p);
   }
   return cachedNodes.length > 0 ? cachedNodes : FALLBACK_NODES;
 }

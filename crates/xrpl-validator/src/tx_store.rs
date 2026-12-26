@@ -1148,7 +1148,10 @@ mod tests {
         store.record_ledger_seq(2, o2.hash).unwrap();
 
         let retired = store.drain_retired_seqs();
-        assert!(retired.contains(&1), "seq 1 should remain retired: {retired:?}");
+        assert!(
+            retired.contains(&1),
+            "seq 1 should remain retired: {retired:?}"
+        );
         assert!(
             !retired.contains(&2),
             "re-recorded seq 2 must be cleared from retired_seqs: {retired:?}"

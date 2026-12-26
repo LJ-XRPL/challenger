@@ -966,10 +966,8 @@ async fn handle_http_connection(
                     metrics
                         .rpc_requests_rejected_overload_total
                         .fetch_add(1, Ordering::Relaxed);
-                    let env = RpcError::too_busy(
-                        "Public RPC parser overloaded; try again later.",
-                    )
-                    .into_envelope();
+                    let env = RpcError::too_busy("Public RPC parser overloaded; try again later.")
+                        .into_envelope();
                     let bytes = serde_json::to_vec(&env).unwrap_or_default();
                     let _ = write_http_response(
                         &mut stream,
@@ -3949,7 +3947,9 @@ Sec-WebSocket-Version: 13\r\n\r\n";
         stream.write_all(upgrade.as_bytes()).await.unwrap();
         let mut hdr = vec![0u8; 512];
         let n = stream.read(&mut hdr).await.unwrap();
-        assert!(std::str::from_utf8(&hdr[..n]).unwrap().contains("101 Switching Protocols"));
+        assert!(std::str::from_utf8(&hdr[..n])
+            .unwrap()
+            .contains("101 Switching Protocols"));
 
         // Connected WebSocket without subscribing to `transactions_proposed` must not create a receiver.
         assert_eq!(handle.proposed_tx_receiver_count(), 0);
@@ -4002,7 +4002,11 @@ Sec-WebSocket-Version: 13\r\n\r\n";
     #[tokio::test]
     async fn public_json_rpc_rejects_dom_expansion_before_parse_while_preserving_admin() {
         // 1. Unit-level pre-parse scanner checks: nesting depth, token count, size, and string escapes.
-        let deep_nested = format!("{}{}", "[".repeat(MAX_PUBLIC_JSON_DEPTH + 1), "]".repeat(MAX_PUBLIC_JSON_DEPTH + 1));
+        let deep_nested = format!(
+            "{}{}",
+            "[".repeat(MAX_PUBLIC_JSON_DEPTH + 1),
+            "]".repeat(MAX_PUBLIC_JSON_DEPTH + 1)
+        );
         assert!(validate_public_json_limits(deep_nested.as_bytes()).is_err());
 
         let wide_array = format!("[{}]", vec!["0"; MAX_PUBLIC_JSON_TOKENS + 2].join(","));
@@ -4012,7 +4016,8 @@ Sec-WebSocket-Version: 13\r\n\r\n";
         assert!(validate_public_json_limits(&oversized).is_err());
 
         // Legitimate public request with quoted brackets/commas inside string values passes.
-        let benign = br#"{"method":"server_info","params":[{"memo":"[[[[[[[[[[[[[[[[[[[[[[[[,:"}]}"#;
+        let benign =
+            br#"{"method":"server_info","params":[{"memo":"[[[[[[[[[[[[[[[[[[[[[[[[,:"}]}"#;
         assert!(validate_public_json_limits(benign).is_ok());
 
         // 2. Live HTTP server with empty admin allowlist (public client) rejects deep/wide/oversized
@@ -4062,8 +4067,7 @@ Sec-WebSocket-Version: 13\r\n\r\n";
         );
 
         // Normal public RPC still succeeds.
-        let (ok_hdr, ok_body) =
-            raw_http_call(addr, &post_req(r#"{"method":"server_info"}"#)).await;
+        let (ok_hdr, ok_body) = raw_http_call(addr, &post_req(r#"{"method":"server_info"}"#)).await;
         assert!(
             ok_hdr.starts_with("HTTP/1.1 200 "),
             "expected 200 for normal public RPC, got: {ok_hdr}"

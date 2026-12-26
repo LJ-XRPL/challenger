@@ -541,11 +541,7 @@ pub(super) async fn run_peer_connector(state: Arc<AppState>) {
     }
 }
 
-fn record_consensus_dedup(
-    queue: &mut VecDeque<Hash256>,
-    set: &mut HashSet<Hash256>,
-    key: Hash256,
-) {
+fn record_consensus_dedup(queue: &mut VecDeque<Hash256>, set: &mut HashSet<Hash256>, key: Hash256) {
     if set.insert(key) {
         if queue.len() >= DEDUP_CAPACITY {
             if let Some(old) = queue.pop_front() {
@@ -760,9 +756,9 @@ async fn run_overlay_loop_inner(
                                 dedup_key,
                             );
                             state.proposals_relayed.fetch_add(1, Ordering::Relaxed);
-                            let _ = state.broadcast_tx.send(BroadcastItem::Proposal(
-                                pack_binary_frame(0x04, &payload),
-                            ));
+                            let _ = state
+                                .broadcast_tx
+                                .send(BroadcastItem::Proposal(pack_binary_frame(0x04, &payload)));
                         }
                     }
                 }
@@ -786,16 +782,13 @@ async fn run_overlay_loop_inner(
                                         && r.quorum_count > r.quorum_required + 2;
                                     let verified_hdr_seq = if r.quorum_met {
                                         let mut lh_arr = [0u8; 32];
-                                        if hex::decode_to_slice(&r.ledger_hash, &mut lh_arr)
-                                            .is_ok()
+                                        if hex::decode_to_slice(&r.ledger_hash, &mut lh_arr).is_ok()
                                         {
                                             ev.header_by_hash(&lh_arr)
                                                 .map(|h| h.ledger_seq)
                                                 .or_else(|| {
                                                     ev.latest_quorum_tip()
-                                                        .filter(|(h, seq)| {
-                                                            *h == lh_arr && *seq > 0
-                                                        })
+                                                        .filter(|(h, seq)| *h == lh_arr && *seq > 0)
                                                         .map(|(_, seq)| seq)
                                                 })
                                         } else {
@@ -824,98 +817,92 @@ async fn run_overlay_loop_inner(
                         continue;
                     };
 
-                    record_consensus_dedup(
-                        &mut seen_validations,
-                        &mut seen_validation_set,
-                        key,
-                    );
+                    record_consensus_dedup(&mut seen_validations, &mut seen_validation_set, key);
 
-                        let mut lh_bytes = [0u8; 32];
-                        if hex::decode_to_slice(&lh_hex, &mut lh_bytes).is_err() {
-                            continue;
-                        }
-                        let lh = Hash256(lh_bytes);
+                    let mut lh_bytes = [0u8; 32];
+                    if hex::decode_to_slice(&lh_hex, &mut lh_bytes).is_err() {
+                        continue;
+                    }
+                    let lh = Hash256(lh_bytes);
 
-                        if quorum_met {
-                            if let Some((seq, hdr_frame)) = unvalidated_header_frames.remove(&lh) {
-                                let _ = state
-                                    .broadcast_tx
-                                    .send(BroadcastItem::HeaderOrManifest(Arc::clone(&hdr_frame)));
-                                if quorum_broadcast_set.insert(lh) {
-                                    if quorum_broadcast_headers.len() >= 512 {
-                                        if let Some(old) = quorum_broadcast_headers.pop_front() {
-                                            quorum_broadcast_set.remove(&old);
-                                        }
-                                    }
-                                    quorum_broadcast_headers.push_back(lh);
-                                }
-                                state.record_quorum_header(lh, seq, hdr_frame).await;
-                            } else if let Some(seq) = verified_hdr_seq {
-                                state
-                                    .latest_ledger_seq
-                                    .fetch_max(u64::from(seq), Ordering::Relaxed);
-                            }
-                        }
-
-                        if !quorum_broadcast_set.contains(&lh) && !received_header_set.contains(&lh)
-                        {
-                            if quorum_met && quorum_retried_set.insert(lh) {
-                                if quorum_retried_headers.len() >= 256 {
-                                    if let Some(old) = quorum_retried_headers.pop_front() {
-                                        quorum_retried_set.remove(&old);
+                    if quorum_met {
+                        if let Some((seq, hdr_frame)) = unvalidated_header_frames.remove(&lh) {
+                            let _ = state
+                                .broadcast_tx
+                                .send(BroadcastItem::HeaderOrManifest(Arc::clone(&hdr_frame)));
+                            if quorum_broadcast_set.insert(lh) {
+                                if quorum_broadcast_headers.len() >= 512 {
+                                    if let Some(old) = quorum_broadcast_headers.pop_front() {
+                                        quorum_broadcast_set.remove(&old);
                                     }
                                 }
-                                quorum_retried_headers.push_back(lh);
-                                requested_headers.insert(lh, Instant::now());
-                                request_ledger_header_fanout(
-                                    &state,
-                                    peer_id,
-                                    lh,
-                                    &mut header_peer_cursor,
-                                    6,
-                                )
-                                .await;
-                                // If the header is still missing 500ms after quorum, fan out to
-                                // all connected peers so no single slow/silent peer slice can
-                                // drop a validated ledger header.
-                                let retry_state = Arc::clone(&state);
-                                tokio::spawn(async move {
-                                    tokio::time::sleep(Duration::from_millis(500)).await;
-                                    let missing = retry_state
-                                        .edge_verifier
-                                        .read()
-                                        .await
-                                        .header_by_hash(lh.as_bytes())
-                                        .is_none();
-                                    if missing {
-                                        let peers = retry_state.overlay.peers().await;
-                                        for p in peers {
-                                            request_ledger_header(&retry_state.overlay, p.id, lh)
-                                                .await;
-                                        }
-                                    }
-                                });
-                            } else if should_request_header(&mut requested_headers, lh) {
-                                request_ledger_header_fanout(
-                                    &state,
-                                    peer_id,
-                                    lh,
-                                    &mut header_peer_cursor,
-                                    4,
-                                )
-                                .await;
+                                quorum_broadcast_headers.push_back(lh);
                             }
+                            state.record_quorum_header(lh, seq, hdr_frame).await;
+                        } else if let Some(seq) = verified_hdr_seq {
+                            state
+                                .latest_ledger_seq
+                                .fetch_max(u64::from(seq), Ordering::Relaxed);
                         }
+                    }
 
-                        state.validations_relayed.fetch_add(1, Ordering::Relaxed);
-                        let frame = pack_binary_frame(BIN_TAG_VALIDATION, &val.validation);
-                        state
-                            .record_validation(lh, signing_key_hex, Arc::clone(&frame))
+                    if !quorum_broadcast_set.contains(&lh) && !received_header_set.contains(&lh) {
+                        if quorum_met && quorum_retried_set.insert(lh) {
+                            if quorum_retried_headers.len() >= 256 {
+                                if let Some(old) = quorum_retried_headers.pop_front() {
+                                    quorum_retried_set.remove(&old);
+                                }
+                            }
+                            quorum_retried_headers.push_back(lh);
+                            requested_headers.insert(lh, Instant::now());
+                            request_ledger_header_fanout(
+                                &state,
+                                peer_id,
+                                lh,
+                                &mut header_peer_cursor,
+                                6,
+                            )
                             .await;
-                        let _ = state.broadcast_tx.send(BroadcastItem::Validation {
-                            bytes: frame,
-                            surplus,
-                        });
+                            // If the header is still missing 500ms after quorum, fan out to
+                            // all connected peers so no single slow/silent peer slice can
+                            // drop a validated ledger header.
+                            let retry_state = Arc::clone(&state);
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                                let missing = retry_state
+                                    .edge_verifier
+                                    .read()
+                                    .await
+                                    .header_by_hash(lh.as_bytes())
+                                    .is_none();
+                                if missing {
+                                    let peers = retry_state.overlay.peers().await;
+                                    for p in peers {
+                                        request_ledger_header(&retry_state.overlay, p.id, lh).await;
+                                    }
+                                }
+                            });
+                        } else if should_request_header(&mut requested_headers, lh) {
+                            request_ledger_header_fanout(
+                                &state,
+                                peer_id,
+                                lh,
+                                &mut header_peer_cursor,
+                                4,
+                            )
+                            .await;
+                        }
+                    }
+
+                    state.validations_relayed.fetch_add(1, Ordering::Relaxed);
+                    let frame = pack_binary_frame(BIN_TAG_VALIDATION, &val.validation);
+                    state
+                        .record_validation(lh, signing_key_hex, Arc::clone(&frame))
+                        .await;
+                    let _ = state.broadcast_tx.send(BroadcastItem::Validation {
+                        bytes: frame,
+                        surplus,
+                    });
                 }
                 PeerMessage::Manifests(manifests) => {
                     let mut accepted_frames = Vec::new();
@@ -1589,8 +1576,7 @@ mod tests {
 
         let node_sk = NodePrivateKey::from_secret_key(SecretKey::random());
         let node_pk = node_sk.derive_public_key(KeyType::Secp256k1).unwrap();
-        let mut overlay_cfg =
-            OverlayConfig::new(node_pk, node_sk, "127.0.0.1:0".parse().unwrap());
+        let mut overlay_cfg = OverlayConfig::new(node_pk, node_sk, "127.0.0.1:0".parse().unwrap());
         overlay_cfg.max_peers = max_peers;
         overlay_cfg.transport_mode = TransportMode::Tls;
         let (overlay, rx) = OverlayManager::start(overlay_cfg).await.unwrap();
@@ -1692,8 +1678,7 @@ mod tests {
         // Start a reachable TLS seed hub.
         let seed_sk = NodePrivateKey::from_secret_key(SecretKey::random());
         let seed_pk = seed_sk.derive_public_key(KeyType::Secp256k1).unwrap();
-        let mut seed_cfg =
-            OverlayConfig::new(seed_pk, seed_sk, "127.0.0.1:0".parse().unwrap());
+        let mut seed_cfg = OverlayConfig::new(seed_pk, seed_sk, "127.0.0.1:0".parse().unwrap());
         seed_cfg.transport_mode = TransportMode::Tls;
         let (seed_overlay, _seed_rx) = OverlayManager::start(seed_cfg).await.unwrap();
         let seed_addr = seed_overlay.local_addr();
@@ -1728,7 +1713,8 @@ mod tests {
         assert_eq!(connector.prune_seed_ids(&state.overlay.peers().await), 0);
 
         let t0 = Instant::now();
-        let first_stats = dial_discovered_peers_bounded(&state, &mut connector, &policy, false).await;
+        let first_stats =
+            dial_discovered_peers_bounded(&state, &mut connector, &policy, false).await;
         let elapsed = t0.elapsed();
 
         assert!(
@@ -1788,8 +1774,7 @@ mod tests {
     async fn connector_aborts_discovered_dials_when_seed_disconnects_mid_cycle() {
         let seed_sk = NodePrivateKey::from_secret_key(SecretKey::random());
         let seed_pk = seed_sk.derive_public_key(KeyType::Secp256k1).unwrap();
-        let mut seed_cfg =
-            OverlayConfig::new(seed_pk, seed_sk, "127.0.0.1:0".parse().unwrap());
+        let mut seed_cfg = OverlayConfig::new(seed_pk, seed_sk, "127.0.0.1:0".parse().unwrap());
         seed_cfg.transport_mode = TransportMode::Tls;
         let (seed_overlay, _seed_rx) = OverlayManager::start(seed_cfg).await.unwrap();
         let seed_addr = seed_overlay.local_addr();
@@ -1943,7 +1928,8 @@ mod tests {
 
         // After until + failure_history_ttl elapses, prune_backoffs reclaims the entry and
         // a subsequent failure resets to 60s.
-        let t3 = t2 + Duration::from_secs(240) + policy.failure_history_ttl + Duration::from_secs(1);
+        let t3 =
+            t2 + Duration::from_secs(240) + policy.failure_history_ttl + Duration::from_secs(1);
         connector.prune_backoffs(t3);
         assert!(!connector.failed_ips.contains_key(&ip));
         assert!(!connector.failed_subnets.contains_key(&subnet));
@@ -2007,8 +1993,17 @@ mod tests {
                 unverified_resp: None,
             },
         );
-        state.peer_model.lock().unwrap().observe_connect_rtt(PeerId(2), 200);
-        let p2_rtt_before = state.peer_model.lock().unwrap().peer_rtt_ms(PeerId(2)).unwrap();
+        state
+            .peer_model
+            .lock()
+            .unwrap()
+            .observe_connect_rtt(PeerId(2), 200);
+        let p2_rtt_before = state
+            .peer_model
+            .lock()
+            .unwrap()
+            .peer_rtt_ms(PeerId(2))
+            .unwrap();
 
         // Unqueried peer 99 sends ReNoLedger -> must be ignored completely.
         handle_proof_ledger_data(
@@ -2048,7 +2043,12 @@ mod tests {
             state.cookie_to_proof.lock().unwrap().contains_key(&cookie),
             "cookie must be preserved while other queried peers remain"
         );
-        let p2_rtt_after = state.peer_model.lock().unwrap().peer_rtt_ms(PeerId(2)).unwrap();
+        let p2_rtt_after = state
+            .peer_model
+            .lock()
+            .unwrap()
+            .peer_rtt_ms(PeerId(2))
+            .unwrap();
         assert_eq!(
             p2_rtt_after, p2_rtt_before,
             "peer 2 RTT must not be rewarded on ReNoLedger"
@@ -2185,7 +2185,11 @@ mod tests {
         )
         .await;
         assert!(
-            !state.cookie_to_proof.lock().unwrap().contains_key(&cookie_a),
+            !state
+                .cookie_to_proof
+                .lock()
+                .unwrap()
+                .contains_key(&cookie_a),
             "oversized reply must remove peer and complete cookie"
         );
         assert!(
@@ -2221,7 +2225,7 @@ mod tests {
                 ledger_seq: 95_000_000,
                 info_type: TMLedgerInfoType::LiAsNode,
                 nodes: vec![xrpl_overlay::messages::TMLedgerNode {
-                    nodedata: vec![0xFF], // too short / undecodable node
+                    nodedata: vec![0xFF],        // too short / undecodable node
                     nodeid: Some(vec![0xAA; 5]), // invalid nodeid length
                     id: None,
                     depth: None,
@@ -2232,7 +2236,11 @@ mod tests {
         )
         .await;
         assert!(
-            !state.cookie_to_proof.lock().unwrap().contains_key(&cookie_b),
+            !state
+                .cookie_to_proof
+                .lock()
+                .unwrap()
+                .contains_key(&cookie_b),
             "malformed-node reply must remove peer and complete cookie"
         );
         assert!(
@@ -2260,11 +2268,12 @@ mod tests {
             tracking: xrpl_overlay::TrackingState::Diverged,
             latency: None,
         };
-        let evicted = state
-            .peer_model
-            .lock()
-            .unwrap()
-            .worst_eviction_candidate(&[info], 110.0, |_| false);
+        let evicted =
+            state
+                .peer_model
+                .lock()
+                .unwrap()
+                .worst_eviction_candidate(&[info], 110.0, |_| false);
         assert!(
             matches!(evicted, Some((id, _)) if id == peer_id),
             "2 faults (oversized + malformed) must make peer toxic and evictable, got {evicted:?}"
@@ -2291,13 +2300,17 @@ mod tests {
             },
         );
         prune_disconnected_peer_from_cookies(&state, peer_id);
-        assert!(!state.cookie_to_proof.lock().unwrap().contains_key(&cookie_c));
+        assert!(!state
+            .cookie_to_proof
+            .lock()
+            .unwrap()
+            .contains_key(&cookie_c));
         assert!(rx_c.try_recv().is_ok());
     }
 
     #[tokio::test]
-    async fn unverified_proof_reply_during_header_inflight_does_not_reward_rtt_or_abort_honest_peer()
-    {
+    async fn unverified_proof_reply_during_header_inflight_does_not_reward_rtt_or_abort_honest_peer(
+    ) {
         let (state, _rx) = make_test_relay_state(vec![], 4).await;
         let ledger_hash = Hash256([0x44; 32]);
         let key = Hash256([0x55; 32]);
@@ -2421,7 +2434,11 @@ mod tests {
             "stale gen=1 cookie completion must not resolve gen=2 waiters"
         );
         assert!(
-            state.pending_proofs.lock().unwrap().contains_key(&proof_key),
+            state
+                .pending_proofs
+                .lock()
+                .unwrap()
+                .contains_key(&proof_key),
             "gen=2 pending_proofs entry must remain intact"
         );
     }
@@ -2501,11 +2518,12 @@ mod tests {
             tracking: xrpl_overlay::TrackingState::Diverged,
             latency: None,
         };
-        let evicted = state
-            .peer_model
-            .lock()
-            .unwrap()
-            .worst_eviction_candidate(&[info], 110.0, |_| false);
+        let evicted =
+            state
+                .peer_model
+                .lock()
+                .unwrap()
+                .worst_eviction_candidate(&[info], 110.0, |_| false);
         assert!(
             matches!(evicted, Some((id, _)) if id == peer),
             "peer must be marked toxic/evictable after 2 mismatched proof replies, got {evicted:?}"
@@ -2673,8 +2691,7 @@ mod tests {
         for i in 1..=4u8 {
             let sk = NodePrivateKey::from_secret_key(SecretKey::random());
             let pk = sk.derive_public_key(KeyType::Secp256k1).unwrap();
-            let mut cfg =
-                OverlayConfig::new(pk, sk, format!("127.0.{i}.1:0").parse().unwrap());
+            let mut cfg = OverlayConfig::new(pk, sk, format!("127.0.{i}.1:0").parse().unwrap());
             cfg.transport_mode = TransportMode::Tls;
             let (ov, _rx) = OverlayManager::start(cfg).await.unwrap();
             let addr = ov.local_addr();
@@ -2683,7 +2700,11 @@ mod tests {
                 .connect_with_mode(addr, TransportMode::Tls)
                 .await
                 .unwrap();
-            state.peer_model.lock().unwrap().observe_connect_rtt(pid, 300);
+            state
+                .peer_model
+                .lock()
+                .unwrap()
+                .observe_connect_rtt(pid, 300);
             peer_overlays.push(ov);
         }
 
@@ -2818,17 +2839,28 @@ mod tests {
         val_obj
             .insert(sf::LEDGER_SEQUENCE, STValue::UInt32(95_000_000))
             .unwrap();
-        val_obj.insert(sf::SIGNING_TIME, STValue::UInt32(200)).unwrap();
+        val_obj
+            .insert(sf::SIGNING_TIME, STValue::UInt32(200))
+            .unwrap();
         val_obj
             .insert(sf::LEDGER_HASH, STValue::Hash256(ledger_hash))
             .unwrap();
-        xrpl_codec::sign::sign_validation(&mut val_obj, val_pk.as_public_key(), val_sk.as_secret_key())
-            .unwrap();
+        xrpl_codec::sign::sign_validation(
+            &mut val_obj,
+            val_pk.as_public_key(),
+            val_sk.as_secret_key(),
+        )
+        .unwrap();
         let val_bytes = serialize(&val_obj).unwrap();
 
         let mut verifier = LightVerifier::new(&hex::encode(pub_m_pk.as_bytes())).unwrap();
         verifier.ingest_unl(&unl_json, 200).unwrap();
-        assert!(verifier.verify_validation_bytes_at(&val_bytes, 200).unwrap().quorum_met);
+        assert!(
+            verifier
+                .verify_validation_bytes_at(&val_bytes, 200)
+                .unwrap()
+                .quorum_met
+        );
         assert!(verifier.is_quorum_validated(ledger_hash.as_bytes()));
         *state.edge_verifier.write().await = verifier;
 
@@ -2868,7 +2900,10 @@ mod tests {
         }
         let (cookie, late_peer) =
             cookie_and_peer.expect("cookie must survive first_wait with timed_out_peers populated");
-        assert!(!req_task.is_finished(), "2-peer request must not abort with ReNoLedger");
+        assert!(
+            !req_task.is_finished(),
+            "2-peer request must not abort with ReNoLedger"
+        );
 
         let mut leaf = vec![0x11u8; 40];
         leaf.extend_from_slice(key.as_bytes());
@@ -2899,7 +2934,10 @@ mod tests {
                 error: None,
                 path_hex,
                 ..
-            } => assert!(!path_hex.is_empty(), "late valid reply must yield verified proof"),
+            } => assert!(
+                !path_hex.is_empty(),
+                "late valid reply must yield verified proof"
+            ),
             other => panic!("expected verified ProofRes, got {other:?}"),
         }
 
@@ -2957,7 +2995,12 @@ mod tests {
         )
         .await;
         assert!(rx2.try_recv().is_ok());
-        let rtt_after_reply = state.peer_model.lock().unwrap().peer_rtt_ms(p_slow).unwrap();
+        let rtt_after_reply = state
+            .peer_model
+            .lock()
+            .unwrap()
+            .peer_rtt_ms(p_slow)
+            .unwrap();
         assert_eq!(
             rtt_after_reply, rtt_after_timeout,
             "peer already in timed_out_peers must not incur a second hedge-miss penalty"
@@ -3018,7 +3061,9 @@ mod tests {
             .await;
         }
         let sk = xrpl_crypto::NodePrivateKey::from_secret_key(xrpl_crypto::SecretKey::random());
-        let pk_bh = sk.derive_public_key(xrpl_crypto::KeyType::Secp256k1).unwrap();
+        let pk_bh = sk
+            .derive_public_key(xrpl_crypto::KeyType::Secp256k1)
+            .unwrap();
         let bh_info = xrpl_overlay::PeerInfo {
             id: p_blackhole,
             addr: "203.0.113.99:51235".parse().unwrap(),
@@ -3036,11 +3081,12 @@ mod tests {
             tracking: xrpl_overlay::TrackingState::Diverged,
             latency: None,
         };
-        let evicted = state
-            .peer_model
-            .lock()
-            .unwrap()
-            .worst_eviction_candidate(&[bh_info], 110.0, |_| false);
+        let evicted =
+            state
+                .peer_model
+                .lock()
+                .unwrap()
+                .worst_eviction_candidate(&[bh_info], 110.0, |_| false);
         assert!(
             matches!(evicted, Some((id, _)) if id == p_blackhole),
             "silent dual-cast blackhole peer must be selected for toxic eviction, got {evicted:?}"
@@ -3129,7 +3175,9 @@ mod tests {
         val_obj
             .insert(sf::LEDGER_SEQUENCE, STValue::UInt32(ledger_seq))
             .unwrap();
-        val_obj.insert(sf::SIGNING_TIME, STValue::UInt32(200)).unwrap();
+        val_obj
+            .insert(sf::SIGNING_TIME, STValue::UInt32(200))
+            .unwrap();
         val_obj
             .insert(sf::LEDGER_HASH, STValue::Hash256(ledger_hash))
             .unwrap();
@@ -3153,10 +3201,8 @@ mod tests {
         let key = Hash256([0xA5u8; 32]);
         let mut leaf = vec![0x11u8; 40];
         leaf.extend_from_slice(key.as_bytes());
-        let state_root = xrpl_crypto::sha512_half_prefixed(
-            xrpl_crypto::HashPrefix::LeafNode,
-            &[&leaf],
-        );
+        let state_root =
+            xrpl_crypto::sha512_half_prefixed(xrpl_crypto::HashPrefix::LeafNode, &[&leaf]);
         let mut leaf_wire = leaf.clone();
         leaf_wire.push(1u8); // wire type 1 = account state leaf
 
@@ -3182,14 +3228,29 @@ mod tests {
         let lh_n = Hash256(hdr_n.hash);
 
         let val_n = sign_test_validation(&val_sk, &val_pk, seq_n, lh_n);
-        assert!(verifier.verify_validation_bytes_at(&val_n, 200).unwrap().quorum_met);
-        assert!(verifier.verify_ledger_header_bytes(&raw_hdr_n).unwrap().quorum_validated);
+        assert!(
+            verifier
+                .verify_validation_bytes_at(&val_n, 200)
+                .unwrap()
+                .quorum_met
+        );
+        assert!(
+            verifier
+                .verify_ledger_header_bytes(&raw_hdr_n)
+                .unwrap()
+                .quorum_validated
+        );
 
         // Advance latest_quorum_seq to N + 300 with only 1 intervening quorum hash so N remains
         // retained in `quorum_ledgers` (cap 256) while falling below the replay floor (N + 300 - 256).
         let lh_tip = Hash256([0xEEu8; 32]);
         let val_tip = sign_test_validation(&val_sk, &val_pk, seq_n + 300, lh_tip);
-        assert!(verifier.verify_validation_bytes_at(&val_tip, 200).unwrap().quorum_met);
+        assert!(
+            verifier
+                .verify_validation_bytes_at(&val_tip, 200)
+                .unwrap()
+                .quorum_met
+        );
         assert!(verifier.is_quorum_validated(lh_n.as_bytes()));
         assert!(is_ledger_seq_below_replay_floor(&verifier, seq_n));
 
@@ -3338,8 +3399,18 @@ mod tests {
         let lh = Hash256(hdr.hash);
 
         let val_bytes = sign_test_validation(&val_sk, &val_pk, seq, lh);
-        assert!(verifier.verify_validation_bytes_at(&val_bytes, 200).unwrap().quorum_met);
-        assert!(verifier.verify_ledger_header_bytes(&raw_hdr).unwrap().quorum_validated);
+        assert!(
+            verifier
+                .verify_validation_bytes_at(&val_bytes, 200)
+                .unwrap()
+                .quorum_met
+        );
+        assert!(
+            verifier
+                .verify_ledger_header_bytes(&raw_hdr)
+                .unwrap()
+                .quorum_validated
+        );
         *state.edge_verifier.write().await = verifier;
 
         let p_sk = NodePrivateKey::from_secret_key(SecretKey::random());
@@ -3381,7 +3452,10 @@ mod tests {
                     path_hex,
                     ..
                 } => {
-                    assert!(path_hex.is_empty(), "empty tx root exclusion proof must have empty path");
+                    assert!(
+                        path_hex.is_empty(),
+                        "empty tx root exclusion proof must have empty path"
+                    );
                     let hdr_bytes = hex::decode(hdr_hex).unwrap();
                     let ev = state.edge_verifier.read().await;
                     let verified = ev

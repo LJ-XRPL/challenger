@@ -1912,8 +1912,8 @@ fn should_replace_latest_proposal_round(
         return true;
     }
     let candidate_matches_quorum = latest_quorum_hash == Some(candidate_prev);
-    let cur_matches_quorum = latest_quorum_hash
-        .is_some_and(|h| cur.previous_ledger == hex::encode(h).to_uppercase());
+    let cur_matches_quorum =
+        latest_quorum_hash.is_some_and(|h| cur.previous_ledger == hex::encode(h).to_uppercase());
     if cur_matches_quorum && !candidate_matches_quorum {
         return false;
     }
@@ -4300,14 +4300,8 @@ mod tests {
         verifier
             .verify_proposal_bytes_at(&old_wires[0], Some(205))
             .unwrap();
-        let stale_higher_seq = sign_proposal(
-            &vals[0].1 .0,
-            &vals[0].1 .1,
-            2,
-            200,
-            old_prev,
-            old_tx_set,
-        );
+        let stale_higher_seq =
+            sign_proposal(&vals[0].1 .0, &vals[0].1 .1, 2, 200, old_prev, old_tx_set);
         verifier
             .verify_proposal_bytes_at(&stale_higher_seq, Some(205))
             .unwrap();
@@ -4333,14 +4327,8 @@ mod tests {
 
         // Even a higher-seq, equal-close-time proposal on older converged `old_prev`
         // must not replace the active tip round matching `latest_quorum_hash`.
-        let old_converged_replay = sign_proposal(
-            &vals[0].1 .0,
-            &vals[0].1 .1,
-            3,
-            210,
-            old_prev,
-            old_tx_set,
-        );
+        let old_converged_replay =
+            sign_proposal(&vals[0].1 .0, &vals[0].1 .1, 3, 210, old_prev, old_tx_set);
         verifier
             .verify_proposal_bytes_at(&old_converged_replay, Some(210))
             .unwrap();
@@ -4479,7 +4467,9 @@ mod tests {
 
         // Ingest one valid UNL proposal on `prev_1` with skewed close_time = 500.
         let skewed = sign_proposal(&vals[4].1 .0, &vals[4].1 .1, 1, 500, prev_1, tx_1);
-        verifier.verify_proposal_bytes_at(&skewed, Some(200)).unwrap();
+        verifier
+            .verify_proposal_bytes_at(&skewed, Some(200))
+            .unwrap();
         assert_eq!(verifier.latest_proposal_round().unwrap().close_time, 200);
 
         // Reach 4/5 validation quorum on `prev_2` at now = 205.

@@ -1166,7 +1166,9 @@ pub async fn tool_submit_preflight(rpc: Option<&RpcClient>, args: &Value) -> Res
 
     if matches!(
         tx_type_enum,
-        Some(TransactionType::EnableAmendment | TransactionType::SetFee | TransactionType::UNLModify)
+        Some(
+            TransactionType::EnableAmendment | TransactionType::SetFee | TransactionType::UNLModify
+        )
     ) {
         return Ok(preflight_result(
             false,
@@ -1509,7 +1511,9 @@ pub async fn tool_submit_preflight(rpc: Option<&RpcClient>, args: &Value) -> Res
                 false,
                 "terNO_ACCOUNT",
                 -96,
-                &format!("Account {account_str} not found on validated ledger ({code}: {message})."),
+                &format!(
+                    "Account {account_str} not found on validated ledger ({code}: {message})."
+                ),
                 Some(tx_hash),
                 tx_type,
                 Some(account_str),
@@ -1607,9 +1611,7 @@ pub async fn tool_submit_preflight(rpc: Option<&RpcClient>, args: &Value) -> Res
                     false,
                     "tefPAST_SEQ",
                     -190,
-                    &format!(
-                        "Sequence {seq} has already passed (account sequence is {live_seq})."
-                    ),
+                    &format!("Sequence {seq} has already passed (account sequence is {live_seq})."),
                     Some(tx_hash),
                     tx_type,
                     Some(account_str),
@@ -2527,12 +2529,10 @@ mod tests {
         };
 
         // 1. account_info returning actNotFound must fail with terNO_ACCOUNT (-96).
-        let res_no_acct = tool_submit_preflight(
-            Some(&rpc),
-            &json!({ "tx_blob": make_signed(1, None) }),
-        )
-        .await
-        .unwrap();
+        let res_no_acct =
+            tool_submit_preflight(Some(&rpc), &json!({ "tx_blob": make_signed(1, None) }))
+                .await
+                .unwrap();
         assert_eq!(res_no_acct["valid"], false, "{res_no_acct}");
         assert_eq!(res_no_acct["engine_result"], "terNO_ACCOUNT");
         assert_eq!(res_no_acct["engine_result_code"], -96);

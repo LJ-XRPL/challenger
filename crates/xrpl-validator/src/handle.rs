@@ -1627,7 +1627,11 @@ mod tests {
         let min_recent = 5_000;
         let validated_seq = 6_023;
         // Omitted / -1 for both min and max stays in the recent window.
-        assert!(account_tx_in_recent_window(&json!({}), min_recent, validated_seq));
+        assert!(account_tx_in_recent_window(
+            &json!({}),
+            min_recent,
+            validated_seq
+        ));
         assert!(account_tx_in_recent_window(
             &json!({"ledger_index_min": -1, "ledger_index_max": -1}),
             min_recent,
@@ -1694,10 +1698,8 @@ fn account_tx_in_recent_window(params: &Value, min_recent: u32, validated_seq: u
             },
         }
     };
-    let (Ok(min_opt), Ok(max_opt)) = (
-        parse_opt("ledger_index_min"),
-        parse_opt("ledger_index_max"),
-    ) else {
+    let (Ok(min_opt), Ok(max_opt)) = (parse_opt("ledger_index_min"), parse_opt("ledger_index_max"))
+    else {
         return false;
     };
     let max_ok = match max_opt {

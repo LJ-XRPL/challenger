@@ -3233,18 +3233,34 @@ mod tests {
         };
 
         // 1. Proposed Payment with Fee > K_MAX_NATIVE_N returns TemBadFee (not TemBadAmount).
-        let bad_inner_fee =
-            make_proposal_create(1_000, make_proposed_pmt(STAmount::xrp(100).unwrap(), oversized));
+        let bad_inner_fee = make_proposal_create(
+            1_000,
+            make_proposed_pmt(STAmount::xrp(100).unwrap(), oversized),
+        );
         assert_eq!(
-            crate::preflight_tx(&rules, &bad_inner_fee, ApplyFlags::PREVERIFIED_SIG, None, None),
+            crate::preflight_tx(
+                &rules,
+                &bad_inner_fee,
+                ApplyFlags::PREVERIFIED_SIG,
+                None,
+                None
+            ),
             TER::TemBadFee
         );
 
         // 2. Valid inner Fee with oversized inner Amount returns TemBadAmount.
-        let bad_inner_amt =
-            make_proposal_create(1_000, make_proposed_pmt(oversized, STAmount::xrp(10).unwrap()));
+        let bad_inner_amt = make_proposal_create(
+            1_000,
+            make_proposed_pmt(oversized, STAmount::xrp(10).unwrap()),
+        );
         assert_eq!(
-            crate::preflight_tx(&rules, &bad_inner_amt, ApplyFlags::PREVERIFIED_SIG, None, None),
+            crate::preflight_tx(
+                &rules,
+                &bad_inner_amt,
+                ApplyFlags::PREVERIFIED_SIG,
+                None,
+                None
+            ),
             TER::TemBadAmount
         );
 
@@ -3252,7 +3268,13 @@ mod tests {
         let bad_outer_exp =
             make_proposal_create(0, make_proposed_pmt(oversized, STAmount::xrp(10).unwrap()));
         assert_eq!(
-            crate::preflight_tx(&rules, &bad_outer_exp, ApplyFlags::PREVERIFIED_SIG, None, None),
+            crate::preflight_tx(
+                &rules,
+                &bad_outer_exp,
+                ApplyFlags::PREVERIFIED_SIG,
+                None,
+                None
+            ),
             TER::TemBadExpiration
         );
     }

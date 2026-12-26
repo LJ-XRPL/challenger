@@ -540,7 +540,10 @@ fn diff_flat_seq_to_shamap(
         for b in 0..16u8 {
             let mut child_path = path;
             set_nibble(&mut child_path, usize::from(depth), b);
-            if flat.slot_hash_at(base_seq, depth + 1, &child_path).is_some() {
+            if flat
+                .slot_hash_at(base_seq, depth + 1, &child_path)
+                .is_some()
+            {
                 collect_flat_deletes_at(flat, base_seq, depth + 1, child_path, out)?;
             }
         }
@@ -655,15 +658,12 @@ fn commit_flat_locked(
         if flat.root_at(seq) == Some(header.account_hash) {
             return Ok((true, None));
         }
-        let rollback_base = flat
-            .root_at(seq)
-            .map(|root| (seq, root))
-            .or_else(|| {
-                let parent_seq = seq.saturating_sub(1);
-                (parent_seq > 0)
-                    .then(|| flat.root_at(parent_seq).map(|root| (parent_seq, root)))
-                    .flatten()
-            });
+        let rollback_base = flat.root_at(seq).map(|root| (seq, root)).or_else(|| {
+            let parent_seq = seq.saturating_sub(1);
+            (parent_seq > 0)
+                .then(|| flat.root_at(parent_seq).map(|root| (parent_seq, root)))
+                .flatten()
+        });
         if let Some((base_seq, base_root)) = rollback_base {
             let changes = diff_flat_seq_to_shamap(&flat, base_seq, state)?;
             let staged = PendingFlatFork {
@@ -3269,15 +3269,13 @@ impl LedgerManager {
                     self.seq_to_hash
                         .retain(|&s, _| s <= actual_seq || self.validated_seqs.contains(&s));
                     self.lcl_seq = actual_seq;
-                    self.lcl_hash = self
-                        .seq_to_hash
-                        .get(&actual_seq)
-                        .copied()
-                        .unwrap_or(if self.validated_seq == actual_seq {
+                    self.lcl_hash = self.seq_to_hash.get(&actual_seq).copied().unwrap_or(
+                        if self.validated_seq == actual_seq {
                             self.validated_hash
                         } else {
                             Hash256::ZERO
-                        });
+                        },
+                    );
                     tracing::error!(
                         %hash,
                         seq,
@@ -4510,13 +4508,19 @@ mod h8_tests {
         assert_eq!(mgr.lcl(), (1, gen_hash));
         assert_eq!(mgr.deferred_validated_tip, Some((2, hash2)));
         let validated_path = dir.join(VALIDATED_TIP_FILENAME);
-        assert_eq!(read_validated_tip(&validated_path).unwrap(), Some((1, gen_hash)));
+        assert_eq!(
+            read_validated_tip(&validated_path).unwrap(),
+            Some((1, gen_hash))
+        );
 
         // Installing executable state via store_acquired_ledger flushes deferred_validated_tip.
         mgr.store_acquired_ledger(hdr2, state2, tx2).unwrap();
         assert_eq!(mgr.deferred_validated_tip, None);
         assert_eq!(mgr.durable_validated(), (2, hash2));
-        assert_eq!(read_validated_tip(&validated_path).unwrap(), Some((2, hash2)));
+        assert_eq!(
+            read_validated_tip(&validated_path).unwrap(),
+            Some((2, hash2))
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4567,7 +4571,11 @@ mod h8_tests {
 
         // While `stale_job` is in flight, acquire and validate a DIFFERENT seq 3 ledger
         // (with a distinct account_hash) into Bonneville.
-        let state2 = mgr.get_snapshot(&hdr2.hash256()).unwrap().unwrap().state_map;
+        let state2 = mgr
+            .get_snapshot(&hdr2.hash256())
+            .unwrap()
+            .unwrap()
+            .state_map;
         let mut val_state3 = state2.snapshot();
         val_state3.insert([0x42u8; 32], vec![0x99u8; 32]).unwrap();
         val_state3.set_immutable();
@@ -4649,7 +4657,11 @@ mod h8_tests {
             .unwrap();
 
         // Stage a competing same-seq fork at seq 3 (different account_hash).
-        let state2 = mgr.get_snapshot(&hdr2.hash256()).unwrap().unwrap().state_map;
+        let state2 = mgr
+            .get_snapshot(&hdr2.hash256())
+            .unwrap()
+            .unwrap()
+            .state_map;
         let mut fork_state3 = state2.snapshot();
         fork_state3.insert([0x77u8; 32], vec![0x55u8; 32]).unwrap();
         fork_state3.set_immutable();

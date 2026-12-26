@@ -3212,17 +3212,23 @@ mod repeated_cap_tests {
         let mut mixed_1_then_2 = ProtoWriter::new();
         mixed_1_then_2.write_message(1, |sub| batch.transactions[0].encode_proto(sub));
         mixed_1_then_2.write_bytes(2, &compressed_inner);
-        assert!(TMTransactions::decode_proto_with_options(&mixed_1_then_2.into_bytes(), true).is_err());
+        assert!(
+            TMTransactions::decode_proto_with_options(&mixed_1_then_2.into_bytes(), true).is_err()
+        );
 
         let mut mixed_2_then_1 = ProtoWriter::new();
         mixed_2_then_1.write_bytes(2, &compressed_inner);
         mixed_2_then_1.write_message(1, |sub| batch.transactions[0].encode_proto(sub));
-        assert!(TMTransactions::decode_proto_with_options(&mixed_2_then_1.into_bytes(), true).is_err());
+        assert!(
+            TMTransactions::decode_proto_with_options(&mixed_2_then_1.into_bytes(), true).is_err()
+        );
 
         let mut unknown_then_2 = ProtoWriter::new();
         unknown_then_2.write_bytes(9, &vec![0xAA; 1024]);
         unknown_then_2.write_bytes(2, &compressed_inner);
-        assert!(TMTransactions::decode_proto_with_options(&unknown_then_2.into_bytes(), true).is_err());
+        assert!(
+            TMTransactions::decode_proto_with_options(&unknown_then_2.into_bytes(), true).is_err()
+        );
 
         // Unknown inner fields inside zstd payload must be rejected cleanly (anti-CPU-amplification).
         let mut unknown_inner = ProtoWriter::new();
@@ -3237,7 +3243,10 @@ mod repeated_cap_tests {
         let mut field2_then_unknown = ProtoWriter::new();
         field2_then_unknown.write_bytes(2, &compressed_inner);
         field2_then_unknown.write_bytes(9, &vec![0xAA; 1024]);
-        assert!(TMTransactions::decode_proto_with_options(&field2_then_unknown.into_bytes(), true).is_err());
+        assert!(
+            TMTransactions::decode_proto_with_options(&field2_then_unknown.into_bytes(), true)
+                .is_err()
+        );
 
         // A zstd frame declaring a window > 2 MiB (window_log > 21, e.g. 27 = 128 MiB)
         // must be rejected before allocating a huge decompression window.
@@ -3255,7 +3264,9 @@ mod repeated_cap_tests {
             TMTransactions::decode_proto_with_options(&big_win_writer.into_bytes(), true)
                 .unwrap_err();
         assert!(
-            big_win_err.to_string().contains("failed to decompress zstd"),
+            big_win_err
+                .to_string()
+                .contains("failed to decompress zstd"),
             "expected zstd window_log_max rejection, got: {big_win_err}"
         );
     }

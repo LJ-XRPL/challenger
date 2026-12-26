@@ -783,13 +783,7 @@ pub(crate) fn book_changes_from_store(
     ledger_hash: Hash256,
     validated: bool,
 ) -> Result<Option<Value>, RpcError> {
-    book_changes_from_store_with_gate(
-        store,
-        cache,
-        ledger_hash,
-        validated,
-        cache.scan_gate(),
-    )
+    book_changes_from_store_with_gate(store, cache, ledger_hash, validated, cache.scan_gate())
 }
 
 pub(super) fn book_changes_from_store_with_gate(
@@ -1634,7 +1628,10 @@ impl TxStoreScanGate {
         }
     }
 
-    pub(super) fn try_acquire(&self, max_concurrent: usize) -> Result<TxStoreScanPermit<'_>, RpcError> {
+    pub(super) fn try_acquire(
+        &self,
+        max_concurrent: usize,
+    ) -> Result<TxStoreScanPermit<'_>, RpcError> {
         use std::sync::atomic::Ordering;
         let mut current = self.in_flight.load(Ordering::Acquire);
         loop {
@@ -2175,15 +2172,12 @@ pub(super) fn tx_lookup_from_store_with_gate(
                     Some(entry)
                 } else {
                     let _scan_permit = gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?;
-                    load_tx_map_if_available(store, &ledger_hash.0)?
-                        .map(|(header, tx_map)| {
-                            match cache.insert_if_recent_validated(ledger_hash, header, tx_map) {
-                                Ok(entry) => entry,
-                                Err((header, tx_map)) => {
-                                    Arc::new(CachedTxLedger { header, tx_map })
-                                }
-                            }
-                        })
+                    load_tx_map_if_available(store, &ledger_hash.0)?.map(|(header, tx_map)| {
+                        match cache.insert_if_recent_validated(ledger_hash, header, tx_map) {
+                            Ok(entry) => entry,
+                            Err((header, tx_map)) => Arc::new(CachedTxLedger { header, tx_map }),
+                        }
+                    })
                 };
                 if let Some(entry) = cached {
                     target_tx_map_loaded = true;
@@ -2276,8 +2270,7 @@ pub(super) fn tx_lookup_from_store_with_gate(
                     if scan_permit.is_none() {
                         scan_permit = Some(gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?);
                     }
-                    let Some((header, tx_map)) =
-                        load_tx_map_if_available(store, &ledger_hash.0)?
+                    let Some((header, tx_map)) = load_tx_map_if_available(store, &ledger_hash.0)?
                     else {
                         searched_all = false;
                         continue;
@@ -2745,10 +2738,12 @@ fn load_ledger_header_only(
         return Ok(None);
     };
     if obj.object_type != xrpl_nodestore::NodeObjectType::HotLedger {
-        return Err(syntax(xrpl_nodestore::NodeStoreError::UnexpectedObjectType {
-            expected: "HotLedger",
-            actual: obj.object_type,
-        }));
+        return Err(syntax(
+            xrpl_nodestore::NodeStoreError::UnexpectedObjectType {
+                expected: "HotLedger",
+                actual: obj.object_type,
+            },
+        ));
     }
     let header = LedgerHeader::decode_prefixed(&obj.data, false).map_err(syntax)?;
     if header.hash != *ledger_hash {
@@ -2797,14 +2792,10 @@ pub(super) fn ledger_with_txs_from_store_with_gate(
     };
     if validated {
         match cache.insert_if_recent_validated(ledger_hash, header, tx_map) {
-            Ok(cached) => format_ledger_with_txs(
-                &cached.header,
-                &cached.tx_map,
-                true,
-                network_id,
-                params,
-            )
-            .map(Some),
+            Ok(cached) => {
+                format_ledger_with_txs(&cached.header, &cached.tx_map, true, network_id, params)
+                    .map(Some)
+            }
             Err((header, tx_map)) => {
                 format_ledger_with_txs(&header, &tx_map, true, network_id, params).map(Some)
             }

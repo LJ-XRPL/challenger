@@ -3552,22 +3552,36 @@ fn amm_deposit_single_asset_pre_ammv1_3_zero_adjusted_amount_rejected() {
     set_account_flags(&mut view, gw, ASF_DEFAULT_RIPPLE, &gw_pk, &gw_sk, 1);
 
     let mut ts = base_tx(TransactionType::TrustSet, alice, 1, 10);
-    ts.set_amount(sf::LIMIT_AMOUNT, STAmount::iou(1_000_000_000_000_000, 3, usd, gw).unwrap())
-        .unwrap();
-    assert_eq!(apply(&mut view, &sign_tx(ts, &alice_pk, &alice_sk)).ter, TER::TesSuccess);
+    ts.set_amount(
+        sf::LIMIT_AMOUNT,
+        STAmount::iou(1_000_000_000_000_000, 3, usd, gw).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(ts, &alice_pk, &alice_sk)).ter,
+        TER::TesSuccess
+    );
 
     // 24_502_500_000_000_000 USD * 4_000_000_000_000_000 drops -> sqrt = 9_900_000_000_000_000 LP
     let pool_usd = STAmount::iou(2_450_250_000_000_000, 1, usd, gw).unwrap();
     let mut pay = base_tx(TransactionType::Payment, gw, 2, 10);
     pay.set_account(sf::DESTINATION, alice).unwrap();
     pay.set_amount(sf::AMOUNT, pool_usd).unwrap();
-    assert_eq!(apply(&mut view, &sign_tx(pay, &gw_pk, &gw_sk)).ter, TER::TesSuccess);
+    assert_eq!(
+        apply(&mut view, &sign_tx(pay, &gw_pk, &gw_sk)).ter,
+        TER::TesSuccess
+    );
 
     let mut create = base_tx(TransactionType::AMMCreate, alice, 2, 2_000_000);
-    create.set_amount(sf::AMOUNT, STAmount::xrp(pool_xrp).unwrap()).unwrap();
+    create
+        .set_amount(sf::AMOUNT, STAmount::xrp(pool_xrp).unwrap())
+        .unwrap();
     create.set_amount(sf::AMOUNT2, pool_usd).unwrap();
     create.set_u16(sf::TRADING_FEE, 500).unwrap();
-    assert_eq!(apply(&mut view, &sign_tx(create, &alice_pk, &alice_sk)).ter, TER::TesSuccess);
+    assert_eq!(
+        apply(&mut view, &sign_tx(create, &alice_pk, &alice_sk)).ter,
+        TER::TesSuccess
+    );
 
     let amm_kl = Keylet::amm(&Issue::Xrp, &usd_issue);
     let amm_acct = view
@@ -3584,7 +3598,8 @@ fn amm_deposit_single_asset_pre_ammv1_3_zero_adjusted_amount_rejected() {
         .unwrap();
     dep.set_issue(sf::ASSET, Issue::Xrp).unwrap();
     dep.set_issue(sf::ASSET2, usd_issue).unwrap();
-    dep.set_amount(sf::AMOUNT, STAmount::xrp(1).unwrap()).unwrap();
+    dep.set_amount(sf::AMOUNT, STAmount::xrp(1).unwrap())
+        .unwrap();
     let res = apply(&mut view, &sign_tx(dep, &bob_pk, &bob_sk));
     assert_eq!(res.ter, TER::TemBadAmount);
     let lp_cur = lp_token_currency(&Issue::Xrp, &usd_issue);
@@ -3622,8 +3637,11 @@ fn amm_withdraw_uses_effective_owner_count_for_reserve_waiver() {
     set_account_flags(&mut view, gw, ASF_DEFAULT_RIPPLE, &gw_pk, &gw_sk, 1);
 
     let mut ts = base_tx(TransactionType::TrustSet, alice, 1, 10);
-    ts.set_amount(sf::LIMIT_AMOUNT, STAmount::iou(100_000, 0, usd, gw).unwrap())
-        .unwrap();
+    ts.set_amount(
+        sf::LIMIT_AMOUNT,
+        STAmount::iou(100_000, 0, usd, gw).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         apply(&mut view, &sign_tx(ts, &alice_pk, &alice_sk)).ter,
         TER::TesSuccess
@@ -3672,7 +3690,9 @@ fn amm_withdraw_uses_effective_owner_count_for_reserve_waiver() {
     // With low XRP balance (below reserve), creating a USD trustline must fail with TecInsufficientReserve.
     let bob_kl = Keylet::account(&bob);
     let mut bob_sle = view.read(&bob_kl).unwrap().unwrap();
-    bob_sle.set_amount(sf::BALANCE, STAmount::xrp(XRP).unwrap()).unwrap();
+    bob_sle
+        .set_amount(sf::BALANCE, STAmount::xrp(XRP).unwrap())
+        .unwrap();
     bob_sle.set_u32(sf::OWNER_COUNT, 1).unwrap();
     bob_sle.set_u32(sf::SPONSORING_OWNER_COUNT, 1).unwrap();
     view.raw_replace(bob_kl.key, &bob_sle).unwrap();

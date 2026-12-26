@@ -161,7 +161,10 @@ impl RpcClient {
         if addrs.is_empty() {
             return Err(RpcClientError::Io(std::io::Error::new(
                 ErrorKind::AddrNotAvailable,
-                format!("no socket addresses resolved for {}:{}", self.host, self.port),
+                format!(
+                    "no socket addresses resolved for {}:{}",
+                    self.host, self.port
+                ),
             )));
         }
         let mut stream_opt = None;
@@ -321,9 +324,9 @@ fn resolve_addrs_with_deadline(
         Ok(Ok(addrs)) => Ok(addrs),
         Ok(Err(e)) => Err(RpcClientError::Io(e)),
         Err(mpsc::RecvTimeoutError::Timeout) => Err(RpcClientError::Timeout),
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err(RpcClientError::Io(std::io::Error::other(
-            "DNS resolution thread terminated",
-        ))),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(RpcClientError::Io(
+            std::io::Error::other("DNS resolution thread terminated"),
+        )),
     }
 }
 
@@ -635,12 +638,9 @@ mod tests {
             "expected WouldBlock Io error when DNS threads saturated, got: {err:?}"
         );
         // IP literals bypass the thread pool and still succeed.
-        let addrs = resolve_addrs_with_deadline(
-            "127.0.0.1",
-            5005,
-            Instant::now() + Duration::from_secs(1),
-        )
-        .unwrap();
+        let addrs =
+            resolve_addrs_with_deadline("127.0.0.1", 5005, Instant::now() + Duration::from_secs(1))
+                .unwrap();
         assert_eq!(addrs.len(), 1);
     }
 

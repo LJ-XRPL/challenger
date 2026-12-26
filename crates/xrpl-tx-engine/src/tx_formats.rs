@@ -216,12 +216,7 @@ fn allowed_tx_fields(tt: TransactionType) -> Option<&'static [SField]> {
             sf::HOLDER,
             sf::HOLDER_ENCRYPTION_KEY,
         ],
-        TT::CredentialCreate => &[
-            sf::SUBJECT,
-            sf::CREDENTIAL_TYPE,
-            sf::EXPIRATION,
-            sf::URI,
-        ],
+        TT::CredentialCreate => &[sf::SUBJECT, sf::CREDENTIAL_TYPE, sf::EXPIRATION, sf::URI],
         TT::CredentialAccept => &[sf::ISSUER, sf::CREDENTIAL_TYPE],
         TT::CredentialDelete => &[sf::CREDENTIAL_TYPE, sf::ISSUER, sf::SUBJECT],
         TT::NFTokenModify => &[sf::NFTOKEN_ID, sf::OWNER, sf::URI],

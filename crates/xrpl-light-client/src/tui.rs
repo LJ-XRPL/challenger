@@ -123,36 +123,74 @@ fn data_share_dir() -> Option<PathBuf> {
 }
 
 fn write_secret_file(path: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
-    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-        file.write_all(content.as_bytes())
-            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("failed to chmod 0600 {}: {e}", path.display()))?;
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, content)
-            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret");
+    let mut rand_bytes = [0u8; 8];
+    openssl::rand::rand_bytes(&mut rand_bytes)
+        .map_err(|e| format!("CSPRNG failure generating temp file name: {e}"))?;
+    let tmp_path = parent.join(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        hex::encode(rand_bytes)
+    ));
+
+    let write_res: Result<(), String> = (|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .map_err(|e| format!("failed to open {}: {e}", tmp_path.display()))?;
+            file.write_all(content.as_bytes())
+                .map_err(|e| format!("failed to write {}: {e}", tmp_path.display()))?;
+            file.sync_all()
+                .map_err(|e| format!("failed to sync {}: {e}", tmp_path.display()))?;
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("failed to chmod 0600 {}: {e}", tmp_path.display()))?;
+        }
+        #[cfg(not(unix))]
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp_path)
+                .map_err(|e| format!("failed to open {}: {e}", tmp_path.display()))?;
+            file.write_all(content.as_bytes())
+                .map_err(|e| format!("failed to write {}: {e}", tmp_path.display()))?;
+            file.sync_all()
+                .map_err(|e| format!("failed to sync {}: {e}", tmp_path.display()))?;
+        }
+        std::fs::rename(&tmp_path, path).map_err(|e| {
+            format!(
+                "failed to rename {} to {}: {e}",
+                tmp_path.display(),
+                path.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
     }
-    Ok(())
+    write_res
 }
 
 pub fn load_or_create_auth_token_at(path: &Path) -> Result<String, String> {
@@ -320,8 +358,32 @@ fn load_or_create_identity_at(
 
     ident.auth_token = match share_dir {
         Some(dir) => {
-            write_secret_file(&dir.join("node_id"), &ident.node_id)?;
-            load_or_create_auth_token_at(&dir.join("auth_token"))?
+            let node_id_path = dir.join("node_id");
+            let stored_node_id_matches = std::fs::read_to_string(&node_id_path)
+                .ok()
+                .is_some_and(|s| s.trim() == ident.node_id);
+            if !stored_node_id_matches {
+                if let Err(e) = write_secret_file(&node_id_path, &ident.node_id) {
+                    tracing::warn!(
+                        error = %e,
+                        "failed to persist light-client node_id; continuing with in-memory identity"
+                    );
+                }
+            }
+            match load_or_create_auth_token_at(&dir.join("auth_token")) {
+                Ok(token) => token,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "failed to persist light-client auth_token; continuing with ephemeral in-memory token"
+                    );
+                    let mut raw = [0u8; 32];
+                    openssl::rand::rand_bytes(&mut raw).map_err(|re| {
+                        format!("CSPRNG failure generating ephemeral auth_token: {re}")
+                    })?;
+                    hex::encode(raw)
+                }
+            }
         }
         None => {
             let mut raw = [0u8; 32];
@@ -392,8 +454,7 @@ fn save_paired_identity_to(
         }
         let json_str = serde_json::to_string_pretty(ident)
             .map_err(|e| format!("failed to serialize identity: {e}"))?;
-        std::fs::write(p, json_str)
-            .map_err(|e| format!("failed to write {}: {e}", p.display()))?;
+        std::fs::write(p, json_str).map_err(|e| format!("failed to write {}: {e}", p.display()))?;
     }
     Ok(())
 }
@@ -419,7 +480,11 @@ pub async fn claim_pair_code_and_save(raw_code: &str) -> Result<NodeIdentity, St
         return Err(msg);
     }
     let ident = parse_and_validate_pair_identity(&v)?;
-    save_paired_identity_to(&ident, data_share_dir().as_deref(), identity_path().as_deref())?;
+    save_paired_identity_to(
+        &ident,
+        data_share_dir().as_deref(),
+        identity_path().as_deref(),
+    )?;
     Ok(ident)
 }
 
@@ -2168,15 +2233,27 @@ fn render_leaderboard_table(
             let name_col = if is_me { c_ok } else { c_ink };
             let safe_callsign = {
                 let s = sanitize_terminal_text(&e.callsign, 28);
-                if s.is_empty() { "?".to_owned() } else { s }
+                if s.is_empty() {
+                    "?".to_owned()
+                } else {
+                    s
+                }
             };
             let safe_tier = {
                 let s = sanitize_terminal_text(&e.tier, 24);
-                if s.is_empty() { "Spark".to_owned() } else { s }
+                if s.is_empty() {
+                    "Spark".to_owned()
+                } else {
+                    s
+                }
             };
             let safe_platform = {
                 let s = sanitize_terminal_text(&e.platform, 16);
-                if s.is_empty() { "web".to_owned() } else { s }
+                if s.is_empty() {
+                    "web".to_owned()
+                } else {
+                    s
+                }
             };
             let label = if is_me {
                 format!("{safe_callsign} (YOU)")
@@ -2489,6 +2566,76 @@ mod tests {
 
         // write_secret_file propagates write errors (e.g., target path is a directory).
         assert!(write_secret_file(&share_dir, "x").is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn load_or_create_identity_handles_read_only_and_unwritable_share_dir() {
+        let mut rand_bytes = [0u8; 8];
+        openssl::rand::rand_bytes(&mut rand_bytes).unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "challenger-ro-ident-test-{}-{}",
+            std::process::id(),
+            hex::encode(rand_bytes)
+        ));
+        let share_dir = tmp.join("share");
+        let ident_path = tmp.join("identity.json");
+
+        // 1. Create a valid identity.
+        let created =
+            load_or_create_identity_at(Some(&ident_path), Some(&share_dir), None).unwrap();
+        assert!((16..=64).contains(&created.node_id.len()));
+        assert_eq!(created.auth_token.len(), 64);
+
+        // 2. Make share_dir and its files read-only; startup load must still succeed
+        //    with the same node_id and auth_token.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                share_dir.join("node_id"),
+                std::fs::Permissions::from_mode(0o400),
+            )
+            .unwrap();
+            std::fs::set_permissions(
+                share_dir.join("auth_token"),
+                std::fs::Permissions::from_mode(0o400),
+            )
+            .unwrap();
+            std::fs::set_permissions(&share_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+
+        let reloaded =
+            load_or_create_identity_at(Some(&ident_path), Some(&share_dir), None).unwrap();
+        assert_eq!(reloaded.node_id, created.node_id);
+        assert_eq!(reloaded.auth_token, created.auth_token);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&share_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(
+                share_dir.join("node_id"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+            std::fs::set_permissions(
+                share_dir.join("auth_token"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
+
+        // 3. Make share_dir a regular file: startup falls back to an ephemeral identity
+        //    while explicit pairing persistence still returns Err.
+        let file_as_share_dir = tmp.join("not-a-dir");
+        std::fs::write(&file_as_share_dir, "blocker").unwrap();
+
+        let ephemeral = load_or_create_identity_at(None, Some(&file_as_share_dir), None).unwrap();
+        assert!((16..=64).contains(&ephemeral.node_id.len()));
+        assert_eq!(ephemeral.auth_token.len(), 64);
+        assert!(save_paired_identity_to(&created, Some(&file_as_share_dir), None).is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

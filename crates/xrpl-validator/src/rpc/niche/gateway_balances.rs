@@ -815,16 +815,13 @@ pub(super) fn try_incremental_gateway_balances(
                             if line.low_issuer == account || line.high_issuer == account {
                                 match line.exact_contribution_for(account) {
                                     Some(c) => {
-                                        let rank = *entry.key_ranks.entry(*key).or_insert_with(
-                                            || {
+                                        let rank =
+                                            *entry.key_ranks.entry(*key).or_insert_with(|| {
                                                 let r = entry.next_rank;
                                                 entry.next_rank = entry.next_rank.saturating_add(1);
                                                 r
-                                            },
-                                        );
-                                        entry
-                                            .ranked_items
-                                            .insert(rank, CachedGatewayItem::Line(c));
+                                            });
+                                        entry.ranked_items.insert(rank, CachedGatewayItem::Line(c));
                                         if entry.key_ranks.len() > MAX_INCREMENTAL_TOTAL_LINES {
                                             break;
                                         }
@@ -867,9 +864,7 @@ pub(super) fn try_incremental_gateway_balances(
                 }
             }
             entry.ledger_hash = target_hash;
-            entry.ledger_seq = entry
-                .ledger_seq
-                .saturating_add(pending_deltas.len() as u32);
+            entry.ledger_seq = entry.ledger_seq.saturating_add(pending_deltas.len() as u32);
             entry.key_ranks.len()
         };
         if dir_order_invalidated || new_len > MAX_INCREMENTAL_TOTAL_LINES {
@@ -1794,7 +1789,8 @@ pub(super) fn gateway_balances_from_snapshot(
     for (orig_idx, key, item) in ordered {
         let rank = orig_idx as u64;
         next_rank = next_rank.max(rank.saturating_add(1));
-        if let (Some(ref mut kr), Some(ref mut ri)) = (&mut cached_key_ranks, &mut cached_ranked_items)
+        if let (Some(ref mut kr), Some(ref mut ri)) =
+            (&mut cached_key_ranks, &mut cached_ranked_items)
         {
             kr.insert(key, rank);
             ri.insert(rank, item);
@@ -2449,7 +2445,11 @@ mod tests {
         let acct_key = Keylet::account(&acct).key.0;
 
         let make_line = |peer: AccountId, cur: Currency, key_tag: u8| {
-            let (low, high) = if acct < peer { (acct, peer) } else { (peer, acct) };
+            let (low, high) = if acct < peer {
+                (acct, peer)
+            } else {
+                (peer, acct)
+            };
             let mut sle = STObject::new();
             sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
                 .unwrap();
@@ -2527,9 +2527,8 @@ mod tests {
         assert_eq!(err_pages.error, "internal");
 
         // Exact-cap final page (2 entries == cap, no INDEX_NEXT) must succeed with both currencies.
-        let ok =
-            account_currencies_from_snapshot_with_limits(&header, &snap, false, &params, 2, 1)
-                .expect("exact-cap final page must succeed");
+        let ok = account_currencies_from_snapshot_with_limits(&header, &snap, false, &params, 2, 1)
+            .expect("exact-cap final page must succeed");
         assert_eq!(ok["receive_currencies"], json!(["EUR", "USD"]));
         assert_eq!(ok["send_currencies"], json!(["EUR", "USD"]));
 

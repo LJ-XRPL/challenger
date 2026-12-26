@@ -1141,14 +1141,9 @@ mod tests {
         };
 
         let engine = TransactionEngine::new();
-        let max_usd = STAmount::iou_from_u64(
-            MAX_IOU_MANTISSA,
-            i32::from(MAX_IOU_EXP),
-            false,
-            usd,
-            gw,
-        )
-        .unwrap();
+        let max_usd =
+            STAmount::iou_from_u64(MAX_IOU_MANTISSA, i32::from(MAX_IOU_EXP), false, usd, gw)
+                .unwrap();
 
         // 1) Transfer-rate overflow on TakerGets -> TecInternal (claimed).
         // Note: make_offer_tx takes (pk, acct, seq, taker_gets, taker_pays, flags).

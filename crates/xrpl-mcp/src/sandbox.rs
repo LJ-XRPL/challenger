@@ -798,7 +798,10 @@ pub fn prepare_tx_sync(
         }
     });
     if let (Some(obj), Some((alg, digest_hex))) = (resp.as_object_mut(), signing_info) {
-        obj.insert("signing_algorithm".to_owned(), Value::String(alg.to_owned()));
+        obj.insert(
+            "signing_algorithm".to_owned(),
+            Value::String(alg.to_owned()),
+        );
         obj.insert("signing_digest_hex".to_owned(), Value::String(digest_hex));
     }
     Ok(resp)
@@ -1350,7 +1353,10 @@ mod tests {
                 true,
             )
             .unwrap_err();
-        assert!(err.contains("tx[1] parse failed"), "unexpected error: {err}");
+        assert!(
+            err.contains("tx[1] parse failed"),
+            "unexpected error: {err}"
+        );
 
         let after_alice = mgr.inspect(&id, alice).unwrap();
         let after_bob = mgr.inspect(&id, bob).unwrap();

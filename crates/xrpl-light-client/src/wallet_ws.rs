@@ -1909,12 +1909,14 @@ mod tests {
         };
 
         // 1. Exact page-boundary limit (32) with IndexNext != 0 must report truncated = true.
-        let (keys_32, trunc_32) =
-            collect_owner_directory_keys(root_key, 32, fetch_two_pages)
-                .await
-                .unwrap();
+        let (keys_32, trunc_32) = collect_owner_directory_keys(root_key, 32, fetch_two_pages)
+            .await
+            .unwrap();
         assert_eq!(keys_32.len(), 32);
-        assert!(trunc_32, "page-boundary limit with IndexNext=1 must set truncated=true");
+        assert!(
+            trunc_32,
+            "page-boundary limit with IndexNext=1 must set truncated=true"
+        );
 
         // 2. Single-page directory with 32 entries and IndexNext == 0 is NOT truncated at limit 32.
         let page0_only = json!({
@@ -1922,13 +1924,12 @@ mod tests {
             "Indexes": offer_keys.iter().map(|k| hex::encode(k).to_uppercase()).collect::<Vec<_>>(),
             "IndexNext": "0",
         });
-        let (keys_exact, trunc_exact) =
-            collect_owner_directory_keys(root_key, 32, |key| {
-                let p0 = page0_only.clone();
-                async move { Ok((key == page0_key).then_some(p0)) }
-            })
-            .await
-            .unwrap();
+        let (keys_exact, trunc_exact) = collect_owner_directory_keys(root_key, 32, |key| {
+            let p0 = page0_only.clone();
+            async move { Ok((key == page0_key).then_some(p0)) }
+        })
+        .await
+        .unwrap();
         assert_eq!(keys_exact.len(), 32);
         assert!(!trunc_exact);
 

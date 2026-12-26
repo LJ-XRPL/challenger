@@ -344,9 +344,7 @@ where
             }
         }
     }
-    Err(last_err.unwrap_or_else(|| {
-        ValidatorError::Config("snapshot download failed".to_owned())
-    }))
+    Err(last_err.unwrap_or_else(|| ValidatorError::Config("snapshot download failed".to_owned())))
 }
 
 fn zstd_decompress_command(raw_path: &Path) -> std::process::Command {
@@ -499,7 +497,12 @@ pub fn bootstrap_snapshot_into_db(
         let stdout = child
             .take_stdout()
             .ok_or_else(|| ValidatorError::Config("failed to capture zstd stdout".to_owned()))?;
-        let copy_res = copy_capped(stdout, &mut out_file, MAX_SNAPSHOT_BYTES, "decompressed snapshot");
+        let copy_res = copy_capped(
+            stdout,
+            &mut out_file,
+            MAX_SNAPSHOT_BYTES,
+            "decompressed snapshot",
+        );
         drop(out_file);
         copy_res?;
         let status = child
@@ -583,7 +586,9 @@ pub fn load_and_verify_snapshot(path: &Path) -> Result<(LedgerSnapshot, usize), 
     let hdr_len = u32::from_be_bytes(
         body.get(pos..pos + 4)
             .and_then(|b| b.try_into().ok())
-            .ok_or_else(|| ValidatorError::Database("truncated snapshot header length".to_owned()))?,
+            .ok_or_else(|| {
+                ValidatorError::Database("truncated snapshot header length".to_owned())
+            })?,
     ) as usize;
     pos += 4;
     let hdr_end = pos
@@ -598,7 +603,7 @@ pub fn load_and_verify_snapshot(path: &Path) -> Result<(LedgerSnapshot, usize), 
             .and_then(|b| b.try_into().ok())
             .ok_or_else(|| ValidatorError::Database("truncated snapshot entry count".to_owned()))?,
     ))
-        .map_err(|_| ValidatorError::Database("corrupt snapshot entry count".to_owned()))?;
+    .map_err(|_| ValidatorError::Database("corrupt snapshot entry count".to_owned()))?;
     pos += 8;
 
     let mut state_map = SHAMap::new(SHAMapKind::State);
@@ -614,7 +619,9 @@ pub fn load_and_verify_snapshot(path: &Path) -> Result<(LedgerSnapshot, usize), 
         let vlen = u32::from_be_bytes(
             body.get(pos..pos + 4)
                 .and_then(|b| b.try_into().ok())
-                .ok_or_else(|| ValidatorError::Database("truncated snapshot value length".to_owned()))?,
+                .ok_or_else(|| {
+                    ValidatorError::Database("truncated snapshot value length".to_owned())
+                })?,
         ) as usize;
         pos += 4;
         let val_end = pos
@@ -841,7 +848,9 @@ mod tests {
 
         // First attempt fails (wrong expected hash) and must NOT leave validated.dat behind.
         let wrong_hash = xrpl_crypto::Hash256([0xCC; 32]);
-        assert!(bootstrap_snapshot_into_db(snap_file.to_str().unwrap(), &dst_db, wrong_hash).is_err());
+        assert!(
+            bootstrap_snapshot_into_db(snap_file.to_str().unwrap(), &dst_db, wrong_hash).is_err()
+        );
         assert!(!dst_db.join("validated.dat").exists());
 
         // Retry with the true expected hash must succeed and persist a bootable Bonneville DB.
@@ -862,16 +871,19 @@ mod tests {
         // State-only snapshot with non-zero tx_hash must NOT fabricate an empty tx_map in
         // flat_tx_cache, and off-loop history loaders must report unavailable (None), not badSyntax.
         assert!(reopened.get_resident_tx_map(&expected_hash).is_none());
-        assert!(reopened.get_cached_header_and_tx_map(&expected_hash).is_none());
-        assert!(reopened.get_header_and_tx_map(&expected_hash).unwrap().is_none());
-        assert!(
-            crate::rpc::history::load_tx_map_if_available(
-                reopened.tx_store().as_ref(),
-                &expected_hash.0,
-            )
+        assert!(reopened
+            .get_cached_header_and_tx_map(&expected_hash)
+            .is_none());
+        assert!(reopened
+            .get_header_and_tx_map(&expected_hash)
             .unwrap()
-            .is_none()
-        );
+            .is_none());
+        assert!(crate::rpc::history::load_tx_map_if_available(
+            reopened.tx_store().as_ref(),
+            &expected_hash.0,
+        )
+        .unwrap()
+        .is_none());
 
         let _ = fs::remove_dir_all(dir);
     }
@@ -902,8 +914,9 @@ mod tests {
         fs::create_dir_all(&stale_db).unwrap();
         fs::write(stale_db.join("journal.log"), b"stale").unwrap();
 
-        let boot_err = bootstrap_snapshot_into_db(snap_file.to_str().unwrap(), &stale_db, orig_hash)
-            .expect_err("bootstrap_snapshot_into_db must refuse non-empty Bonneville DB");
+        let boot_err =
+            bootstrap_snapshot_into_db(snap_file.to_str().unwrap(), &stale_db, orig_hash)
+                .expect_err("bootstrap_snapshot_into_db must refuse non-empty Bonneville DB");
         assert!(
             boot_err.to_string().contains("non-empty"),
             "unexpected error: {boot_err}"
@@ -936,11 +949,11 @@ mod tests {
     #[test]
     fn curl_and_zstd_commands_use_option_separator_and_streaming_cap() {
         let curl = curl_download_command("https://example.invalid/snap.zst", "1024");
-        let curl_args: Vec<&str> = curl
-            .get_args()
-            .map(|a| a.to_str().unwrap())
-            .collect();
-        assert!(!curl_args.contains(&"-o"), "curl must stream to stdout, not -o");
+        let curl_args: Vec<&str> = curl.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert!(
+            !curl_args.contains(&"-o"),
+            "curl must stream to stdout, not -o"
+        );
         assert!(
             !curl_args.contains(&"--retry"),
             "curl must not use --retry on piped stdout; retries are handled in Rust"
@@ -952,17 +965,17 @@ mod tests {
         );
 
         let zstd = zstd_decompress_command(Path::new("-leading-dash.chsnap.zst"));
-        let zstd_args: Vec<&str> = zstd
-            .get_args()
-            .map(|a| a.to_str().unwrap())
-            .collect();
+        let zstd_args: Vec<&str> = zstd.get_args().map(|a| a.to_str().unwrap()).collect();
         assert_eq!(
             zstd_args.get(zstd_args.len().saturating_sub(2)..),
             Some(["--", "-leading-dash.chsnap.zst"].as_slice())
         );
 
         let mut sink = Vec::new();
-        assert_eq!(copy_capped(&[0x55u8; 8][..], &mut sink, 8, "test").unwrap(), 8);
+        assert_eq!(
+            copy_capped(&[0x55u8; 8][..], &mut sink, 8, "test").unwrap(),
+            8
+        );
         sink.clear();
         let err = copy_capped(&[0x55u8; 9][..], &mut sink, 8, "downloaded snapshot")
             .expect_err("stream exceeding cap must fail");
@@ -1004,7 +1017,9 @@ mod tests {
             attempts += 1;
             if attempts < 3 {
                 out.write_all(b"PARTIAL_GARBAGE")?;
-                return Err(ValidatorError::Config(format!("transient failure {attempts}")));
+                return Err(ValidatorError::Config(format!(
+                    "transient failure {attempts}"
+                )));
             }
             out.write_all(b"CLEAN_PAYLOAD")?;
             Ok(())
@@ -1050,7 +1065,10 @@ mod tests {
             copy_capped(&[0x55u8; 9][..], out, 8, "downloaded snapshot").map(|_| ())
         })
         .expect_err("size-cap violation must fail");
-        assert_eq!(attempts, 1, "non-transient size-cap error must not be retried");
+        assert_eq!(
+            attempts, 1,
+            "non-transient size-cap error must not be retried"
+        );
         assert!(
             err.to_string().contains("exceeds maximum allowed size"),
             "unexpected error: {err}"

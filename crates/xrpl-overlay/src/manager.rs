@@ -25,11 +25,11 @@ use crate::messages::{
     TMValidation,
 };
 use crate::peer::{
-    create_and_spawn_peer, is_priority_outbound, record_tx_for_txrr2, record_txs_for_txrr2,
-    GossipStats, GossipStatsSnapshot, OverlayEventReceiver, OverlayEventSender, PeerDirection,
-    PeerHandle, PeerId, PeerInfo, PeerSessionArgs, PeerTable, RecentTxCache, SeenPeers,
-    SharedConsensusDedup, TxDedupFilter, DEFAULT_MAX_TX_ADMIT_PER_SEC, DEFAULT_TX_BATCH_LINGER,
-    DEFAULT_TX_DEDUP_CAPACITY, HIGH_TPS_TXRR2_RECENT_TX_CACHE_CAP,
+    create_and_spawn_peer, is_global_budget_exempt, is_priority_outbound, record_tx_for_txrr2,
+    record_txs_for_txrr2, GossipStats, GossipStatsSnapshot, OverlayEventReceiver,
+    OverlayEventSender, PeerDirection, PeerHandle, PeerId, PeerInfo, PeerSessionArgs, PeerTable,
+    RecentTxCache, SeenPeers, SharedConsensusDedup, TxDedupFilter, DEFAULT_MAX_TX_ADMIT_PER_SEC,
+    DEFAULT_TX_BATCH_LINGER, DEFAULT_TX_DEDUP_CAPACITY, HIGH_TPS_TXRR2_RECENT_TX_CACHE_CAP,
     HIGH_TPS_TXRR2_RECENT_TX_CACHE_MAX_BYTES, TXRR2_RECENT_TX_CACHE_CAP,
     TXRR2_RECENT_TX_MAX_ENTRY_BYTES,
 };
@@ -48,6 +48,18 @@ const TXRR2_EAGER_PUSH_K: usize = 4;
 /// nodes in 3–4 hops while cutting outbound transaction gossip bandwidth by ~65–75%.
 /// Set `OverlayConfig::tx_relay_fanout` to `0` to disable the cap.
 pub const DEFAULT_TX_RELAY_FANOUT: usize = 8;
+
+/// Outcome of relaying a transaction across connected peers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TxRelayOutcome {
+    /// Number of peers eager-pushed the full transaction.
+    pub sent: usize,
+    /// Number of `txrr2=1` peers queued a compact short-ID announcement.
+    pub announced: usize,
+    /// `true` when at least one non-excluded peer is connected and every connected
+    /// non-excluded peer is already recorded in `TxDedupFilter` as holding this tx.
+    pub all_peers_already_have: bool,
+}
 
 /// Configuration for [`OverlayManager::start`].
 #[derive(Debug, Clone)]
@@ -452,6 +464,7 @@ impl OverlayHandle {
         msg.encode_frame(&mut frame)?;
         let bytes = frame.freeze();
         let priority = is_priority_outbound(msg);
+        let exempt_global = is_global_budget_exempt(msg, bytes.len());
 
         let requires_txrr2 = matches!(
             msg,
@@ -471,7 +484,7 @@ impl OverlayHandle {
             handle.clone()
         };
 
-        handle.try_send_bytes_for(priority, bytes)?;
+        handle.try_send_bytes_for(priority, exempt_global, bytes)?;
         if matches!(msg, PeerMessage::Ping(_)) {
             self.inner.pings_sent.fetch_add(1, Ordering::Relaxed);
         }
@@ -558,6 +571,7 @@ impl OverlayHandle {
         }
         let bytes = frame.freeze();
         let priority = is_priority_outbound(msg);
+        let exempt_global = is_global_budget_exempt(msg, bytes.len());
 
         let requires_txrr2 = matches!(
             msg,
@@ -578,7 +592,10 @@ impl OverlayHandle {
 
         let mut sent = 0usize;
         for handle in targets {
-            if handle.try_send_bytes_for(priority, bytes.clone()).is_ok() {
+            if handle
+                .try_send_bytes_for(priority, exempt_global, bytes.clone())
+                .is_ok()
+            {
                 sent += 1;
             }
         }
@@ -614,6 +631,17 @@ impl OverlayHandle {
         exclude: Option<PeerId>,
         tx: TMTransaction,
     ) -> (usize, usize) {
+        let out = self.relay_transaction_outcome(exclude, tx).await;
+        (out.sent, out.announced)
+    }
+
+    /// Relays `tx` and returns full delivery outcome including whether all connected
+    /// non-excluded peers were already recorded in `TxDedupFilter` as holding `tx`.
+    pub async fn relay_transaction_outcome(
+        &self,
+        exclude: Option<PeerId>,
+        tx: TMTransaction,
+    ) -> TxRelayOutcome {
         let tx_hash = tx.transaction_id();
         let tx_id = tx_hash.0;
         let known_peers = if let Some(dedup) = &self.inner.tx_dedup {
@@ -630,12 +658,17 @@ impl OverlayHandle {
             &tx.raw_transaction,
         );
 
+        let mut connected_peers = 0usize;
         let mut txrr2_peers: Vec<(PeerId, Option<Duration>, PeerHandle)> = Vec::new();
         let mut legacy_peers: Vec<PeerHandle> = Vec::new();
         {
             let tbl = self.inner.table.read().expect("peer table lock poisoned");
             for (&id, handle) in &tbl.by_id {
-                if Some(id) == exclude || known_peers.contains(id) {
+                if Some(id) == exclude {
+                    continue;
+                }
+                connected_peers += 1;
+                if known_peers.contains(id) {
                     continue;
                 }
                 if handle.is_txrr2() {
@@ -645,6 +678,8 @@ impl OverlayHandle {
                 }
             }
         }
+        let all_peers_already_have =
+            connected_peers > 0 && txrr2_peers.is_empty() && legacy_peers.is_empty();
 
         let fanout = self.inner.config.tx_relay_fanout;
         let rot_seed = u64::from_le_bytes(tx_id[..8].try_into().unwrap_or([0; 8])) as usize;
@@ -701,7 +736,11 @@ impl OverlayHandle {
             }
         }
 
-        (sent, announced)
+        TxRelayOutcome {
+            sent,
+            announced,
+            all_peers_already_have,
+        }
     }
 
     /// Broadcasts a [`TMProposeSet`] to all active peers.
@@ -3074,5 +3113,158 @@ mod tests {
 
         drop(tasks_guard);
         handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slow_peers_cannot_starve_honest_peer_bulk_reserve_or_get_ledger() {
+        let (pk_a, sk_a) = Seed::from_passphrase("starve-test-a")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (pk_s1, sk_s1) = Seed::from_passphrase("starve-test-slow1")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (pk_s2, sk_s2) = Seed::from_passphrase("starve-test-slow2")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (pk_s3, sk_s3) = Seed::from_passphrase("starve-test-slow3")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (pk_ok, sk_ok) = Seed::from_passphrase("starve-test-honest")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+
+        let per_peer_budget = 2 * 1024 * 1024;
+        let global_budget = 2 * per_peer_budget;
+        let mut cfg_a = OverlayConfig::new(pk_a, sk_a, "127.0.0.1:0".parse().unwrap());
+        cfg_a.write_queue_capacity = 256;
+        cfg_a.write_queue_max_bytes = per_peer_budget;
+        cfg_a.global_write_queue_max_bytes = global_budget;
+        let (node_a, _rx_a) = OverlayManager::start(cfg_a).await.unwrap();
+
+        // Spawn 3 non-reading peers so their combined bulk queues exhaust the 4 MiB global
+        // semaphore (each peer has a 256 KiB reserve and draws up to 1.75 MiB from global).
+        let mut slow_drops = Vec::new();
+        let mut slow_tasks = Vec::new();
+        let mut slow_ids = Vec::new();
+        for (pk, sk) in [(pk_s1, sk_s1), (pk_s2, sk_s2), (pk_s3, sk_s3)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+            let task = tokio::spawn(async move {
+                let (mut s, remote) = listener.accept().await.unwrap();
+                let local = s.local_addr().unwrap();
+                let hs = HandshakeConfig::new(pk, sk);
+                let _ = crate::handshake::perform_inbound_handshake(&mut s, local, remote, &hs)
+                    .await
+                    .unwrap();
+                let _ = drop_rx.await;
+                drop(s);
+            });
+            let pid = node_a.connect(addr).await.unwrap();
+            slow_drops.push(drop_tx);
+            slow_tasks.push(task);
+            slow_ids.push(pid);
+        }
+
+        let big_data = PeerMessage::LedgerData(crate::messages::TMLedgerData {
+            ledger_hash: Hash256([0x22; 32]),
+            ledger_seq: 1,
+            info_type: crate::messages::TMLedgerInfoType::LiAsNode,
+            nodes: vec![crate::messages::TMLedgerNode {
+                nodedata: vec![0xABu8; 512 * 1024],
+                nodeid: Some(vec![0u8; 33]),
+                id: None,
+                depth: None,
+            }],
+            request_cookie: None,
+            error: None,
+        });
+
+        for &pid in &slow_ids {
+            for _ in 0..32 {
+                if matches!(
+                    node_a.send_to(pid, &big_data).await,
+                    Err(OverlayError::WriteQueueFull)
+                ) {
+                    break;
+                }
+            }
+        }
+        assert!(
+            node_a.inner.global_bulk_write_sem.available_permits() < 512 * 1024,
+            "slow peers should saturate the global bulk semaphore"
+        );
+
+        // Connect a healthy peer (also held open without reading so frames stay queued).
+        let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap();
+        let (ok_drop_tx, ok_drop_rx) = tokio::sync::oneshot::channel::<()>();
+        let ok_task = tokio::spawn(async move {
+            let (mut s, remote) = ok_listener.accept().await.unwrap();
+            let local = s.local_addr().unwrap();
+            let hs = HandshakeConfig::new(pk_ok, sk_ok);
+            let _ = crate::handshake::perform_inbound_handshake(&mut s, local, remote, &hs)
+                .await
+                .unwrap();
+            let _ = ok_drop_rx.await;
+            drop(s);
+        });
+        let peer_ok = node_a.connect(ok_addr).await.unwrap();
+
+        // Healthy peer retains at least its 64 KiB+ per-peer reserve even under global pressure.
+        assert!(
+            node_a.remaining_bulk_write_budget(peer_ok) >= 64 * 1024,
+            "honest peer must retain at least 64 KiB bulk budget, got {}",
+            node_a.remaining_bulk_write_budget(peer_ok)
+        );
+
+        // Small outbound TMGetLedger(LiAsNode) succeeds.
+        let get_req = crate::messages::TMGetLedger {
+            itype: crate::messages::TMLedgerInfoType::LiAsNode,
+            ltype: None,
+            ledger_hash: Some(Hash256([0x33; 32])),
+            ledger_seq: Some(42),
+            node_ids: vec![[0u8; 33]],
+            request_cookie: Some(7),
+            query_type: None,
+            query_depth: Some(1),
+        };
+        node_a
+            .request_ledger(peer_ok, get_req.clone())
+            .await
+            .expect("request_ledger(LiAsNode) to honest peer must succeed");
+
+        // Small send_ledger_data succeeds using the per-peer reserve.
+        let small_reply = crate::messages::TMLedgerData {
+            ledger_hash: Hash256([0x33; 32]),
+            ledger_seq: 42,
+            info_type: crate::messages::TMLedgerInfoType::LiAsNode,
+            nodes: vec![crate::messages::TMLedgerNode {
+                nodedata: vec![0x55u8; 16 * 1024],
+                nodeid: Some(vec![0u8; 33]),
+                id: None,
+                depth: None,
+            }],
+            request_cookie: Some(7),
+            error: None,
+        };
+        node_a
+            .send_ledger_data(peer_ok, small_reply)
+            .await
+            .expect("small send_ledger_data to honest peer must succeed");
+
+        for tx in slow_drops {
+            let _ = tx.send(());
+        }
+        let _ = ok_drop_tx.send(());
+        for pid in slow_ids {
+            let _ = node_a.disconnect(pid).await;
+        }
+        let _ = node_a.disconnect(peer_ok).await;
+        for t in slow_tasks {
+            let _ = t.await;
+        }
+        let _ = ok_task.await;
+        node_a.shutdown().await;
     }
 }

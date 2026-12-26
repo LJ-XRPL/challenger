@@ -448,10 +448,8 @@ mod tests {
 
     #[test]
     fn corrupt_or_truncated_journal_and_write_failure_return_err() {
-        let dir = std::env::temp_dir().join(format!(
-            "bonneville-journal-corrupt-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("bonneville-journal-corrupt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -477,7 +475,10 @@ mod tests {
 
         // 4. Write/create failure on a non-existent directory returns Err(Io) cleanly.
         let missing = dir.join("does-not-exist").join("nested");
-        assert!(matches!(Journal::create(&missing), Err(FlatStateError::Io(_))));
+        assert!(matches!(
+            Journal::create(&missing),
+            Err(FlatStateError::Io(_))
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

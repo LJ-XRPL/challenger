@@ -273,7 +273,14 @@ fn render_xrpld_cfg(
 /// peering ONLY with `hub-1` and `hub-2`), plus `docker-compose.yml` and `ufw-hardening.sh`.
 fn init_shielded_validator_topology(args: &InitArgs) -> Result<InitSummary, ValidatorError> {
     let roles = [
-        ("hub-1", false, 51235u16, 5005u16, "172.30.2.2", "172.30.2.1"),
+        (
+            "hub-1",
+            false,
+            51235u16,
+            5005u16,
+            "172.30.2.2",
+            "172.30.2.1",
+        ),
         ("hub-2", false, 51236, 5006, "172.30.2.3", "172.30.2.1"),
         (
             "validator-private",
@@ -829,7 +836,9 @@ mod tests {
                 node.config_path.display()
             );
             assert!(
-                !cfg.contains(&format!("[port_rpc_admin_local]\nport = {port}\nip = 0.0.0.0")),
+                !cfg.contains(&format!(
+                    "[port_rpc_admin_local]\nport = {port}\nip = 0.0.0.0"
+                )),
                 "RPC must not bind to 0.0.0.0 in {}",
                 node.config_path.display()
             );

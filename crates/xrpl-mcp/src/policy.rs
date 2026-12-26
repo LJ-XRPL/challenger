@@ -287,8 +287,10 @@ impl AgentPolicy {
             tx_type,
             Some("Payment" | "PaymentChannelCreate" | "EscrowCreate" | "CheckCreate")
         );
-        let non_value_untargeted_tx =
-            matches!(tx_type, Some("OfferCancel" | "EscrowCancel" | "CheckCancel"));
+        let non_value_untargeted_tx = matches!(
+            tx_type,
+            Some("OfferCancel" | "EscrowCancel" | "CheckCancel")
+        );
         let untargeted_value_tx =
             tx_type.is_some() && !requires_destination && !non_value_untargeted_tx;
         if !self.allowed_destinations.is_empty()
@@ -461,12 +463,16 @@ impl PartialOrd for PositiveDecimal {
 fn parse_positive_decimal(raw: &str, field: &str) -> Result<PositiveDecimal, String> {
     let s = raw.trim();
     if s.is_empty() || s.len() > MAX_DECIMAL_LEN {
-        return Err(format!("`{field}` must be a finite positive decimal number"));
+        return Err(format!(
+            "`{field}` must be a finite positive decimal number"
+        ));
     }
     let s = if let Some(rest) = s.strip_prefix('+') {
         rest
     } else if s.starts_with('-') {
-        return Err(format!("`{field}` must be a finite positive decimal number"));
+        return Err(format!(
+            "`{field}` must be a finite positive decimal number"
+        ));
     } else {
         s
     };
@@ -475,7 +481,9 @@ fn parse_positive_decimal(raw: &str, field: &str) -> Result<PositiveDecimal, Str
         Some(idx) => {
             let exp_str = &s[idx + 1..];
             if exp_str.is_empty() {
-                return Err(format!("`{field}` has invalid scientific notation exponent"));
+                return Err(format!(
+                    "`{field}` has invalid scientific notation exponent"
+                ));
             }
             let exp_val: i64 = exp_str
                 .parse()
@@ -510,7 +518,9 @@ fn parse_positive_decimal(raw: &str, field: &str) -> Result<PositiveDecimal, Str
     all_digits.push_str(frac_part);
 
     let Some(first_nz) = all_digits.bytes().position(|b| b != b'0') else {
-        return Err(format!("`{field}` must be a finite positive decimal number"));
+        return Err(format!(
+            "`{field}` must be a finite positive decimal number"
+        ));
     };
     let last_nz = all_digits
         .bytes()
@@ -545,7 +555,9 @@ fn validate_iou_object<'a>(
                 && *s == s.trim()
                 && !s.chars().any(|c| c.is_control() || c.is_whitespace())
         })
-        .ok_or_else(|| format!("`{field}.currency` must be a non-empty string without whitespace"))?;
+        .ok_or_else(|| {
+            format!("`{field}.currency` must be a non-empty string without whitespace")
+        })?;
     if currency.eq_ignore_ascii_case("XRP")
         || (currency.len() == 40
             && currency.eq_ignore_ascii_case("0000000000000000000000005852500000000000"))
@@ -1569,7 +1581,10 @@ mod tests {
 
         // 1. Default policy fails closed on non-XRP IOU TakerGets.
         let default_verdict = AgentPolicy::default().evaluate(&iou_sell_tx, Some(&ok_sim()));
-        assert!(!default_verdict.allowed, "default policy must reject IOU TakerGets");
+        assert!(
+            !default_verdict.allowed,
+            "default policy must reject IOU TakerGets"
+        );
         assert!(
             default_verdict
                 .reasons
@@ -1604,7 +1619,11 @@ mod tests {
             "TakerPays": "1000000",
             "Fee": "12"
         });
-        assert!(capped_policy.evaluate(&within_cap_tx, Some(&ok_sim())).allowed);
+        assert!(
+            capped_policy
+                .evaluate(&within_cap_tx, Some(&ok_sim()))
+                .allowed
+        );
 
         // 3. Explicit issuer denylist overrides allowlist.
         let blocked_issuer_policy = AgentPolicy {
@@ -1633,7 +1652,11 @@ mod tests {
             "TakerPays": "1000000",
             "Fee": "12"
         });
-        assert!(precise_policy.evaluate(&exact_cap_tx, Some(&ok_sim())).allowed);
+        assert!(
+            precise_policy
+                .evaluate(&exact_cap_tx, Some(&ok_sim()))
+                .allowed
+        );
 
         let over_by_one_tx = json!({
             "TransactionType": "OfferCreate",
@@ -1760,7 +1783,10 @@ mod tests {
             }),
         ] {
             let v = policy.evaluate(&bad_tx, Some(&ok_sim()));
-            assert!(!v.allowed, "expected secret payload to be rejected: {bad_tx}");
+            assert!(
+                !v.allowed,
+                "expected secret payload to be rejected: {bad_tx}"
+            );
             assert!(
                 v.reasons.iter().any(|r| r.contains("forbidden secret")),
                 "expected forbidden secret reason, got: {:?}",
@@ -1834,7 +1860,12 @@ mod tests {
             allow_iou_offers: true,
             ..AgentPolicy::default()
         };
-        for bad_ccy in [" XRP ", "XRP", "xrp", "0000000000000000000000005852500000000000"] {
+        for bad_ccy in [
+            " XRP ",
+            "XRP",
+            "xrp",
+            "0000000000000000000000005852500000000000",
+        ] {
             let v_ccy = iou_policy.evaluate(
                 &json!({
                     "TransactionType": "OfferCreate",
@@ -1845,7 +1876,10 @@ mod tests {
                 }),
                 Some(&ok_sim()),
             );
-            assert!(!v_ccy.allowed, "expected currency {bad_ccy:?} to be rejected");
+            assert!(
+                !v_ccy.allowed,
+                "expected currency {bad_ccy:?} to be rejected"
+            );
         }
     }
 
@@ -1975,11 +2009,19 @@ mod tests {
 
         // Non-value cancellation remains allowed even with strict allowed_destinations.
         let v_cancel = strict_policy.evaluate(&offer_cancel_tx, Some(&ok_sim()));
-        assert!(v_cancel.allowed, "unexpected reasons: {:?}", v_cancel.reasons);
+        assert!(
+            v_cancel.allowed,
+            "unexpected reasons: {:?}",
+            v_cancel.reasons
+        );
 
         // Explicit opt-in allows PaymentChannelClaim and EscrowFinish.
         let v_claim_opt = opt_in_policy.evaluate(&claim_tx, Some(&ok_sim()));
-        assert!(v_claim_opt.allowed, "unexpected reasons: {:?}", v_claim_opt.reasons);
+        assert!(
+            v_claim_opt.allowed,
+            "unexpected reasons: {:?}",
+            v_claim_opt.reasons
+        );
 
         let v_escrow_opt = opt_in_policy.evaluate(&escrow_finish_tx, Some(&ok_sim()));
         assert!(
@@ -2039,7 +2081,10 @@ mod tests {
                 "Fee": "12"
             });
             let v = policy.evaluate(&tx, Some(&ok_sim()));
-            assert!(!v.allowed, "{tx_type} without value extractor must fail closed");
+            assert!(
+                !v.allowed,
+                "{tx_type} without value extractor must fail closed"
+            );
             assert!(
                 v.reasons
                     .iter()

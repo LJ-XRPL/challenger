@@ -1123,14 +1123,15 @@ mod tests {
             TER::TesSuccess
         );
 
-        let bad_cur_amt = match STAmount::iou(10, 0, Currency::from_iso("USD").unwrap(), issuer).unwrap() {
-            STAmount::Iou { value, .. } => STAmount::Iou {
-                value,
-                currency: Currency::BAD_CURRENCY,
-                issuer,
-            },
-            _ => unreachable!(),
-        };
+        let bad_cur_amt =
+            match STAmount::iou(10, 0, Currency::from_iso("USD").unwrap(), issuer).unwrap() {
+                STAmount::Iou { value, .. } => STAmount::Iou {
+                    value,
+                    currency: Currency::BAD_CURRENCY,
+                    issuer,
+                },
+                _ => unreachable!(),
+            };
         let tx_bad_cur = mk_create(bad_cur_amt);
         assert_eq!(
             CheckCreate.preflight(&PreflightContext {

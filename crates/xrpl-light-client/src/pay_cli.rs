@@ -146,14 +146,14 @@ fn write_wallet_file(path: &Path, encoded: &[u8], force: bool) -> Result<Option<
     ));
     if let Err(e) = write_private_file_new(&tmp_path, encoded) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(format!("failed to write temp wallet {}: {e}", tmp_path.display()));
+        return Err(format!(
+            "failed to write temp wallet {}: {e}",
+            tmp_path.display()
+        ));
     }
     if let Err(e) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed to replace wallet {}: {e}",
-            path.display()
-        ));
+        return Err(format!("failed to replace wallet {}: {e}", path.display()));
     }
     Ok(backup_path)
 }
@@ -698,9 +698,7 @@ async fn submit_and_poll_payment(
     let poll_deadline = tokio::time::Instant::now() + poll_timeout;
     loop {
         tokio::time::sleep(poll_interval).await;
-        if let Ok(tx_res) =
-            local_rpc_call(rpc_url, "tx", json!({ "transaction": tx_hash })).await
-        {
+        if let Ok(tx_res) = local_rpc_call(rpc_url, "tx", json!({ "transaction": tx_hash })).await {
             if tx_res.pointer("/result/validated").and_then(Value::as_bool) == Some(true)
                 && tx_res
                     .pointer("/result/challenger_proof/verified_locally")
@@ -809,7 +807,10 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let prev = std::env::var("HOME").ok();
         std::env::set_var("HOME", &dir);
-        let _guard = HomeGuard { prev, dir: dir.clone() };
+        let _guard = HomeGuard {
+            prev,
+            dir: dir.clone(),
+        };
 
         // First `pay init` creates the wallet.
         run_pay_cli(&["init".to_owned()]).await.unwrap();
@@ -823,9 +824,13 @@ mod tests {
 
         // `pay init --import <seed>` without --force must also fail and leave wallet untouched.
         let import_seed = "11".repeat(32);
-        let err2 = run_pay_cli(&["init".to_owned(), "--import".to_owned(), import_seed.clone()])
-            .await
-            .unwrap_err();
+        let err2 = run_pay_cli(&[
+            "init".to_owned(),
+            "--import".to_owned(),
+            import_seed.clone(),
+        ])
+        .await
+        .unwrap_err();
         assert!(err2.contains("already exists"), "unexpected err: {err2}");
         assert_eq!(fs::read(&wallet_file).unwrap(), original_bytes);
 
@@ -910,14 +915,19 @@ mod tests {
             "expected OutcomeUnknown error, got: {err}"
         );
         assert!(err.contains(&tx_hash), "error must include tx_hash: {err}");
-        assert!(err.contains("500"), "error must include LastLedgerSequence: {err}");
+        assert!(
+            err.contains("500"),
+            "error must include LastLedgerSequence: {err}"
+        );
         let reqs = recorded.lock().unwrap();
         assert!(
-            reqs.iter().any(|r| r.contains("\"method\":\"submit\"") && r.contains(&tx_blob)),
+            reqs.iter()
+                .any(|r| r.contains("\"method\":\"submit\"") && r.contains(&tx_blob)),
             "mock should have received submit request"
         );
         assert!(
-            reqs.iter().any(|r| r.contains("\"method\":\"tx\"") && r.contains(&tx_hash)),
+            reqs.iter()
+                .any(|r| r.contains("\"method\":\"tx\"") && r.contains(&tx_hash)),
             "pay send should have polled tx after ambiguous submit error"
         );
 

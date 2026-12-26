@@ -4858,7 +4858,9 @@ mod tests {
             "speculative same-seq acquisition must not evict active LCL before switch_lcl"
         );
         assert!(dst.has_executable_ledger(&fork_hdr.hash256()));
-        assert!(dst.switch_lcl(fork_hdr.hash256(), fork_hdr.ledger_seq).is_ok());
+        assert!(dst
+            .switch_lcl(fork_hdr.hash256(), fork_hdr.ledger_seq)
+            .is_ok());
         let flat_root = dst.flat_state().unwrap().lock().unwrap().root_hash();
         assert_eq!(flat_root, fork_hdr.account_hash);
 

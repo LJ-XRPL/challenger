@@ -1655,17 +1655,26 @@ pub fn adjust_single_amount_by_lp_tokens(
     if lp_tokens_actual < *lp_tokens {
         let amount_actual = match is_deposit {
             IsDeposit::Yes => {
-                let recomputed =
-                    amm_asset_in(amount_balance, lpt_amm_balance, &lp_tokens_actual, tfee, rules)?;
+                let recomputed = amm_asset_in(
+                    amount_balance,
+                    lpt_amm_balance,
+                    &lp_tokens_actual,
+                    tfee,
+                    rules,
+                )?;
                 if !rules.enabled(&feature_ids::FIX_AM_MV1_1) && recomputed > *amount {
                     *amount
                 } else {
                     recomputed
                 }
             }
-            IsDeposit::No => {
-                amm_asset_out(amount_balance, lpt_amm_balance, &lp_tokens_actual, tfee, rules)?
-            }
+            IsDeposit::No => amm_asset_out(
+                amount_balance,
+                lpt_amm_balance,
+                &lp_tokens_actual,
+                tfee,
+                rules,
+            )?,
         };
         return Ok((amount_actual, lp_tokens_actual));
     }

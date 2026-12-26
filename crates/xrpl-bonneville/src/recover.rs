@@ -674,7 +674,9 @@ impl FlatState {
             }
             self.log
                 .seg_mut(seg_id)
-                .ok_or_else(|| FlatStateError::corrupt(format!("segment {seg_id} missing after open")))?
+                .ok_or_else(|| {
+                    FlatStateError::corrupt(format!("segment {seg_id} missing after open"))
+                })?
                 .len = SEG_HEADER_LEN;
             opened_here = true;
         }

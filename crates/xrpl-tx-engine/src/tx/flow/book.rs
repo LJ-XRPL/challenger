@@ -1923,7 +1923,9 @@ mod tests {
     use crate::tx::flow::flow;
     use crate::tx::TransactionEngine;
     use crate::view::OpenView;
-    use xrpl_codec::{STObject, TransactionType, MAX_IOU_EXP, MAX_IOU_MANTISSA, MIN_IOU_EXP, MIN_IOU_MANTISSA};
+    use xrpl_codec::{
+        STObject, TransactionType, MAX_IOU_EXP, MAX_IOU_MANTISSA, MIN_IOU_EXP, MIN_IOU_MANTISSA,
+    };
     use xrpl_crypto::{KeyType, PublicKey, Seed};
 
     fn kp(byte: u8) -> (PublicKey, AccountId) {
@@ -1973,7 +1975,9 @@ mod tests {
             bal_holder.neg()
         };
         let bal_sle = match raw_bal {
-            STAmount::Iou { value, currency, .. } => STAmount::Iou {
+            STAmount::Iou {
+                value, currency, ..
+            } => STAmount::Iou {
                 value,
                 currency,
                 issuer: AccountId::NO_ACCOUNT,
@@ -1987,11 +1991,8 @@ mod tests {
             (zero_lim, limit)
         };
         let mut sle = STObject::new();
-        sle.set_u16(
-            sf::LEDGER_ENTRY_TYPE,
-            LedgerEntryType::RippleState.as_u16(),
-        )
-        .unwrap();
+        sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+            .unwrap();
         sle.set_u32(sf::FLAGS, 0).unwrap();
         sle.set_amount(sf::BALANCE, bal_sle).unwrap();
         sle.set_amount(sf::LOW_LIMIT, low_lim).unwrap();
@@ -2060,7 +2061,13 @@ mod tests {
 
         let mut view = OpenView::genesis(Rules::empty(), FeeSettings::default(), false);
         // Issuer sets 2x TransferRate so dividing MIN_IOU by 2 underflows to 0.
-        add_account(&mut view, gw, 100_000_000, ASF_DEFAULT_RIPPLE, 2_000_000_000);
+        add_account(
+            &mut view,
+            gw,
+            100_000_000,
+            ASF_DEFAULT_RIPPLE,
+            2_000_000_000,
+        );
         add_account(&mut view, maker_dust, 1_000_000_000, 0, 0);
         add_account(&mut view, maker_full, 1_000_000_000, 0, 0);
         add_account(&mut view, alice, 1_000_000_000, 0, 0);

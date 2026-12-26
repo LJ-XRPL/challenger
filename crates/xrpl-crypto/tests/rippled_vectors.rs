@@ -344,7 +344,10 @@ fn test_validator_keys_and_key_generation_vectors() {
     // ValidatorKeys_test.cpp (two independent validator configs: [validation_seed] and [validator_token])
     let val_seed = Seed::from_base58("shUwVw52ofnCUX5m7kPTKzJdr4HEH").unwrap();
     let (val_pk, val_sk) = val_seed.derive_node_keypair(KeyType::Secp256k1).unwrap();
-    assert_eq!(val_seed.to_base58().as_str(), "shUwVw52ofnCUX5m7kPTKzJdr4HEH");
+    assert_eq!(
+        val_seed.to_base58().as_str(),
+        "shUwVw52ofnCUX5m7kPTKzJdr4HEH"
+    );
     assert_eq!(
         NodePrivateKey::from_base58(&val_sk.to_base58())
             .unwrap()

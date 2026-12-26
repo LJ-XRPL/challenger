@@ -42,7 +42,9 @@ fn temp_dir(name: &str) -> PathBuf {
 
 /// Starts an isolated local Challenger validator strictly bound to `127.0.0.1:0`
 /// in **public (non-admin)** RPC mode (`admin =` empty allowlist).
-async fn start_public_local_node(name: &str) -> (RunningValidator, SocketAddr, SocketAddr, PathBuf) {
+async fn start_public_local_node(
+    name: &str,
+) -> (RunningValidator, SocketAddr, SocketAddr, PathBuf) {
     let dir = temp_dir(name);
     let ini = format!(
         "[server]\nport_rpc\n[port_rpc]\nip = 127.0.0.1\nport = 5005\nprotocol = http\nadmin =\n\
@@ -395,7 +397,11 @@ async fn probe_1_admin_privilege_escalation_http_and_ws() {
         json!({ "id": 901, "command": "ledger", "full": true }),
         json!({ "id": 902, "command": "ledger", "accounts": 1 }),
     ] {
-        let resp = ws_rpc_call(&mut ws, serde_json::to_string(&ledger_ws).unwrap().as_bytes()).await;
+        let resp = ws_rpc_call(
+            &mut ws,
+            serde_json::to_string(&ledger_ws).unwrap().as_bytes(),
+        )
+        .await;
         assert_eq!(
             resp["error"], "noPermission",
             "public WS ledger dump must be rejected: {resp}"
@@ -404,7 +410,12 @@ async fn probe_1_admin_privilege_escalation_http_and_ws() {
     drop(ws);
 
     // 1E. Admin HTTP GET endpoints must return 403 Forbidden on public listener.
-    for path in ["/api/telemetry", "/api/telemetry?live=1", "/api/events", "/metrics"] {
+    for path in [
+        "/api/telemetry",
+        "/api/telemetry?live=1",
+        "/api/events",
+        "/metrics",
+    ] {
         let req = format!(
             "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-For: 127.0.0.1\r\nConnection: close\r\n\r\n"
         );
@@ -457,7 +468,9 @@ async fn probe_1_admin_privilege_escalation_http_and_ws() {
         .await
         .unwrap();
     assert_eq!(
-        feature_after[&feature_id]["vetoed"].as_bool().unwrap_or(false),
+        feature_after[&feature_id]["vetoed"]
+            .as_bool()
+            .unwrap_or(false),
         vetoed_before,
         "public probe mutated feature veto state!"
     );
@@ -535,9 +548,9 @@ async fn probe_2_parser_and_resource_exhaustion_bombs() {
 
     // 2E. Malformed WebSocket frames (unmasked, bad RSV, control > 125B, invalid UTF-8).
     for bad_frame in [
-        vec![0x81u8, 0x02, b'{', b'}'],                       // unmasked
-        vec![0xC1u8, 0x80, 1, 2, 3, 4],                       // RSV1 set
-        vec![0x89u8, 0x80 | 126, 0x00, 126, 1, 2, 3, 4],      // ping > 125B
+        vec![0x81u8, 0x02, b'{', b'}'],                  // unmasked
+        vec![0xC1u8, 0x80, 1, 2, 3, 4],                  // RSV1 set
+        vec![0x89u8, 0x80 | 126, 0x00, 126, 1, 2, 3, 4], // ping > 125B
     ] {
         let mut ws_bad = connect_ws(rpc_addr).await;
         ws_bad.write_all(&bad_frame).await.unwrap();
@@ -578,7 +591,11 @@ async fn probe_2_parser_and_resource_exhaustion_bombs() {
     }
 
     // Missing Content-Type and wrong Content-Type (same-origin, no Origin header).
-    for ct_hdr in ["", "Content-Type: text/plain\r\n", "Content-Type: application/octet-stream\r\n"] {
+    for ct_hdr in [
+        "",
+        "Content-Type: text/plain\r\n",
+        "Content-Type: application/octet-stream\r\n",
+    ] {
         let body = r#"{"method":"ping","params":[{}]}"#;
         let req = format!(
             "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n{ct_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -645,16 +662,20 @@ async fn probe_2_parser_and_resource_exhaustion_bombs() {
     }
     for _ in 0..8 {
         let mut s = TcpStream::connect(rpc_addr).await.unwrap();
-        s.write_all(b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4096\r\n\r\n{\"method\":")
-            .await
-            .unwrap();
+        s.write_all(
+            b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4096\r\n\r\n{\"method\":",
+        )
+        .await
+        .unwrap();
         slow_sockets.push(s);
     }
     for _ in 0..8 {
         let mut s = TcpStream::connect(rpc_addr).await.unwrap();
-        s.write_all(b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 50\r\n\r\n{\"method\":\"pi")
-            .await
-            .unwrap();
+        s.write_all(
+            b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 50\r\n\r\n{\"method\":\"pi",
+        )
+        .await
+        .unwrap();
         let _ = s.shutdown().await; // abrupt half-close
     }
 
@@ -979,7 +1000,10 @@ async fn probe_4_input_validation_and_injection() {
     ] {
         let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         let (status, head, _body) = raw_http_bytes(rpc_addr, req.as_bytes()).await.unwrap();
-        assert!(status == 400 || status == 403 || status == 404, "unexpected status {status} for {path}");
+        assert!(
+            status == 400 || status == 403 || status == 404,
+            "unexpected status {status} for {path}"
+        );
         assert!(
             !head.to_ascii_lowercase().contains("set-cookie:"),
             "CRLF header injection detected in response headers: {head}"
@@ -993,7 +1017,11 @@ async fn probe_4_input_validation_and_injection() {
         json!({ "id": 2, "command": "<script>alert(1)</script>" }),
         json!({ "id": 3, "command": "account_info", "account": "<script>alert(1)</script>" }),
     ] {
-        let resp = ws_rpc_call(&mut ws, serde_json::to_string(&ws_payload).unwrap().as_bytes()).await;
+        let resp = ws_rpc_call(
+            &mut ws,
+            serde_json::to_string(&ws_payload).unwrap().as_bytes(),
+        )
+        .await;
         assert_eq!(resp["status"], "error", "WS injection probe: {resp}");
     }
     drop(ws);
@@ -1014,7 +1042,11 @@ async fn probe_5_p2p_overlay_malformed_framing_resilience() {
     // 5A. Raw garbage non-TLS bytes to P2P port.
     {
         let mut s = TcpStream::connect(peer_addr).await.unwrap();
-        let _ = s.write_all(&[0xFF, 0x00, 0xDE, 0xAD, 0xBE, 0xEF, 0x16, 0x03, 0x01, 0xFF, 0xFF]).await;
+        let _ = s
+            .write_all(&[
+                0xFF, 0x00, 0xDE, 0xAD, 0xBE, 0xEF, 0x16, 0x03, 0x01, 0xFF, 0xFF,
+            ])
+            .await;
         let _ = s.shutdown().await;
     }
 

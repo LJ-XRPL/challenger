@@ -70,10 +70,7 @@ impl<F: WitnessFetcher> SparseStateProvider<F> {
     }
 
     fn set_sticky_error(&self, msg: String) {
-        let mut slot = self
-            .sticky_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.sticky_error.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             *slot = Some(msg);
         }

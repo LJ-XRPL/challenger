@@ -1871,16 +1871,28 @@ fn tx_and_nft_history_cache_1024_ledger_indexes_without_repeated_disk_scans() {
 
     // Cold `tx` miss populates the 1,024-ledger tx index across all 160 ledgers.
     let miss_tx = Hash256([0xEE; 32]).to_string();
-    let err = tx_lookup_from_store(0, &store, &recent, &cache, &json!({ "transaction": miss_tx }))
-        .unwrap_err();
+    let err = tx_lookup_from_store(
+        0,
+        &store,
+        &recent,
+        &cache,
+        &json!({ "transaction": miss_tx }),
+    )
+    .unwrap_err();
     assert_eq!(err.error, "txnNotFound");
     assert!(store.fetches.load(Ordering::Relaxed) > 0);
 
     // Subsequent `tx` misses (both full-window and min_ledger..=max_ledger) must do ZERO disk fetches.
     store.fetches.store(0, Ordering::Relaxed);
     let miss_tx2 = Hash256([0xEF; 32]).to_string();
-    let err2 = tx_lookup_from_store(0, &store, &recent, &cache, &json!({ "transaction": miss_tx2 }))
-        .unwrap_err();
+    let err2 = tx_lookup_from_store(
+        0,
+        &store,
+        &recent,
+        &cache,
+        &json!({ "transaction": miss_tx2 }),
+    )
+    .unwrap_err();
     assert_eq!(err2.error, "txnNotFound");
     assert_eq!(
         store.fetches.load(Ordering::Relaxed),
@@ -1924,17 +1936,17 @@ fn tx_and_nft_history_cache_1024_ledger_indexes_without_repeated_disk_scans() {
     // Cold `nft_history` miss populates the 1,024-ledger NFT inverted index.
     let miss_nft = Hash256([0xDD; 32]).to_string();
     let zero_nft = Hash256::ZERO.to_string();
-    let r1 = nft_history_from_store(&store, &cache, &recent, &json!({ "nft_id": miss_nft }))
-        .unwrap();
+    let r1 =
+        nft_history_from_store(&store, &cache, &recent, &json!({ "nft_id": miss_nft })).unwrap();
     assert_eq!(r1["transactions"].as_array().unwrap().len(), 0);
 
     // Subsequent `nft_history` misses (including all-zero nft_id) must do ZERO disk fetches.
     store.fetches.store(0, Ordering::Relaxed);
-    let r2 = nft_history_from_store(&store, &cache, &recent, &json!({ "nft_id": miss_nft }))
-        .unwrap();
+    let r2 =
+        nft_history_from_store(&store, &cache, &recent, &json!({ "nft_id": miss_nft })).unwrap();
     assert_eq!(r2["transactions"].as_array().unwrap().len(), 0);
-    let r_zero = nft_history_from_store(&store, &cache, &recent, &json!({ "nft_id": zero_nft }))
-        .unwrap();
+    let r_zero =
+        nft_history_from_store(&store, &cache, &recent, &json!({ "nft_id": zero_nft })).unwrap();
     assert_eq!(r_zero["transactions"].as_array().unwrap().len(), 0);
     assert_eq!(
         store.fetches.load(Ordering::Relaxed),
@@ -1963,7 +1975,9 @@ fn tx_and_nft_history_cache_1024_ledger_indexes_without_repeated_disk_scans() {
 fn tx_lookup_from_store_unranged_handles_concurrent_tx_index_population() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
-    use xrpl_nodestore::{save_ledger_header_and_tx_map, MemoryNodeStore, NodeStore, NodeStoreError};
+    use xrpl_nodestore::{
+        save_ledger_header_and_tx_map, MemoryNodeStore, NodeStore, NodeStoreError,
+    };
     use xrpl_shamap::{compute_ledger_header_hash, LedgerHeader, SHAMap, SHAMapKind};
 
     let inner = MemoryNodeStore::new();
@@ -2034,16 +2048,17 @@ fn tx_lookup_from_store_unranged_handles_concurrent_tx_index_population() {
         fn store(&self, obj: xrpl_nodestore::NodeObject) -> Result<(), NodeStoreError> {
             self.inner.store(obj)
         }
-        fn fetch(&self, hash: &[u8; 32]) -> Result<Option<xrpl_nodestore::NodeObject>, NodeStoreError> {
+        fn fetch(
+            &self,
+            hash: &[u8; 32],
+        ) -> Result<Option<xrpl_nodestore::NodeObject>, NodeStoreError> {
             if !self.injected.swap(true, Ordering::AcqRel) {
-                self.cache.insert_tx_index(self.l1_hash, vec![self.tx_hash.0]);
+                self.cache
+                    .insert_tx_index(self.l1_hash, vec![self.tx_hash.0]);
             }
             self.inner.fetch(hash)
         }
-        fn store_batch(
-            &self,
-            objs: &[xrpl_nodestore::NodeObject],
-        ) -> Result<(), NodeStoreError> {
+        fn store_batch(&self, objs: &[xrpl_nodestore::NodeObject]) -> Result<(), NodeStoreError> {
             self.inner.store_batch(objs)
         }
     }
@@ -2114,26 +2129,14 @@ fn tx_lookup_from_store_ctid_rejects_wrong_network() {
     let recent = vec![(10, lgr_hash)];
     // CTID format: 0xC << 60 | ledger_seq << 32 | tx_index << 16 | network_id
     let wrong_ctid = format!("{:016X}", (0xCu64 << 60) | (10u64 << 32) | 1u64);
-    let err = tx_lookup_from_store(
-        0,
-        &store,
-        &recent,
-        &cache,
-        &json!({ "ctid": wrong_ctid }),
-    )
-    .expect_err("foreign network_id CTID must fail with wrongNetwork");
+    let err = tx_lookup_from_store(0, &store, &recent, &cache, &json!({ "ctid": wrong_ctid }))
+        .expect_err("foreign network_id CTID must fail with wrongNetwork");
     assert_eq!(err.error, "wrongNetwork");
     assert_eq!(err.code, Some(4));
 
     let right_ctid = format!("{:016X}", (0xCu64 << 60) | (10u64 << 32));
-    let ok = tx_lookup_from_store(
-        0,
-        &store,
-        &recent,
-        &cache,
-        &json!({ "ctid": right_ctid }),
-    )
-    .expect("matching network_id CTID must succeed");
+    let ok = tx_lookup_from_store(0, &store, &recent, &cache, &json!({ "ctid": right_ctid }))
+        .expect("matching network_id CTID must succeed");
     assert_eq!(ok["status"], "success");
     assert_eq!(ok["ledger_index"], 10);
     assert_eq!(ok["ctid"], right_ctid);
@@ -2142,7 +2145,9 @@ fn tx_lookup_from_store_ctid_rejects_wrong_network() {
 #[test]
 fn account_tx_from_store_enforces_tx_store_scan_gate() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use xrpl_nodestore::{save_ledger_header_and_tx_map, MemoryNodeStore, NodeStore, NodeStoreError};
+    use xrpl_nodestore::{
+        save_ledger_header_and_tx_map, MemoryNodeStore, NodeStore, NodeStoreError,
+    };
     use xrpl_shamap::{compute_ledger_header_hash, LedgerHeader, SHAMap, SHAMapKind};
 
     struct CountingStore {
@@ -2153,14 +2158,14 @@ fn account_tx_from_store_enforces_tx_store_scan_gate() {
         fn store(&self, obj: xrpl_nodestore::NodeObject) -> Result<(), NodeStoreError> {
             self.inner.store(obj)
         }
-        fn fetch(&self, hash: &[u8; 32]) -> Result<Option<xrpl_nodestore::NodeObject>, NodeStoreError> {
+        fn fetch(
+            &self,
+            hash: &[u8; 32],
+        ) -> Result<Option<xrpl_nodestore::NodeObject>, NodeStoreError> {
             self.fetches.fetch_add(1, Ordering::Relaxed);
             self.inner.fetch(hash)
         }
-        fn store_batch(
-            &self,
-            objs: &[xrpl_nodestore::NodeObject],
-        ) -> Result<(), NodeStoreError> {
+        fn store_batch(&self, objs: &[xrpl_nodestore::NodeObject]) -> Result<(), NodeStoreError> {
             self.inner.store_batch(objs)
         }
     }
@@ -2314,8 +2319,9 @@ fn book_changes_ledger_and_transaction_entry_respect_scan_gate_and_do_not_thrash
         .collect();
     let cold_cache = RecentTxCache::default();
 
-    let e1 = super::tx::book_changes_from_store_with_gate(&store, &cold_cache, old_hash, true, &gate)
-        .expect_err("saturated gate must reject uncached book_changes");
+    let e1 =
+        super::tx::book_changes_from_store_with_gate(&store, &cold_cache, old_hash, true, &gate)
+            .expect_err("saturated gate must reject uncached book_changes");
     let e2 = super::tx::ledger_with_txs_from_store_with_gate(
         &store,
         old_hash,
@@ -2363,15 +2369,9 @@ fn book_changes_ledger_and_transaction_entry_respect_scan_gate_and_do_not_thrash
     )
     .unwrap()
     .unwrap();
-    let _ = transaction_entry_from_store(
-        &store,
-        &hot_cache,
-        old_hash,
-        old_tx_hash,
-        true,
-        &json!({}),
-    )
-    .unwrap();
+    let _ =
+        transaction_entry_from_store(&store, &hot_cache, old_hash, old_tx_hash, true, &json!({}))
+            .unwrap();
     let _ = book_changes_from_store(&store, &hot_cache, old_hash, true)
         .unwrap()
         .unwrap();
@@ -2444,13 +2444,9 @@ fn tx_lookup_hash_to_ctid_roundtrip_on_non_mainnet_cold_and_warm() {
     assert_eq!(cold["ctid"], expected_ctid);
 
     // 2. Warm cached hash lookup on network_id = 1 emits the exact same CTID.
-    let warm = try_tx_lookup_cached(
-        1,
-        &cache,
-        &json!({ "transaction": tx_hash.to_string() }),
-    )
-    .expect("cache must be warm after cold lookup")
-    .expect("warm hash lookup on network_id=1 must succeed");
+    let warm = try_tx_lookup_cached(1, &cache, &json!({ "transaction": tx_hash.to_string() }))
+        .expect("cache must be warm after cold lookup")
+        .expect("warm hash lookup on network_id=1 must succeed");
     assert_eq!(warm["ctid"], expected_ctid);
 
     // 3. Round-trip CTID lookup on the same network_id = 1 node succeeds.
@@ -2705,7 +2701,9 @@ fn recent_tx_cache_scan_gates_are_isolated_per_instance() {
 #[test]
 fn tx_lookup_tx_index_hit_on_evicted_ledger_respects_scan_gate() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use xrpl_nodestore::{save_ledger_header_and_tx_map, MemoryNodeStore, NodeStore, NodeStoreError};
+    use xrpl_nodestore::{
+        save_ledger_header_and_tx_map, MemoryNodeStore, NodeStore, NodeStoreError,
+    };
     use xrpl_shamap::{compute_ledger_header_hash, LedgerHeader, SHAMap, SHAMapKind};
 
     struct CountingStore {
@@ -2723,10 +2721,7 @@ fn tx_lookup_tx_index_hit_on_evicted_ledger_respects_scan_gate() {
             self.fetches.fetch_add(1, Ordering::Relaxed);
             self.inner.fetch(hash)
         }
-        fn store_batch(
-            &self,
-            objs: &[xrpl_nodestore::NodeObject],
-        ) -> Result<(), NodeStoreError> {
+        fn store_batch(&self, objs: &[xrpl_nodestore::NodeObject]) -> Result<(), NodeStoreError> {
             self.inner.store_batch(objs)
         }
     }
@@ -2827,7 +2822,11 @@ fn state_only_snapshot_ctid_sets_searched_all_false_and_nft_history_returns_lgr_
     raw_hdr.extend_from_slice(b"LWR\0");
     raw_hdr.extend_from_slice(&hdr.encode_raw(false));
     store
-        .store(NodeObject::new(NodeObjectType::HotLedger, hdr.hash, raw_hdr))
+        .store(NodeObject::new(
+            NodeObjectType::HotLedger,
+            hdr.hash,
+            raw_hdr,
+        ))
         .unwrap();
     let cache = RecentTxCache::new();
     let ctid = format!("{:016X}", (0xCu64 << 60) | (42u64 << 32));
@@ -2935,18 +2934,16 @@ fn ledger_header_only_succeeds_on_state_only_snapshot_without_tx_map() {
     assert_eq!(resp2["validated"], true);
 
     // Requesting transactions on a state-only snapshot still returns Ok(None).
-    assert!(
-        ledger_with_txs_from_store(
-            &store,
-            lgr_hash,
-            &cache,
-            true,
-            0,
-            &json!({ "transactions": true }),
-        )
-        .unwrap()
-        .is_none()
-    );
+    assert!(ledger_with_txs_from_store(
+        &store,
+        lgr_hash,
+        &cache,
+        true,
+        0,
+        &json!({ "transactions": true }),
+    )
+    .unwrap()
+    .is_none());
 }
 
 #[test]

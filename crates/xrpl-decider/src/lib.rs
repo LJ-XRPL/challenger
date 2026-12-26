@@ -370,8 +370,17 @@ mod tests {
             let target = PeerAction::ALL[step % OUT_DIM];
             d.update_peer_outcome(&sample, target);
         }
-        for w in d.w1.iter().flatten().chain(d.b1.iter()).chain(d.w2.iter().flatten()).chain(d.b2.iter()) {
-            assert!(w.is_finite() && w.abs() <= 32.0, "weight out of bounds: {w}");
+        for w in
+            d.w1.iter()
+                .flatten()
+                .chain(d.b1.iter())
+                .chain(d.w2.iter().flatten())
+                .chain(d.b2.iter())
+        {
+            assert!(
+                w.is_finite() && w.abs() <= 32.0,
+                "weight out of bounds: {w}"
+            );
         }
         let decision = d.classify_peer(&sample);
         assert!(decision.prob.is_finite() && (0.0..=1.0).contains(&decision.prob));

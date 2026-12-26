@@ -1702,7 +1702,11 @@ mod tests {
         assert_eq!(state.info(1).active_sessions, 1);
 
         // Hold all wg_sem permits so revoke_session suspends awaiting wg_sem.
-        let permits = state.wg_sem.acquire_many(4).await.expect("acquire all wg_sem permits");
+        let permits = state
+            .wg_sem
+            .acquire_many(4)
+            .await
+            .expect("acquire all wg_sem permits");
         let peer_ip: IpAddr = "203.0.113.78".parse().unwrap();
         {
             let fut = state.revoke_session(
@@ -1717,7 +1721,10 @@ mod tests {
         }
         {
             let st = state.store.lock().unwrap();
-            let sess = st.sessions.get(&created.session_id).expect("session still tracked");
+            let sess = st
+                .sessions
+                .get(&created.session_id)
+                .expect("session still tracked");
             assert_eq!(sess.status, SessionStatus::RemovalFailed);
         }
 
@@ -1797,7 +1804,9 @@ mod tests {
         // Per-IP rate limit on revoke_session: 11th request from same IP returns 429.
         let spam_ip: IpAddr = "203.0.113.83".parse().unwrap();
         for _ in 0..10 {
-            let _ = state.revoke_session(spam_ip, "nonexistent", Some("tok")).await;
+            let _ = state
+                .revoke_session(spam_ip, "nonexistent", Some("tok"))
+                .await;
         }
         let rl = state
             .revoke_session(spam_ip, "nonexistent", Some("tok"))
@@ -1906,10 +1915,8 @@ mod tests {
     async fn cancelled_create_session_during_wg_add_tracks_removal_failed_and_reaps() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!(
-            "xrpl-vpn-cancel-test-{}",
-            generate_session_id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("xrpl-vpn-cancel-test-{}", generate_session_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let log_file = dir.join("wg.log");
         let wg_script = dir.join("mock-wg.sh");

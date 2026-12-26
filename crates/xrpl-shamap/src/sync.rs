@@ -121,7 +121,11 @@ impl SHAMapNodeCache {
         if self.kind == SHAMapKind::TransactionNoMeta && leaf.hash != key {
             return false;
         }
-        self.insert_slot(CacheKey::Leaf(leaf.hash), BranchSlot::Leaf(leaf), entry_bytes)
+        self.insert_slot(
+            CacheKey::Leaf(leaf.hash),
+            BranchSlot::Leaf(leaf),
+            entry_bytes,
+        )
     }
 
     fn insert_slot(&mut self, key: CacheKey, slot: BranchSlot, entry_bytes: usize) -> bool {
@@ -504,8 +508,7 @@ impl SHAMap {
                         {
                             *slot = BranchSlot::Inner(Arc::clone(s));
                             grafted += 1;
-                        } else if let Some((BranchSlot::Leaf(s), _)) =
-                            nodes.get(&CacheKey::Leaf(h))
+                        } else if let Some((BranchSlot::Leaf(s), _)) = nodes.get(&CacheKey::Leaf(h))
                         {
                             if child_id.is_prefix_of(&s.key) {
                                 *slot = BranchSlot::Leaf(Arc::clone(s));
@@ -1078,8 +1081,10 @@ mod fat_tests {
         let mut donor = SHAMap::new(SHAMapKind::TransactionNoMeta);
         let tx_a = b"tx-payload-alpha".to_vec();
         let tx_b = b"tx-payload-beta".to_vec();
-        let key_a = crate::node::compute_leaf_hash(SHAMapKind::TransactionNoMeta, &[0u8; 32], &tx_a);
-        let key_b = crate::node::compute_leaf_hash(SHAMapKind::TransactionNoMeta, &[0u8; 32], &tx_b);
+        let key_a =
+            crate::node::compute_leaf_hash(SHAMapKind::TransactionNoMeta, &[0u8; 32], &tx_a);
+        let key_b =
+            crate::node::compute_leaf_hash(SHAMapKind::TransactionNoMeta, &[0u8; 32], &tx_b);
         donor.put(key_a, tx_a.clone()).unwrap();
         donor.put(key_b, tx_b.clone()).unwrap();
 
@@ -1103,7 +1108,8 @@ mod fat_tests {
     #[test]
     fn node_cache_enforces_max_bytes_across_index_map_and_insert_leaf() {
         let max_bytes = 2_048;
-        let mut cache = SHAMapNodeCache::with_max_bytes(SHAMapKind::TransactionNoMeta, 1_024, max_bytes);
+        let mut cache =
+            SHAMapNodeCache::with_max_bytes(SHAMapKind::TransactionNoMeta, 1_024, max_bytes);
         assert_eq!(cache.max_bytes(), max_bytes);
         assert_eq!(cache.total_bytes(), 0);
 

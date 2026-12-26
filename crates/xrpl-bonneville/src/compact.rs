@@ -1061,8 +1061,12 @@ mod tests {
         let k1 = key(1);
         let k2 = key(2);
 
-        st.apply_ledger(1, &[], &[(k1, Some(vec![0x11; 64])), (k2, Some(vec![0x22; 64]))])
-            .unwrap();
+        st.apply_ledger(
+            1,
+            &[],
+            &[(k1, Some(vec![0x11; 64])), (k2, Some(vec![0x22; 64]))],
+        )
+        .unwrap();
 
         let output = st
             .begin_compaction(CompactOptions {
@@ -1076,7 +1080,8 @@ mod tests {
         drop(output);
 
         st.apply_ledger(2, &[], &[(k1, None)]).unwrap();
-        st.apply_ledger(3, &[], &[(k2, Some(vec![0x33; 64]))]).unwrap();
+        st.apply_ledger(3, &[], &[(k2, Some(vec![0x33; 64]))])
+            .unwrap();
         st.compact_with(CompactOptions {
             force_all: true,
             ..CompactOptions::default()
@@ -1100,8 +1105,12 @@ mod tests {
         let k2 = key(2);
         let k3 = key(3);
 
-        st.apply_ledger(1, &[], &[(k1, Some(vec![0xAA; 64])), (k2, Some(vec![0xBB; 64]))])
-            .unwrap();
+        st.apply_ledger(
+            1,
+            &[],
+            &[(k1, Some(vec![0xAA; 64])), (k2, Some(vec![0xBB; 64]))],
+        )
+        .unwrap();
 
         let output = st
             .begin_compaction(CompactOptions {

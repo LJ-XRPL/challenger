@@ -2652,8 +2652,8 @@ async fn main() {
         compact_clients: AtomicUsize::new(0),
         mesh_clients: AtomicUsize::new(0),
         rpc_stream_subscribers: AtomicUsize::new(0),
-            active_path_find_subs: std::sync::Mutex::new(HashMap::new()),
-            active_path_find_total: AtomicUsize::new(0),
+        active_path_find_subs: std::sync::Mutex::new(HashMap::new()),
+        active_path_find_total: AtomicUsize::new(0),
         mesh_connections_total: AtomicU64::new(0),
         rpc_telemetry: RpcTelemetry::new(),
         active_per_ip: std::sync::Mutex::new(HashMap::new()),
@@ -2765,35 +2765,7 @@ async fn main() {
                             .as_secs()
                             .saturating_sub(946_684_800)
                             as u32;
-                        let unl_res = {
-                            let mut ev = st.edge_verifier.write().await;
-                            let res = ev.ingest_unl(&body, now_re);
-                            // Always sync trusted signers (including empty set on publisher revocation).
-                            let keys = ev.trusted_signer_keys();
-                            if res.is_ok() || ev.unl_count() == 0 {
-                                st.overlay.set_trusted_signers(Some(keys));
-                            }
-                            res
-                        };
-                        match unl_res {
-                            Ok(sum) => {
-                                info!(
-                                    seq = sum.sequence,
-                                    validators = sum.validator_count,
-                                    quorum = sum.quorum_required,
-                                    "hydrated edge UNL filter"
-                                );
-                                *st.cached_unl.write().await = Some(body);
-                                hydrated = true;
-                            }
-                            Err(e) => {
-                                warn!(
-                                    error = %e,
-                                    url = %st.config.unl_url,
-                                    "rejected invalid UNL document; preserving previous cached_unl"
-                                );
-                            }
-                        }
+                        hydrated = apply_fetched_unl(&st, body, now_re).await;
                     }
                     Err(e) => warn!(error = %e, url = %st.config.unl_url, "failed to fetch UNL"),
                 }
@@ -4787,11 +4759,7 @@ async fn static_handler(uri: Uri, State(state): State<Arc<AppState>>) -> Respons
     static_handler_with_sem(uri, state, Arc::clone(&STATIC_RESPONSE_SEM)).await
 }
 
-async fn static_handler_with_sem(
-    uri: Uri,
-    state: Arc<AppState>,
-    sem: Arc<Semaphore>,
-) -> Response {
+async fn static_handler_with_sem(uri: Uri, state: Arc<AppState>, sem: Arc<Semaphore>) -> Response {
     let Some(root) = &state.config.static_dir else {
         return (
             StatusCode::NOT_FOUND,
@@ -4846,9 +4814,7 @@ async fn static_handler_with_sem(
         .and_then(|e| e.to_str())
         .unwrap_or("")
     {
-        "wasm" | "png" | "jpg" | "jpeg" | "webp" | "svg" => {
-            "public, max-age=3600, s-maxage=3600"
-        }
+        "wasm" | "png" | "jpg" | "jpeg" | "webp" | "svg" => "public, max-age=3600, s-maxage=3600",
         _ => "no-cache, must-revalidate",
     };
     let mut headers = HeaderMap::new();
@@ -4910,6 +4876,52 @@ async fn fetch_unl_json(url: &str) -> Result<String, String> {
         return Err("UNL response is not valid JSON".to_owned());
     }
     Ok(body)
+}
+
+/// Applies a fetched UNL document to `edge_verifier`, `overlay`, and `cached_unl`.
+/// Returns `true` when `cached_unl` remains hydrated, or `false` when it is cleared/empty
+/// (including after a verified master-signed publisher key revocation).
+async fn apply_fetched_unl(st: &AppState, body: String, now_re: u32) -> bool {
+    let (unl_res, unl_empty) = {
+        let mut ev = st.edge_verifier.write().await;
+        let res = ev.ingest_unl(&body, now_re);
+        let unl_empty = ev.unl_count() == 0;
+        // Always sync trusted signers (including empty set on publisher revocation).
+        if res.is_ok() || unl_empty {
+            st.overlay
+                .set_trusted_signers(Some(ev.trusted_signer_keys()));
+        }
+        (res, unl_empty)
+    };
+    match unl_res {
+        Ok(sum) => {
+            info!(
+                seq = sum.sequence,
+                validators = sum.validator_count,
+                quorum = sum.quorum_required,
+                "hydrated edge UNL filter"
+            );
+            *st.cached_unl.write().await = Some(body);
+            true
+        }
+        Err(e) if unl_empty => {
+            warn!(
+                error = %e,
+                url = %st.config.unl_url,
+                "UNL publisher revoked or validator set cleared; clearing cached_unl"
+            );
+            *st.cached_unl.write().await = None;
+            false
+        }
+        Err(e) => {
+            warn!(
+                error = %e,
+                url = %st.config.unl_url,
+                "rejected invalid UNL document; preserving previous cached_unl"
+            );
+            st.cached_unl.read().await.is_some()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5287,7 +5299,7 @@ mod tests {
             edge_verifier: RwLock::new(edge_verifier),
             verified_fee_cache: std::sync::Mutex::new(None),
             live_fee_cache: RwLock::new(None),
-        live_fee_refresh_lock: Mutex::new(()),
+            live_fee_refresh_lock: Mutex::new(()),
             recent_headers: RwLock::new(VecDeque::new()),
             recent_validations: RwLock::new(VecDeque::new()),
             latest_ledger_seq: AtomicU64::new(0),
@@ -5541,7 +5553,7 @@ mod tests {
             edge_verifier: RwLock::new(edge_verifier),
             verified_fee_cache: std::sync::Mutex::new(None),
             live_fee_cache: RwLock::new(None),
-        live_fee_refresh_lock: Mutex::new(()),
+            live_fee_refresh_lock: Mutex::new(()),
             recent_headers: RwLock::new(VecDeque::new()),
             recent_validations: RwLock::new(VecDeque::new()),
             latest_ledger_seq: AtomicU64::new(0),
@@ -5711,7 +5723,7 @@ mod tests {
             edge_verifier: RwLock::new(edge_verifier),
             verified_fee_cache: std::sync::Mutex::new(None),
             live_fee_cache: RwLock::new(None),
-        live_fee_refresh_lock: Mutex::new(()),
+            live_fee_refresh_lock: Mutex::new(()),
             recent_headers: RwLock::new(VecDeque::new()),
             recent_validations: RwLock::new(VecDeque::new()),
             latest_ledger_seq: AtomicU64::new(0),
@@ -5958,7 +5970,10 @@ mod tests {
 
         // Non-UTF8 Origin header MUST fail closed (not treated as absent).
         let mut non_utf8 = HeaderMap::new();
-        non_utf8.insert(header::ORIGIN, HeaderValue::from_bytes(&[0xFF, 0xFE]).unwrap());
+        non_utf8.insert(
+            header::ORIGIN,
+            HeaderValue::from_bytes(&[0xFF, 0xFE]).unwrap(),
+        );
         assert!(!is_origin_allowed(&non_utf8, &allowed));
 
         // Duplicate Origin headers MUST fail closed.
@@ -6182,7 +6197,10 @@ mod tests {
     #[test]
     fn extract_bearer_token_handles_case_insensitive_scheme_and_metrics_ip_handles_v4_mapped() {
         let mut h = HeaderMap::new();
-        h.insert(header::AUTHORIZATION, HeaderValue::from_static("BEARER tok123"));
+        h.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("BEARER tok123"),
+        );
         assert_eq!(extract_bearer_token(&h), Some("tok123"));
 
         let mut h_empty = HeaderMap::new();
@@ -6261,7 +6279,8 @@ mod tests {
         let uri: Uri = "/app.wasm".parse().unwrap();
 
         // First response acquires the sole permit and holds it until body is drained/dropped.
-        let resp1 = static_handler_with_sem(uri.clone(), Arc::clone(&state), Arc::clone(&sem)).await;
+        let resp1 =
+            static_handler_with_sem(uri.clone(), Arc::clone(&state), Arc::clone(&sem)).await;
         assert_eq!(resp1.status(), StatusCode::OK);
         assert_eq!(
             resp1.headers().get(header::CONTENT_LENGTH).unwrap(),
@@ -6270,7 +6289,8 @@ mod tests {
         assert_eq!(sem.available_permits(), 0);
 
         // Concurrent request while resp1 stream is still open must get 503 Service Unavailable.
-        let resp2 = static_handler_with_sem(uri.clone(), Arc::clone(&state), Arc::clone(&sem)).await;
+        let resp2 =
+            static_handler_with_sem(uri.clone(), Arc::clone(&state), Arc::clone(&sem)).await;
         assert_eq!(resp2.status(), StatusCode::SERVICE_UNAVAILABLE);
 
         // Drain resp1 body and verify exact streamed bytes and permit release.
@@ -6285,5 +6305,117 @@ mod tests {
         assert_eq!(resp3.status(), StatusCode::OK);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unl_refresh_clears_cached_unl_after_publisher_key_revocation() {
+        use xrpl_codec::{serialize, serialize_for_signing, sf, STObject, STValue};
+        use xrpl_crypto::keys::{KeyType, NodePrivateKey, NodePublicKey};
+        use xrpl_crypto::HashPrefix;
+
+        let make_kp = |seed_byte: u8| -> (NodePrivateKey, NodePublicKey) {
+            let sk = NodePrivateKey::from_bytes([seed_byte; 32]);
+            let pk = sk.derive_public_key(KeyType::Ed25519).unwrap();
+            (sk, pk)
+        };
+        let make_manifest = |master_sk: &NodePrivateKey,
+                             master_pk: &NodePublicKey,
+                             signing: Option<(&NodePrivateKey, &NodePublicKey)>,
+                             sequence: u32|
+         -> Vec<u8> {
+            let mut obj = STObject::new();
+            obj.insert(sf::SEQUENCE, STValue::UInt32(sequence)).unwrap();
+            obj.insert(sf::PUBLIC_KEY, STValue::Vl(master_pk.as_bytes().to_vec()))
+                .unwrap();
+            if let Some((_, spk)) = signing {
+                obj.insert(sf::SIGNING_PUB_KEY, STValue::Vl(spk.as_bytes().to_vec()))
+                    .unwrap();
+            }
+            let payload = serialize_for_signing(&obj).unwrap();
+            let master_sig = master_sk
+                .sign_prefixed(KeyType::Ed25519, HashPrefix::Manifest, &[&payload])
+                .unwrap();
+            obj.insert(sf::MASTER_SIGNATURE, STValue::Vl(master_sig.0))
+                .unwrap();
+            if let Some((ssk, _)) = signing {
+                let sig = ssk
+                    .sign_prefixed(KeyType::Ed25519, HashPrefix::Manifest, &[&payload])
+                    .unwrap();
+                obj.insert(sf::SIGNATURE, STValue::Vl(sig.0)).unwrap();
+            }
+            serialize(&obj).unwrap()
+        };
+        let make_unl = |pub_m: (&NodePrivateKey, &NodePublicKey),
+                        pub_e: Option<(&NodePrivateKey, &NodePublicKey)>,
+                        manifest_seq: u32,
+                        unl_seq: u32,
+                        val_pk: &NodePublicKey|
+         -> String {
+            let manifest_b64 = openssl::base64::encode_block(&make_manifest(
+                pub_m.0,
+                pub_m.1,
+                pub_e,
+                manifest_seq,
+            ));
+            let blob_json = serde_json::json!({
+                "sequence": unl_seq,
+                "effective": 100,
+                "expiration": 500,
+                "validators": [{
+                    "validation_public_key": hex::encode(val_pk.as_bytes()).to_uppercase(),
+                }],
+            })
+            .to_string();
+            let sig_hex = match pub_e {
+                Some((ssk, _)) => {
+                    hex::encode(ssk.sign(KeyType::Ed25519, blob_json.as_bytes()).unwrap().0)
+                        .to_uppercase()
+                }
+                None => "00".repeat(64),
+            };
+            serde_json::json!({
+                "public_key": hex::encode(pub_m.1.as_bytes()).to_uppercase(),
+                "manifest": manifest_b64,
+                "blob": openssl::base64::encode_block(blob_json.as_bytes()),
+                "signature": sig_hex,
+                "version": 1,
+            })
+            .to_string()
+        };
+
+        let pub_m = make_kp(11);
+        let pub_e = make_kp(12);
+        let val_m = make_kp(13);
+
+        let cfg = parse_args_from(std::iter::empty::<&str>()).unwrap();
+        let state = build_test_app_state_with_cfg(cfg).await;
+        *state.edge_verifier.write().await =
+            LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+
+        let valid_unl = make_unl(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            2,
+            10,
+            &val_m.1,
+        );
+        assert!(apply_fetched_unl(&state, valid_unl, 200).await);
+        assert_eq!(state.edge_verifier.read().await.unl_count(), 1);
+        let ok_resp = status::unl_handler(State(Arc::clone(&state))).await;
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        // Master-signed publisher revocation (Sequence = 0xFFFFFFFF, no signing key)
+        // must clear both edge_verifier and cached_unl so GET /unl stops serving stale UNL.
+        let revoke_unl = make_unl((&pub_m.0, &pub_m.1), None, u32::MAX, 11, &val_m.1);
+        assert!(!apply_fetched_unl(&state, revoke_unl, 200).await);
+        assert_eq!(state.edge_verifier.read().await.unl_count(), 0);
+        assert!(state.cached_unl.read().await.is_none());
+
+        let revoked_resp = status::unl_handler(State(Arc::clone(&state))).await;
+        assert_eq!(revoked_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            revoked_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
     }
 }

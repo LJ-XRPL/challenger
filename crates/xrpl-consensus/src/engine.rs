@@ -26,7 +26,7 @@ const MAX_RECENT_PROPOSALS_PER_PEER: usize = 10;
 /// Dedicated quota of `close_time == 0` (close-time disagreement) entries per peer so
 /// replayed `close_time == 0` proposals can never evict live positive-`close_time` entries
 /// and positive-`close_time` replays can never evict live `close_time == 0` entries.
-const MAX_ZERO_CLOSE_TIME_PROPOSALS_PER_PEER: usize = 2;
+const MAX_ZERO_CLOSE_TIME_PROPOSALS_PER_PEER: usize = 3;
 /// Remaining per-peer quota for positive-`close_time` entries.
 const MAX_POSITIVE_CLOSE_TIME_PROPOSALS_PER_PEER: usize =
     MAX_RECENT_PROPOSALS_PER_PEER - MAX_ZERO_CLOSE_TIME_PROPOSALS_PER_PEER;
@@ -958,24 +958,27 @@ impl ConsensusEngine {
                     .unwrap_or(0);
                 (p.proposal.close_time, known_seq, p.proposal.propose_seq)
             };
-            let zero_recency_key = |p: &PeerProposal| {
+            let zero_class = |p: &PeerProposal| -> u8 {
+                if p.proposal.prev_ledger == prev_ledger_id {
+                    0
+                } else {
+                    match validation_tracker.get_ledger(&p.proposal.prev_ledger) {
+                        Some(h) if h.ledger_seq >= min_live_seq => 1,
+                        None => 2,
+                        Some(_) => 3,
+                    }
+                }
+            };
+            let zero_class_rank = |p: &PeerProposal, class: u8| {
+                let is_non_bow_out = u8::from(!p.proposal.is_bow_out());
                 let known_seq = validation_tracker
                     .get_ledger(&p.proposal.prev_ledger)
-                    .map(|h| h.ledger_seq);
-                let not_older_known = u8::from(!known_seq.is_some_and(|seq| seq < min_live_seq));
-                let is_non_bow_out = u8::from(!p.proposal.is_bow_out());
-                let is_known_live = u8::from(
-                    p.proposal.prev_ledger == prev_ledger_id
-                        || known_seq.is_some_and(|seq| seq >= min_live_seq),
-                );
-                (
-                    not_older_known,
-                    is_non_bow_out,
-                    is_known_live,
-                    known_seq.unwrap_or(0),
-                    p.proposal.time_seen,
-                    p.proposal.propose_seq,
-                )
+                    .map(|h| h.ledger_seq)
+                    .unwrap_or(0);
+                match class {
+                    0 | 2 => (is_non_bow_out, p.proposal.time_seen, p.proposal.propose_seq),
+                    _ => (is_non_bow_out, known_seq, p.proposal.propose_seq),
+                }
             };
             let recent = self.recent_peer_positions.entry(peer_id).or_default();
             recent.retain(|p| !Self::is_recent_proposal_stale(p, peer_cutoff));
@@ -1003,15 +1006,59 @@ impl ConsensusEngine {
                     });
                     let zero_count = recent.iter().filter(|p| p.proposal.close_time == 0).count();
                     if zero_count >= MAX_ZERO_CLOSE_TIME_PROPOSALS_PER_PEER {
-                        let incoming_key = zero_recency_key(&peer_pos);
-                        if let Some((min_idx, min_key)) = recent
+                        let incoming_class = zero_class(&peer_pos);
+                        let incoming_rank = zero_class_rank(&peer_pos, incoming_class);
+                        if incoming_class == 3 {
+                            // Known old entries never evict live classes (0/1/2); only compete
+                            // within class 3.
+                            if let Some((min_idx, min_rank)) = recent
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, p)| p.proposal.close_time == 0 && zero_class(p) == 3)
+                                .map(|(idx, p)| (idx, zero_class_rank(p, 3)))
+                                .min_by_key(|&(_, rank)| rank)
+                            {
+                                if incoming_rank > min_rank {
+                                    recent.remove(min_idx);
+                                    recent.push_back(peer_pos.clone());
+                                }
+                            }
+                        } else if let Some((evict_idx, _, _)) = recent
                             .iter()
                             .enumerate()
-                            .filter(|(_, p)| p.proposal.close_time == 0)
-                            .map(|(idx, p)| (idx, zero_recency_key(p)))
-                            .min_by_key(|&(_, key)| key)
+                            .filter_map(|(idx, p)| {
+                                if p.proposal.close_time != 0 {
+                                    return None;
+                                }
+                                let class = zero_class(p);
+                                (class > incoming_class).then(|| {
+                                    (idx, std::cmp::Reverse(class), zero_class_rank(p, class))
+                                })
+                            })
+                            .min_by_key(|&(_, rev_class, rank)| (rev_class, rank))
                         {
-                            if incoming_key > min_key {
+                            // Evict the worst lower-priority entry (class 3 first, then class 2
+                            // for class 0/1 newcomers, then class 1 for class 0 newcomers).
+                            recent.remove(evict_idx);
+                            recent.push_back(peer_pos.clone());
+                        } else if let Some((min_idx, min_rank)) = recent
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, p)| {
+                                p.proposal.close_time == 0 && zero_class(p) == incoming_class
+                            })
+                            .map(|(idx, p)| (idx, zero_class_rank(p, incoming_class)))
+                            .min_by_key(|&(_, rank)| rank)
+                        {
+                            // Otherwise compete ONLY within the incoming proposal's own class.
+                            // Ties (`<=`) go to the newcomer in class 2 so same-second 350ms
+                            // unacquired arrivals never drop the newcomer.
+                            let beats = if incoming_class == 2 {
+                                incoming_rank >= min_rank
+                            } else {
+                                incoming_rank > min_rank
+                            };
+                            if beats {
                                 recent.remove(min_idx);
                                 recent.push_back(peer_pos.clone());
                             }
@@ -5937,5 +5984,373 @@ mod tests {
         let _ = engine.timer_entry(start_s, 1_175);
         assert_eq!(engine.phase(), ConsensusPhase::Establish);
         assert!(!engine.should_admit_open_tx(1_175));
+    }
+
+    #[test]
+    fn zero_close_time_known_live_ledgers_do_not_wedge_unacquired_successor() {
+        let keys: Vec<_> = (0..5)
+            .map(|i| make_key(&format!("zero-unacq-{i}")))
+            .collect();
+        let t0 = 4_000u32;
+
+        let mut l10 = make_genesis();
+        l10.ledger_seq = 10;
+        l10.close_time = t0 - 8;
+        l10.hash = xrpl_crypto::sha512_half(b"zero-unacq-l10");
+
+        let mut l11 = make_genesis();
+        l11.ledger_seq = 11;
+        l11.parent_hash = l10.hash;
+        l11.close_time = t0 - 4;
+        l11.hash = xrpl_crypto::sha512_half(b"zero-unacq-l11");
+
+        let mut l12 = make_genesis();
+        l12.ledger_seq = 12;
+        l12.parent_hash = l11.hash;
+        l12.close_time = t0;
+        l12.hash = xrpl_crypto::sha512_half(b"zero-unacq-l12");
+
+        let tx10 = Hash256::from_bytes([0x10; 32]);
+        let tx11 = Hash256::from_bytes([0x11; 32]);
+        let tx12 = Hash256::from_bytes([0x12; 32]);
+
+        let mut engine = ConsensusEngine::new(
+            ConsensusConfig {
+                validator_keys: Some(keys[0].clone()),
+                parms: ConsensusParms::rippled_modern(),
+                trusted_unl: keys.iter().map(|(pk, _)| *pk).collect(),
+                proposing: true,
+                require_trusted_proposals: true,
+                validation_cookie: 94,
+                quorum_override: None,
+            },
+            l10.clone(),
+            t0,
+            0,
+        );
+        engine
+            .validation_tracker
+            .register_ledger_header(l11.clone());
+        let _ = engine.start_round(t0, 1_000, l10.hash256(), l10.clone(), &[], true);
+
+        let (ref peer_pk, ref peer_sk) = keys[1];
+        let peer_id = peer_pk.node_id();
+
+        let p10 = PeerProposal::sign_new(
+            Proposal::new_initial(peer_id, l10.hash256(), tx10, 0, t0),
+            peer_pk,
+            peer_sk,
+        )
+        .unwrap();
+        let _ = engine.peer_proposal(t0, p10).unwrap();
+
+        let p11 = PeerProposal::sign_new(
+            Proposal::new_initial(peer_id, l11.hash256(), tx11, 0, t0 + 1),
+            peer_pk,
+            peer_sk,
+        )
+        .unwrap();
+        let _ = engine.peer_proposal(t0 + 1, p11).unwrap();
+
+        // L12 is not yet registered in validation_tracker (unacquired successor).
+        let p12 = PeerProposal::sign_new(
+            Proposal::new_initial(peer_id, l12.hash256(), tx12, 0, t0 + 2),
+            peer_pk,
+            peer_sk,
+        )
+        .unwrap();
+        let _ = engine.peer_proposal(t0 + 2, p12).unwrap();
+
+        let recent = engine.recent_peer_positions.get(&peer_id).unwrap();
+        assert!(
+            recent
+                .iter()
+                .any(|p| p.proposal.prev_ledger == l12.hash256() && p.proposal.close_time == 0),
+            "unacquired successor L12 close_time==0 proposal must not be wedged out by known L10+L11"
+        );
+
+        let _ = engine.start_round(t0 + 2, 2_000, l12.hash256(), l12.clone(), &[], true);
+        let curr = engine
+            .curr_peer_positions
+            .get(&peer_id)
+            .expect("L12 close_time==0 proposal must be replayed into curr_peer_positions");
+        assert_eq!(curr.proposal.prev_ledger, l12.hash256());
+        assert_eq!(curr.proposal.position, tx12);
+    }
+
+    #[test]
+    fn zero_close_time_same_second_subsecond_arrivals_preserve_current_known_and_unacquired() {
+        let keys: Vec<_> = (0..5)
+            .map(|i| make_key(&format!("zero-subsec-{i}")))
+            .collect();
+        let t0 = 5_000u32;
+
+        let mut l10 = make_genesis();
+        l10.ledger_seq = 10;
+        l10.close_time = t0 - 1;
+        l10.hash = xrpl_crypto::sha512_half(b"zero-subsec-l10");
+
+        let mut l11 = make_genesis();
+        l11.ledger_seq = 11;
+        l11.parent_hash = l10.hash;
+        l11.close_time = t0;
+        l11.hash = xrpl_crypto::sha512_half(b"zero-subsec-l11");
+
+        let l12_hash = Hash256::from_bytes(xrpl_crypto::sha512_half(b"zero-subsec-l12"));
+        let l13_hash = Hash256::from_bytes(xrpl_crypto::sha512_half(b"zero-subsec-l13"));
+
+        let tx10 = Hash256::from_bytes([0x10; 32]);
+        let tx11 = Hash256::from_bytes([0x11; 32]);
+        let tx12 = Hash256::from_bytes([0x12; 32]);
+        let tx13 = Hash256::from_bytes([0x13; 32]);
+
+        let mut engine = ConsensusEngine::new(
+            ConsensusConfig {
+                validator_keys: Some(keys[0].clone()),
+                parms: ConsensusParms::rippled_modern(),
+                trusted_unl: keys.iter().map(|(pk, _)| *pk).collect(),
+                proposing: true,
+                require_trusted_proposals: true,
+                validation_cookie: 95,
+                quorum_override: None,
+            },
+            l10.clone(),
+            t0,
+            0,
+        );
+        engine
+            .validation_tracker
+            .register_ledger_header(l11.clone());
+        let _ = engine.start_round(t0, 1_000, l10.hash256(), l10.clone(), &[], true);
+
+        let (ref peer_pk, ref peer_sk) = keys[1];
+        let peer_id = peer_pk.node_id();
+
+        // L10 (current, class 0), L11 (known successor, class 1), and unacquired L12 (class 2)
+        // all arrive within the same second `t0`.
+        for (prev, tx) in [
+            (l10.hash256(), tx10),
+            (l11.hash256(), tx11),
+            (l12_hash, tx12),
+        ] {
+            let prop = PeerProposal::sign_new(
+                Proposal::new_initial(peer_id, prev, tx, 0, t0),
+                peer_pk,
+                peer_sk,
+            )
+            .unwrap();
+            let _ = engine.peer_proposal(t0, prop).unwrap();
+        }
+
+        let recent = engine.recent_peer_positions.get(&peer_id).unwrap();
+        assert_eq!(
+            recent.iter().filter(|p| p.proposal.close_time == 0).count(),
+            MAX_ZERO_CLOSE_TIME_PROPOSALS_PER_PEER
+        );
+        assert!(
+            recent
+                .iter()
+                .any(|p| p.proposal.prev_ledger == l10.hash256() && p.proposal.close_time == 0),
+            "current ledger L10 must be retained"
+        );
+        assert!(
+            recent
+                .iter()
+                .any(|p| p.proposal.prev_ledger == l11.hash256() && p.proposal.close_time == 0),
+            "known successor L11 must be retained"
+        );
+        assert!(
+            recent
+                .iter()
+                .any(|p| p.proposal.prev_ledger == l12_hash && p.proposal.close_time == 0),
+            "unacquired L12 must be retained"
+        );
+
+        // A newer unacquired L13 arriving at the same `t0` must replace L12 (tie goes to newcomer)
+        // without evicting L10 or L11.
+        let p13 = PeerProposal::sign_new(
+            Proposal::new_initial(peer_id, l13_hash, tx13, 0, t0),
+            peer_pk,
+            peer_sk,
+        )
+        .unwrap();
+        let _ = engine.peer_proposal(t0, p13).unwrap();
+
+        let recent = engine.recent_peer_positions.get(&peer_id).unwrap();
+        assert_eq!(
+            recent.iter().filter(|p| p.proposal.close_time == 0).count(),
+            MAX_ZERO_CLOSE_TIME_PROPOSALS_PER_PEER
+        );
+        assert!(
+            recent
+                .iter()
+                .any(|p| p.proposal.prev_ledger == l10.hash256() && p.proposal.close_time == 0),
+            "L10 must remain after same-second unacquired L13 replaces L12"
+        );
+        assert!(
+            recent
+                .iter()
+                .any(|p| p.proposal.prev_ledger == l11.hash256() && p.proposal.close_time == 0),
+            "L11 must remain after same-second unacquired L13 replaces L12"
+        );
+        assert!(
+            recent
+                .iter()
+                .any(|p| p.proposal.prev_ledger == l13_hash && p.proposal.close_time == 0),
+            "newer same-second unacquired L13 must replace L12"
+        );
+        assert!(
+            !recent
+                .iter()
+                .any(|p| p.proposal.prev_ledger == l12_hash && p.proposal.close_time == 0),
+            "older unacquired L12 should be replaced by L13"
+        );
+    }
+
+    #[test]
+    fn zero_close_time_unknown_replay_cannot_evict_known_successor() {
+        let keys: Vec<_> = (0..5)
+            .map(|i| make_key(&format!("zero-replay-succ-{i}")))
+            .collect();
+        let t0 = 6_000u32;
+
+        let mut l10 = make_genesis();
+        l10.ledger_seq = 10;
+        l10.close_time = t0 - 2;
+        l10.hash = xrpl_crypto::sha512_half(b"zero-replay-l10");
+
+        let mut l11 = make_genesis();
+        l11.ledger_seq = 11;
+        l11.parent_hash = l10.hash;
+        l11.close_time = t0 - 1;
+        l11.hash = xrpl_crypto::sha512_half(b"zero-replay-l11");
+
+        let mut l12_known = make_genesis();
+        l12_known.ledger_seq = 12;
+        l12_known.parent_hash = l11.hash;
+        l12_known.close_time = t0;
+        l12_known.hash = xrpl_crypto::sha512_half(b"zero-replay-l12-known");
+
+        let l12_unacq = Hash256::from_bytes(xrpl_crypto::sha512_half(b"zero-replay-l12-unacq"));
+        let unknown_replay = Hash256::from_bytes(xrpl_crypto::sha512_half(b"zero-replay-unknown"));
+        let tx = Hash256::from_bytes([0x22; 32]);
+
+        let (ref peer_pk, ref peer_sk) = keys[1];
+        let peer_id = peer_pk.node_id();
+
+        // Case A: Slots hold L10 (class 0), L11 (class 1), and unacquired L12 (class 2).
+        // An unknown-ledger replay at `t0 + 1` (class 2) may only compete within class 2 and must
+        // never evict known successor L11 (or current L10).
+        let mut engine = ConsensusEngine::new(
+            ConsensusConfig {
+                validator_keys: Some(keys[0].clone()),
+                parms: ConsensusParms::rippled_modern(),
+                trusted_unl: keys.iter().map(|(pk, _)| *pk).collect(),
+                proposing: true,
+                require_trusted_proposals: true,
+                validation_cookie: 96,
+                quorum_override: None,
+            },
+            l10.clone(),
+            t0,
+            0,
+        );
+        engine
+            .validation_tracker
+            .register_ledger_header(l11.clone());
+        let _ = engine.start_round(t0, 1_000, l10.hash256(), l10.clone(), &[], true);
+
+        for prev in [l10.hash256(), l11.hash256(), l12_unacq] {
+            let prop = PeerProposal::sign_new(
+                Proposal::new_initial(peer_id, prev, tx, 0, t0),
+                peer_pk,
+                peer_sk,
+            )
+            .unwrap();
+            let _ = engine.peer_proposal(t0, prop).unwrap();
+        }
+        let replay = PeerProposal::sign_new(
+            Proposal::new_initial(peer_id, unknown_replay, tx, 0, t0 + 1),
+            peer_pk,
+            peer_sk,
+        )
+        .unwrap();
+        let _ = engine.peer_proposal(t0 + 1, replay).unwrap();
+
+        let recent = engine.recent_peer_positions.get(&peer_id).unwrap();
+        assert!(
+            recent
+                .iter()
+                .any(|p| p.proposal.prev_ledger == l10.hash256() && p.proposal.close_time == 0),
+            "unknown-ledger replay at t0+1 must not evict current ledger L10"
+        );
+        assert!(
+            recent
+                .iter()
+                .any(|p| p.proposal.prev_ledger == l11.hash256() && p.proposal.close_time == 0),
+            "unknown-ledger replay at t0+1 must not evict known successor L11"
+        );
+
+        // Case B: Slots hold L10 (class 0), L11 (class 1), and known L12 (class 1).
+        // With no class 2 or class 3 entries present, an unknown-ledger replay at `t0 + 1` must be
+        // dropped completely without evicting L10, L11, or L12.
+        let mut engine_b = ConsensusEngine::new(
+            ConsensusConfig {
+                validator_keys: Some(keys[0].clone()),
+                parms: ConsensusParms::rippled_modern(),
+                trusted_unl: keys.iter().map(|(pk, _)| *pk).collect(),
+                proposing: true,
+                require_trusted_proposals: true,
+                validation_cookie: 97,
+                quorum_override: None,
+            },
+            l10.clone(),
+            t0,
+            0,
+        );
+        engine_b
+            .validation_tracker
+            .register_ledger_header(l11.clone());
+        engine_b
+            .validation_tracker
+            .register_ledger_header(l12_known.clone());
+        let _ = engine_b.start_round(t0, 1_000, l10.hash256(), l10.clone(), &[], true);
+
+        for prev in [l10.hash256(), l11.hash256(), l12_known.hash256()] {
+            let prop = PeerProposal::sign_new(
+                Proposal::new_initial(peer_id, prev, tx, 0, t0),
+                peer_pk,
+                peer_sk,
+            )
+            .unwrap();
+            let _ = engine_b.peer_proposal(t0, prop).unwrap();
+        }
+        let replay_b = PeerProposal::sign_new(
+            Proposal::new_initial(peer_id, unknown_replay, tx, 0, t0 + 1),
+            peer_pk,
+            peer_sk,
+        )
+        .unwrap();
+        let _ = engine_b.peer_proposal(t0 + 1, replay_b).unwrap();
+
+        let recent_b = engine_b.recent_peer_positions.get(&peer_id).unwrap();
+        assert!(
+            recent_b
+                .iter()
+                .any(|p| p.proposal.prev_ledger == l11.hash256() && p.proposal.close_time == 0),
+            "unknown-ledger replay at t0+1 must not evict known successor L11"
+        );
+        assert!(
+            recent_b.iter().any(
+                |p| p.proposal.prev_ledger == l12_known.hash256() && p.proposal.close_time == 0
+            ),
+            "unknown-ledger replay at t0+1 must not evict known successor L12"
+        );
+        assert!(
+            !recent_b
+                .iter()
+                .any(|p| p.proposal.prev_ledger == unknown_replay),
+            "unknown-ledger replay must be dropped when all slots hold class 0/1 entries"
+        );
     }
 }

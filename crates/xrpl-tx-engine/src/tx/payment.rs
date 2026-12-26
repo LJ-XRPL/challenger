@@ -285,8 +285,9 @@ impl Transactor for Payment {
                         if issuer != acct && issuer != dst_acct {
                             return TER::TerNoDelegatePermission;
                         }
-                        let Ok(Some(sle_line)) =
-                            ctx.view.read(&Keylet::ripple_state(&acct, &dst_acct, &currency))
+                        let Ok(Some(sle_line)) = ctx
+                            .view
+                            .read(&Keylet::ripple_state(&acct, &dst_acct, &currency))
                         else {
                             return TER::TerNoDelegatePermission;
                         };
@@ -624,7 +625,15 @@ impl Transactor for Payment {
             let mut res = if deliver_val == 0 || acct == dst_acct {
                 TER::TesSuccess
             } else if acct == issuer || dst_acct == issuer {
-                mpt_send_with_opts(&mut psb, &acct, &dst_acct, &mpt_id, deliver_val, false, false)?
+                mpt_send_with_opts(
+                    &mut psb,
+                    &acct,
+                    &dst_acct,
+                    &mpt_id,
+                    deliver_val,
+                    false,
+                    false,
+                )?
             } else {
                 let cost_val = if rate == QUALITY_ONE {
                     deliver_val
@@ -785,7 +794,7 @@ mod tests {
             sf::PERMISSIONS,
             xrpl_codec::STArray(vec![(sf::PERMISSION, entry)]),
         )
-            .unwrap();
+        .unwrap();
         sle.set_u64(sf::OWNER_NODE, 0).unwrap();
         view.raw_insert(Keylet::delegate(&account, &authorize).key, &sle)
             .unwrap();
@@ -802,11 +811,8 @@ mod tests {
     ) {
         let (low, high) = if a < b { (a, b) } else { (b, a) };
         let mut sle = STObject::new();
-        sle.set_u16(
-            sf::LEDGER_ENTRY_TYPE,
-            LedgerEntryType::RippleState.as_u16(),
-        )
-        .unwrap();
+        sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+            .unwrap();
         sle.set_u32(sf::FLAGS, 0).unwrap();
         sle.set_amount(
             sf::BALANCE,
@@ -1116,14 +1122,15 @@ mod tests {
         assert_eq!(Payment.preflight(&pf_ctx), TER::TesSuccess);
 
         // Currency::BAD_CURRENCY is rejected with TemBadCurrency.
-        let bad_cur_amt = match STAmount::iou(10, 0, Currency::from_iso("USD").unwrap(), issuer).unwrap() {
-            STAmount::Iou { value, .. } => STAmount::Iou {
-                value,
-                currency: Currency::BAD_CURRENCY,
-                issuer,
-            },
-            _ => unreachable!(),
-        };
+        let bad_cur_amt =
+            match STAmount::iou(10, 0, Currency::from_iso("USD").unwrap(), issuer).unwrap() {
+                STAmount::Iou { value, .. } => STAmount::Iou {
+                    value,
+                    currency: Currency::BAD_CURRENCY,
+                    issuer,
+                },
+                _ => unreachable!(),
+            };
         let tx_bad_cur = make_payment_tx(&alice_pk, alice, bob, 1, bad_cur_amt, 0);
         let pf_ctx = PreflightContext {
             tx: &tx_bad_cur,

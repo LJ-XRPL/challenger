@@ -13,7 +13,7 @@ use crate::r2::ObjectStore;
 use rayon::prelude::*;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -34,6 +34,16 @@ const DIR_ENTRY_BYTES: usize = 12;
 pub const STATE_MAGIC: &[u8; 8] = b"CHALSTAT";
 pub const STATE_VERSION: u32 = 1;
 pub const STATE_BLOCK_ENTRIES: usize = 4096;
+const DIR_INDEX_ORDER_V1: &str = "insertion-v1";
+
+fn ensure_manifest_dir_index_order(mval: &Value, context: &str) -> Result<(), String> {
+    match mval.get("dir_index_order").and_then(Value::as_str) {
+        Some(DIR_INDEX_ORDER_V1) => Ok(()),
+        other => Err(format!(
+            "{context}: existing state_v3/manifest.json has unsupported dir_index_order ({other:?}, expected Some(\"{DIR_INDEX_ORDER_V1}\")); legacy hash-sorted checkpoints cannot be safely resumed or repaired—run a full `--overwrite` rebuild from ledger 32,570"
+        )),
+    }
+}
 
 const MAX_ARCHIVE_BLOCKS: usize = 65_536;
 const MAX_BLOCK_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
@@ -92,8 +102,161 @@ fn decompress_bounded<R: Read>(
 
 #[derive(Debug)]
 enum StateOp {
-    Insert([u8; 32], Vec<u8>),
+    Create([u8; 32], Vec<u8>, u16),
+    Modify([u8; 32], Vec<u8>, u16),
     Delete([u8; 32]),
+}
+
+/// Amendment `fix1523` (`B9E739B8296B4A1BB29BE990B17D66E21B62A300A909F25AC55C22D6C72E1F9D`).
+const AMENDMENT_FIX1523: [u8; 32] = [
+    0xB9, 0xE7, 0x39, 0xB8, 0x29, 0x6B, 0x4A, 0x1B, 0xB2, 0x9B, 0xE9, 0x90, 0xB1, 0x7D, 0x66, 0xE2,
+    0x1B, 0x62, 0xA3, 0x00, 0xA9, 0x09, 0xF2, 0x5A, 0xC5, 0x5C, 0x22, 0xD6, 0xC7, 0x2E, 0x1F, 0x9D,
+];
+
+/// Amendment `fixPayChanRecipientOwnerDir` (`621A0B264970359869E3C0363A899909AAB7A887C8B73519E4ECF952D33258A8`).
+const AMENDMENT_FIX_PAY_CHAN_RECIPIENT_OWNER_DIR: [u8; 32] = [
+    0x62, 0x1A, 0x0B, 0x26, 0x49, 0x70, 0x35, 0x98, 0x69, 0xE3, 0xC0, 0x36, 0x3A, 0x89, 0x99, 0x09,
+    0xAA, 0xB7, 0xA8, 0x87, 0xC8, 0xB7, 0x35, 0x19, 0xE4, 0xEC, 0xF9, 0x52, 0xD3, 0x32, 0x58, 0xA8,
+];
+
+#[inline]
+fn amendments_keylet() -> [u8; 32] {
+    let h = Sha512::digest([0x00, b'f']);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&h[..32]);
+    out
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct DestDirAmendments {
+    fix1523: bool,
+    fix_paychan_dest_dir: bool,
+}
+
+impl DestDirAmendments {
+    fn from_raw(raw: &[u8]) -> Self {
+        let mut flags = Self::default();
+        if let Ok(obj) = decode_stobject(raw) {
+            if let Some(STValue::Vector256(amends)) = obj.get(&sf::AMENDMENTS) {
+                for a in amends {
+                    let b = a.as_bytes();
+                    if *b == AMENDMENT_FIX1523 {
+                        flags.fix1523 = true;
+                    } else if *b == AMENDMENT_FIX_PAY_CHAN_RECIPIENT_OWNER_DIR {
+                        flags.fix_paychan_dest_dir = true;
+                    }
+                }
+            }
+        }
+        flags
+    }
+
+    fn from_state(state: &HashMap<[u8; 32], Vec<u8>>) -> Self {
+        state
+            .get(&amendments_keylet())
+            .map(|raw| Self::from_raw(raw))
+            .unwrap_or_default()
+    }
+}
+
+fn apply_state_op(
+    state: &mut HashMap<[u8; 32], Vec<u8>>,
+    op: StateOp,
+    amendments_key: [u8; 32],
+    amend_flags: &mut DestDirAmendments,
+    offer_order: &mut HashMap<[u8; 32], u64>,
+    next_offer_order: &mut u64,
+) {
+    match op {
+        StateOp::Create(k, mut v, letype) => {
+            if letype == LedgerEntryType::Offer as u16 {
+                offer_order.insert(k, *next_offer_order);
+                *next_offer_order = next_offer_order.wrapping_add(1);
+            } else if letype == LedgerEntryType::Escrow as u16 && amend_flags.fix1523 {
+                if let Ok(mut obj) = decode_stobject(&v) {
+                    if obj.get_u64(&sf::DESTINATION_NODE).is_none() {
+                        let acct = obj.get_account(&sf::ACCOUNT);
+                        let dest = obj.get_account(&sf::DESTINATION);
+                        if dest.is_some() && dest != acct {
+                            let _ = obj.insert(sf::DESTINATION_NODE, STValue::UInt64(0));
+                            if let Ok(encoded) = encode_stobject(&obj) {
+                                v = encoded;
+                            }
+                        }
+                    }
+                }
+            } else if letype == LedgerEntryType::PayChannel as u16
+                && amend_flags.fix_paychan_dest_dir
+            {
+                if let Ok(mut obj) = decode_stobject(&v) {
+                    if obj.get_u64(&sf::DESTINATION_NODE).is_none()
+                        && obj.get_account(&sf::DESTINATION).is_some()
+                    {
+                        let _ = obj.insert(sf::DESTINATION_NODE, STValue::UInt64(0));
+                        if let Ok(encoded) = encode_stobject(&obj) {
+                            v = encoded;
+                        }
+                    }
+                }
+            }
+            if k == amendments_key {
+                *amend_flags = DestDirAmendments::from_raw(&v);
+            }
+            state.insert(k, v);
+        }
+        StateOp::Modify(k, mut v, letype) => {
+            if letype == LedgerEntryType::Offer as u16 {
+                offer_order.entry(k).or_insert_with(|| {
+                    let o = *next_offer_order;
+                    *next_offer_order = next_offer_order.wrapping_add(1);
+                    o
+                });
+            } else if letype == LedgerEntryType::DirectoryNode as u16 {
+                if let Some(prev_raw) = state.get(&k) {
+                    if let (Ok(prev_obj), Ok(mut new_obj)) =
+                        (decode_stobject(prev_raw), decode_stobject(&v))
+                    {
+                        if prev_obj.get(&sf::EXCHANGE_RATE).is_some()
+                            && new_obj.get(&sf::INDEXES).is_none()
+                        {
+                            if let Some(indexes) = prev_obj.get(&sf::INDEXES) {
+                                let _ = new_obj.insert(sf::INDEXES, indexes.clone());
+                                if let Ok(encoded) = encode_stobject(&new_obj) {
+                                    v = encoded;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if letype == LedgerEntryType::Escrow as u16
+                || letype == LedgerEntryType::PayChannel as u16
+            {
+                if let Some(prev_raw) = state.get(&k) {
+                    if let (Ok(prev_obj), Ok(mut new_obj)) =
+                        (decode_stobject(prev_raw), decode_stobject(&v))
+                    {
+                        if new_obj.get_u64(&sf::DESTINATION_NODE).is_none() {
+                            if let Some(dest_node) = prev_obj.get_u64(&sf::DESTINATION_NODE) {
+                                let _ = new_obj
+                                    .insert(sf::DESTINATION_NODE, STValue::UInt64(dest_node));
+                                if let Ok(encoded) = encode_stobject(&new_obj) {
+                                    v = encoded;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if k == amendments_key {
+                *amend_flags = DestDirAmendments::from_raw(&v);
+            }
+            state.insert(k, v);
+        }
+        StateOp::Delete(k) => {
+            offer_order.remove(&k);
+            state.remove(&k);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -136,6 +299,7 @@ pub async fn run_build_checkpoints(
     if !overwrite {
         if let Ok(Some(mraw)) = store.get("state_v3/manifest.json").await {
             if let Ok(mval) = serde_json::from_slice::<Value>(&mraw) {
+                ensure_manifest_dir_index_order(&mval, "checkpoint resume")?;
                 let latest = mval
                     .get("latest_checkpoint")
                     .and_then(|v| v.as_u64())
@@ -149,9 +313,13 @@ pub async fn run_build_checkpoints(
                             mb = format!("{:.2}", cp_blob.len() as f64 / 1048576.0),
                             "resuming from existing R2 CHALSTATE checkpoint"
                         );
-                        state = tokio::task::spawn_blocking(move || decode_chalstate_all(&cp_blob))
-                            .await
-                            .map_err(|e| e.to_string())??;
+                        state = tokio::task::spawn_blocking(move || {
+                            let mut s = decode_chalstate_all(&cp_blob)?;
+                            materialize_destination_nodes(&mut s);
+                            Ok::<_, String>(s)
+                        })
+                        .await
+                        .map_err(|e| e.to_string())??;
                         if let Some(arr) = mval.get("checkpoints").and_then(|v| v.as_array()) {
                             checkpoints_done = arr
                                 .iter()
@@ -199,7 +367,17 @@ pub async fn run_build_checkpoints(
     }
 
     let t_start = Instant::now();
-    let _ = populate_directory_indexes(&mut state);
+    let (_, init_incomplete_books) = populate_directory_indexes_with_order(&mut state, None);
+    if init_incomplete_books > 0 {
+        return Err(format!(
+            "baseline state at seq {}: incomplete order-book directory reconstruction ({init_incomplete_books} book directories missing historical offer order)",
+            cur_start.saturating_sub(1)
+        ));
+    }
+    let amendments_key = amendments_keylet();
+    let mut amend_flags = DestDirAmendments::from_state(&state);
+    let mut offer_order: HashMap<[u8; 32], u64> = HashMap::new();
+    let mut next_offer_order: u64 = 0;
     let mut ledgers_processed: u64 = 0;
 
     let start_base = (cur_start / PACK_SIZE) * PACK_SIZE;
@@ -287,14 +465,14 @@ pub async fn run_build_checkpoints(
             prev_ledger = Some((seq, item.ledger_hash));
 
             for op in item.ops {
-                match op {
-                    StateOp::Insert(k, v) => {
-                        state.insert(k, v);
-                    }
-                    StateOp::Delete(k) => {
-                        state.remove(&k);
-                    }
-                }
+                apply_state_op(
+                    &mut state,
+                    op,
+                    amendments_key,
+                    &mut amend_flags,
+                    &mut offer_order,
+                    &mut next_offer_order,
+                );
             }
             ledgers_processed += 1;
 
@@ -303,7 +481,13 @@ pub async fn run_build_checkpoints(
                 let key = format!("state_v3/{:09}.cstate", seq);
                 if overwrite || !store.exists(&key).await.unwrap_or(false) {
                     let t_enc = Instant::now();
-                    let _ = populate_directory_indexes(&mut state);
+                    let (_, incomplete_books) =
+                        populate_directory_indexes_with_order(&mut state, Some(&offer_order));
+                    if incomplete_books > 0 {
+                        return Err(format!(
+                            "checkpoint {seq}: incomplete order-book directory reconstruction ({incomplete_books} book directories missing historical offer order); refusing to upload incomplete checkpoint"
+                        ));
+                    }
                     let blob = encode_chalstate(seq, &state, zstd_level)?;
                     let mb = (blob.len() as f64) / (1024.0 * 1024.0);
                     store.put(&key, blob, "application/octet-stream").await?;
@@ -327,6 +511,7 @@ pub async fn run_build_checkpoints(
                 }
                 let manifest = serde_json::to_vec_pretty(&json!({
                     "schema": "challenger-state-v1",
+                    "dir_index_order": DIR_INDEX_ORDER_V1,
                     "interval": interval,
                     "latest_checkpoint": seq,
                     "checkpoints": checkpoints_done,
@@ -602,7 +787,9 @@ async fn fetch_genesis_state(
         }
     }
     if map.is_empty() {
-        return Err(format!("genesis ledger_data for ledger {seq} returned empty state"));
+        return Err(format!(
+            "genesis ledger_data for ledger {seq} returned empty state"
+        ));
     }
     Ok(map)
 }
@@ -761,26 +948,28 @@ fn extract_ledger_ops(bl: &crate::BinaryLedger) -> Result<Vec<StateOp>, String> 
                 if let Some(keylet) = extract_h256(inner, &sf::LEDGER_INDEX) {
                     if let Some(STValue::Object(new_fields)) = inner.get(&sf::NEW_FIELDS) {
                         let mut sle = new_fields.clone();
+                        let letype = inner.get_u16(&sf::LEDGER_ENTRY_TYPE).unwrap_or(0);
                         if let Some(let_val) = inner.get(&sf::LEDGER_ENTRY_TYPE) {
                             let _ = sle.insert(sf::LEDGER_ENTRY_TYPE, let_val.clone());
                         }
                         let bytes = encode_stobject(&sle).map_err(|e| {
                             format!("ledger {} CreatedNode SLE encode failed: {e}", bl.seq)
                         })?;
-                        ops.push(StateOp::Insert(keylet, bytes));
+                        ops.push(StateOp::Create(keylet, bytes, letype));
                     }
                 }
             } else if *node_field == sf::MODIFIED_NODE {
                 if let Some(keylet) = extract_h256(inner, &sf::LEDGER_INDEX) {
                     if let Some(STValue::Object(final_fields)) = inner.get(&sf::FINAL_FIELDS) {
                         let mut sle = final_fields.clone();
+                        let letype = inner.get_u16(&sf::LEDGER_ENTRY_TYPE).unwrap_or(0);
                         if let Some(let_val) = inner.get(&sf::LEDGER_ENTRY_TYPE) {
                             let _ = sle.insert(sf::LEDGER_ENTRY_TYPE, let_val.clone());
                         }
                         let bytes = encode_stobject(&sle).map_err(|e| {
                             format!("ledger {} ModifiedNode SLE encode failed: {e}", bl.seq)
                         })?;
-                        ops.push(StateOp::Insert(keylet, bytes));
+                        ops.push(StateOp::Modify(keylet, bytes, letype));
                     }
                 }
             } else if *node_field == sf::DELETED_NODE {
@@ -908,13 +1097,104 @@ fn signer_list_keylet(acct: &[u8; 20], signer_list_id: u32) -> [u8; 32] {
     out
 }
 
+/// Materializes `sf::DESTINATION_NODE = 0` on `Escrow` and `PayChannel` SLEs that omitted it
+/// (due to `soeDEFAULT` in `NewFields`) when page 0 of the destination's owner directory already
+/// references the SLE in `sf::INDEXES`. Self-destination `Escrow` entries are skipped.
+fn materialize_destination_nodes(state: &mut HashMap<[u8; 32], Vec<u8>>) -> usize {
+    let state_ref: &HashMap<[u8; 32], Vec<u8>> = state;
+    let candidates: Vec<([u8; 32], [u8; 32])> = state_ref
+        .par_iter()
+        .filter_map(|(k, v)| {
+            let obj = decode_stobject(v).ok()?;
+            let letype = obj
+                .get_u16(&sf::LEDGER_ENTRY_TYPE)
+                .and_then(LedgerEntryType::from_u16)?;
+            if obj.get_u64(&sf::DESTINATION_NODE).is_some() {
+                return None;
+            }
+            match letype {
+                LedgerEntryType::Escrow => {
+                    let acct = obj.get_account(&sf::ACCOUNT);
+                    let dest = obj.get_account(&sf::DESTINATION)?;
+                    if Some(dest) == acct {
+                        return None;
+                    }
+                    Some((*k, owner_dir_page_keylet(dest.as_bytes(), 0)))
+                }
+                LedgerEntryType::PayChannel => {
+                    let dest = obj.get_account(&sf::DESTINATION)?;
+                    Some((*k, owner_dir_page_keylet(dest.as_bytes(), 0)))
+                }
+                _ => None,
+            }
+        })
+        .collect();
+
+    if candidates.is_empty() {
+        return 0;
+    }
+
+    let unique_dirs: Vec<[u8; 32]> = candidates
+        .iter()
+        .map(|(_, dk)| *dk)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+
+    let dest_dir_indexes: HashMap<[u8; 32], HashSet<[u8; 32]>> = unique_dirs
+        .into_par_iter()
+        .filter_map(|dk| {
+            let raw = state_ref.get(&dk)?;
+            let obj = decode_stobject(raw).ok()?;
+            if obj.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::DirectoryNode as u16) {
+                return None;
+            }
+            let STValue::Vector256(indexes) = obj.get(&sf::INDEXES)? else {
+                return None;
+            };
+            let set: HashSet<[u8; 32]> = indexes.iter().map(|h| *h.as_bytes()).collect();
+            Some((dk, set))
+        })
+        .collect();
+
+    let updates: Vec<([u8; 32], Vec<u8>)> = candidates
+        .into_par_iter()
+        .filter_map(|(k, dk)| {
+            if !dest_dir_indexes.get(&dk)?.contains(&k) {
+                return None;
+            }
+            let raw = state_ref.get(&k)?;
+            let mut obj = decode_stobject(raw).ok()?;
+            let _ = obj.insert(sf::DESTINATION_NODE, STValue::UInt64(0));
+            let encoded = encode_stobject(&obj).ok()?;
+            Some((k, encoded))
+        })
+        .collect();
+
+    let count = updates.len();
+    for (k, bytes) in updates {
+        state.insert(k, bytes);
+    }
+    count
+}
+
 /// Reconstructs `DirectoryNode.Indexes` (which XRPL omits from tx metadata via `sMD_Never`)
 /// directly from SLE ownership and directory node fields per `LedgerEntryType`, treating omitted
 /// node fields as page `0` (XRPL's `soeDEFAULT` omission in `NewFields`), while preserving
-/// existing `Indexes` on directory types not covered by the scanner.
+/// existing `Indexes` on directory types not covered by the scanner and preserving insertion
+/// order on order-book directories.
 pub fn populate_directory_indexes(state: &mut HashMap<[u8; 32], Vec<u8>>) -> usize {
+    populate_directory_indexes_with_order(state, None).0
+}
+
+fn populate_directory_indexes_with_order(
+    state: &mut HashMap<[u8; 32], Vec<u8>>,
+    book_offer_order: Option<&HashMap<[u8; 32], u64>>,
+) -> (usize, usize) {
     enum DirScan {
         Member([u8; 32], [u8; 32]),
+        BookMember([u8; 32], [u8; 32]),
+        BookDir([u8; 32]),
         OrphanSignerList([u8; 32], u64, u32),
     }
 
@@ -959,7 +1239,7 @@ pub fn populate_directory_indexes(state: &mut HashMap<[u8; 32], Vec<u8>>) -> usi
                     }
                     if let Some(STValue::Hash256(book_dir)) = obj.get(&sf::BOOK_DIRECTORY) {
                         let page = obj.get_u64(&sf::BOOK_NODE).unwrap_or(0);
-                        out.push(DirScan::Member(
+                        out.push(DirScan::BookMember(
                             dir_page_keylet(*book_dir.as_bytes(), page),
                             *k,
                         ));
@@ -970,7 +1250,7 @@ pub fn populate_directory_indexes(state: &mut HashMap<[u8; 32], Vec<u8>>) -> usi
                                 book_obj.get(&sf::BOOK_DIRECTORY)
                             {
                                 let page = book_obj.get_u64(&sf::BOOK_NODE).unwrap_or(0);
-                                out.push(DirScan::Member(
+                                out.push(DirScan::BookMember(
                                     dir_page_keylet(*book_dir.as_bytes(), page),
                                     *k,
                                 ));
@@ -985,11 +1265,8 @@ pub fn populate_directory_indexes(state: &mut HashMap<[u8; 32], Vec<u8>>) -> usi
                         let page = obj.get_u64(&sf::OWNER_NODE).unwrap_or(0);
                         push_owner(&mut out, a.as_bytes(), page);
                     }
-                    if let Some(d) = dest {
-                        if Some(d) != acct || obj.get_u64(&sf::DESTINATION_NODE).is_some() {
-                            let page = obj.get_u64(&sf::DESTINATION_NODE).unwrap_or(0);
-                            push_owner(&mut out, d.as_bytes(), page);
-                        }
+                    if let (Some(d), Some(page)) = (dest, obj.get_u64(&sf::DESTINATION_NODE)) {
+                        push_owner(&mut out, d.as_bytes(), page);
                     }
                     if let Some(STValue::Amount(STAmount::Iou { issuer, .. })) =
                         obj.get(&sf::AMOUNT)
@@ -1007,8 +1284,10 @@ pub fn populate_directory_indexes(state: &mut HashMap<[u8; 32], Vec<u8>>) -> usi
                         let page = obj.get_u64(&sf::OWNER_NODE).unwrap_or(0);
                         push_owner(&mut out, acct.as_bytes(), page);
                     }
-                    if let Some(dest) = obj.get_account(&sf::DESTINATION) {
-                        let page = obj.get_u64(&sf::DESTINATION_NODE).unwrap_or(0);
+                    if let (Some(dest), Some(page)) = (
+                        obj.get_account(&sf::DESTINATION),
+                        obj.get_u64(&sf::DESTINATION_NODE),
+                    ) {
                         push_owner(&mut out, dest.as_bytes(), page);
                     }
                 }
@@ -1041,6 +1320,7 @@ pub fn populate_directory_indexes(state: &mut HashMap<[u8; 32], Vec<u8>>) -> usi
                 }
                 LedgerEntryType::Oracle
                 | LedgerEntryType::PermissionedDomain
+                | LedgerEntryType::TransactionProposal
                 | LedgerEntryType::Vault => {
                     if let Some(owner) = obj.get_account(&sf::OWNER) {
                         let page = obj.get_u64(&sf::OWNER_NODE).unwrap_or(0);
@@ -1058,7 +1338,6 @@ pub fn populate_directory_indexes(state: &mut HashMap<[u8; 32], Vec<u8>>) -> usi
                 | LedgerEntryType::Ticket
                 | LedgerEntryType::DepositPreauth
                 | LedgerEntryType::Amm
-                | LedgerEntryType::TransactionProposal
                 | LedgerEntryType::Bridge
                 | LedgerEntryType::XChainOwnedClaimId
                 | LedgerEntryType::XChainOwnedCreateAccountClaimId => {
@@ -1148,19 +1427,30 @@ pub fn populate_directory_indexes(state: &mut HashMap<[u8; 32], Vec<u8>>) -> usi
                         }
                     }
                 }
+                LedgerEntryType::DirectoryNode if obj.get(&sf::EXCHANGE_RATE).is_some() => {
+                    out.push(DirScan::BookDir(*k));
+                }
                 _ => {}
             }
             out
         })
         .collect();
 
-    let mut dir_map: HashMap<[u8; 32], Vec<[u8; 32]>> = HashMap::new();
+    let mut dir_map: HashMap<[u8; 32], (Vec<[u8; 32]>, bool)> = HashMap::new();
     let mut orphan_signer_lists: HashMap<[u8; 32], u64> = HashMap::new();
     let mut orphan_sl_ids: Vec<u32> = Vec::new();
     for item in scanned {
         match item {
             DirScan::Member(dk, item_k) => {
-                dir_map.entry(dk).or_default().push(item_k);
+                dir_map.entry(dk).or_default().0.push(item_k);
+            }
+            DirScan::BookMember(dk, item_k) => {
+                let entry = dir_map.entry(dk).or_default();
+                entry.0.push(item_k);
+                entry.1 = true;
+            }
+            DirScan::BookDir(dk) => {
+                dir_map.entry(dk).or_default().1 = true;
             }
             DirScan::OrphanSignerList(sl_k, page, sl_id) => {
                 orphan_signer_lists.insert(sl_k, page);
@@ -1200,24 +1490,83 @@ pub fn populate_directory_indexes(state: &mut HashMap<[u8; 32], Vec<u8>>) -> usi
             })
             .collect();
         for (dk, sl_k) in resolved {
-            dir_map.entry(dk).or_default().push(sl_k);
+            dir_map.entry(dk).or_default().0.push(sl_k);
         }
     }
 
+    let incomplete_books = AtomicUsize::new(0);
     let updates: Vec<([u8; 32], Vec<u8>)> = dir_map
         .into_par_iter()
-        .filter_map(|(dk, mut items)| {
+        .filter_map(|(dk, (mut items, is_book))| {
             let existing = state.get(&dk)?;
             let mut obj = decode_stobject(existing).ok()?;
             if obj.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::DirectoryNode as u16) {
                 return None;
             }
-            items.sort_unstable();
-            items.dedup();
-            let hashes: Vec<Hash256> = items.into_iter().map(Hash256::from_bytes).collect();
-            let _ = obj.insert(sf::INDEXES, STValue::Vector256(hashes));
-            let bytes = encode_stobject(&obj).ok()?;
-            Some((dk, bytes))
+            let is_book_dir = is_book || obj.get(&sf::EXCHANGE_RATE).is_some();
+            if is_book_dir {
+                let scanned_set: HashSet<[u8; 32]> = items.into_iter().collect();
+                let (had_indexes, existing_indexes): (bool, Vec<[u8; 32]>) =
+                    match obj.get(&sf::INDEXES) {
+                        Some(STValue::Vector256(v)) => {
+                            (true, v.iter().map(|h| *h.as_bytes()).collect())
+                        }
+                        _ => (false, Vec::new()),
+                    };
+                let mut seen = HashSet::with_capacity(existing_indexes.len());
+                let mut preserved = Vec::with_capacity(scanned_set.len());
+                for k in &existing_indexes {
+                    if scanned_set.contains(k) && seen.insert(*k) {
+                        preserved.push(*k);
+                    }
+                }
+                let mut missing: Vec<[u8; 32]> = scanned_set
+                    .into_iter()
+                    .filter(|k| !seen.contains(k))
+                    .collect();
+                let final_items = if missing.is_empty() {
+                    preserved
+                } else if preserved.is_empty() && missing.len() == 1 {
+                    missing
+                } else if let Some(order_map) = book_offer_order {
+                    if missing.iter().all(|k| order_map.contains_key(k)) {
+                        missing.sort_unstable_by_key(|k| order_map[k]);
+                        preserved.extend(missing);
+                        preserved
+                    } else {
+                        incomplete_books.fetch_add(1, Ordering::Relaxed);
+                        warn!(
+                            dir = %hex::encode_upper(dk),
+                            missing = missing.len(),
+                            "order-book directory missing historical offer order; preserving existing Indexes"
+                        );
+                        return None;
+                    }
+                } else {
+                    incomplete_books.fetch_add(1, Ordering::Relaxed);
+                    warn!(
+                        dir = %hex::encode_upper(dk),
+                        missing = missing.len(),
+                        "order-book directory missing historical offer order; refusing hash-order substitution"
+                    );
+                    return None;
+                };
+                if had_indexes && final_items == existing_indexes {
+                    return None;
+                }
+                let hashes: Vec<Hash256> =
+                    final_items.into_iter().map(Hash256::from_bytes).collect();
+                let _ = obj.insert(sf::INDEXES, STValue::Vector256(hashes));
+                let bytes = encode_stobject(&obj).ok()?;
+                Some((dk, bytes))
+            } else {
+                items.sort_unstable();
+                items.dedup();
+                let hashes: Vec<Hash256> = items.into_iter().map(Hash256::from_bytes).collect();
+                let _ = obj.insert(sf::INDEXES, STValue::Vector256(hashes));
+                let bytes = encode_stobject(&obj).ok()?;
+                Some((dk, bytes))
+            }
         })
         .collect();
 
@@ -1225,7 +1574,7 @@ pub fn populate_directory_indexes(state: &mut HashMap<[u8; 32], Vec<u8>>) -> usi
     for (dk, bytes) in updates {
         state.insert(dk, bytes);
     }
-    updated
+    (updated, incomplete_books.load(Ordering::Relaxed))
 }
 
 /// Repairs `DirectoryNode.Indexes` across existing `state_v3/{seq:09}.cstate` checkpoints in R2
@@ -1241,6 +1590,7 @@ pub async fn run_repair_dir_indexes(
         .await?
         .ok_or("state_v3/manifest.json not found in R2")?;
     let mval: Value = serde_json::from_slice(&mraw).map_err(|e| e.to_string())?;
+    ensure_manifest_dir_index_order(&mval, "repair_dir_indexes")?;
     let mut cps: Vec<u32> = mval
         .get("checkpoints")
         .and_then(|v| v.as_array())
@@ -1268,7 +1618,13 @@ pub async fn run_repair_dir_indexes(
         let (repaired_blob, dirs_updated, total_entries) =
             tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, usize, usize), String> {
                 let mut state = decode_chalstate_all(&blob)?;
-                let dirs = populate_directory_indexes(&mut state);
+                materialize_destination_nodes(&mut state);
+                let (dirs, incomplete) = populate_directory_indexes_with_order(&mut state, None);
+                if incomplete > 0 {
+                    return Err(format!(
+                        "checkpoint {seq}: incomplete order-book directory reconstruction ({incomplete} book directories missing historical offer order); refusing to upload incomplete checkpoint"
+                    ));
+                }
                 let n = state.len();
                 let out = encode_chalstate(seq, &state, zstd_level)?;
                 Ok((out, dirs, n))
@@ -1707,7 +2063,9 @@ mod tests {
         nft_offer
             .insert(sf::OWNER, STValue::Account(Some(owner)))
             .unwrap();
-        nft_offer.insert(sf::OWNER_NODE, STValue::UInt64(0)).unwrap();
+        nft_offer
+            .insert(sf::OWNER_NODE, STValue::UInt64(0))
+            .unwrap();
         nft_offer
             .insert(sf::NFTOKEN_ID, STValue::Hash256(nft_id))
             .unwrap();
@@ -1744,7 +2102,7 @@ mod tests {
             .unwrap();
         state.insert(mpt_iss_key, encode_stobject(&mpt_iss).unwrap());
 
-        // 5. Escrow with Account + Destination and omitted OwnerNode / DestinationNode
+        // 5. Post-fix1523 Escrow with Account + Destination, omitted OwnerNode, explicit DestinationNode=0
         let escrow_key = [0x05; 32];
         let mut escrow = STObject::new();
         escrow
@@ -1759,6 +2117,9 @@ mod tests {
         escrow
             .insert(sf::DESTINATION, STValue::Account(Some(dest)))
             .unwrap();
+        escrow
+            .insert(sf::DESTINATION_NODE, STValue::UInt64(0))
+            .unwrap();
         state.insert(escrow_key, encode_stobject(&escrow).unwrap());
 
         // 6. Legacy SignerList without Owner field and omitted OwnerNode
@@ -1770,6 +2131,20 @@ mod tests {
         )
         .unwrap();
         state.insert(sl_key, encode_stobject(&sl).unwrap());
+
+        // 7. TransactionProposal with Owner (no Account field) and omitted OwnerNode
+        let tx_prop_key = [0x07; 32];
+        let mut tx_prop = STObject::new();
+        tx_prop
+            .insert(
+                sf::LEDGER_ENTRY_TYPE,
+                STValue::UInt16(LedgerEntryType::TransactionProposal as u16),
+            )
+            .unwrap();
+        tx_prop
+            .insert(sf::OWNER, STValue::Account(Some(owner)))
+            .unwrap();
+        state.insert(tx_prop_key, encode_stobject(&tx_prop).unwrap());
 
         let updated = populate_directory_indexes(&mut state);
         assert_eq!(updated, 3);
@@ -1790,18 +2165,694 @@ mod tests {
             mpt_iss_key,
             escrow_key,
             sl_key,
+            tx_prop_key,
         ] {
             assert!(
                 owner_indexes.contains(&expected),
                 "owner directory missing keylet {expected:02x?}"
             );
         }
-        assert_eq!(owner_indexes.len(), 6);
+        assert_eq!(owner_indexes.len(), 7);
 
         let dest_indexes = get_indexes(&dest_dir_key);
         assert_eq!(dest_indexes, vec![escrow_key]);
 
         let nft_sell_indexes = get_indexes(&nft_sell_dir_key);
         assert_eq!(nft_sell_indexes, vec![nft_offer_key]);
+    }
+
+    #[test]
+    fn populate_directory_indexes_preserves_order_book_offer_order() {
+        use xrpl_codec::STArray;
+        use xrpl_crypto::AccountId;
+
+        let owner = AccountId([0x33; 20]);
+        let owner_dir_key = owner_dir_page_keylet(owner.as_bytes(), 0);
+        let primary_book_root = [0xB1; 32];
+        let open_book_root = [0xB2; 32];
+        let offer_hi = [0x90; 32];
+        let offer_lo = [0x10; 32];
+
+        let make_hybrid_offer = || -> Vec<u8> {
+            let mut offer = STObject::new();
+            offer
+                .insert(
+                    sf::LEDGER_ENTRY_TYPE,
+                    STValue::UInt16(LedgerEntryType::Offer as u16),
+                )
+                .unwrap();
+            offer
+                .insert(sf::ACCOUNT, STValue::Account(Some(owner)))
+                .unwrap();
+            offer
+                .insert(
+                    sf::BOOK_DIRECTORY,
+                    STValue::Hash256(Hash256::from_bytes(primary_book_root)),
+                )
+                .unwrap();
+            let mut book_entry = STObject::new();
+            book_entry
+                .insert(
+                    sf::BOOK_DIRECTORY,
+                    STValue::Hash256(Hash256::from_bytes(open_book_root)),
+                )
+                .unwrap();
+            book_entry
+                .insert(sf::BOOK_NODE, STValue::UInt64(0))
+                .unwrap();
+            let mut additional = STArray::new();
+            additional.push(sf::BOOK, book_entry).unwrap();
+            offer
+                .insert(sf::ADDITIONAL_BOOKS, STValue::Array(additional))
+                .unwrap();
+            encode_stobject(&offer).unwrap()
+        };
+
+        let make_book_dir = |indexes: Option<&[[u8; 32]]>| -> Vec<u8> {
+            let mut dir = STObject::new();
+            dir.insert(
+                sf::LEDGER_ENTRY_TYPE,
+                STValue::UInt16(LedgerEntryType::DirectoryNode as u16),
+            )
+            .unwrap();
+            dir.insert(sf::EXCHANGE_RATE, STValue::UInt64(0x4900_0000_0000_0001))
+                .unwrap();
+            if let Some(list) = indexes {
+                let hashes = list.iter().copied().map(Hash256::from_bytes).collect();
+                dir.insert(sf::INDEXES, STValue::Vector256(hashes)).unwrap();
+            }
+            encode_stobject(&dir).unwrap()
+        };
+
+        // 1. Existing descending insertion order [offer_hi, offer_lo] must be preserved across
+        //    both initial reconstruction and a second repair pass.
+        let mut state: HashMap<[u8; 32], Vec<u8>> = HashMap::new();
+        let mut owner_dir = STObject::new();
+        owner_dir
+            .insert(
+                sf::LEDGER_ENTRY_TYPE,
+                STValue::UInt16(LedgerEntryType::DirectoryNode as u16),
+            )
+            .unwrap();
+        owner_dir
+            .insert(sf::OWNER, STValue::Account(Some(owner)))
+            .unwrap();
+        state.insert(owner_dir_key, encode_stobject(&owner_dir).unwrap());
+        state.insert(open_book_root, make_book_dir(Some(&[offer_hi, offer_lo])));
+        state.insert(offer_hi, make_hybrid_offer());
+        state.insert(offer_lo, make_hybrid_offer());
+
+        let _ = populate_directory_indexes(&mut state);
+        let _ = populate_directory_indexes(&mut state);
+
+        let open_dir_obj = decode_stobject(state.get(&open_book_root).unwrap()).unwrap();
+        let open_indexes: Vec<[u8; 32]> = match open_dir_obj.get(&sf::INDEXES) {
+            Some(STValue::Vector256(v)) => v.iter().map(|h| *h.as_bytes()).collect(),
+            other => panic!("expected Vector256 Indexes, got {other:?}"),
+        };
+        assert_eq!(
+            open_indexes,
+            vec![offer_hi, offer_lo],
+            "existing insertion order must be preserved and first offer must stay offer_hi"
+        );
+
+        // 2. Book directory missing Indexes with >1 offers and no historical order must surface
+        //    incomplete reconstruction rather than substituting lexicographic hash order.
+        state.insert(open_book_root, make_book_dir(None));
+        let (_, incomplete) = populate_directory_indexes_with_order(&mut state, None);
+        assert_eq!(incomplete, 1);
+        let open_dir_missing = decode_stobject(state.get(&open_book_root).unwrap()).unwrap();
+        assert!(
+            open_dir_missing.get(&sf::INDEXES).is_none(),
+            "must not substitute hash order when historical insertion order is unknown"
+        );
+
+        // 3. Replaying CreatedNode ops records historical insertion order and reconstructs
+        //    [offer_hi, offer_lo] accurately.
+        let mut replay_state: HashMap<[u8; 32], Vec<u8>> = HashMap::new();
+        replay_state.insert(open_book_root, make_book_dir(None));
+        let amends_key = amendments_keylet();
+        let mut amend_flags = DestDirAmendments::default();
+        let mut offer_order = HashMap::new();
+        let mut next_order = 0u64;
+        apply_state_op(
+            &mut replay_state,
+            StateOp::Create(offer_hi, make_hybrid_offer(), LedgerEntryType::Offer as u16),
+            amends_key,
+            &mut amend_flags,
+            &mut offer_order,
+            &mut next_order,
+        );
+        apply_state_op(
+            &mut replay_state,
+            StateOp::Create(offer_lo, make_hybrid_offer(), LedgerEntryType::Offer as u16),
+            amends_key,
+            &mut amend_flags,
+            &mut offer_order,
+            &mut next_order,
+        );
+        let (_, incomplete_replay) =
+            populate_directory_indexes_with_order(&mut replay_state, Some(&offer_order));
+        assert_eq!(incomplete_replay, 0);
+        let open_dir_replayed =
+            decode_stobject(replay_state.get(&open_book_root).unwrap()).unwrap();
+        let replayed_indexes: Vec<[u8; 32]> = match open_dir_replayed.get(&sf::INDEXES) {
+            Some(STValue::Vector256(v)) => v.iter().map(|h| *h.as_bytes()).collect(),
+            other => panic!("expected Vector256 Indexes, got {other:?}"),
+        };
+        assert_eq!(replayed_indexes, vec![offer_hi, offer_lo]);
+    }
+
+    #[test]
+    fn populate_directory_indexes_respects_legacy_paychan_and_escrow_destination_node() {
+        use xrpl_crypto::AccountId;
+
+        let src = AccountId([0x41; 20]);
+        let dst = AccountId([0x42; 20]);
+        let src_dir_key = owner_dir_page_keylet(src.as_bytes(), 0);
+        let dst_dir_key = owner_dir_page_keylet(dst.as_bytes(), 0);
+
+        let make_owner_dir = |owner: AccountId| -> Vec<u8> {
+            let mut dir = STObject::new();
+            dir.insert(
+                sf::LEDGER_ENTRY_TYPE,
+                STValue::UInt16(LedgerEntryType::DirectoryNode as u16),
+            )
+            .unwrap();
+            dir.insert(sf::OWNER, STValue::Account(Some(owner)))
+                .unwrap();
+            encode_stobject(&dir).unwrap()
+        };
+
+        let make_paychan = |acct: AccountId, dest: AccountId| -> Vec<u8> {
+            let mut pc = STObject::new();
+            pc.insert(
+                sf::LEDGER_ENTRY_TYPE,
+                STValue::UInt16(LedgerEntryType::PayChannel as u16),
+            )
+            .unwrap();
+            pc.insert(sf::ACCOUNT, STValue::Account(Some(acct)))
+                .unwrap();
+            pc.insert(sf::DESTINATION, STValue::Account(Some(dest)))
+                .unwrap();
+            encode_stobject(&pc).unwrap()
+        };
+
+        let make_escrow = |acct: AccountId, dest: AccountId| -> Vec<u8> {
+            let mut esc = STObject::new();
+            esc.insert(
+                sf::LEDGER_ENTRY_TYPE,
+                STValue::UInt16(LedgerEntryType::Escrow as u16),
+            )
+            .unwrap();
+            esc.insert(sf::ACCOUNT, STValue::Account(Some(acct)))
+                .unwrap();
+            esc.insert(sf::DESTINATION, STValue::Account(Some(dest)))
+                .unwrap();
+            encode_stobject(&esc).unwrap()
+        };
+
+        let make_amendments = |ids: &[[u8; 32]]| -> Vec<u8> {
+            let mut sle = STObject::new();
+            sle.insert(
+                sf::LEDGER_ENTRY_TYPE,
+                STValue::UInt16(LedgerEntryType::Amendments as u16),
+            )
+            .unwrap();
+            sle.insert(
+                sf::AMENDMENTS,
+                STValue::Vector256(ids.iter().copied().map(Hash256::from_bytes).collect()),
+            )
+            .unwrap();
+            encode_stobject(&sle).unwrap()
+        };
+
+        let mut state: HashMap<[u8; 32], Vec<u8>> = HashMap::new();
+        state.insert(src_dir_key, make_owner_dir(src));
+        state.insert(dst_dir_key, make_owner_dir(dst));
+
+        let amends_key = amendments_keylet();
+        let mut amend_flags = DestDirAmendments::default();
+        let mut offer_order = HashMap::new();
+        let mut next_order = 0u64;
+
+        // 1. Pre-amendment PayChannel and Escrow (no DestinationNode) created before activation.
+        let legacy_pc_key = [0x61; 32];
+        let legacy_esc_key = [0x62; 32];
+        apply_state_op(
+            &mut state,
+            StateOp::Create(
+                legacy_pc_key,
+                make_paychan(src, dst),
+                LedgerEntryType::PayChannel as u16,
+            ),
+            amends_key,
+            &mut amend_flags,
+            &mut offer_order,
+            &mut next_order,
+        );
+        apply_state_op(
+            &mut state,
+            StateOp::Create(
+                legacy_esc_key,
+                make_escrow(src, dst),
+                LedgerEntryType::Escrow as u16,
+            ),
+            amends_key,
+            &mut amend_flags,
+            &mut offer_order,
+            &mut next_order,
+        );
+
+        let _ = populate_directory_indexes(&mut state);
+        let get_opt_indexes = |s: &HashMap<[u8; 32], Vec<u8>>, dk: &[u8; 32]| -> Vec<[u8; 32]> {
+            let obj = decode_stobject(s.get(dk).unwrap()).unwrap();
+            match obj.get(&sf::INDEXES) {
+                Some(STValue::Vector256(v)) => v.iter().map(|h| *h.as_bytes()).collect(),
+                _ => Vec::new(),
+            }
+        };
+
+        let src_pre = get_opt_indexes(&state, &src_dir_key);
+        let dst_pre = get_opt_indexes(&state, &dst_dir_key);
+        assert!(src_pre.contains(&legacy_pc_key));
+        assert!(src_pre.contains(&legacy_esc_key));
+        assert!(
+            dst_pre.is_empty(),
+            "pre-amendment PayChannel and Escrow must not be added to destination directory"
+        );
+
+        // 2. Activate fix1523 and fixPayChanRecipientOwnerDir, then replay CreatedNode where
+        //    DestinationNode=0 was omitted from NewFields.
+        apply_state_op(
+            &mut state,
+            StateOp::Modify(
+                amends_key,
+                make_amendments(&[
+                    AMENDMENT_FIX1523,
+                    AMENDMENT_FIX_PAY_CHAN_RECIPIENT_OWNER_DIR,
+                ]),
+                LedgerEntryType::Amendments as u16,
+            ),
+            amends_key,
+            &mut amend_flags,
+            &mut offer_order,
+            &mut next_order,
+        );
+        assert!(amend_flags.fix1523 && amend_flags.fix_paychan_dest_dir);
+
+        let post_pc_key = [0x63; 32];
+        let post_esc_key = [0x64; 32];
+        let self_esc_key = [0x65; 32];
+        apply_state_op(
+            &mut state,
+            StateOp::Create(
+                post_pc_key,
+                make_paychan(src, dst),
+                LedgerEntryType::PayChannel as u16,
+            ),
+            amends_key,
+            &mut amend_flags,
+            &mut offer_order,
+            &mut next_order,
+        );
+        // Subsequent ModifiedNode omitting DestinationNode=0 preserves materialized DestinationNode=0.
+        apply_state_op(
+            &mut state,
+            StateOp::Modify(
+                post_pc_key,
+                make_paychan(src, dst),
+                LedgerEntryType::PayChannel as u16,
+            ),
+            amends_key,
+            &mut amend_flags,
+            &mut offer_order,
+            &mut next_order,
+        );
+        apply_state_op(
+            &mut state,
+            StateOp::Create(
+                post_esc_key,
+                make_escrow(src, dst),
+                LedgerEntryType::Escrow as u16,
+            ),
+            amends_key,
+            &mut amend_flags,
+            &mut offer_order,
+            &mut next_order,
+        );
+        apply_state_op(
+            &mut state,
+            StateOp::Create(
+                self_esc_key,
+                make_escrow(src, src),
+                LedgerEntryType::Escrow as u16,
+            ),
+            amends_key,
+            &mut amend_flags,
+            &mut offer_order,
+            &mut next_order,
+        );
+
+        let _ = populate_directory_indexes(&mut state);
+        let src_post = get_opt_indexes(&state, &src_dir_key);
+        let dst_post = get_opt_indexes(&state, &dst_dir_key);
+
+        for k in [
+            legacy_pc_key,
+            legacy_esc_key,
+            post_pc_key,
+            post_esc_key,
+            self_esc_key,
+        ] {
+            assert!(src_post.contains(&k), "source dir missing {k:02x?}");
+        }
+        assert!(dst_post.contains(&post_pc_key));
+        assert!(dst_post.contains(&post_esc_key));
+        assert!(!dst_post.contains(&legacy_pc_key));
+        assert!(!dst_post.contains(&legacy_esc_key));
+        assert_eq!(dst_post.len(), 2);
+
+        // Self-destination Escrow must not have DestinationNode materialized.
+        let self_esc_obj = decode_stobject(state.get(&self_esc_key).unwrap()).unwrap();
+        assert!(self_esc_obj.get_u64(&sf::DESTINATION_NODE).is_none());
+    }
+
+    #[test]
+    fn populate_directory_indexes_clears_emptied_book_directory_root() {
+        use xrpl_crypto::AccountId;
+
+        let owner = AccountId([0x51; 20]);
+        let owner_dir_key = owner_dir_page_keylet(owner.as_bytes(), 0);
+        let book_root = [0xC1; 32];
+        let book_page1 = dir_page_keylet(book_root, 1);
+        let deleted_offer = [0xD1; 32];
+        let surviving_offer = [0xD2; 32];
+
+        let make_book_dir = |indexes: &[[u8; 32]]| -> Vec<u8> {
+            let mut dir = STObject::new();
+            dir.insert(
+                sf::LEDGER_ENTRY_TYPE,
+                STValue::UInt16(LedgerEntryType::DirectoryNode as u16),
+            )
+            .unwrap();
+            dir.insert(sf::EXCHANGE_RATE, STValue::UInt64(0x4900_0000_0000_0001))
+                .unwrap();
+            let hashes = indexes.iter().copied().map(Hash256::from_bytes).collect();
+            dir.insert(sf::INDEXES, STValue::Vector256(hashes)).unwrap();
+            encode_stobject(&dir).unwrap()
+        };
+
+        let mut owner_dir = STObject::new();
+        owner_dir
+            .insert(
+                sf::LEDGER_ENTRY_TYPE,
+                STValue::UInt16(LedgerEntryType::DirectoryNode as u16),
+            )
+            .unwrap();
+        owner_dir
+            .insert(sf::OWNER, STValue::Account(Some(owner)))
+            .unwrap();
+
+        // Surviving offer lives on book page 1; book root has 0 surviving offers
+        // (its previous offer `deleted_offer` was deleted).
+        let mut offer = STObject::new();
+        offer
+            .insert(
+                sf::LEDGER_ENTRY_TYPE,
+                STValue::UInt16(LedgerEntryType::Offer as u16),
+            )
+            .unwrap();
+        offer
+            .insert(sf::ACCOUNT, STValue::Account(Some(owner)))
+            .unwrap();
+        offer
+            .insert(
+                sf::BOOK_DIRECTORY,
+                STValue::Hash256(Hash256::from_bytes(book_root)),
+            )
+            .unwrap();
+        offer.insert(sf::BOOK_NODE, STValue::UInt64(1)).unwrap();
+
+        let mut state: HashMap<[u8; 32], Vec<u8>> = HashMap::new();
+        state.insert(owner_dir_key, encode_stobject(&owner_dir).unwrap());
+        state.insert(book_root, make_book_dir(&[deleted_offer]));
+        state.insert(book_page1, make_book_dir(&[surviving_offer]));
+        state.insert(surviving_offer, encode_stobject(&offer).unwrap());
+
+        let (_, incomplete) = populate_directory_indexes_with_order(&mut state, None);
+        assert_eq!(incomplete, 0);
+
+        let root_obj = decode_stobject(state.get(&book_root).unwrap()).unwrap();
+        let root_indexes: Vec<[u8; 32]> = match root_obj.get(&sf::INDEXES) {
+            Some(STValue::Vector256(v)) => v.iter().map(|h| *h.as_bytes()).collect(),
+            other => panic!("expected Vector256 Indexes on book root, got {other:?}"),
+        };
+        assert!(
+            root_indexes.is_empty(),
+            "emptied book directory root must have sf::INDEXES cleared, got {root_indexes:02x?}"
+        );
+
+        let page1_obj = decode_stobject(state.get(&book_page1).unwrap()).unwrap();
+        let page1_indexes: Vec<[u8; 32]> = match page1_obj.get(&sf::INDEXES) {
+            Some(STValue::Vector256(v)) => v.iter().map(|h| *h.as_bytes()).collect(),
+            other => panic!("expected Vector256 Indexes on book page 1, got {other:?}"),
+        };
+        assert_eq!(page1_indexes, vec![surviving_offer]);
+    }
+
+    #[test]
+    fn materialize_destination_nodes_preserves_page0_escrow_and_paychan_entries() {
+        use xrpl_crypto::AccountId;
+
+        let src = AccountId([0x71; 20]);
+        let dst = AccountId([0x72; 20]);
+        let src_dir_key = owner_dir_page_keylet(src.as_bytes(), 0);
+        let dst_dir_key = owner_dir_page_keylet(dst.as_bytes(), 0);
+
+        let escrow_in_dir = [0x81; 32];
+        let paychan_in_dir = [0x82; 32];
+        let self_escrow = [0x83; 32];
+        let legacy_escrow_not_in_dir = [0x84; 32];
+        let legacy_paychan_not_in_dir = [0x85; 32];
+
+        let make_owner_dir = |owner: AccountId, indexes: &[[u8; 32]]| -> Vec<u8> {
+            let mut dir = STObject::new();
+            dir.insert(
+                sf::LEDGER_ENTRY_TYPE,
+                STValue::UInt16(LedgerEntryType::DirectoryNode as u16),
+            )
+            .unwrap();
+            dir.insert(sf::OWNER, STValue::Account(Some(owner)))
+                .unwrap();
+            let hashes = indexes.iter().copied().map(Hash256::from_bytes).collect();
+            dir.insert(sf::INDEXES, STValue::Vector256(hashes)).unwrap();
+            encode_stobject(&dir).unwrap()
+        };
+
+        let make_sle = |letype: LedgerEntryType, acct: AccountId, dest: AccountId| -> Vec<u8> {
+            let mut sle = STObject::new();
+            sle.insert(sf::LEDGER_ENTRY_TYPE, STValue::UInt16(letype as u16))
+                .unwrap();
+            sle.insert(sf::ACCOUNT, STValue::Account(Some(acct)))
+                .unwrap();
+            sle.insert(sf::DESTINATION, STValue::Account(Some(dest)))
+                .unwrap();
+            encode_stobject(&sle).unwrap()
+        };
+
+        let mut state: HashMap<[u8; 32], Vec<u8>> = HashMap::new();
+        state.insert(
+            src_dir_key,
+            make_owner_dir(
+                src,
+                &[
+                    escrow_in_dir,
+                    paychan_in_dir,
+                    self_escrow,
+                    legacy_escrow_not_in_dir,
+                    legacy_paychan_not_in_dir,
+                ],
+            ),
+        );
+        state.insert(
+            dst_dir_key,
+            make_owner_dir(dst, &[escrow_in_dir, paychan_in_dir]),
+        );
+        state.insert(escrow_in_dir, make_sle(LedgerEntryType::Escrow, src, dst));
+        state.insert(
+            paychan_in_dir,
+            make_sle(LedgerEntryType::PayChannel, src, dst),
+        );
+        state.insert(self_escrow, make_sle(LedgerEntryType::Escrow, src, src));
+        state.insert(
+            legacy_escrow_not_in_dir,
+            make_sle(LedgerEntryType::Escrow, src, dst),
+        );
+        state.insert(
+            legacy_paychan_not_in_dir,
+            make_sle(LedgerEntryType::PayChannel, src, dst),
+        );
+
+        let materialized = materialize_destination_nodes(&mut state);
+        assert_eq!(materialized, 2);
+
+        for k in [escrow_in_dir, paychan_in_dir] {
+            let obj = decode_stobject(state.get(&k).unwrap()).unwrap();
+            assert_eq!(
+                obj.get_u64(&sf::DESTINATION_NODE),
+                Some(0),
+                "expected DestinationNode=0 materialized on {k:02x?}"
+            );
+        }
+        for k in [
+            self_escrow,
+            legacy_escrow_not_in_dir,
+            legacy_paychan_not_in_dir,
+        ] {
+            let obj = decode_stobject(state.get(&k).unwrap()).unwrap();
+            assert!(
+                obj.get_u64(&sf::DESTINATION_NODE).is_none(),
+                "must not materialize DestinationNode on {k:02x?}"
+            );
+        }
+
+        // Subsequent populate_directory_indexes must preserve the valid destination entries.
+        let _ = populate_directory_indexes(&mut state);
+        let dst_obj = decode_stobject(state.get(&dst_dir_key).unwrap()).unwrap();
+        let dst_indexes: Vec<[u8; 32]> = match dst_obj.get(&sf::INDEXES) {
+            Some(STValue::Vector256(v)) => v.iter().map(|h| *h.as_bytes()).collect(),
+            other => panic!("expected Vector256 Indexes on dest dir, got {other:?}"),
+        };
+        assert_eq!(dst_indexes.len(), 2);
+        assert!(dst_indexes.contains(&escrow_in_dir));
+        assert!(dst_indexes.contains(&paychan_in_dir));
+    }
+
+    #[tokio::test]
+    async fn legacy_manifest_and_incomplete_books_fail_closed() {
+        use xrpl_crypto::AccountId;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "chal-cp-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let store = Arc::new(ObjectStore::Local(tmp_dir.clone()));
+
+        // 1. Legacy manifest lacking `"dir_index_order": "insertion-v1"` must fail closed
+        //    on both repair and resume.
+        let legacy_manifest = serde_json::to_vec(&json!({
+            "schema": "challenger-state-v1",
+            "interval": 1_000_000,
+            "latest_checkpoint": 500_000,
+            "checkpoints": [500_000],
+        }))
+        .unwrap();
+        store
+            .put(
+                "state_v3/manifest.json",
+                legacy_manifest,
+                "application/json",
+            )
+            .await
+            .unwrap();
+
+        let repair_err = run_repair_dir_indexes(Arc::clone(&store), 500_000, 500_000, 1)
+            .await
+            .unwrap_err();
+        assert!(
+            repair_err.contains("dir_index_order") && repair_err.contains("--overwrite"),
+            "expected legacy manifest error from repair, got: {repair_err}"
+        );
+
+        let resume_err = run_build_checkpoints(
+            Arc::clone(&store),
+            "https://archive.example.com".to_owned(),
+            Vec::new(),
+            32_570,
+            1_000_000,
+            1_000_000,
+            1,
+            "http://127.0.0.1:1".to_owned(),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            resume_err.contains("dir_index_order") && resume_err.contains("--overwrite"),
+            "expected legacy manifest error from resume, got: {resume_err}"
+        );
+
+        // 2. Manifest with `"dir_index_order": "insertion-v1"` but a checkpoint containing an
+        //    incomplete book directory (>1 offers, missing Indexes) must fail closed during repair.
+        let v1_manifest = serde_json::to_vec(&json!({
+            "schema": "challenger-state-v1",
+            "dir_index_order": DIR_INDEX_ORDER_V1,
+            "interval": 1_000_000,
+            "latest_checkpoint": 500_000,
+            "checkpoints": [500_000],
+        }))
+        .unwrap();
+        store
+            .put("state_v3/manifest.json", v1_manifest, "application/json")
+            .await
+            .unwrap();
+
+        let owner = AccountId([0x91; 20]);
+        let book_root = [0xE1; 32];
+        let mut book_dir = STObject::new();
+        book_dir
+            .insert(
+                sf::LEDGER_ENTRY_TYPE,
+                STValue::UInt16(LedgerEntryType::DirectoryNode as u16),
+            )
+            .unwrap();
+        book_dir
+            .insert(sf::EXCHANGE_RATE, STValue::UInt64(0x4900_0000_0000_0001))
+            .unwrap();
+        let make_offer = || -> Vec<u8> {
+            let mut o = STObject::new();
+            o.insert(
+                sf::LEDGER_ENTRY_TYPE,
+                STValue::UInt16(LedgerEntryType::Offer as u16),
+            )
+            .unwrap();
+            o.insert(sf::ACCOUNT, STValue::Account(Some(owner)))
+                .unwrap();
+            o.insert(
+                sf::BOOK_DIRECTORY,
+                STValue::Hash256(Hash256::from_bytes(book_root)),
+            )
+            .unwrap();
+            encode_stobject(&o).unwrap()
+        };
+        let mut cp_state: HashMap<[u8; 32], Vec<u8>> = HashMap::new();
+        cp_state.insert(book_root, encode_stobject(&book_dir).unwrap());
+        cp_state.insert([0xE2; 32], make_offer());
+        cp_state.insert([0xE3; 32], make_offer());
+        let cp_blob = encode_chalstate(500_000, &cp_state, 1).unwrap();
+        store
+            .put(
+                "state_v3/000500000.cstate",
+                cp_blob,
+                "application/octet-stream",
+            )
+            .await
+            .unwrap();
+
+        let incomplete_err = run_repair_dir_indexes(Arc::clone(&store), 500_000, 500_000, 1)
+            .await
+            .unwrap_err();
+        assert!(
+            incomplete_err.contains("incomplete order-book directory reconstruction"),
+            "expected incomplete book error from repair, got: {incomplete_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

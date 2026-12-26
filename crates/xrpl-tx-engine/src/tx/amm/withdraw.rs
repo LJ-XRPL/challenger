@@ -805,7 +805,9 @@ mod tests {
         let bob = acct(123);
         let (mut view, usd_issue, _lp_cur, amm_acct) =
             setup_xrp_usd_amm(&gw, &alice, &[(&bob, 1_000 * XRP)], 100 * XRP, 1_000, 0);
-        let wrong_cur = Currency::from_bytes([0x03, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let wrong_cur = Currency::from_bytes([
+            0x03, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
 
         let mut tx_non_lp = base_tx(
             TransactionType::AMMWithdraw,
@@ -909,12 +911,10 @@ mod tests {
             .unwrap();
         tx.set_issue(sf::ASSET, Issue::Xrp).unwrap();
         tx.set_issue(sf::ASSET2, usd_issue).unwrap();
-        tx.set_amount(sf::AMOUNT, STAmount::xrp(0).unwrap()).unwrap();
-        tx.set_amount(
-            sf::E_PRICE,
-            STAmount::iou(1, -6, lp_cur, amm_acct).unwrap(),
-        )
-        .unwrap();
+        tx.set_amount(sf::AMOUNT, STAmount::xrp(0).unwrap())
+            .unwrap();
+        tx.set_amount(sf::E_PRICE, STAmount::iou(1, -6, lp_cur, amm_acct).unwrap())
+            .unwrap();
         assert_eq!(
             sign_and_apply(&mut view, tx, &alice),
             TER::TecAmmInvalidTokens

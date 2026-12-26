@@ -106,10 +106,11 @@ impl TxQueue {
                 if q.identity.1.is_ticket {
                     heap.push(Reverse((q.level, id, None)));
                 } else {
-                    per_account_seqs
-                        .entry(q.identity.0)
-                        .or_default()
-                        .push((q.identity.1.value, q.level, id));
+                    per_account_seqs.entry(q.identity.0).or_default().push((
+                        q.identity.1.value,
+                        q.level,
+                        id,
+                    ));
                 }
             }
             for (acct, chain) in &mut per_account_seqs {
@@ -735,10 +736,22 @@ mod tests {
         // Account 2: seq 1 has a medium fee (500).
         let (a2_s1_id, a2_s1_obj, a2_s1_raw) = make_tx(2, 1, 500);
 
-        assert_eq!(q.enqueue(&view, a1_s2_id, &a1_s2_obj, a1_s2_raw), TER::TerQueued);
-        assert_eq!(q.enqueue(&view, a1_s3_id, &a1_s3_obj, a1_s3_raw), TER::TerQueued);
-        assert_eq!(q.enqueue(&view, a1_s1_id, &a1_s1_obj, a1_s1_raw), TER::TerQueued);
-        assert_eq!(q.enqueue(&view, a2_s1_id, &a2_s1_obj, a2_s1_raw), TER::TerQueued);
+        assert_eq!(
+            q.enqueue(&view, a1_s2_id, &a1_s2_obj, a1_s2_raw),
+            TER::TerQueued
+        );
+        assert_eq!(
+            q.enqueue(&view, a1_s3_id, &a1_s3_obj, a1_s3_raw),
+            TER::TerQueued
+        );
+        assert_eq!(
+            q.enqueue(&view, a1_s1_id, &a1_s1_obj, a1_s1_raw),
+            TER::TerQueued
+        );
+        assert_eq!(
+            q.enqueue(&view, a2_s1_id, &a2_s1_obj, a2_s1_raw),
+            TER::TerQueued
+        );
 
         let drained = q.drain(&view);
         assert_eq!(drained.len(), 4);

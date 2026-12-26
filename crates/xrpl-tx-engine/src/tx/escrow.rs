@@ -2869,14 +2869,15 @@ mod tests {
             .unwrap();
         tx.set_account(sf::ACCOUNT, alice).unwrap();
         tx.set_account(sf::DESTINATION, bob).unwrap();
-        let bad_cur_amt = match STAmount::iou(10, 0, Currency::from_iso("USD").unwrap(), issuer).unwrap() {
-            STAmount::Iou { value, .. } => STAmount::Iou {
-                value,
-                currency: Currency::BAD_CURRENCY,
-                issuer,
-            },
-            _ => unreachable!(),
-        };
+        let bad_cur_amt =
+            match STAmount::iou(10, 0, Currency::from_iso("USD").unwrap(), issuer).unwrap() {
+                STAmount::Iou { value, .. } => STAmount::Iou {
+                    value,
+                    currency: Currency::BAD_CURRENCY,
+                    issuer,
+                },
+                _ => unreachable!(),
+            };
         tx.set_amount(sf::AMOUNT, bad_cur_amt).unwrap();
         tx.set_u32(sf::FINISH_AFTER, 100).unwrap();
 

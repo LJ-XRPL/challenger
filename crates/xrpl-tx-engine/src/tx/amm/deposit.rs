@@ -617,7 +617,8 @@ impl Transactor for AMMDeposit {
                         (a, None, t, false)
                     }
                 } else {
-                    let (a, t) = match solve_deposit_eprice(&bal, &lpt_bal, &ep_max, tfee, &rules)? {
+                    let (a, t) = match solve_deposit_eprice(&bal, &lpt_bal, &ep_max, tfee, &rules)?
+                    {
                         Ok(pair) => pair,
                         Err(ter) => return Ok(ter),
                     };
@@ -850,10 +851,9 @@ mod tests {
         let ep_max = STAmount::iou(2_100_000_000_000_000, -15, usd, gw_acct).unwrap(); // 2.1 USD/LP
         let tfee = 500;
 
-        let (dep_actual, tok_actual) =
-            solve_deposit_eprice(&bal, &lpt_bal, &ep_max, tfee, &rules)
-                .unwrap()
-                .unwrap();
+        let (dep_actual, tok_actual) = solve_deposit_eprice(&bal, &lpt_bal, &ep_max, tfee, &rules)
+            .unwrap()
+            .unwrap();
 
         // Compute the exact xrpld `deposit / ePrice` LP token count with Downward rounding
         // and verify `solve_deposit_eprice` matches it.

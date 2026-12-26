@@ -118,9 +118,7 @@ async fn read_response_bounded(
             .checked_add(chunk.len())
             .ok_or_else(|| format!("{label}: response size overflow"))?;
         if new_len > max_bytes {
-            return Err(format!(
-                "{label}: response body exceeds limit {max_bytes}"
-            ));
+            return Err(format!("{label}: response body exceeds limit {max_bytes}"));
         }
         buf.extend_from_slice(&chunk);
     }
@@ -245,21 +243,27 @@ pub async fn fetch_xrpp_segment(
 }
 
 fn le_u16(d: &[u8], at: usize) -> Result<u16, String> {
-    let end = at.checked_add(2).ok_or_else(|| "truncated u16".to_string())?;
+    let end = at
+        .checked_add(2)
+        .ok_or_else(|| "truncated u16".to_string())?;
     d.get(at..end)
         .and_then(|s| s.try_into().ok())
         .map(u16::from_le_bytes)
         .ok_or_else(|| "truncated u16".into())
 }
 fn le_u32(d: &[u8], at: usize) -> Result<u32, String> {
-    let end = at.checked_add(4).ok_or_else(|| "truncated u32".to_string())?;
+    let end = at
+        .checked_add(4)
+        .ok_or_else(|| "truncated u32".to_string())?;
     d.get(at..end)
         .and_then(|s| s.try_into().ok())
         .map(u32::from_le_bytes)
         .ok_or_else(|| "truncated u32".into())
 }
 fn le_u64(d: &[u8], at: usize) -> Result<u64, String> {
-    let end = at.checked_add(8).ok_or_else(|| "truncated u64".to_string())?;
+    let end = at
+        .checked_add(8)
+        .ok_or_else(|| "truncated u64".to_string())?;
     d.get(at..end)
         .and_then(|s| s.try_into().ok())
         .map(u64::from_le_bytes)
@@ -765,7 +769,13 @@ fn decode_xrph_segment_with_limits(
     output_max: usize,
     view_cache_max: usize,
 ) -> Result<Vec<BinaryLedger>, String> {
-    decode_xrph_segment_with_budgets(data, expected_digest, output_max, view_cache_max, SECTION_MAX)
+    decode_xrph_segment_with_budgets(
+        data,
+        expected_digest,
+        output_max,
+        view_cache_max,
+        SECTION_MAX,
+    )
 }
 
 fn decode_xrph_segment_with_budgets(
@@ -1245,23 +1255,24 @@ fn decode_xrph_segment_with_budgets(
             let kind = ar.var(4)?;
             let hdr = self.headers.get(hdr_idx).ok_or("atom header index oob")?;
             let mut built = Vec::with_capacity(hdr.len().min(65_536));
-            let push_part = |dst: &mut Vec<u8>, part: &[u8], memo_used: usize| -> Result<(), String> {
-                let next = dst
-                    .len()
-                    .checked_add(part.len())
-                    .ok_or_else(|| "XRPH atom size overflow".to_string())?;
-                if next > RECORD_MAX {
-                    return Err("XRPH atom size exceeds RECORD_MAX".into());
-                }
-                let next_memo = memo_used
-                    .checked_add(next)
-                    .ok_or_else(|| "XRPH atom memo size overflow".to_string())?;
-                if next_memo > ATOM_MEMO_MAX {
-                    return Err("XRPH atom memo exceeds ATOM_MEMO_MAX".into());
-                }
-                dst.extend_from_slice(part);
-                Ok(())
-            };
+            let push_part =
+                |dst: &mut Vec<u8>, part: &[u8], memo_used: usize| -> Result<(), String> {
+                    let next = dst
+                        .len()
+                        .checked_add(part.len())
+                        .ok_or_else(|| "XRPH atom size overflow".to_string())?;
+                    if next > RECORD_MAX {
+                        return Err("XRPH atom size exceeds RECORD_MAX".into());
+                    }
+                    let next_memo = memo_used
+                        .checked_add(next)
+                        .ok_or_else(|| "XRPH atom memo size overflow".to_string())?;
+                    if next_memo > ATOM_MEMO_MAX {
+                        return Err("XRPH atom memo exceeds ATOM_MEMO_MAX".into());
+                    }
+                    dst.extend_from_slice(part);
+                    Ok(())
+                };
             push_part(&mut built, hdr, self.atom_memo_bytes)?;
             match kind {
                 0 => {
@@ -2003,9 +2014,8 @@ mod tests {
         );
 
         // View cache budget allowing only 1 entry fails on the 2nd cached key.
-        let err_vc =
-            decode_xrph_segment_with_limits(&seg, &digest, total_output, one_entry_bytes)
-                .unwrap_err();
+        let err_vc = decode_xrph_segment_with_limits(&seg, &digest, total_output, one_entry_bytes)
+            .unwrap_err();
         assert!(
             err_vc.contains("VIEW_CACHE_MAX"),
             "expected VIEW_CACHE_MAX error, got: {err_vc}"
@@ -2094,7 +2104,10 @@ mod tests {
             let (seg, digest) =
                 build_synthetic_xrph_segment(2, 1, 1, 1, &[(1, 1, 0, TXS as u32)], &sections);
             let err = decode_xrph_segment_with_limits(&seg, &digest, 4096, 65_536).unwrap_err();
-            assert!(err.contains("SEGMENT_OUTPUT_MAX"), "unexpected error: {err}");
+            assert!(
+                err.contains("SEGMENT_OUTPUT_MAX"),
+                "unexpected error: {err}"
+            );
         }
     }
 
@@ -2123,8 +2136,7 @@ mod tests {
             (hist_raw.len() as u32, zstd_compress(&hist_raw)),
         ];
         // Declare p.tx_count = 4096 while actual decoded tx count is 0.
-        let (seg, digest) =
-            build_synthetic_xrph_segment(2, 1, 1, 1, &[(1, 1, 0, 4096)], &sections);
+        let (seg, digest) = build_synthetic_xrph_segment(2, 1, 1, 1, &[(1, 1, 0, 4096)], &sections);
         let err = decode_xrph_segment(&seg, &digest).unwrap_err();
         assert!(err.contains("tx_count mismatch"), "unexpected error: {err}");
     }
@@ -2252,9 +2264,8 @@ mod tests {
             ];
             let (seg, digest) =
                 build_synthetic_xrph_segment(2, 1, 1, 1, &[(1, 1, 0, 0)], &sections);
-            let err =
-                decode_xrph_segment_with_budgets(&seg, &digest, 65_536, 65_536, BUDGET)
-                    .unwrap_err();
+            let err = decode_xrph_segment_with_budgets(&seg, &digest, 65_536, 65_536, BUDGET)
+                .unwrap_err();
             assert!(
                 err.contains("SECTION_MAX"),
                 "expected SECTION_MAX budget error for XHD2 shapes, got: {err}"

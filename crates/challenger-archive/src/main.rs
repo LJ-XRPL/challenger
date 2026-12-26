@@ -938,11 +938,8 @@ async fn main() -> Result<(), String> {
 
             let blob = if cfg.binary_mode {
                 let bl = ledger_json_to_struct(val, *seq)?;
-                let hdr = challenger_archive::export::verify_binary_ledger(
-                    &bl,
-                    *seq,
-                    prev_verified,
-                )?;
+                let hdr =
+                    challenger_archive::export::verify_binary_ledger(&bl, *seq, prev_verified)?;
                 prev_verified = Some((hdr.seq, hdr.ledger_hash));
                 let mut seen: BTreeSet<[u8; 20]> = BTreeSet::new();
                 for (tx_idx, (tx_bytes, meta_bytes)) in bl.txs.iter().enumerate() {
@@ -1594,10 +1591,7 @@ trait TailPackStore {
         &self,
         key: &str,
     ) -> impl std::future::Future<Output = Result<Option<Vec<u8>>, String>> + Send;
-    fn exists(
-        &self,
-        key: &str,
-    ) -> impl std::future::Future<Output = Result<bool, String>> + Send;
+    fn exists(&self, key: &str) -> impl std::future::Future<Output = Result<bool, String>> + Send;
     fn put(
         &self,
         key: &str,
@@ -1614,10 +1608,7 @@ impl TailPackStore for ObjectStore {
         ObjectStore::get(self, key)
     }
 
-    fn exists(
-        &self,
-        key: &str,
-    ) -> impl std::future::Future<Output = Result<bool, String>> + Send {
+    fn exists(&self, key: &str) -> impl std::future::Future<Output = Result<bool, String>> + Send {
         ObjectStore::exists(self, key)
     }
 
@@ -1784,7 +1775,9 @@ async fn complete_live_tail_ledger<S: TailPackStore>(
         };
         if let Err(e) = challenger_archive::export::verify_binary_ledger(&bl, s, None) {
             let _ = tokio::fs::remove_file(&p).await;
-            return Err(format!("staged ledger {s} failed cryptographic verification: {e}"));
+            return Err(format!(
+                "staged ledger {s} failed cryptographic verification: {e}"
+            ));
         }
         bucket.push(bl);
     }
@@ -2399,9 +2392,11 @@ mod tests {
         meta.insert(sf::TRANSACTION_RESULT, STValue::UInt8(0))
             .unwrap();
         let meta_bytes = serialize(&meta).unwrap();
-        let tx_root =
-            challenger_archive::export::compute_tx_tree_root(&[(tx_bytes.clone(), meta_bytes.clone())])
-                .unwrap();
+        let tx_root = challenger_archive::export::compute_tx_tree_root(&[(
+            tx_bytes.clone(),
+            meta_bytes.clone(),
+        )])
+        .unwrap();
         let header = build_valid_header_bytes(100, [0x01; 32], tx_root);
         let ledger_hash = sha512_half_prefixed(b"LWR\0", &header);
 
@@ -2495,10 +2490,7 @@ mod tests {
                     return Err(format!("injected PUT failure for {key}"));
                 }
             }
-            self.objects
-                .lock()
-                .unwrap()
-                .insert(key.to_owned(), body);
+            self.objects.lock().unwrap().insert(key.to_owned(), body);
             Ok(())
         }
     }
@@ -2561,7 +2553,10 @@ mod tests {
         .unwrap_err();
         assert!(miss_err.contains("missing staged ledger"), "{miss_err}");
         assert_eq!(
-            tokio::fs::read_to_string(&cursor_path).await.unwrap().trim(),
+            tokio::fs::read_to_string(&cursor_path)
+                .await
+                .unwrap()
+                .trim(),
             (base + pack_size - 1).to_string()
         );
         tokio::fs::write(&missing_path, &saved_missing)
@@ -2585,7 +2580,10 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("injected PUT failure"), "{err}");
         assert_eq!(
-            tokio::fs::read_to_string(&cursor_path).await.unwrap().trim(),
+            tokio::fs::read_to_string(&cursor_path)
+                .await
+                .unwrap()
+                .trim(),
             (base + pack_size - 1).to_string(),
             "cursor.txt must not advance past failed pack boundary"
         );
@@ -2625,7 +2623,10 @@ mod tests {
         assert!(objs.contains_key(&format!("tx_idx_v3/{base:09}.txfp.zst")));
         assert!(objs.contains_key(&format!("nft_idx_v1/{base:09}.roar.zst")));
         assert_eq!(
-            tokio::fs::read_to_string(&cursor_path).await.unwrap().trim(),
+            tokio::fs::read_to_string(&cursor_path)
+                .await
+                .unwrap()
+                .trim(),
             (base + pack_size).to_string(),
             "cursor.txt must advance only after all 4 objects are flushed"
         );
@@ -2732,7 +2733,10 @@ mod tests {
             "expected parent_hash error, got: {chain_err}"
         );
         assert_eq!(
-            tokio::fs::read_to_string(&cursor_path).await.unwrap().trim(),
+            tokio::fs::read_to_string(&cursor_path)
+                .await
+                .unwrap()
+                .trim(),
             (base + 1).to_string(),
             "cursor.txt must not advance on chain verification failure"
         );
@@ -2851,7 +2855,11 @@ mod tests {
             let store = MockTailStore::new(None);
             let base = 300_000u32;
             store
-                .put(&format!("ledgers_v3/{base:09}.cpack"), vec![1], "application/octet-stream")
+                .put(
+                    &format!("ledgers_v3/{base:09}.cpack"),
+                    vec![1],
+                    "application/octet-stream",
+                )
                 .await
                 .unwrap();
             assert!(
@@ -2861,7 +2869,11 @@ mod tests {
                 "pack with only .cpack must not be treated as complete on resume"
             );
             store
-                .put(&format!("acct_idx_v3/{base:09}.roar.zst"), vec![1], "application/zstd")
+                .put(
+                    &format!("acct_idx_v3/{base:09}.roar.zst"),
+                    vec![1],
+                    "application/zstd",
+                )
                 .await
                 .unwrap();
             assert!(
@@ -2871,7 +2883,11 @@ mod tests {
                 "pack missing .txfp.zst must not be treated as complete on resume"
             );
             store
-                .put(&format!("tx_idx_v3/{base:09}.txfp.zst"), vec![1], "application/zstd")
+                .put(
+                    &format!("tx_idx_v3/{base:09}.txfp.zst"),
+                    vec![1],
+                    "application/zstd",
+                )
                 .await
                 .unwrap();
             assert!(

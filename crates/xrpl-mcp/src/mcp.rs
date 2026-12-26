@@ -2598,7 +2598,10 @@ mod tests {
         });
 
         let rpc = RpcClient::new(&format!("http://{addr}")).unwrap();
-        let srv = McpServer::new(Some(rpc.clone()), "https://challenger.lukejudges.com".into());
+        let srv = McpServer::new(
+            Some(rpc.clone()),
+            "https://challenger.lukejudges.com".into(),
+        );
         let tip = LiveTip::default();
         let sb_mgr = SandboxManager::new();
         let sb_id = sb_mgr

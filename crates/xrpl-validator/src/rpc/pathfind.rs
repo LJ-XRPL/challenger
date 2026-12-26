@@ -219,14 +219,7 @@ pub(crate) fn ripple_path_find_on_view(
 ) -> Result<Value, RpcError> {
     let _permit = acquire_pathfind_permit()?;
     let mut eval_budget = MAX_FLOW_EVALUATIONS_PER_REQUEST;
-    ripple_path_find_on_view_with_budget(
-        view,
-        header,
-        is_open,
-        validated,
-        params,
-        &mut eval_budget,
-    )
+    ripple_path_find_on_view_with_budget(view, header, is_open, validated, params, &mut eval_budget)
 }
 
 fn ripple_path_find_on_view_with_budget(
@@ -319,7 +312,8 @@ fn ripple_path_find_on_view_with_budget(
         if src == dst && src_issue == deliver.issue() {
             continue;
         }
-        let is_direct_xrp = matches!(src_issue, Issue::Xrp) && matches!(deliver.issue(), Issue::Xrp);
+        let is_direct_xrp =
+            matches!(src_issue, Issue::Xrp) && matches!(deliver.issue(), Issue::Xrp);
         if !is_direct_xrp && *eval_budget == 0 {
             continue;
         }
@@ -1432,15 +1426,9 @@ mod tests {
                 { "currency": "XRP" }
             ]
         });
-        let res = ripple_path_find_on_view_with_budget(
-            &view,
-            &header,
-            false,
-            true,
-            &params,
-            &mut budget,
-        )
-        .unwrap();
+        let res =
+            ripple_path_find_on_view_with_budget(&view, &header, false, true, &params, &mut budget)
+                .unwrap();
         let alts = res["alternatives"].as_array().unwrap();
         assert!(
             alts.iter().any(|a| a["source_amount"] == "1000000"),

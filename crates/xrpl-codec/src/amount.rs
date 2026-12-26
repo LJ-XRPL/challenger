@@ -2887,8 +2887,8 @@ mod tests {
             (true, RoundingMode::Downward, K_MAX_REP_UP),
         ];
         for (neg, mode, expected) in large330_cases {
-            let n = DecimalNumber::from_parts_with_round(neg, K_MAX_REP_P1, 0, 0, false, mode)
-                .unwrap();
+            let n =
+                DecimalNumber::from_parts_with_round(neg, K_MAX_REP_P1, 0, 0, false, mode).unwrap();
             assert_eq!(
                 (n.negative, n.mantissa, n.exponent),
                 (neg, expected, 0),
@@ -2908,8 +2908,8 @@ mod tests {
             (true, RoundingMode::Downward, K_MAX_REP_UP),
         ];
         for (neg, mode, expected) in large_legacy_cases {
-            let n = DecimalNumber::from_parts_with_round(neg, K_MAX_REP_P1, 0, 0, false, mode)
-                .unwrap();
+            let n =
+                DecimalNumber::from_parts_with_round(neg, K_MAX_REP_P1, 0, 0, false, mode).unwrap();
             assert_eq!(
                 (n.negative, n.mantissa, n.exponent),
                 (neg, expected, 0),

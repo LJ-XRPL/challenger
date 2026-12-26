@@ -3107,14 +3107,21 @@ mod tests {
         };
 
         base_map
-            .insert(*kl_a.key.as_bytes(), serialize(&make_acct(acct_a, 1)).unwrap())
+            .insert(
+                *kl_a.key.as_bytes(),
+                serialize(&make_acct(acct_a, 1)).unwrap(),
+            )
             .unwrap();
         base_map
-            .insert(*kl_b.key.as_bytes(), serialize(&make_acct(acct_b, 2)).unwrap())
+            .insert(
+                *kl_b.key.as_bytes(),
+                serialize(&make_acct(acct_b, 2)).unwrap(),
+            )
             .unwrap();
 
         let header = LedgerHeader::default();
-        let mut view = OpenView::new_open(&header, &base_map, Rules::default(), FeeSettings::default());
+        let mut view =
+            OpenView::new_open(&header, &base_map, Rules::default(), FeeSettings::default());
 
         // Reading base entry via read_uncached must not populate read_cache.
         let got_a = view.read_uncached(&kl_a).unwrap().expect("acct_a present");
@@ -3128,12 +3135,18 @@ mod tests {
         view.raw_erase(&kl_b.key).unwrap();
 
         assert_eq!(
-            view.read_uncached(&kl_a).unwrap().unwrap().get_u32(&sf::SEQUENCE),
+            view.read_uncached(&kl_a)
+                .unwrap()
+                .unwrap()
+                .get_u32(&sf::SEQUENCE),
             Some(42)
         );
         assert!(view.read_uncached(&kl_b).unwrap().is_none());
         assert_eq!(
-            view.read_uncached(&kl_c).unwrap().unwrap().get_u32(&sf::SEQUENCE),
+            view.read_uncached(&kl_c)
+                .unwrap()
+                .unwrap()
+                .get_u32(&sf::SEQUENCE),
             Some(9)
         );
         assert_eq!(view.read_cache.lock().unwrap().len(), 0);

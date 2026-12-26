@@ -526,7 +526,10 @@ fn dex_multi_offer_crossing_iou_xrp_conservation() {
     let mut total_usd_issued = STAmount::zero_iou(usd, gw.id).unwrap();
     for m in &makers {
         let amt = STAmount::iou(500, 0, usd, gw.id).unwrap();
-        assert_eq!(h.sign_and_apply(&gw, make_payment(m.id, amt, 0)).ter, TER::TesSuccess);
+        assert_eq!(
+            h.sign_and_apply(&gw, make_payment(m.id, amt, 0)).ter,
+            TER::TesSuccess
+        );
         total_usd_issued = total_usd_issued.add(&amt).unwrap();
     }
 
@@ -905,8 +908,8 @@ fn prop_stateful_payment_rippling_invariants() {
                 tx.set_amount(sf::SEND_MAX, sm).unwrap();
             }
             if partial && rng.bool() {
-                let dmin = STAmount::iou(rng.range(1, amt_val as u64 + 1) as i128, 0, usd, gw.id)
-                    .unwrap();
+                let dmin =
+                    STAmount::iou(rng.range(1, amt_val as u64 + 1) as i128, 0, usd, gw.id).unwrap();
                 tx.set_amount(sf::DELIVER_MIN, dmin).unwrap();
             }
             let _ = h.sign_and_apply(&users[src_i], tx);
@@ -993,22 +996,38 @@ fn batch_modes_xrp_conservation_and_atomic_rollback() {
             TF_ALL_OR_NOTHING => {
                 // Inner 2 failed -> Inner 1 rolled back!
                 assert_eq!(h.xrp_balance(&bob.id), 50_000_000, "{label}: bob leaked");
-                assert_eq!(h.xrp_balance(&carol.id), 50_000_000, "{label}: carol leaked");
+                assert_eq!(
+                    h.xrp_balance(&carol.id),
+                    50_000_000,
+                    "{label}: carol leaked"
+                );
             }
             TF_UNTIL_FAILURE => {
                 // Inner 1 succeeded, Inner 2 failed (tecUNFUNDED_PAYMENT), Inner 3 not executed.
                 assert_eq!(h.xrp_balance(&bob.id), 55_000_000, "{label}: bob mismatch");
-                assert_eq!(h.xrp_balance(&carol.id), 50_000_000, "{label}: carol mismatch");
+                assert_eq!(
+                    h.xrp_balance(&carol.id),
+                    50_000_000,
+                    "{label}: carol mismatch"
+                );
             }
             TF_ONLY_ONE => {
                 // Inner 1 succeeded -> stop immediately.
                 assert_eq!(h.xrp_balance(&bob.id), 55_000_000, "{label}: bob mismatch");
-                assert_eq!(h.xrp_balance(&carol.id), 50_000_000, "{label}: carol mismatch");
+                assert_eq!(
+                    h.xrp_balance(&carol.id),
+                    50_000_000,
+                    "{label}: carol mismatch"
+                );
             }
             TF_INDEPENDENT => {
                 // Inner 1 succeeded, Inner 2 failed (tec), Inner 3 succeeded!
                 assert_eq!(h.xrp_balance(&bob.id), 55_000_000, "{label}: bob mismatch");
-                assert_eq!(h.xrp_balance(&carol.id), 53_000_000, "{label}: carol mismatch");
+                assert_eq!(
+                    h.xrp_balance(&carol.id),
+                    53_000_000,
+                    "{label}: carol mismatch"
+                );
             }
             _ => unreachable!(),
         }
@@ -1038,9 +1057,7 @@ fn credential_and_permissioned_domain_owner_count_invariants() {
         .unwrap();
     c_create.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG).unwrap();
     c_create.set_account(sf::SUBJECT, subject.id).unwrap();
-    c_create
-        .set_vl(sf::CREDENTIAL_TYPE, ctype.clone())
-        .unwrap();
+    c_create.set_vl(sf::CREDENTIAL_TYPE, ctype.clone()).unwrap();
     assert_eq!(h.sign_and_apply(&issuer, c_create).ter, TER::TesSuccess);
     assert_eq!(h.owner_count(&issuer.id), 1);
     assert_eq!(h.owner_count(&subject.id), 0);
@@ -1055,9 +1072,7 @@ fn credential_and_permissioned_domain_owner_count_invariants() {
         .unwrap();
     c_accept.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG).unwrap();
     c_accept.set_account(sf::ISSUER, issuer.id).unwrap();
-    c_accept
-        .set_vl(sf::CREDENTIAL_TYPE, ctype.clone())
-        .unwrap();
+    c_accept.set_vl(sf::CREDENTIAL_TYPE, ctype.clone()).unwrap();
     assert_eq!(h.sign_and_apply(&subject, c_accept).ter, TER::TesSuccess);
     assert_eq!(h.owner_count(&issuer.id), 0);
     assert_eq!(h.owner_count(&subject.id), 1);
@@ -1318,10 +1333,7 @@ fn lending_full_lifecycle_xrp_and_owner_count_invariants() {
         .unwrap();
 
     let loan_id = Keylet::loan(&broker_id, 1).key;
-    assert_eq!(
-        h.apply_signed(l_set, ApplyFlags::NONE).ter,
-        TER::TesSuccess
-    );
+    assert_eq!(h.apply_signed(l_set, ApplyFlags::NONE).ter, TER::TesSuccess);
     assert_eq!(h.owner_count(&borrower.id), 1);
 
     // 5. LoanPay (repay 20 XRP in full)

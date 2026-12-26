@@ -949,14 +949,21 @@ fn open_view_gateway_balances_and_account_currencies_fail_closed_on_scan_limit()
     for acct in [gw, peer1, peer2] {
         let sle = create_account_root(acct, 100_000_000, 1).unwrap();
         state_map
-            .put(*Keylet::account(&acct).key.as_bytes(), serialize(&sle).unwrap())
+            .put(
+                *Keylet::account(&acct).key.as_bytes(),
+                serialize(&sle).unwrap(),
+            )
             .unwrap();
     }
 
     let mut line_keys = Vec::new();
     for peer in [peer1, peer2] {
         let kl = Keylet::ripple_state(&gw, &peer, &usd);
-        let (low, high) = if gw.0 < peer.0 { (gw, peer) } else { (peer, gw) };
+        let (low, high) = if gw.0 < peer.0 {
+            (gw, peer)
+        } else {
+            (peer, gw)
+        };
         let mut rs = STObject::new();
         rs.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
             .unwrap();
@@ -990,7 +997,10 @@ fn open_view_gateway_balances_and_account_currencies_fail_closed_on_scan_limit()
     dir.set_account(sf::OWNER, gw).unwrap();
     dir.set_vector256(sf::INDEXES, line_keys).unwrap();
     state_map
-        .put(*Keylet::owner_dir(&gw).key.as_bytes(), serialize(&dir).unwrap())
+        .put(
+            *Keylet::owner_dir(&gw).key.as_bytes(),
+            serialize(&dir).unwrap(),
+        )
         .unwrap();
 
     let header = LedgerHeader {
@@ -1301,11 +1311,8 @@ fn noripple_check_bounds_directory_scan_on_large_gateway_account() {
             STAmount::iou(1_000, 0, usd, high_acct).unwrap(),
         )
         .unwrap();
-        rs.set_amount(
-            sf::BALANCE,
-            STAmount::iou(0, 0, usd, gateway).unwrap(),
-        )
-        .unwrap();
+        rs.set_amount(sf::BALANCE, STAmount::iou(0, 0, usd, gateway).unwrap())
+            .unwrap();
         let flags = if i == total_lines - 1 {
             if gw_is_low {
                 LSF_LOW_NO_RIPPLE

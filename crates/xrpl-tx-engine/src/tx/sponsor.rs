@@ -2470,8 +2470,7 @@ mod tests {
 
         let sponsor = AccountId([210u8; 20]);
         let sponsee = AccountId([211u8; 20]);
-        let rules_with_fix =
-            Rules::from_ids([feature_ids::SPONSOR, feature_ids::FIX_CLEANUP3_2_0]);
+        let rules_with_fix = Rules::from_ids([feature_ids::SPONSOR, feature_ids::FIX_CLEANUP3_2_0]);
         let rules_without_fix = Rules::from_ids([feature_ids::SPONSOR]);
         let oversized = STAmount::Xrp {
             drops: 100_000_000_000_000_001,
@@ -2516,7 +2515,10 @@ mod tests {
                 network_id: None,
                 parent_batch_id: None,
             };
-            assert_eq!(run_preflight(&SponsorshipSet, &ctx_without), TER::TesSuccess);
+            assert_eq!(
+                run_preflight(&SponsorshipSet, &ctx_without),
+                TER::TesSuccess
+            );
         }
     }
 }

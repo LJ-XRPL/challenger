@@ -32,8 +32,7 @@ use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transac
 use crate::tx::amm_math::{
     adjust_amounts_by_lp_tokens, adjust_asset_in_by_tokens, adjust_asset_out_by_tokens,
     adjust_frac_by_tokens, adjust_lp_tokens, adjust_single_amount_by_lp_tokens, amm_asset_in,
-    amm_asset_out,
-    amm_auction_effective_bid_price, amm_auction_time_slot, amm_lp_tokens,
+    amm_asset_out, amm_auction_effective_bid_price, amm_auction_time_slot, amm_lp_tokens,
     check_amm_precision_loss, fee_mult, fee_mult_half, get_fee, get_rounded_asset,
     get_rounded_asset_cb, get_rounded_lp_tokens, get_rounded_lp_tokens_cb, lp_token_currency,
     lp_token_issue, lp_tokens_in, lp_tokens_out, pseudo_account_address, solve_quadratic_eq,
@@ -1112,8 +1111,11 @@ pub(super) mod test_helpers {
                 10,
             );
             pay.set_account(sf::DESTINATION, holder.id).unwrap();
-            pay.set_amount(sf::AMOUNT, STAmount::iou(amount, 0, cur, issuer.id).unwrap())
-                .unwrap();
+            pay.set_amount(
+                sf::AMOUNT,
+                STAmount::iou(amount, 0, cur, issuer.id).unwrap(),
+            )
+            .unwrap();
             assert_eq!(sign_and_apply(view, pay, issuer), TER::TesSuccess);
         }
     }
@@ -1188,7 +1190,12 @@ mod tests {
         );
 
         // Bob creates an empty (zero-balance) LP trust line to the AMM.
-        let mut ts = base_tx(TransactionType::TrustSet, bob.id, next_seq(&view, &bob.id), 10);
+        let mut ts = base_tx(
+            TransactionType::TrustSet,
+            bob.id,
+            next_seq(&view, &bob.id),
+            10,
+        );
         ts.set_amount(
             sf::LIMIT_AMOUNT,
             STAmount::iou(1_000, 0, lp_cur, amm_acct).unwrap(),
@@ -1214,7 +1221,10 @@ mod tests {
         for page_idx in 0u64..11 {
             let mut dir_node = STObject::new();
             dir_node
-                .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::DirectoryNode.as_u16())
+                .set_u16(
+                    sf::LEDGER_ENTRY_TYPE,
+                    LedgerEntryType::DirectoryNode.as_u16(),
+                )
                 .unwrap();
             dir_node.set_vector256(sf::INDEXES, Vec::new()).unwrap();
             if page_idx < 10 {
@@ -1271,8 +1281,14 @@ mod tests {
         create_tx.set_amount(sf::AMOUNT, oversized).unwrap();
         create_tx.set_amount(sf::AMOUNT2, usd_amt).unwrap();
         create_tx.set_u16(sf::TRADING_FEE, 100).unwrap();
-        assert_eq!(pf(&create_tx, &AMMCreate, &rules_with_fix), TER::TemBadAmount);
-        assert_eq!(pf(&create_tx, &AMMCreate, &rules_without_fix), TER::TesSuccess);
+        assert_eq!(
+            pf(&create_tx, &AMMCreate, &rules_with_fix),
+            TER::TemBadAmount
+        );
+        assert_eq!(
+            pf(&create_tx, &AMMCreate, &rules_without_fix),
+            TER::TesSuccess
+        );
 
         // AMMDeposit with oversized XRP Amount / EPrice
         let mut dep_tx = base_tx(TransactionType::AMMDeposit, acct(111).id, 1, 10);
@@ -1285,7 +1301,10 @@ mod tests {
             .unwrap();
         dep_tx.set_amount(sf::E_PRICE, oversized).unwrap();
         assert_eq!(pf(&dep_tx, &AMMDeposit, &rules_with_fix), TER::TemBadAmount);
-        assert_eq!(pf(&dep_tx, &AMMDeposit, &rules_without_fix), TER::TesSuccess);
+        assert_eq!(
+            pf(&dep_tx, &AMMDeposit, &rules_without_fix),
+            TER::TesSuccess
+        );
 
         // AMMWithdraw with oversized XRP Amount
         let mut wd_tx = base_tx(TransactionType::AMMWithdraw, acct(111).id, 1, 10);
@@ -1295,6 +1314,9 @@ mod tests {
         wd_tx.set_issue(sf::ASSET2, usd_issue).unwrap();
         wd_tx.set_amount(sf::AMOUNT, oversized).unwrap();
         assert_eq!(pf(&wd_tx, &AMMWithdraw, &rules_with_fix), TER::TemBadAmount);
-        assert_eq!(pf(&wd_tx, &AMMWithdraw, &rules_without_fix), TER::TesSuccess);
+        assert_eq!(
+            pf(&wd_tx, &AMMWithdraw, &rules_without_fix),
+            TER::TesSuccess
+        );
     }
 }

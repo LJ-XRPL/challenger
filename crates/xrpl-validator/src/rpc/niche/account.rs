@@ -240,48 +240,54 @@ pub(super) fn account_currencies_with_limit(
     let mut recv = BTreeSet::new();
     let mut send = BTreeSet::new();
     let mut scanned = 0usize;
-    super::gateway_balances::dir_for_each_uncached(view, &Keylet::owner_dir(&account), |_key, sle| {
-        scanned += 1;
-        if scanned > max_scan_entries {
-            return Ok(false);
-        }
-        if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::RippleState as u16) {
-            if let (Some(low_lim), Some(high_lim), Some(bal)) = (
-                sle.get_amount(&sf::LOW_LIMIT),
-                sle.get_amount(&sf::HIGH_LIMIT),
-                sle.get_amount(&sf::BALANCE),
-            ) {
-                if let (
-                    Issue::Iou {
-                        issuer: low_acct, ..
-                    },
-                    Issue::Iou {
-                        issuer: high_acct, ..
-                    },
-                    Some(cur),
-                ) = (low_lim.issue(), high_lim.issue(), bal.currency())
-                {
-                    if cur != Currency::XRP {
-                        let (my_bal, my_lim, peer_lim) = if low_acct == account {
-                            (bal, low_lim, high_lim)
-                        } else if high_acct == account {
-                            (bal.neg(), high_lim, low_lim)
-                        } else {
-                            return Ok(true);
-                        };
-                        let cur_s = cur.to_string();
-                        if cmp_iou_magnitude(&my_bal, &my_lim) == std::cmp::Ordering::Less {
-                            recv.insert(cur_s.clone());
-                        }
-                        if cmp_iou_magnitude(&my_bal.neg(), &peer_lim) == std::cmp::Ordering::Less {
-                            send.insert(cur_s);
+    super::gateway_balances::dir_for_each_uncached(
+        view,
+        &Keylet::owner_dir(&account),
+        |_key, sle| {
+            scanned += 1;
+            if scanned > max_scan_entries {
+                return Ok(false);
+            }
+            if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::RippleState as u16) {
+                if let (Some(low_lim), Some(high_lim), Some(bal)) = (
+                    sle.get_amount(&sf::LOW_LIMIT),
+                    sle.get_amount(&sf::HIGH_LIMIT),
+                    sle.get_amount(&sf::BALANCE),
+                ) {
+                    if let (
+                        Issue::Iou {
+                            issuer: low_acct, ..
+                        },
+                        Issue::Iou {
+                            issuer: high_acct, ..
+                        },
+                        Some(cur),
+                    ) = (low_lim.issue(), high_lim.issue(), bal.currency())
+                    {
+                        if cur != Currency::XRP {
+                            let (my_bal, my_lim, peer_lim) = if low_acct == account {
+                                (bal, low_lim, high_lim)
+                            } else if high_acct == account {
+                                (bal.neg(), high_lim, low_lim)
+                            } else {
+                                return Ok(true);
+                            };
+                            let cur_s = cur.to_string();
+                            if cmp_iou_magnitude(&my_bal, &my_lim) == std::cmp::Ordering::Less {
+                                recv.insert(cur_s.clone());
+                            }
+                            if cmp_iou_magnitude(&my_bal.neg(), &peer_lim)
+                                == std::cmp::Ordering::Less
+                            {
+                                send.insert(cur_s);
+                            }
                         }
                     }
                 }
             }
-        }
-        Ok(true)
-    })
+            Ok(true)
+        },
+    )
     .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?;
 
     if scanned > max_scan_entries {

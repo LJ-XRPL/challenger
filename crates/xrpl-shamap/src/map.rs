@@ -1120,7 +1120,10 @@ mod tests {
         syncing.set_immutable();
         let mut snap = syncing.snapshot();
         assert!(!snap.is_complete());
-        assert_eq!(snap.missing_nodes(1), vec![(SHAMapNodeID::root(), expected)]);
+        assert_eq!(
+            snap.missing_nodes(1),
+            vec![(SHAMapNodeID::root(), expected)]
+        );
         assert!(matches!(
             snap.insert([0x11u8; 32], vec![1]),
             Err(SHAMapError::InvalidState(_))

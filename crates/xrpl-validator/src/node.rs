@@ -1987,6 +1987,12 @@ impl NodeRuntime {
                 let max_open = self.effective_max_open_txs();
                 let max_bytes = self.effective_max_tx_pool_bytes();
                 if self.deferred_txs.len() >= max_open || self.deferred_txs_bytes >= max_bytes {
+                    for tx_msg in &slice {
+                        let id = tx_msg.transaction_id();
+                        if !self.seen_txs.contains(&id) {
+                            self.overlay.unmark_tx_seen(id.0);
+                        }
+                    }
                     return;
                 }
                 let mut projected_count = self.deferred_txs.len();
@@ -2006,6 +2012,7 @@ impl NodeRuntime {
                         if projected_count >= max_open
                             || projected_bytes.saturating_add(raw_len) > max_bytes
                         {
+                            self.overlay.unmark_tx_seen(tx_id.0);
                             return None;
                         }
                         projected_count = projected_count.saturating_add(1);
@@ -2017,7 +2024,7 @@ impl NodeRuntime {
                     use rayon::prelude::*;
                     enum PreverifyOutcome {
                         Verified(Hash256, TMTransaction, xrpl_codec::STObject, ApplyFlags),
-                        Shed,
+                        Shed(Hash256),
                         Bad,
                     }
                     let rules = self.open_view.rules().clone();
@@ -2036,7 +2043,7 @@ impl NodeRuntime {
                                 if !is_open {
                                     let (acct, seq_proxy) = tx_account_seq(&tx_obj);
                                     if deferred_slots.contains_key(&(acct, seq_proxy)) {
-                                        return PreverifyOutcome::Shed;
+                                        return PreverifyOutcome::Shed(tx_id);
                                     }
                                 }
                                 if !xrpl_tx_engine::check_preflight_signatures(
@@ -2064,7 +2071,9 @@ impl NodeRuntime {
                             PreverifyOutcome::Verified(tx_id, tx_msg, tx_obj, flags) => {
                                 verified.push((tx_id, tx_msg, tx_obj, flags));
                             }
-                            PreverifyOutcome::Shed => {}
+                            PreverifyOutcome::Shed(tx_id) => {
+                                self.overlay.unmark_tx_seen(tx_id.0);
+                            }
                             PreverifyOutcome::Bad => {
                                 bad_count = bad_count.saturating_add(1);
                             }
@@ -2650,9 +2659,11 @@ impl NodeRuntime {
         let is_open = self.engine.phase() == ConsensusPhase::Open;
         let (acct, seq_proxy) = tx_account_seq(&tx_obj);
         if !self.can_insert_deferred_tx(&tx_id, tx_msg.raw_transaction.len()) {
+            self.overlay.unmark_tx_seen(tx_id.0);
             return;
         }
         if !is_open && self.deferred_slots.contains_key(&(acct, seq_proxy)) {
+            self.overlay.unmark_tx_seen(tx_id.0);
             return;
         }
 
@@ -2663,7 +2674,9 @@ impl NodeRuntime {
                 self.remove_held_tx(&tx_id);
             }
             Ok(r) if r.ter.is_ter_retry() => {
-                self.insert_held_tx_if_absent(tx_id, tx_msg.raw_transaction, 6);
+                if !self.insert_held_tx_if_absent(tx_id, tx_msg.raw_transaction, 6) {
+                    self.overlay.unmark_tx_seen(tx_id.0);
+                }
                 return;
             }
             Ok(r)
@@ -2702,6 +2715,8 @@ impl NodeRuntime {
             }
         }
         if !self.insert_deferred_tx(tx_id, tx_msg.raw_transaction.clone(), acct, seq_proxy) {
+            self.seen_txs.remove(&tx_id);
+            self.overlay.unmark_tx_seen(tx_id.0);
             return;
         }
         if self.should_admit_into_current_open_round() {
@@ -3474,9 +3489,9 @@ impl NodeRuntime {
         }
         let now_s = self.now_s();
         for item in promoted {
-            let (sent, announced) = self
+            let outcome = self
                 .overlay
-                .relay_transaction_with_short_ids(
+                .relay_transaction_outcome(
                     None,
                     TMTransaction {
                         raw_transaction: item.raw_tx,
@@ -3486,8 +3501,10 @@ impl NodeRuntime {
                     },
                 )
                 .await;
-            self.inc_tx("mtTRANSACTION", sent as u64);
-            if item.is_deferred_rebroadcast && (sent > 0 || announced > 0) {
+            self.inc_tx("mtTRANSACTION", outcome.sent as u64);
+            if item.is_deferred_rebroadcast
+                && (outcome.sent > 0 || outcome.announced > 0 || outcome.all_peers_already_have)
+            {
                 self.rebroadcasted_txs.insert(item.tx_id);
                 if let Some(entry) = self.deferred_txs.get_mut(&item.tx_id) {
                     entry.rebroadcasted = true;
@@ -5545,7 +5562,6 @@ mod tests {
 
         peer.shutdown().await;
         rt.overlay.shutdown().await;
-        let _ = std::fs::remove_dir_all(db_dir);
     }
 
     #[tokio::test]
@@ -6856,7 +6872,6 @@ mod tests {
 
         peer.shutdown().await;
         rt.overlay.shutdown().await;
-        let _ = std::fs::remove_dir_all(db_dir);
     }
 
     #[tokio::test]
@@ -7312,6 +7327,427 @@ mod tests {
         rt.pending_tx_cutover_ms = 120;
         let _ = rt.sync_open_view_to_engine();
         assert_eq!(rt.effective_tx_cutover_ms, 95);
+        rt.overlay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn deferred_capacity_and_slot_drops_unmark_wire_dedup_filter() {
+        let mut rt = build_test_runtime(false).await;
+
+        // Connect two peers (peer A and peer B) to the validator's overlay.
+        let (pk_a, sk_a) = Seed::from_passphrase("cap-drop-peer-a")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let mut cfg_a = OverlayConfig::new(pk_a, sk_a, "127.0.0.1:0".parse().unwrap());
+        cfg_a.shared_cookie = Some(Hash256(sha512_half(b"XRPL-PLAIN-TCP")));
+        cfg_a.txrr2_enabled = false;
+        let (peer_a, mut rx_a) = OverlayManager::start(cfg_a).await.unwrap();
+
+        let (pk_b, sk_b) = Seed::from_passphrase("cap-drop-peer-b")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let mut cfg_b = OverlayConfig::new(pk_b, sk_b, "127.0.0.1:0".parse().unwrap());
+        cfg_b.shared_cookie = Some(Hash256(sha512_half(b"XRPL-PLAIN-TCP")));
+        cfg_b.txrr2_enabled = false;
+        let (peer_b, mut rx_b) = OverlayManager::start(cfg_b).await.unwrap();
+
+        let a_to_node = peer_a.connect(rt.overlay.local_addr()).await.unwrap();
+        let b_to_node = peer_b.connect(rt.overlay.local_addr()).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(3), rx_a.recv())
+            .await
+            .expect("peer A connected");
+        let _ = tokio::time::timeout(Duration::from_secs(3), rx_b.recv())
+            .await
+            .expect("peer B connected");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while rt.overlay.peer_count().await < 2 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(rt.overlay.peer_count().await, 2);
+
+        // Case A: Fill deferred_txs to MAX_OPEN_TXS so handle_inbound_transaction drops tx T.
+        for i in 0..MAX_OPEN_TXS {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+            let mut acct = [0u8; 20];
+            acct[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+            assert!(rt.insert_deferred_tx(
+                Hash256(id),
+                vec![0xAA; 16],
+                AccountId(acct),
+                SeqProxy::seq(1),
+            ));
+        }
+        assert_eq!(rt.deferred_txs.len(), MAX_OPEN_TXS);
+
+        let dst = Seed::from_passphrase("dst-cap-drop")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id();
+        let (tx_id, raw_tx) = make_signed_payment("masterpassphrase", dst, 20_000_000, 1);
+        let tm_tx = TMTransaction {
+            raw_transaction: raw_tx.clone(),
+            status: TransactionStatus::TsNew,
+            receive_timestamp: None,
+            deferred: None,
+        };
+        peer_a
+            .send_to(a_to_node, &PeerMessage::Transaction(tm_tx.clone()))
+            .await
+            .unwrap();
+
+        let ev_a = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), rt.overlay_rx.recv())
+                .await
+                .expect("timeout waiting for tx from peer A")
+                .expect("overlay closed");
+            if matches!(
+                ev,
+                OverlayEvent::Message {
+                    message: PeerMessage::Transaction(_),
+                    ..
+                }
+            ) {
+                break ev;
+            }
+        };
+        rt.handle_overlay_event(ev_a).await;
+        assert!(
+            !rt.deferred_txs.contains_key(&tx_id),
+            "tx must be dropped when deferred_txs is full"
+        );
+
+        // Free capacity and have peer B relay T: wire dedup must have been unmarked.
+        rt.clear_deferred_txs();
+        peer_b
+            .send_to(b_to_node, &PeerMessage::Transaction(tm_tx))
+            .await
+            .unwrap();
+
+        let ev_b = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), rt.overlay_rx.recv())
+                .await
+                .expect("tx from peer B must not be suppressed by TxDedupFilter")
+                .expect("overlay closed");
+            if matches!(
+                ev,
+                OverlayEvent::Message {
+                    message: PeerMessage::Transaction(_),
+                    ..
+                }
+            ) {
+                break ev;
+            }
+        };
+        rt.handle_overlay_event(ev_b).await;
+        assert!(
+            rt.deferred_txs.contains_key(&tx_id),
+            "tx from peer B must be admitted to deferred_txs after capacity frees up"
+        );
+
+        // Case B: Non-open slot collision drops tx T2 and unmarks wire dedup.
+        let (tx2_id, raw_tx2) = make_signed_payment("masterpassphrase", dst, 20_000_000, 2);
+        let tx2_obj = xrpl_codec::deserialize(&raw_tx2).unwrap();
+        let (acct2, seq2) = tx_account_seq(&tx2_obj);
+        let tm_tx2 = TMTransaction {
+            raw_transaction: raw_tx2,
+            status: TransactionStatus::TsNew,
+            receive_timestamp: None,
+            deferred: None,
+        };
+        // Move engine out of Open phase and occupy (acct2, seq2) with a placeholder.
+        let _ = rt.engine.timer_entry(ripple_epoch_now_u32() + 20, 20_000);
+        assert!(!matches!(rt.engine.phase(), ConsensusPhase::Open));
+        let placeholder_id = Hash256([0xEE; 32]);
+        assert!(rt.insert_deferred_tx(placeholder_id, vec![0xBB; 16], acct2, seq2));
+
+        peer_a
+            .send_to(a_to_node, &PeerMessage::Transaction(tm_tx2.clone()))
+            .await
+            .unwrap();
+        let ev2_a = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), rt.overlay_rx.recv())
+                .await
+                .expect("timeout waiting for tx2 from peer A")
+                .expect("overlay closed");
+            if matches!(
+                ev,
+                OverlayEvent::Message {
+                    message: PeerMessage::Transaction(_),
+                    ..
+                }
+            ) {
+                break ev;
+            }
+        };
+        rt.handle_overlay_event(ev2_a).await;
+        assert!(!rt.deferred_txs.contains_key(&tx2_id));
+
+        // Remove placeholder occupying the slot and have peer B relay T2.
+        rt.remove_deferred_tx(&placeholder_id);
+        peer_b
+            .send_to(b_to_node, &PeerMessage::Transaction(tm_tx2.clone()))
+            .await
+            .unwrap();
+        let ev2_b = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), rt.overlay_rx.recv())
+                .await
+                .expect("tx2 from peer B must not be suppressed by TxDedupFilter")
+                .expect("overlay closed");
+            if matches!(
+                ev,
+                OverlayEvent::Message {
+                    message: PeerMessage::Transaction(_),
+                    ..
+                }
+            ) {
+                break ev;
+            }
+        };
+        rt.handle_overlay_event(ev2_b).await;
+        assert!(
+            rt.deferred_txs.contains_key(&tx2_id),
+            "tx2 from peer B must be admitted after slot frees up"
+        );
+        assert!(
+            rt.seen_txs.contains(&tx2_id),
+            "admitted tx2 must be tracked in seen_txs"
+        );
+
+        // Case C: Full-pool early return in PeerMessage::Transactions must NOT unmark wire dedup
+        // for a tx already in seen_txs.
+        let mut fill_idx = 10_000u64;
+        while rt.deferred_txs.len() < MAX_OPEN_TXS {
+            fill_idx += 1;
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&fill_idx.to_le_bytes());
+            let mut acct = [0u8; 20];
+            acct[..8].copy_from_slice(&fill_idx.to_le_bytes());
+            let _ = rt.insert_deferred_tx(
+                Hash256(id),
+                vec![0xCC; 16],
+                AccountId(acct),
+                SeqProxy::seq(1),
+            );
+        }
+        rt.handle_overlay_event(OverlayEvent::Message {
+            peer_id: xrpl_overlay::PeerId(99),
+            public_key: pk_a,
+            message: PeerMessage::Transactions(xrpl_overlay::TMTransactions {
+                transactions: vec![tm_tx2.clone()],
+            }),
+        })
+        .await;
+
+        // Send tx2 followed by a fresh sentinel tx3 from peer A: tx2 must remain suppressed by
+        // TxDedupFilter, so the first PeerMessage::Transaction received by rt must be tx3.
+        let (tx3_id, raw_tx3) = make_signed_payment("masterpassphrase", dst, 20_000_000, 3);
+        let tm_tx3 = TMTransaction {
+            raw_transaction: raw_tx3,
+            status: TransactionStatus::TsNew,
+            receive_timestamp: None,
+            deferred: None,
+        };
+        peer_a
+            .send_to(a_to_node, &PeerMessage::Transaction(tm_tx2))
+            .await
+            .unwrap();
+        peer_a
+            .send_to(a_to_node, &PeerMessage::Transaction(tm_tx3))
+            .await
+            .unwrap();
+        let first_tx_id = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), rt.overlay_rx.recv())
+                .await
+                .expect("sentinel tx3 from peer A must arrive")
+                .expect("overlay closed");
+            if let OverlayEvent::Message {
+                message: PeerMessage::Transaction(tx_msg),
+                ..
+            } = ev
+            {
+                break tx_msg.transaction_id();
+            }
+        };
+        assert_eq!(
+            first_tx_id, tx3_id,
+            "already-seen tx2 must NOT be unmarked when a full-pool PeerMessage::Transactions batch is shed"
+        );
+
+        peer_a.shutdown().await;
+        peer_b.shutdown().await;
+        rt.overlay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn known_deferred_rebroadcasts_do_not_starve_unrelayed_txs() {
+        let mut rt = build_test_runtime(false).await;
+
+        // Connect one peer (non-txrr2) to the validator's overlay.
+        let (pk_p, sk_p) = Seed::from_passphrase("rebroadcast-starve-peer")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let mut cfg_p = OverlayConfig::new(pk_p, sk_p, "127.0.0.1:0".parse().unwrap());
+        cfg_p.shared_cookie = Some(Hash256(sha512_half(b"XRPL-PLAIN-TCP")));
+        cfg_p.txrr2_enabled = false;
+        let (peer, mut peer_rx) = OverlayManager::start(cfg_p).await.unwrap();
+        let p_to_node = peer.connect(rt.overlay.local_addr()).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(3), peer_rx.recv())
+            .await
+            .expect("peer connected");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while rt.overlay.peer_count().await == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(rt.overlay.peer_count().await, 1);
+
+        let dst = Seed::from_passphrase("dst-rebroadcast-starve")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id();
+
+        // Send 2 low-sorting sequential payments (seq 1..=2) from `peer` so TxDedupFilter
+        // marks `peer` as already holding both. We then cap each ledger's remaining
+        // deferred_rebroadcast_budget to 2 so these 2 known txs fill the entire budget if
+        // they are not marked completed after `all_peers_already_have`.
+        const KNOWN_COUNT: usize = 2;
+        let mut known_ids = Vec::with_capacity(KNOWN_COUNT);
+        let mut batch_txs = Vec::with_capacity(KNOWN_COUNT);
+        for seq in 1..=(KNOWN_COUNT as u32) {
+            let (id, raw) = make_signed_payment("masterpassphrase", dst, 20_000_000, seq);
+            known_ids.push(id);
+            batch_txs.push(TMTransaction {
+                raw_transaction: raw,
+                status: TransactionStatus::TsNew,
+                receive_timestamp: None,
+                deferred: None,
+            });
+        }
+        peer.send_to(
+            p_to_node,
+            &PeerMessage::Transactions(xrpl_overlay::messages::TMTransactions {
+                transactions: batch_txs,
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Admit both known transactions from peer through the overlay event handler.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while rt.deferred_txs.len() < KNOWN_COUNT && tokio::time::Instant::now() < deadline {
+            if let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_millis(200), rt.overlay_rx.recv()).await
+            {
+                rt.handle_overlay_event(ev).await;
+            }
+            while let Some(ev) = rt.bulk_overlay_queue.pop_front() {
+                rt.handle_overlay_event(ev).await;
+            }
+        }
+        assert_eq!(rt.deferred_txs.len(), KNOWN_COUNT);
+
+        // Defer one higher-sorting transaction (seq 3) that `peer` does NOT hold.
+        let (unseen_id, unseen_raw) = make_signed_payment(
+            "masterpassphrase",
+            dst,
+            20_000_000,
+            (KNOWN_COUNT + 1) as u32,
+        );
+        let unseen_obj = xrpl_codec::deserialize(&unseen_raw).unwrap();
+        let (unseen_acct, unseen_seq) = tx_account_seq(&unseen_obj);
+        assert!(rt.insert_deferred_tx(unseen_id, unseen_raw, unseen_acct, unseen_seq));
+
+        // Advance past DEFERRED_TX_REBROADCAST_AGE (2) and two more ledgers (< TTL 8),
+        // leaving only KNOWN_COUNT rebroadcast budget slots per ledger.
+        let mut now_s = rt.now_s();
+        for close_idx in 1..=(DEFERRED_TX_REBROADCAST_AGE + 2) {
+            let prev = rt.engine.prev_ledger().clone();
+            let req = CloseLedgerRequest {
+                parent_header: prev.clone(),
+                tx_set: TxSet::new(),
+                ordered_txs: Vec::new(),
+                close_time: prev.close_time.saturating_add(10),
+                close_time_agreed: true,
+                close_time_resolution: 10,
+                consensus_fail: false,
+            };
+            let closed = rt
+                .ledger_mgr
+                .close_ledger_with_outcome(&req)
+                .unwrap()
+                .header;
+            let closed_seq = closed.ledger_seq;
+            rt.engine.start_round(
+                now_s,
+                u64::from(close_idx) * 1_000,
+                closed.hash256(),
+                closed,
+                &[],
+                true,
+            );
+            now_s += 10;
+            // Pre-charge budget so only KNOWN_COUNT slots remain for this ledger.
+            rt.deferred_rebroadcast_budget = (
+                closed_seq,
+                MAX_DEFERRED_REBROADCAST_PER_LEDGER - KNOWN_COUNT,
+            );
+            let promoted = rt.sync_open_view_to_engine();
+            if close_idx == DEFERRED_TX_REBROADCAST_AGE {
+                assert_eq!(promoted.len(), KNOWN_COUNT);
+                assert!(promoted.iter().all(|p| known_ids.contains(&p.tx_id)));
+            } else if close_idx == DEFERRED_TX_REBROADCAST_AGE + 1 {
+                assert_eq!(
+                    promoted.len(),
+                    1,
+                    "known txs must not be promoted again; only the unseen tx should be promoted"
+                );
+                assert_eq!(promoted[0].tx_id, unseen_id);
+            } else if close_idx == DEFERRED_TX_REBROADCAST_AGE + 2 {
+                assert!(
+                    promoted.is_empty(),
+                    "neither known nor already-relayed txs should be promoted again"
+                );
+            }
+            rt.broadcast_promoted_txs(promoted).await;
+        }
+
+        for id in &known_ids {
+            assert!(
+                rt.deferred_txs[id].rebroadcasted,
+                "known tx must be marked completed once all connected peers already hold it"
+            );
+        }
+        assert!(rt.deferred_txs[&unseen_id].rebroadcasted);
+
+        // Confirm `peer` actually received the unseen transaction before TTL expiry.
+        let received = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), peer_rx.recv())
+                .await
+                .expect("peer should receive the unseen deferred transaction")
+                .expect("peer overlay closed");
+            match ev {
+                OverlayEvent::Message {
+                    message: PeerMessage::Transaction(tx),
+                    ..
+                } if tx.transaction_id() == unseen_id => break true,
+                OverlayEvent::Message {
+                    message: PeerMessage::Transactions(batch),
+                    ..
+                } if batch
+                    .transactions
+                    .iter()
+                    .any(|tx| tx.transaction_id() == unseen_id) =>
+                {
+                    break true;
+                }
+                _ => {}
+            }
+        };
+        assert!(received);
+
+        peer.shutdown().await;
         rt.overlay.shutdown().await;
     }
 }

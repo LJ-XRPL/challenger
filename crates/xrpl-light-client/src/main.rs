@@ -816,11 +816,8 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let mut overlay_cfg = OverlayConfig::new(
-        pub_key,
-        priv_key,
-        SocketAddr::from(([127, 0, 0, 1], 0)),
-    );
+    let mut overlay_cfg =
+        OverlayConfig::new(pub_key, priv_key, SocketAddr::from(([127, 0, 0, 1], 0)));
     overlay_cfg.network_id = config.network.network_id();
     overlay_cfg.transport_mode = TransportMode::Tls;
     overlay_cfg.max_peers = config.max_peers;
@@ -898,35 +895,33 @@ async fn main() {
         tokio::spawn(async move {
             let mut consecutive_failures: u32 = 0;
             loop {
-                let succeeded = match xrpl_overlay::http::fetch_https_body(
-                    &st.config.unl_url,
-                    MAX_UNL_BYTES,
-                )
-                .await
-                {
-                    Ok(body) => {
-                        let now = ripple_epoch_now();
-                        match st.verifier.write().await.ingest_unl(&body, now) {
-                            Ok(summary) => {
-                                info!(
-                                    seq = summary.sequence,
-                                    validators = summary.validator_count,
-                                    quorum = summary.quorum_required,
-                                    "verified signed UNL locally"
-                                );
-                                true
-                            }
-                            Err(e) => {
-                                warn!(error = %e, "UNL cryptographic verification failed");
-                                false
+                let succeeded =
+                    match xrpl_overlay::http::fetch_https_body(&st.config.unl_url, MAX_UNL_BYTES)
+                        .await
+                    {
+                        Ok(body) => {
+                            let now = ripple_epoch_now();
+                            match st.verifier.write().await.ingest_unl(&body, now) {
+                                Ok(summary) => {
+                                    info!(
+                                        seq = summary.sequence,
+                                        validators = summary.validator_count,
+                                        quorum = summary.quorum_required,
+                                        "verified signed UNL locally"
+                                    );
+                                    true
+                                }
+                                Err(e) => {
+                                    warn!(error = %e, "UNL cryptographic verification failed");
+                                    false
+                                }
                             }
                         }
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "failed to fetch UNL");
-                        false
-                    }
-                };
+                        Err(e) => {
+                            warn!(error = %e, "failed to fetch UNL");
+                            false
+                        }
+                    };
                 let unl_count = st.verifier.read().await.unl_count();
                 if succeeded && unl_count > 0 {
                     consecutive_failures = 0;
