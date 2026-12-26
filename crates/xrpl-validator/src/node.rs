@@ -261,9 +261,11 @@ impl ValidatorNode {
             cfg.peers_max_inbound
         };
         overlay_cfg.tx_relay_fanout = 0;
-        // On sub-second consensus networks (<1s target block time), disable pull-based
-        // `txrr2=1` (20ms linger + 1 extra RTT = ~200ms across continents) and use 2ms
-        // micro-batched push (`TMTransactions`) so bursts reach all validators in 0.5 RTT.
+        // On sub-second consensus networks (<1s target block time), keep `txrr2=1` enabled
+        // (with 4ms short-ID linger and high-TPS frame/cache caps in `xrpl-overlay`): up to
+        // `TXRR2_EAGER_PUSH_K` (4: 2 lowest-RTT + 2 hash-rotated) peers receive 0.5-RTT
+        // micro-batched push (`TMTransactions` + `txzstd=1`), while larger meshes (5..N peers)
+        // automatically get 8-byte `TMHaveShortTxs` duplicate suppression.
         let is_subsecond = cfg.consensus_parms_override.as_ref().is_some_and(|p| {
             p.ledger_idle_interval_ms
                 .min(p.ledger_min_close_ms)
@@ -272,8 +274,9 @@ impl ValidatorNode {
         });
         if is_subsecond {
             ledger_mgr.set_tx_set_node_cache_cap(32_768);
-            overlay_cfg.txrr2_enabled = false;
+            overlay_cfg.txrr2_enabled = true;
             overlay_cfg.tx_batch_linger = Duration::from_millis(2);
+            overlay_cfg.ping_interval = Duration::from_secs(5);
             overlay_cfg.max_tx_admit_per_sec = 16_384;
             overlay_cfg.write_queue_capacity = overlay_cfg.write_queue_capacity.max(512);
             overlay_cfg.write_queue_max_bytes =
@@ -489,6 +492,17 @@ impl ValidatorNode {
                 MAX_BULK_OVERLAY_QUEUE_BYTES,
             )
         };
+        let compaction_check_interval =
+            next_compaction_check_interval(cfg.resolved_node_db_path.to_string_lossy().as_bytes());
+        let init_parms = cfg.effective_consensus_parms();
+        let init_open_floor = init_parms
+            .ledger_idle_interval_ms
+            .min(init_parms.ledger_min_close_ms);
+        let effective_tx_cutover_ms = compute_adaptive_tx_cutover_ms(
+            init_parms.tx_cutover_before_close_ms,
+            init_open_floor,
+            &[],
+        );
         let state = NodeRuntime {
             tx_queue,
             cfg,
@@ -542,7 +556,11 @@ impl ValidatorNode {
             close_rx,
             close_in_flight: false,
             last_compaction_check: Instant::now(),
+            compaction_check_interval,
             compaction_in_flight: false,
+            effective_tx_cutover_ms,
+            pending_tx_cutover_ms: effective_tx_cutover_ms,
+            last_cutover_refresh: Instant::now(),
             overlay,
             overlay_rx,
             consensus_overlay_queue: BoundedEventQueue::new(
@@ -799,7 +817,11 @@ pub(crate) struct NodeRuntime {
     close_rx: mpsc::Receiver<CompletedLedgerClose>,
     close_in_flight: bool,
     last_compaction_check: Instant,
+    compaction_check_interval: Duration,
     compaction_in_flight: bool,
+    effective_tx_cutover_ms: u64,
+    pending_tx_cutover_ms: u64,
+    last_cutover_refresh: Instant,
     pub(crate) overlay: OverlayHandle,
     overlay_rx: OverlayEventReceiver,
     consensus_overlay_queue: BoundedEventQueue,
@@ -852,6 +874,71 @@ const BAD_TX_DISCONNECT_THRESHOLD: u32 = 32;
 const ENDPOINTS_GOSSIP_INTERVAL_S: u64 = 60;
 /// Periodic check interval for automatic background Bonneville segment compaction.
 const BONNEVILLE_COMPACTION_CHECK_INTERVAL_S: u64 = 300;
+/// Maximum random/per-node jitter (seconds) added to Bonneville compaction checks so
+/// simultaneously-booted validators do not run compaction checkpoints in lockstep.
+const BONNEVILLE_COMPACTION_JITTER_MAX_S: u64 = 120;
+/// Refresh interval for adaptive RTT-aware `tx_cutover_before_close_ms` tuning.
+const ADAPTIVE_CUTOVER_REFRESH_INTERVAL_S: u64 = 2;
+/// Minimum live open-ledger admission runway preserved when computing adaptive cutover (`45 ms`).
+const ADAPTIVE_CUTOVER_MIN_OPEN_RUNWAY_MS: u64 = 45;
+/// Upper bound applied to each smoothed peer RTT sample (ms) so a single delayed pong cannot
+/// disproportionately skew the adaptive cutover calculation.
+const ADAPTIVE_CUTOVER_MAX_RTT_SAMPLE_MS: u64 = 1_000;
+
+fn next_compaction_check_interval(salt: &[u8]) -> Duration {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos() as u64);
+    let mut mix = nanos ^ (u64::from(std::process::id()).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    for &b in salt {
+        mix = mix.wrapping_mul(0x1000_0000_01B3) ^ u64::from(b);
+    }
+    let jitter_s = mix % BONNEVILLE_COMPACTION_JITTER_MAX_S;
+    Duration::from_secs(BONNEVILLE_COMPACTION_CHECK_INTERVAL_S + jitter_s)
+}
+
+/// Computes the adaptive pre-close transaction cutover window from measured peer RTTs.
+///
+/// Uses the 80% BFT quorum RTT across `n` sampled remote peers (`n + 1` validators including
+/// self): `quorum_peers = ceil(0.8 * (n + 1)) - 1`, selecting the `quorum_peers`-th fastest
+/// peer so a single slow or adversarial peer in a 5-validator mesh (`n = 4`, index `2`) cannot
+/// inflate the cutover.
+///
+/// The result is clamped to `[configured_cutover_ms.min(max_safe), max_safe]` where
+/// `max_safe = open_floor_ms.saturating_sub(ADAPTIVE_CUTOVER_MIN_OPEN_RUNWAY_MS)`:
+/// - Preserves at least `45 ms` of live open-ledger admission runway (or `0` cutover when
+///   `open_floor_ms <= 45 ms`).
+/// - Never drops below the operator's `configured_cutover_ms` floor (preventing low-RTT
+///   peers from downgrading the safety margin), while scaling up automatically when WAN
+///   quorum RTT increases.
+/// - Returns `0` when `configured_cutover_ms == 0` (Mainnet default: cutover disabled).
+pub(crate) fn compute_adaptive_tx_cutover_ms(
+    configured_cutover_ms: u64,
+    open_floor_ms: u64,
+    peer_rtts_ms: &[u64],
+) -> u64 {
+    if configured_cutover_ms == 0 {
+        return 0;
+    }
+    let max_safe = open_floor_ms.saturating_sub(ADAPTIVE_CUTOVER_MIN_OPEN_RUNWAY_MS);
+    let min_floor = configured_cutover_ms.min(max_safe);
+    if peer_rtts_ms.is_empty() {
+        return min_floor;
+    }
+    let mut sorted: Vec<u64> = peer_rtts_ms
+        .iter()
+        .map(|&rtt| rtt.min(ADAPTIVE_CUTOVER_MAX_RTT_SAMPLE_MS))
+        .collect();
+    sorted.sort_unstable();
+    let n = sorted.len();
+    // 80% quorum across (n + 1) validators requires ceil(0.8 * (n + 1)) - 1 remote peers.
+    let quorum_remote =
+        ((n.saturating_add(1).saturating_mul(4).saturating_add(4)) / 5).saturating_sub(1);
+    let idx = quorum_remote.saturating_sub(1).min(n - 1);
+    let quorum_rtt_ms = sorted[idx];
+    let target = (quorum_rtt_ms / 2).saturating_add(15);
+    target.clamp(min_floor, max_safe)
+}
 /// Minimum aggregate dead bytes across sealed segments required before triggering a
 /// background compaction pass (which also writes a full checkpoint).
 const BONNEVILLE_COMPACTION_MIN_RECLAIM_BYTES: u64 = 64 * 1024 * 1024;
@@ -1377,9 +1464,37 @@ impl NodeRuntime {
         {
             self.publish_telemetry_cache().await;
         }
+        if self.engine.parms().tx_cutover_before_close_ms > 0
+            && self.last_cutover_refresh.elapsed()
+                >= Duration::from_secs(ADAPTIVE_CUTOVER_REFRESH_INTERVAL_S)
+        {
+            self.last_cutover_refresh = Instant::now();
+            let active_peers = self.overlay.peers().await;
+            let has_fixed = !self.cfg.ips_fixed.is_empty();
+            // When `[ips_fixed]` is configured, sample only fixed peers (never falling back to
+            // untrusted inbound peers; if no fixed peer has an RTT sample yet, `rtts_ms` stays
+            // empty and `compute_adaptive_tx_cutover_ms` retains the safety-clamped configured floor).
+            let rtts_ms: Vec<u64> = active_peers
+                .iter()
+                .filter(|p| {
+                    p.state == PeerState::Active
+                        && (!has_fixed || self.cfg.ips_fixed.iter().any(|f| f.ip() == p.addr.ip()))
+                })
+                .filter_map(|p| {
+                    p.latency
+                        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                })
+                .collect();
+            let parms = self.engine.parms();
+            let open_floor = parms.ledger_idle_interval_ms.min(parms.ledger_min_close_ms);
+            self.pending_tx_cutover_ms = compute_adaptive_tx_cutover_ms(
+                parms.tx_cutover_before_close_ms,
+                open_floor,
+                &rtts_ms,
+            );
+        }
         if !self.compaction_in_flight
-            && self.last_compaction_check.elapsed()
-                >= Duration::from_secs(BONNEVILLE_COMPACTION_CHECK_INTERVAL_S)
+            && self.last_compaction_check.elapsed() >= self.compaction_check_interval
         {
             let (lcl_seq, _) = self.ledger_mgr.lcl();
             let (pending_ledgers, pending_tx_sets) = self.sync.pending_counts();
@@ -1390,6 +1505,9 @@ impl NodeRuntime {
                 pending_ledgers + pending_tx_sets,
             ) {
                 self.last_compaction_check = Instant::now();
+                self.compaction_check_interval = next_compaction_check_interval(
+                    self.cfg.resolved_node_db_path.to_string_lossy().as_bytes(),
+                );
                 if let Some(flat_lock) = self.ledger_mgr.flat_state() {
                     self.compaction_in_flight = true;
                     let tx = self.compact_tx.clone();
@@ -2646,7 +2764,8 @@ impl NodeRuntime {
     /// currently closing round's `tx_set`, or `false` if it should wait in
     /// `deferred_txs` for the next open ledger (pre-close tx cutover buffer).
     pub(crate) fn should_admit_into_current_open_round(&self) -> bool {
-        self.engine.should_admit_open_tx(self.now_mono_ms())
+        self.engine
+            .should_admit_open_tx_with_cutover(self.now_mono_ms(), self.effective_tx_cutover_ms)
     }
 
     pub(crate) fn insert_deferred_tx(
@@ -3400,6 +3519,12 @@ impl NodeRuntime {
         if let Ok(view) = self.ledger_mgr.new_open_view() {
             self.open_view = view;
             self.open_started = Instant::now();
+            // Latch the latest adaptive cutover only when entering a new Open round so
+            // admission boundaries remain strictly monotonic within each round (and are
+            // not altered during non-Open WrongLedger intermediate ledger switches).
+            if matches!(self.engine.phase(), ConsensusPhase::Open) {
+                self.effective_tx_cutover_ms = self.pending_tx_cutover_ms;
+            }
         }
         if let Some(snap) = self.ledger_mgr.get_resident_snapshot(&prev_hash) {
             let (tx_count, fee_levels) = closed_ledger_fee_levels(&snap.tx_map, &self.open_view);
@@ -3436,8 +3561,7 @@ impl NodeRuntime {
                 keep
             });
             let mut remaining_pending = pending.len();
-            let mut remaining_pending_bytes: usize =
-                pending.values().map(|e| e.raw_tx.len()).sum();
+            let mut remaining_pending_bytes: usize = pending.values().map(|e| e.raw_tx.len()).sum();
             let held = self.take_held_txs();
 
             struct CandidateTx {
@@ -4684,6 +4808,17 @@ mod tests {
         } else {
             MAX_SEEN_CACHE
         };
+        let compaction_check_interval =
+            next_compaction_check_interval(cfg.resolved_node_db_path.to_string_lossy().as_bytes());
+        let init_parms = cfg.effective_consensus_parms();
+        let init_open_floor = init_parms
+            .ledger_idle_interval_ms
+            .min(init_parms.ledger_min_close_ms);
+        let effective_tx_cutover_ms = compute_adaptive_tx_cutover_ms(
+            init_parms.tx_cutover_before_close_ms,
+            init_open_floor,
+            &[],
+        );
         NodeRuntime {
             tx_queue: TxQueue::new(standalone),
             static_unl: cfg.validators.clone(),
@@ -4712,7 +4847,11 @@ mod tests {
             close_rx,
             close_in_flight: false,
             last_compaction_check: Instant::now(),
+            compaction_check_interval,
             compaction_in_flight: false,
+            effective_tx_cutover_ms,
+            pending_tx_cutover_ms: effective_tx_cutover_ms,
+            last_cutover_refresh: Instant::now(),
             overlay,
             overlay_rx,
             consensus_overlay_queue: BoundedEventQueue::new(
@@ -6596,7 +6735,11 @@ mod tests {
                 close_time_resolution: 10,
                 consensus_fail: false,
             };
-            let closed = rt.ledger_mgr.close_ledger_with_outcome(&req).unwrap().header;
+            let closed = rt
+                .ledger_mgr
+                .close_ledger_with_outcome(&req)
+                .unwrap()
+                .header;
             rt.engine.start_round(
                 now_s,
                 u64::from(close_idx) * 1_000,
@@ -6647,8 +6790,13 @@ mod tests {
             close_time_resolution: 10,
             consensus_fail: false,
         };
-        let closed = rt.ledger_mgr.close_ledger_with_outcome(&req).unwrap().header;
-        rt.engine.start_round(now_s, 3_000, closed.hash256(), closed, &[], true);
+        let closed = rt
+            .ledger_mgr
+            .close_ledger_with_outcome(&req)
+            .unwrap()
+            .header;
+        rt.engine
+            .start_round(now_s, 3_000, closed.hash256(), closed, &[], true);
         now_s += 10;
         let promoted = rt.sync_open_view_to_engine();
         assert_eq!(promoted.len(), 1);
@@ -6670,7 +6818,13 @@ mod tests {
                 OverlayEvent::Message {
                     message: PeerMessage::Transactions(batch),
                     ..
-                } if batch.transactions.iter().any(|tx| tx.transaction_id() == id1) => break true,
+                } if batch
+                    .transactions
+                    .iter()
+                    .any(|tx| tx.transaction_id() == id1) =>
+                {
+                    break true
+                }
                 _ => {}
             }
         };
@@ -6687,8 +6841,13 @@ mod tests {
             close_time_resolution: 10,
             consensus_fail: false,
         };
-        let closed = rt.ledger_mgr.close_ledger_with_outcome(&req).unwrap().header;
-        rt.engine.start_round(now_s, 4_000, closed.hash256(), closed, &[], true);
+        let closed = rt
+            .ledger_mgr
+            .close_ledger_with_outcome(&req)
+            .unwrap()
+            .header;
+        rt.engine
+            .start_round(now_s, 4_000, closed.hash256(), closed, &[], true);
         let promoted = rt.sync_open_view_to_engine();
         assert!(
             promoted.is_empty(),
@@ -6739,7 +6898,11 @@ mod tests {
                 close_time_resolution: 10,
                 consensus_fail: false,
             };
-            parent = rt.ledger_mgr.close_ledger_with_outcome(&req).unwrap().header;
+            parent = rt
+                .ledger_mgr
+                .close_ledger_with_outcome(&req)
+                .unwrap()
+                .header;
             now_s += 10;
         }
         rt.engine
@@ -6762,7 +6925,11 @@ mod tests {
                 close_time_resolution: 10,
                 consensus_fail: false,
             };
-            parent = rt.ledger_mgr.close_ledger_with_outcome(&req).unwrap().header;
+            parent = rt
+                .ledger_mgr
+                .close_ledger_with_outcome(&req)
+                .unwrap()
+                .header;
             now_s += 10;
             rt.engine.start_round(
                 now_s,
@@ -7048,5 +7215,103 @@ mod tests {
 
         rt.overlay.shutdown().await;
         let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[test]
+    fn adaptive_tx_cutover_and_compaction_jitter_bounds() {
+        // Disabled on Mainnet (configured_cutover_ms == 0).
+        assert_eq!(compute_adaptive_tx_cutover_ms(0, 3_000, &[100, 200]), 0);
+        // Empty peer RTTs fall back to configured value clamped by max_safe (170 - 45 = 125).
+        assert_eq!(compute_adaptive_tx_cutover_ms(95, 170, &[]), 95);
+        assert_eq!(compute_adaptive_tx_cutover_ms(160, 170, &[]), 125);
+        // open_floor <= 45 ms preserves full open runway by clamping cutover to 0.
+        assert_eq!(compute_adaptive_tx_cutover_ms(95, 45, &[100, 150]), 0);
+        assert_eq!(compute_adaptive_tx_cutover_ms(95, 30, &[]), 0);
+        // 4-region 5-validator mesh [0, 97, 173, 181]: 80% quorum (4/5 = self + 3 peers) ->
+        // idx 2 = 173 ms -> 173/2 + 15 = 101 ms (scales up above 95 ms floor, < 125 ms max_safe).
+        assert_eq!(
+            compute_adaptive_tx_cutover_ms(95, 170, &[0, 97, 173, 181]),
+            101
+        );
+        // Single slow/malicious outlier in a 5-validator mesh (n=4) is ignored by quorum index 2.
+        assert_eq!(
+            compute_adaptive_tx_cutover_ms(95, 170, &[0, 97, 173, 59_000]),
+            101
+        );
+        // Low-RTT peers cannot downgrade below the operator's configured floor (anti-Sybil).
+        assert_eq!(compute_adaptive_tx_cutover_ms(95, 170, &[0, 2, 4, 6]), 95);
+        // Lower configured floor (40 ms) scales up cleanly when WAN RTT rises.
+        assert_eq!(
+            compute_adaptive_tx_cutover_ms(40, 170, &[0, 97, 173, 181]),
+            101
+        );
+        // Extreme RTTs across quorum -> clamped to preserve 45 ms live open runway (170 - 45 = 125 ms).
+        assert_eq!(
+            compute_adaptive_tx_cutover_ms(95, 170, &[500, 900, 1_200, 5_000]),
+            125
+        );
+        // High configured cutover (160 ms on 170 ms open_floor) is strictly clamped to 125 ms.
+        assert_eq!(
+            compute_adaptive_tx_cutover_ms(160, 170, &[10, 20, 30, 40]),
+            125
+        );
+
+        // Compaction jitter stays strictly within [300s, 420s).
+        for salt in [b"node0".as_slice(), b"node1", b"node2", b"node3", b"node4"] {
+            let d = next_compaction_check_interval(salt);
+            assert!(d >= Duration::from_secs(BONNEVILLE_COMPACTION_CHECK_INTERVAL_S));
+            assert!(
+                d < Duration::from_secs(
+                    BONNEVILLE_COMPACTION_CHECK_INTERVAL_S + BONNEVILLE_COMPACTION_JITTER_MAX_S
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn adaptive_cutover_latches_only_at_new_open_round() {
+        let mut rt = build_test_runtime(true).await;
+        let mut parms = ConsensusParms::default();
+        parms.tx_cutover_before_close_ms = 95;
+        parms.ledger_idle_interval_ms = 10_000;
+        parms.ledger_min_close_ms = 10_000;
+        let lcl_header = rt.ledger_mgr.lcl_snapshot().unwrap().header;
+        rt.engine = ConsensusEngine::new(
+            ConsensusConfig {
+                validator_keys: Some((rt.cfg.node_public_key, rt.cfg.node_private_key.clone())),
+                parms,
+                trusted_unl: vec![rt.cfg.node_public_key],
+                proposing: true,
+                require_trusted_proposals: true,
+                validation_cookie: 1,
+                quorum_override: Some(1),
+            },
+            lcl_header,
+            ripple_epoch_now_u32(),
+            0,
+        );
+        rt.effective_tx_cutover_ms = 105;
+        rt.pending_tx_cutover_ms = 125;
+        // Backdate refresh timer and drive on_tick() mid-round: pending refreshes to 95 ms
+        // (empty peers -> configured floor), while effective_tx_cutover_ms stays latched at 105 ms.
+        rt.last_cutover_refresh =
+            Instant::now() - Duration::from_secs(ADAPTIVE_CUTOVER_REFRESH_INTERVAL_S + 1);
+        rt.on_tick().await;
+        assert_eq!(rt.pending_tx_cutover_ms, 95);
+        assert_eq!(rt.effective_tx_cutover_ms, 105);
+
+        // Entering a new Open round via sync_open_view_to_engine latches pending (95) -> effective.
+        assert!(matches!(rt.engine.phase(), ConsensusPhase::Open));
+        let _ = rt.sync_open_view_to_engine();
+        assert_eq!(rt.effective_tx_cutover_ms, 95);
+
+        // Transition engine out of Open (into Establish) and verify sync_open_view_to_engine
+        // does not alter effective_tx_cutover_ms outside the Open phase.
+        let _ = rt.engine.timer_entry(ripple_epoch_now_u32() + 20, 20_000);
+        assert!(!matches!(rt.engine.phase(), ConsensusPhase::Open));
+        rt.pending_tx_cutover_ms = 120;
+        let _ = rt.sync_open_view_to_engine();
+        assert_eq!(rt.effective_tx_cutover_ms, 95);
+        rt.overlay.shutdown().await;
     }
 }

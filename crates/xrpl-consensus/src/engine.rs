@@ -508,11 +508,20 @@ impl ConsensusEngine {
     /// matches the consensus close timer exactly.
     #[must_use]
     pub fn should_admit_open_tx(&self, now_mono_ms: u64) -> bool {
+        self.should_admit_open_tx_with_cutover(
+            now_mono_ms,
+            self.config.parms.tx_cutover_before_close_ms,
+        )
+    }
+
+    /// Like [`Self::should_admit_open_tx`], but accepts an explicit runtime `cutover_ms`
+    /// override (e.g., an adaptive peer-RTT-derived cutover window).
+    #[must_use]
+    pub fn should_admit_open_tx_with_cutover(&self, now_mono_ms: u64, cutover_ms: u64) -> bool {
         let PhaseState::Open { open_time } = &self.phase_state else {
             return false;
         };
-        let cutover = self.config.parms.tx_cutover_before_close_ms;
-        if cutover == 0 {
+        if cutover_ms == 0 {
             return true;
         }
         let open_window = if self.open_txs.is_empty() && !self.config.parms.use_monotonic_idle_timer
@@ -525,7 +534,7 @@ impl ConsensusEngine {
                 .min(self.config.parms.ledger_min_close_ms)
         };
         let elapsed_ms = now_mono_ms.saturating_sub(open_time.start_ms());
-        elapsed_ms < open_window.saturating_sub(cutover)
+        elapsed_ms < open_window.saturating_sub(cutover_ms)
     }
 
     /// Returns the current close-time avalanche stage.
@@ -978,7 +987,10 @@ impl ConsensusEngine {
                             && existing.proposal.close_time == peer_pos.proposal.close_time)
                             || (!peer_pos.proposal.is_bow_out()
                                 && (existing.proposal.propose_seq, existing.proposal.close_time)
-                                    > (peer_pos.proposal.propose_seq, peer_pos.proposal.close_time))))
+                                    > (
+                                        peer_pos.proposal.propose_seq,
+                                        peer_pos.proposal.close_time,
+                                    ))))
             });
             if !dominated_or_dup {
                 if peer_pos.proposal.close_time == 0 {
@@ -989,10 +1001,7 @@ impl ConsensusEngine {
                         !(p.proposal.close_time == 0
                             && p.proposal.prev_ledger == peer_pos.proposal.prev_ledger)
                     });
-                    let zero_count = recent
-                        .iter()
-                        .filter(|p| p.proposal.close_time == 0)
-                        .count();
+                    let zero_count = recent.iter().filter(|p| p.proposal.close_time == 0).count();
                     if zero_count >= MAX_ZERO_CLOSE_TIME_PROPOSALS_PER_PEER {
                         let incoming_key = zero_recency_key(&peer_pos);
                         if let Some((min_idx, min_key)) = recent
@@ -1011,10 +1020,7 @@ impl ConsensusEngine {
                         recent.push_back(peer_pos.clone());
                     }
                 } else {
-                    let pos_count = recent
-                        .iter()
-                        .filter(|p| p.proposal.close_time > 0)
-                        .count();
+                    let pos_count = recent.iter().filter(|p| p.proposal.close_time > 0).count();
                     if pos_count >= MAX_POSITIVE_CLOSE_TIME_PROPOSALS_PER_PEER {
                         let incoming_key = pos_recency_key(&peer_pos);
                         if let Some((min_idx, min_key)) = recent
@@ -1772,31 +1778,31 @@ impl ConsensusEngine {
             let proposal_seq = proposal_header_seq.or(proposal_pref_seq);
             let no_newer_validated = !proposal_conflicts
                 && match (net_seq, proposal_seq) {
-                (Some(v_seq), Some(p_seq)) => p_seq > v_seq && p_seq > self.validated_seq,
-                (Some(v_seq), None) => {
-                    // Use the unknown-ledger proposal fallback only when validation quorum
-                    // is genuinely missing on `prev_ledger`.
-                    (net_lgr == self.prev_ledger_id || net_lgr == self.prev_ledger.hash256())
-                        && self.prev_ledger.ledger_seq > self.validated_seq
-                        && !self.validation_tracker.is_quorum_met(&self.prev_ledger_id)
-                        && !self
-                            .validation_tracker
-                            .is_quorum_met(&self.prev_ledger.hash256())
-                        && v_seq <= self.prev_ledger.ledger_seq
-                        && self
-                            .validation_tracker
-                            .get_nodes_after(&self.prev_ledger, &self.prev_ledger_id)
-                            == 0
-                }
-                (None, _) => {
-                    // Do not cancel an active unacquired target (`net_lgr != prev_ledger`)
-                    // in favor of an unknown-sequence proposal hash; only allow when we are
-                    // already on `prev_ledger` or the proposal target is known to advance past
-                    // `validated_seq`.
-                    net_lgr == self.prev_ledger.hash256()
-                        || proposal_seq.is_some_and(|p_seq| p_seq > self.validated_seq)
-                }
-            };
+                    (Some(v_seq), Some(p_seq)) => p_seq > v_seq && p_seq > self.validated_seq,
+                    (Some(v_seq), None) => {
+                        // Use the unknown-ledger proposal fallback only when validation quorum
+                        // is genuinely missing on `prev_ledger`.
+                        (net_lgr == self.prev_ledger_id || net_lgr == self.prev_ledger.hash256())
+                            && self.prev_ledger.ledger_seq > self.validated_seq
+                            && !self.validation_tracker.is_quorum_met(&self.prev_ledger_id)
+                            && !self
+                                .validation_tracker
+                                .is_quorum_met(&self.prev_ledger.hash256())
+                            && v_seq <= self.prev_ledger.ledger_seq
+                            && self
+                                .validation_tracker
+                                .get_nodes_after(&self.prev_ledger, &self.prev_ledger_id)
+                                == 0
+                    }
+                    (None, _) => {
+                        // Do not cancel an active unacquired target (`net_lgr != prev_ledger`)
+                        // in favor of an unknown-sequence proposal hash; only allow when we are
+                        // already on `prev_ledger` or the proposal target is known to advance past
+                        // `validated_seq`.
+                        net_lgr == self.prev_ledger.hash256()
+                            || proposal_seq.is_some_and(|p_seq| p_seq > self.validated_seq)
+                    }
+                };
             if no_newer_validated {
                 from_proposal_fallback = proposal_lgr != self.prev_ledger_id;
                 net_lgr = proposal_lgr;
@@ -1865,8 +1871,7 @@ impl ConsensusEngine {
     fn conflicts_with_validated(&self, hash: Hash256, seq: u32) -> bool {
         self.validated_seq > 0
             && (seq < self.validated_seq
-                || (seq == self.validated_seq
-                    && self.validated_hash.is_some_and(|vh| vh != hash)))
+                || (seq == self.validated_seq && self.validated_hash.is_some_and(|vh| vh != hash)))
     }
 
     fn handle_wrong_ledger(
@@ -4894,7 +4899,8 @@ mod tests {
 
         // 1. Legitimate current-round proposals on l10 from peers 1..=3.
         for &(ref pk, ref sk) in &keys[1..=3] {
-            let prop = Proposal::new_initial(pk.node_id(), l10.hash256(), empty_tx, start_s, start_s);
+            let prop =
+                Proposal::new_initial(pk.node_id(), l10.hash256(), empty_tx, start_s, start_s);
             let signed = PeerProposal::sign_new(prop, pk, sk).unwrap();
             let _ = engine.peer_proposal(start_s, signed).unwrap();
         }
@@ -4903,7 +4909,8 @@ mod tests {
         //    and with an older `close_time` (`start_s - 30`) at `now_s = start_s + 2`.
         let replay_now = start_s + 2;
         for &(ref pk, ref sk) in &keys[1..=3] {
-            let zero_ct = Proposal::new_initial(pk.node_id(), unknown_old_hash, empty_tx, 0, replay_now);
+            let zero_ct =
+                Proposal::new_initial(pk.node_id(), unknown_old_hash, empty_tx, 0, replay_now);
             let signed_zero = PeerProposal::sign_new(zero_ct, pk, sk).unwrap();
             let _ = engine.peer_proposal(replay_now, signed_zero).unwrap();
 
@@ -5289,8 +5296,7 @@ mod tests {
         // 2. Flood 12 replayed `close_time == 0` proposals with advancing `time_seen`.
         for i in 1..=12u32 {
             let replay_hash = Hash256::from_bytes([(i as u8).wrapping_add(0x50); 32]);
-            let replay_prop =
-                Proposal::new_initial(peer_id, replay_hash, empty_tx, 0, now_s + i);
+            let replay_prop = Proposal::new_initial(peer_id, replay_hash, empty_tx, 0, now_s + i);
             let replay_signed = PeerProposal::sign_new(replay_prop, peer_pk, peer_sk).unwrap();
             let _ = engine.peer_proposal(now_s + i, replay_signed).unwrap();
         }
@@ -5319,9 +5325,7 @@ mod tests {
 
     #[test]
     fn same_ledger_zero_close_time_higher_seq_not_dropped_as_dominated() {
-        let keys: Vec<_> = (0..5)
-            .map(|i| make_key(&format!("seq-dom-{i}")))
-            .collect();
+        let keys: Vec<_> = (0..5).map(|i| make_key(&format!("seq-dom-{i}"))).collect();
         let now_s = 1_000u32;
         let mut l10 = make_genesis();
         l10.ledger_seq = 10;
@@ -5434,19 +5438,17 @@ mod tests {
 
         // Case A: Two historical `close_time == 0` bow-outs cannot evict `l11` or block `l12`.
         let mut engine = make_engine();
-        let live_l11 =
-            PeerProposal::sign_new(Proposal::new_initial(peer_id, l11_hash, tx, 0, now_s), peer_pk, peer_sk)
-                .unwrap();
+        let live_l11 = PeerProposal::sign_new(
+            Proposal::new_initial(peer_id, l11_hash, tx, 0, now_s),
+            peer_pk,
+            peer_sk,
+        )
+        .unwrap();
         let _ = engine.peer_proposal(now_s, live_l11).unwrap();
 
         for i in 1..=2u8 {
-            let mut bow = Proposal::new_initial(
-                peer_id,
-                Hash256::from_bytes([0xA0 + i; 32]),
-                tx,
-                0,
-                now_s,
-            );
+            let mut bow =
+                Proposal::new_initial(peer_id, Hash256::from_bytes([0xA0 + i; 32]), tx, 0, now_s);
             bow.bow_out(now_s);
             let signed_bow = PeerProposal::sign_new(bow, peer_pk, peer_sk).unwrap();
             let _ = engine.peer_proposal(now_s, signed_bow).unwrap();
@@ -5458,9 +5460,12 @@ mod tests {
                 .any(|p| p.proposal.prev_ledger == l11_hash && p.proposal.close_time == 0),
             "historical bow-outs must not evict live close_time==0 proposal on l11"
         );
-        let live_l12 =
-            PeerProposal::sign_new(Proposal::new_initial(peer_id, l12_hash, tx, 0, now_s), peer_pk, peer_sk)
-                .unwrap();
+        let live_l12 = PeerProposal::sign_new(
+            Proposal::new_initial(peer_id, l12_hash, tx, 0, now_s),
+            peer_pk,
+            peer_sk,
+        )
+        .unwrap();
         let _ = engine.peer_proposal(now_s, live_l12).unwrap();
         let recent = engine.recent_peer_positions.get(&peer_id).unwrap();
         assert!(
@@ -5473,9 +5478,12 @@ mod tests {
         // Case B: Two historical `close_time == 0` proposals on older known ledgers (l8, l9)
         // cannot evict `l11` or block `l12`.
         let mut engine = make_engine();
-        let live_l11 =
-            PeerProposal::sign_new(Proposal::new_initial(peer_id, l11_hash, tx, 0, now_s), peer_pk, peer_sk)
-                .unwrap();
+        let live_l11 = PeerProposal::sign_new(
+            Proposal::new_initial(peer_id, l11_hash, tx, 0, now_s),
+            peer_pk,
+            peer_sk,
+        )
+        .unwrap();
         let _ = engine.peer_proposal(now_s, live_l11).unwrap();
 
         for old_hash in [l8.hash256(), l9.hash256()] {
@@ -5494,9 +5502,12 @@ mod tests {
                 .any(|p| p.proposal.prev_ledger == l11_hash && p.proposal.close_time == 0),
             "older known ledgers l8/l9 must not evict live close_time==0 proposal on l11"
         );
-        let live_l12 =
-            PeerProposal::sign_new(Proposal::new_initial(peer_id, l12_hash, tx, 0, now_s), peer_pk, peer_sk)
-                .unwrap();
+        let live_l12 = PeerProposal::sign_new(
+            Proposal::new_initial(peer_id, l12_hash, tx, 0, now_s),
+            peer_pk,
+            peer_sk,
+        )
+        .unwrap();
         let _ = engine.peer_proposal(now_s, live_l12).unwrap();
         let recent = engine.recent_peer_positions.get(&peer_id).unwrap();
         assert!(
@@ -5552,13 +5563,19 @@ mod tests {
         p10.change_position(tx_a, 0, now_s);
         assert_eq!(p10.propose_seq, 1);
         let _ = engine
-            .peer_proposal(now_s, PeerProposal::sign_new(p10.clone(), peer_pk, peer_sk).unwrap())
+            .peer_proposal(
+                now_s,
+                PeerProposal::sign_new(p10.clone(), peer_pk, peer_sk).unwrap(),
+            )
             .unwrap();
 
         p10.change_position(tx_b, 0, now_s);
         assert_eq!(p10.propose_seq, 2);
         let _ = engine
-            .peer_proposal(now_s, PeerProposal::sign_new(p10, peer_pk, peer_sk).unwrap())
+            .peer_proposal(
+                now_s,
+                PeerProposal::sign_new(p10, peer_pk, peer_sk).unwrap(),
+            )
             .unwrap();
 
         // Submit close_time=0 proposal at propose_seq 1 on successor ledger L11.
@@ -5566,7 +5583,10 @@ mod tests {
         p11.change_position(tx_c, 0, now_s);
         assert_eq!(p11.propose_seq, 1);
         let _ = engine
-            .peer_proposal(now_s, PeerProposal::sign_new(p11, peer_pk, peer_sk).unwrap())
+            .peer_proposal(
+                now_s,
+                PeerProposal::sign_new(p11, peer_pk, peer_sk).unwrap(),
+            )
             .unwrap();
 
         let recent = engine.recent_peer_positions.get(&peer_id).unwrap();
@@ -5645,8 +5665,7 @@ mod tests {
             let t1 = t0 + engine.config.parms.propose_freshness_s + 5;
             for (peer_pk, peer_sk) in &keys[1..=3] {
                 let peer_id = peer_pk.node_id();
-                let restarted =
-                    Proposal::new_initial(peer_id, l_target.hash256(), tx_b, t1, t1);
+                let restarted = Proposal::new_initial(peer_id, l_target.hash256(), tx_b, t1, t1);
                 assert_eq!(restarted.propose_seq, 0);
                 let signed = PeerProposal::sign_new(restarted, peer_pk, peer_sk).unwrap();
                 let _ = engine.peer_proposal(t1, signed).unwrap();

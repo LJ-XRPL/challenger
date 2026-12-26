@@ -433,7 +433,7 @@ The [E2E suite](docs/TESTING.md) runs **22 harness self-tests** and **114 local-
 | [Testing](docs/TESTING.md) · [E2E suite](e2e/README.md) · [Confidential MPT vectors](fixtures/confidential/README.md) | Test layers, opaque-box E2E harness, reference proof vectors, and adding tests |
 | [Benchmarks](bench/README.md) · [Storage report](bench/storebench/REPORT.md) · [Node baselines](bench/node/README.md) | Storage vs. NuDB/RocksDB, matched 8-vCPU RPC scaling, ledger close, Mesh load, and Lakehouse metrics |
 | [Status](docs/STATUS.md) | Implementation, live evidence, and known gaps |
-| [Alphanet archive](docs/ALPHANET.md) | Historical setup and observer guide for the paused network |
+| [Alphanet 350ms](docs/ALPHANET.md) | Live 350ms 4-region sub-second consensus network, unified binary config, and architecture |
 | [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) | Change guidelines and vulnerability reporting |
 
 Open the workspace API reference locally with `cargo doc --workspace --no-deps --open`.

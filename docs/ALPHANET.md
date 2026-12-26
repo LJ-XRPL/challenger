@@ -1,136 +1,82 @@
-# Joining Challenger Alphanet
+# Challenger Alphanet 350ms
 
-> **Notice (Paused):** Challenger Alphanet (`NetworkID: 21339`) is currently paused in replacement of dedicated hubs on XRPL Mainnet (`hub.challenger.sh:51235`) to help strengthen the core network. The observer instructions below are preserved for reference when Alphanet is re-enabled.
+Challenger Alphanet (`NetworkID: 21339`) is a live 5-validator, 4-region, 3-continent XRPL consensus network running sub-second deterministic finality (~365 ms p50 ledger close) on the unified `challenger` Rust binary.
 
-Challenger Alphanet is a public XRPL test network (`NetworkID: 21339`) run by this project: four `challenger` validators and one `rippled` validator. This guide connects a `challenger` node to it as an **observer**: the node follows the network and serves RPC, but does not validate.
+- **Live dashboard & race demo:** <https://challenger.sh/alphanet>
+- **Engineering write-up:** <https://challenger.sh/blog/lowering-xrpl-finality-to-350ms/>
+- **Mainnet compatibility:** Alphanet 350ms runs from the exact same `challenger` binary as XRPL Mainnet (`NetworkID: 0`). Sub-second timings and high-TPS overlay tuning are activated purely via `[consensus_parms]` in config, with zero changes to Mainnet defaults.
 
-It is not Mainnet, and it is not the Challenger Mesh (`wss://mesh.lukejudges.com/`, a Mainnet RPC service). Test XRP from the faucet has no value.
+Test XRP on Alphanet has no monetary value.
 
-## Before you start
+## Live Cluster Topology
 
-- The validator list is published as plain JSON at <https://vl.alphanet.lukejudges.com/>. It is not a signed validator list, so `[validator_list_sites]` cannot use it. Copy the keys into a static `[validators]` section (below), and update them by hand if the list changes.
-- The quorum is 4 of 5. The network has no fault margin: if one validator stops, ledgers stop validating until it returns. An observer cannot cause or prevent this.
-- An observer needs no keys. Do not add `[validation_seed]` or `[validator_token]`: either one makes the node propose and sign validations. Without them it uses a random node identity that is not written to disk.
+| Region | Validators | Transport |
+|---|---|---|
+| EU (Falkenstein) | 2 | TLS 1.3 + `txzstd=1` + `txrr2=1` |
+| US-East (Ashburn) | 1 | TLS 1.3 + `txzstd=1` + `txrr2=1` |
+| US-West (Hillsboro) | 1 | TLS 1.3 + `txzstd=1` + `txrr2=1` |
+| APAC (Singapore) | 1 | TLS 1.3 + `txzstd=1` + `txrr2=1` |
 
-## 1. Build
+Quorum is 4 of 5 validators (80% BFT threshold), tolerating 1 offline or slow validator without stalling ledger close.
+
+## Key Engineering Highlights
+
+1. **Zero wire-format breaking changes:** Keeps the standard 118-byte `LedgerHeader` (`close_time: u32`, `parent_close_time: u32`) and full `rippled` binary serialization compatibility. Sub-second consensus pacing runs on monotonic millisecond timers while preserving strictly monotonic `close_time` resolution.
+2. **Adaptive quorum-RTT tx cutover (`tx_cutover_before_close_ms`):** Defers late-arriving transactions right before ledger close into the next open round so 80% of validators enter `Establish` with identical transaction sets, avoiding avalanche disputes. The cutover adapts automatically to the 80% BFT quorum peer RTT (ignoring slow outliers, preserving at least 45 ms of live open admission runway, and latching strictly on `Open` round entry).
+3. **High-TPS overlay (`txzstd=1` + `txrr2=1`):** Combines 2 ms micro-batched zstd-compressed `TMTransactions` eager push for up to 4 peers (2 lowest-RTT + 2 hash-rotated) with 4 ms-lingered 8-byte `TMHaveShortTxs` lazy push-pull duplicate suppression for larger meshes (`5..N` peers).
+4. **Parallel Block-STM execution & async persistence:** Multi-threaded optimistic parallel transaction execution with off-loop Bonneville flat-state persistence and jittered background compaction (`300s + jitter(0..120s)`).
+
+## Build the Unified Binary
 
 ```bash
-cargo build --release --locked -p xrpl-validator
+git clone https://github.com/LJ-XRPL/challenger
+cd challenger
+cargo build --release --locked -p xrpl-validator --bin challenger
 ```
 
-The binary is `target/release/challenger`. The workspace needs Rust 1.89 or later. A 2 vCPU / 8 GB machine builds it in about 7 minutes.
+Requires stable Rust **1.89+**, a C toolchain, Make, and Perl (for vendored OpenSSL).
 
-## 2. Get a starting ledger
+## Sub-Second `[consensus_parms]` Configuration
 
-The node syncs from one recent validated ledger hash. Take it from the public RPC:
-
-```bash
-curl -s https://alphanet.lukejudges.com/rpc \
-  -d '{"method":"ledger","params":[{"ledger_index":"validated"}]}' \
-  | jq -r .result.ledger_hash
-```
-
-## 3. Write `xrpld.cfg`
-
-Replace `/srv/challenger` with your data directory and `<HASH>` with the hash from step 2.
+To run a local 350ms test cluster or private sub-second XRPL network using the unified `challenger` binary, add a `[consensus_parms]` section to your validator config:
 
 ```ini
-[server]
-port_rpc_admin_local
-port_peer
-
-[port_rpc_admin_local]
-port = 5005
-ip = 127.0.0.1
-admin = 127.0.0.1
-protocol = http
-
-[port_peer]
-port = 51235
-ip = 0.0.0.0
-protocol = peer
-
-[peer_tls]
-tls
-
-[node_db]
-type=bonneville
-path=/srv/challenger/db
-online_delete=2048
-
-[debug_logfile]
-/srv/challenger/debug.log
-
 [network_id]
 21339
 
-[bootstrap_ledger]
-<HASH>
-
-[ips_fixed]
-46.224.12.107 51235
-5.222.74.88 51235
-87.99.136.108 51235
-5.78.202.77 51235
-5.223.48.157 51235
-
-[validators]
-n9JoXqQRQrpzS1R9RYbdjJ6RCfmBbvvKoCXgnzzEjF6qRNWappHA
-n9Juz4mw6dZ59mDMehySmNLK4gwG8ENTUmYG5esLnJMVzxtdoDUY
-n9L8dNKQm4mdpBdABF1ELKo4m5DtL1nFoKZRjfynsy8my7jKXWfK
-n9MspW3ZGncj6rsjUk1bYswfwomxcakfrx8ACMsJgfrEgyz6oupz
-n9LNskYVh1mNHbsWXrU5LqvdNRVDTfYrqaQdNxneQeoW6LYmk1fM
+[consensus_parms]
+ledger_idle_interval_ms = 170
+ledger_min_close_ms = 166
+ledger_min_consensus_ms = 180
+ledger_max_consensus_ms = 600
+ledger_granularity_ms = 50
+tx_cutover_before_close_ms = 95
+use_monotonic_idle_timer = true
 ```
 
-The peers and keys above match <https://vl.alphanet.lukejudges.com/> as of 2026-12-13. All five peers accept TLS 1.3 on port 51235.
+When `[consensus_parms]` specifies a sub-second target close window (`min(ledger_idle_interval_ms, ledger_min_close_ms) + ledger_min_consensus_ms < 1000`), `challenger` automatically enables:
 
-The RPC port binds to loopback only. It has no authentication: do not expose it.
+- `2 ms` outbound `TMTransactions` micro-batching with `txzstd=1`
+- `txrr2=1` compact short-ID gossip (`4 ms` linger, scaled high-TPS frame/cache/in-flight caps)
+- `5 s` peer RTT ping interval for adaptive quorum-RTT cutover tuning
+- `16,384 tx/s` per-peer admission budget and `32,768`-entry TxSet SHAMap node cache
 
-The node only dials out, so you do not need to open port 51235 inbound.
+When `[consensus_parms]` is omitted (Mainnet, Testnet, Devnet), all standard `rippled`-compatible 3.5s consensus timings and default overlay limits remain unchanged.
 
-## 4. Run
+## Running a Local 5-Validator Cluster
 
 ```bash
-target/release/challenger --conf /srv/challenger/xrpld.cfg --fg
+./scripts/one-click-validator.sh --cluster 5
 ```
 
-## 5. Check it is following
+This generates 5 validator identities, TLS 1.3 certificates, and configs for local testing. Add the `[consensus_parms]` block above to each node config to test 350ms local finality.
+
+## Public Read-Only Status & Telemetry
+
+Query the live Alphanet status API:
 
 ```bash
-curl -s 127.0.0.1:5005/ -d '{"method":"server_info","params":[{}]}' \
-  | jq '.result.info | {server_state, peers, complete_ledgers, seq: .validated_ledger.seq, pubkey_validator}'
+curl -s https://challenger.sh/api/alphanet/status | jq '{server_state, validated_seq, p50_ms: .stats.p50_ms, p90_ms: .stats.p90_ms}'
 ```
 
-In our test (see [Measuring](#measuring)), the first peer connected within a second and the first ledger was built about 4 seconds after start. You should see:
-
-- `server_state`: `full`
-- `peers`: `5`
-- `validated_ledger.seq` equal to the public tip, or 1 behind it
-- `pubkey_validator`: `none`, which confirms the node is not validating
-
-The node logs each ledger it builds in `debug.log`:
-
-```text
-INFO xrpl_validator::node: closed ledger seq=47593 hash=DA7C… tx_set_len=0 … close_ms=0 …
-```
-
-Ledgers close about every 2.2 seconds.
-
-## Measuring
-
-Use the timestamps in `debug.log`, written when the node closes a ledger. Two kinds of timestamp do not measure arrival time:
-
-- A ledger's `close_time` is rounded to the close-time resolution (10 s on Alphanet) and must be at least the parent's close time plus 1 s, so it drifts from wall-clock time.
-- The WebSocket `ledgerClosed` stream is pushed when the telemetry snapshot refreshes, not when the ledger validates.
-
-To compare locations, sync clocks (for example with chrony) and compare when each node first logs the same `seq`.
-
-Observed on 2026-12-13 with commit `ffdba01`, from Google Cloud `us-east4` and `asia-southeast1` observers:
-
-| | |
-|---|---|
-| Ledger interval | p50 2.2 s, p99 2.4 s |
-| Singapore minus Virginia, same ledger | p50 111 ms, p90 158 ms |
-| Ledger hash mismatches between the two observers | 0 of 116 |
-
-Most Alphanet ledgers carry no transactions, so these numbers describe an idle network.
+For full architecture, benchmarks, and protocol clock FAQ (including `LedgerHeader` compatibility, `close_time` monotonicity, and oracle behavior), see the [350ms engineering post](https://challenger.sh/blog/lowering-xrpl-finality-to-350ms/).

@@ -943,11 +943,29 @@ impl PeerControlLimiter {
     }
 
     fn allow_have_short_txs(&mut self) -> bool {
-        Self::check(&mut self.have_short_txs_window, 64, Duration::from_secs(1))
+        let max_frames = if self.effective_max_tx_admit() > DEFAULT_MAX_TX_ADMIT_PER_SEC {
+            512
+        } else {
+            64
+        };
+        Self::check(
+            &mut self.have_short_txs_window,
+            max_frames,
+            Duration::from_secs(1),
+        )
     }
 
     fn allow_get_short_txs(&mut self) -> bool {
-        Self::check(&mut self.get_short_txs_window, 64, Duration::from_secs(1))
+        let max_frames = if self.effective_max_tx_admit() > DEFAULT_MAX_TX_ADMIT_PER_SEC {
+            512
+        } else {
+            64
+        };
+        Self::check(
+            &mut self.get_short_txs_window,
+            max_frames,
+            Duration::from_secs(1),
+        )
     }
 
     fn allow_get_ledger(&mut self, bytes: usize) -> bool {
@@ -1034,7 +1052,10 @@ impl PeerControlLimiter {
 
     fn allow_transactions(&mut self, bytes: usize) -> bool {
         let high_tps = self.effective_max_tx_admit() > DEFAULT_MAX_TX_ADMIT_PER_SEC;
-        let max_frames = if high_tps { 512 } else { 128 };
+        // High-TPS mode combines eager 2ms push batches (~500 frames/s) with txrr2=1
+        // TMGetShortTxs pull replies (~250 frames/s), so allow up to 1,024 frames/s
+        // while keeping the 32 MiB/s byte cap and 16,384 tx/s admit cap as the abuse bounds.
+        let max_frames = if high_tps { 1_024 } else { 128 };
         let max_bytes = self.transactions_max_bytes();
         Self::check_frames_and_bytes(
             &mut self.transactions_window,
@@ -1113,18 +1134,32 @@ pub const DEFAULT_TX_BATCH_LINGER: Duration = Duration::from_millis(5);
 
 /// Maximum recent transactions retained in the shared `txrr2=1` pull-serving cache.
 pub(crate) const TXRR2_RECENT_TX_CACHE_CAP: usize = 4_096;
+/// High-TPS sub-second `txrr2=1` pull-serving cache entry cap (`16_384` entries = 1s at 16k TPS).
+pub(crate) const HIGH_TPS_TXRR2_RECENT_TX_CACHE_CAP: usize = 16_384;
 /// Maximum total raw transaction bytes retained in [`RecentTxCache`] (`16 MiB`).
 pub(crate) const TXRR2_RECENT_TX_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// High-TPS sub-second [`RecentTxCache`] byte cap (`32 MiB`).
+pub(crate) const HIGH_TPS_TXRR2_RECENT_TX_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum single transaction size accepted into [`RecentTxCache`] (`1 MiB`).
 pub(crate) const TXRR2_RECENT_TX_MAX_ENTRY_BYTES: usize = 1024 * 1024;
 /// Maximum announced `(short_id -> tx_hash)` entries tracked per `txrr2=1` peer.
 const TXRR2_ANNOUNCED_CAP: usize = 2_048;
+/// High-TPS sub-second announced `(short_id -> tx_hash)` cap per peer (`16_384` entries).
+const HIGH_TPS_TXRR2_ANNOUNCED_CAP: usize = 16_384;
 /// Maximum known short IDs retained per `txrr2=1` peer for O(1) duplicate suppression.
 const TXRR2_KNOWN_SHORT_IDS_CAP: usize = 4_096;
+/// High-TPS sub-second known short IDs retained per peer (`32_768` entries across 2 generations).
+const HIGH_TPS_TXRR2_KNOWN_SHORT_IDS_CAP: usize = 32_768;
+/// Default per-peer outbound short-ID announcement channel capacity.
+const TXRR2_SHORT_ID_CHANNEL_CAP: usize = 512;
+/// High-TPS per-peer outbound short-ID announcement channel capacity.
+const HIGH_TPS_TXRR2_SHORT_ID_CHANNEL_CAP: usize = 4_096;
 /// Maximum short IDs batched into a single outbound `TMHaveShortTxs` frame.
 const TXRR2_SHORT_ID_BATCH_MAX: usize = 64;
 /// Linger interval for flushing outbound `TMHaveShortTxs` announcements.
 const TXRR2_SHORT_ID_LINGER: Duration = Duration::from_millis(20);
+/// High-TPS sub-second linger interval for outbound `TMHaveShortTxs` announcements (`4ms`).
+const HIGH_TPS_TXRR2_SHORT_ID_LINGER: Duration = Duration::from_millis(4);
 /// Per-peer `TMGetShortTxs` -> `TMTransactions` pull response burst cap (`1 MiB`).
 const TXRR2_PULL_BUCKET_BURST_BYTES: f64 = TXRR2_RECENT_TX_MAX_ENTRY_BYTES as f64;
 /// Per-peer `TMGetShortTxs` -> `TMTransactions` pull response sustained rate (`1 MiB/s`).
@@ -1139,8 +1174,12 @@ const HIGH_TPS_TXRR2_PULL_BUCKET_BYTES: f64 = (16 * 1024 * 1024) as f64;
 const HIGH_TPS_TXRR2_HAVE_SHORT_IDS: f64 = 16_384.0;
 /// Maximum in-flight pull short IDs tracked per peer to dedup concurrent announcements.
 const TXRR2_INFLIGHT_PULL_CAP: usize = 1_024;
+/// High-TPS maximum in-flight pull short IDs tracked per peer (`16_384` slots).
+const HIGH_TPS_TXRR2_INFLIGHT_PULL_CAP: usize = 16_384;
 /// Expiration window for in-flight pull short IDs.
 const TXRR2_INFLIGHT_PULL_TTL: Duration = Duration::from_secs(5);
+/// High-TPS expiration window for in-flight pull short IDs (`1s`, ~2-5 WAN RTTs).
+const HIGH_TPS_TXRR2_INFLIGHT_PULL_TTL: Duration = Duration::from_secs(1);
 /// Conservative estimated bytes saved per suppressed short ID (`~420B avg tx - 8B short ID`).
 pub(crate) const TXRR2_ESTIMATED_BYTES_SAVED_PER_SUPPRESSED: u64 = 412;
 
@@ -1321,14 +1360,31 @@ pub(crate) struct Txrr2PeerState {
 }
 
 impl Txrr2PeerState {
+    #[cfg(test)]
     fn new(key: [u8; 16], short_id_tx: mpsc::Sender<u64>, seed_hashes: &[Hash256]) -> Self {
-        let mut known = RotatingShortIdSet::new(TXRR2_KNOWN_SHORT_IDS_CAP);
+        Self::new_with_caps(
+            key,
+            short_id_tx,
+            seed_hashes,
+            TXRR2_ANNOUNCED_CAP,
+            TXRR2_KNOWN_SHORT_IDS_CAP,
+        )
+    }
+
+    fn new_with_caps(
+        key: [u8; 16],
+        short_id_tx: mpsc::Sender<u64>,
+        seed_hashes: &[Hash256],
+        announced_cap: usize,
+        known_cap: usize,
+    ) -> Self {
+        let mut known = RotatingShortIdSet::new(known_cap);
         for hash in seed_hashes {
             known.insert(short_tx_id(&key, hash));
         }
         Self {
             key,
-            announced: StdMutex::new(Txrr2AnnouncedMap::new(TXRR2_ANNOUNCED_CAP)),
+            announced: StdMutex::new(Txrr2AnnouncedMap::new(announced_cap)),
             known_short_ids: StdMutex::new(known),
             short_id_tx,
         }
@@ -1423,7 +1479,7 @@ impl Txrr2PullBucket {
 #[derive(Debug)]
 struct Txrr2InflightPulls {
     order: VecDeque<(u64, Instant)>,
-    set: HashSet<u64>,
+    set: HashMap<u64, Instant>,
     cap: usize,
     ttl: Duration,
 }
@@ -1432,7 +1488,7 @@ impl Txrr2InflightPulls {
     fn new(cap: usize, ttl: Duration) -> Self {
         Self {
             order: VecDeque::with_capacity(cap.min(1024)),
-            set: HashSet::with_capacity(cap.min(1024)),
+            set: HashMap::with_capacity(cap.min(1024)),
             cap: cap.max(1),
             ttl,
         }
@@ -1442,7 +1498,12 @@ impl Txrr2InflightPulls {
         while let Some(&(sid, ts)) = self.order.front() {
             if now.duration_since(ts) >= self.ttl {
                 self.order.pop_front();
-                self.set.remove(&sid);
+                if self.set.get(&sid) == Some(&ts) {
+                    self.set.remove(&sid);
+                }
+            } else if self.set.get(&sid) != Some(&ts) {
+                // Lazily clean up entries already freed by `remove()` on tx receipt.
+                self.order.pop_front();
             } else {
                 break;
             }
@@ -1450,19 +1511,30 @@ impl Txrr2InflightPulls {
     }
 
     fn contains(&self, short_id: u64) -> bool {
-        self.set.contains(&short_id)
+        self.set.contains_key(&short_id)
     }
 
     fn remaining_capacity(&self) -> usize {
-        self.cap.saturating_sub(self.order.len())
+        self.cap.saturating_sub(self.set.len())
+    }
+
+    fn remove(&mut self, short_id: u64) -> bool {
+        self.set.remove(&short_id).is_some()
     }
 
     fn insert(&mut self, short_id: u64, now: Instant) -> bool {
-        if self.set.contains(&short_id) || self.order.len() >= self.cap {
+        if self.set.contains_key(&short_id) || self.set.len() >= self.cap {
             return false;
         }
+        if self.order.len() >= self.cap.saturating_mul(2) {
+            self.prune(now);
+            if self.order.len() >= self.cap.saturating_mul(2) {
+                self.order
+                    .retain(|&(old_sid, old_ts)| self.set.get(&old_sid) == Some(&old_ts));
+            }
+        }
         self.order.push_back((short_id, now));
-        self.set.insert(short_id);
+        self.set.insert(short_id, now);
         true
     }
 }
@@ -1508,11 +1580,15 @@ impl Txrr2ReaderState {
             have_short_ids_bucket: Txrr2PullBucket::new(have_burst, have_rate),
             inflight_pulls: Txrr2InflightPulls::new(
                 if high_tps {
-                    TXRR2_INFLIGHT_PULL_CAP * 4
+                    HIGH_TPS_TXRR2_INFLIGHT_PULL_CAP
                 } else {
                     TXRR2_INFLIGHT_PULL_CAP
                 },
-                TXRR2_INFLIGHT_PULL_TTL,
+                if high_tps {
+                    HIGH_TPS_TXRR2_INFLIGHT_PULL_TTL
+                } else {
+                    TXRR2_INFLIGHT_PULL_TTL
+                },
             ),
         }
     }
@@ -2332,12 +2408,32 @@ where
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (ready_tx, ready_rx) = oneshot::channel();
 
+    let high_tps = args.max_tx_admit_per_sec > DEFAULT_MAX_TX_ADMIT_PER_SEC;
     let (txrr2_state, short_id_rx) = if args.handshake.txrr2_enabled {
         let key = derive_txrr2_key(&args.handshake.shared_cookie);
-        let (sid_tx, sid_rx) = mpsc::channel::<u64>(512);
+        let sid_cap = if high_tps {
+            HIGH_TPS_TXRR2_SHORT_ID_CHANNEL_CAP
+        } else {
+            TXRR2_SHORT_ID_CHANNEL_CAP
+        };
+        let (sid_tx, sid_rx) = mpsc::channel::<u64>(sid_cap);
         let seed_hashes = args.recent_tx_cache.recent_hashes();
+        let (announced_cap, known_cap) = if high_tps {
+            (
+                HIGH_TPS_TXRR2_ANNOUNCED_CAP,
+                HIGH_TPS_TXRR2_KNOWN_SHORT_IDS_CAP,
+            )
+        } else {
+            (TXRR2_ANNOUNCED_CAP, TXRR2_KNOWN_SHORT_IDS_CAP)
+        };
         (
-            Some(Arc::new(Txrr2PeerState::new(key, sid_tx, &seed_hashes))),
+            Some(Arc::new(Txrr2PeerState::new_with_caps(
+                key,
+                sid_tx,
+                &seed_hashes,
+                announced_cap,
+                known_cap,
+            ))),
             Some(sid_rx),
         )
     } else {
@@ -2499,6 +2595,11 @@ async fn run_peer_session<S>(
             HIGH_TPS_OUTBOUND_TX_BATCH_BYTES
         } else {
             MAX_OUTBOUND_TX_BATCH_BYTES
+        };
+        let short_id_linger = if high_tps {
+            HIGH_TPS_TXRR2_SHORT_ID_LINGER
+        } else {
+            TXRR2_SHORT_ID_LINGER
         };
         let mut pending_txs: Vec<OutboundTxFrame> = Vec::new();
         let mut pending_tx_bytes: usize = 0;
@@ -2929,9 +3030,8 @@ async fn run_peer_session<S>(
                                                 should_break = true;
                                             }
                                         } else if short_id_linger_deadline.is_none() {
-                                            short_id_linger_deadline = Some(
-                                                tokio::time::Instant::now() + TXRR2_SHORT_ID_LINGER,
-                                            );
+                                            short_id_linger_deadline =
+                                                Some(tokio::time::Instant::now() + short_id_linger);
                                         }
                                         next_turn = NonPriorityTurn::TxBatch;
                                         serviced_non_priority = true;
@@ -3125,7 +3225,7 @@ async fn run_peer_session<S>(
                         }
                     } else if short_id_linger_deadline.is_none() {
                         short_id_linger_deadline =
-                            Some(tokio::time::Instant::now() + TXRR2_SHORT_ID_LINGER);
+                            Some(tokio::time::Instant::now() + short_id_linger);
                     }
                     next_turn = NonPriorityTurn::TxBatch;
                 }
@@ -3946,6 +4046,11 @@ async fn process_buffered_frames_with_dedup(
                 }
                 let raw_bytes = tx.raw_transaction.len() as u64;
                 let tx_id = tx.transaction_id();
+                if let Some(reader) = txrr2_reader.as_deref_mut() {
+                    reader
+                        .inflight_pulls
+                        .remove(short_tx_id(&reader.shared.key, &tx_id));
+                }
                 if let Some(dedup) = tx_dedup {
                     if dedup.check_seen_from(&tx_id.0, peer_id) {
                         gossip_stats.record_rx_duplicate(raw_bytes);
@@ -3979,6 +4084,11 @@ async fn process_buffered_frames_with_dedup(
                     batch.transactions.retain(|tx| {
                         let raw_bytes = tx.raw_transaction.len() as u64;
                         let tx_id = tx.transaction_id();
+                        if let Some(reader) = txrr2_reader.as_deref_mut() {
+                            reader
+                                .inflight_pulls
+                                .remove(short_tx_id(&reader.shared.key, &tx_id));
+                        }
                         if dedup.check_seen_from(&tx_id.0, peer_id) {
                             gossip_stats.record_rx_duplicate(raw_bytes);
                             false
@@ -4005,6 +4115,14 @@ async fn process_buffered_frames_with_dedup(
                     }
                     pending_tx_admit = PendingTxAdmit::Batch(admitted);
                 } else {
+                    if let Some(reader) = txrr2_reader.as_deref_mut() {
+                        for tx in &batch.transactions {
+                            let tx_id = tx.transaction_id();
+                            reader
+                                .inflight_pulls
+                                .remove(short_tx_id(&reader.shared.key, &tx_id));
+                        }
+                    }
                     let admitted = batch
                         .transactions
                         .iter()
@@ -8113,7 +8231,10 @@ mod tests {
         let pk = test_pubkey();
         let peer_id = PeerId(88);
         let info = test_peer_info(peer_id, pk).read().unwrap().clone();
-        assert_eq!(OverlayEvent::PeerConnected(info.clone()).estimated_bytes(), 0);
+        assert_eq!(
+            OverlayEvent::PeerConnected(info.clone()).estimated_bytes(),
+            0
+        );
         let tx_ev = OverlayEvent::Message {
             peer_id,
             public_key: pk,
@@ -8219,31 +8340,28 @@ mod tests {
         let pk2 = test_pubkey();
         let global_sem = Arc::new(Semaphore::new(250));
 
-        let make_handle = |id: u64,
-                           pk: NodePublicKey,
-                           peer_budget: usize,
-                           global_sem: Arc<Semaphore>|
-         -> (
-            PeerHandle,
-            Arc<Semaphore>,
-            mpsc::Receiver<OutboundTxFrame>,
-        ) {
-            let peer_sem = Arc::new(Semaphore::new(peer_budget));
-            let (pw_tx, _pw_rx) = mpsc::channel::<Bytes>(8);
-            let (bw_raw_tx, _bw_rx) = mpsc::channel::<OutboundBulkFrame>(8);
-            let bw_tx = BulkWriteSender::new(bw_raw_tx, Arc::clone(&peer_sem), global_sem);
-            let (tb_tx, tb_rx) = mpsc::channel::<OutboundTxFrame>(64);
-            let (sd_tx, _sd_rx) = watch::channel(false);
-            let handle = PeerHandle {
-                info: test_peer_info(PeerId(id), pk),
-                priority_write_tx: pw_tx,
-                bulk_write_tx: bw_tx,
-                tx_batch_tx: tb_tx,
-                txrr2: None,
-                shutdown_tx: sd_tx,
+        let make_handle =
+            |id: u64,
+             pk: NodePublicKey,
+             peer_budget: usize,
+             global_sem: Arc<Semaphore>|
+             -> (PeerHandle, Arc<Semaphore>, mpsc::Receiver<OutboundTxFrame>) {
+                let peer_sem = Arc::new(Semaphore::new(peer_budget));
+                let (pw_tx, _pw_rx) = mpsc::channel::<Bytes>(8);
+                let (bw_raw_tx, _bw_rx) = mpsc::channel::<OutboundBulkFrame>(8);
+                let bw_tx = BulkWriteSender::new(bw_raw_tx, Arc::clone(&peer_sem), global_sem);
+                let (tb_tx, tb_rx) = mpsc::channel::<OutboundTxFrame>(64);
+                let (sd_tx, _sd_rx) = watch::channel(false);
+                let handle = PeerHandle {
+                    info: test_peer_info(PeerId(id), pk),
+                    priority_write_tx: pw_tx,
+                    bulk_write_tx: bw_tx,
+                    tx_batch_tx: tb_tx,
+                    txrr2: None,
+                    shutdown_tx: sd_tx,
+                };
+                (handle, peer_sem, tb_rx)
             };
-            (handle, peer_sem, tb_rx)
-        };
 
         let make_tx = |len: usize| TMTransaction {
             raw_transaction: vec![0xAB; len],
@@ -8313,5 +8431,64 @@ mod tests {
         ));
         assert_eq!(peer1_sem.available_permits(), 200);
         assert_eq!(global_sem.available_permits(), 250);
+    }
+
+    #[test]
+    fn high_tps_txrr2_short_id_frame_limits_and_inflight_release() {
+        // Default mode caps TMHaveShortTxs and TMGetShortTxs at 64 frames/sec.
+        let mut default_limiter = PeerControlLimiter::default();
+        for _ in 0..64 {
+            assert!(default_limiter.allow_have_short_txs());
+            assert!(default_limiter.allow_get_short_txs());
+        }
+        assert!(!default_limiter.allow_have_short_txs());
+        assert!(!default_limiter.allow_get_short_txs());
+
+        // High-TPS mode (4ms linger -> up to 250 frames/sec) allows 512 short-ID frames/sec
+        // and 1,024 TMTransactions frames/sec (eager 2ms push + txrr2 pull replies combined).
+        let mut high_tps = PeerControlLimiter::with_max_tx_admit_per_sec(16_384);
+        for _ in 0..512 {
+            assert!(high_tps.allow_have_short_txs());
+            assert!(high_tps.allow_get_short_txs());
+        }
+        assert!(!high_tps.allow_have_short_txs());
+        assert!(!high_tps.allow_get_short_txs());
+        for _ in 0..1_024 {
+            assert!(high_tps.allow_transactions(64));
+        }
+        assert!(!high_tps.allow_transactions(64));
+
+        // Txrr2InflightPulls::remove frees capacity immediately and prevents stale-entry eviction
+        // of re-inserted IDs during prune().
+        let mut inflight = Txrr2InflightPulls::new(2, Duration::from_secs(1));
+        let t0 = Instant::now();
+        assert!(inflight.insert(1, t0));
+        assert!(inflight.insert(2, t0));
+        assert_eq!(inflight.remaining_capacity(), 0);
+        assert!(!inflight.insert(3, t0));
+
+        // Receipt of sid=1 frees slot immediately.
+        assert!(inflight.remove(1));
+        assert_eq!(inflight.remaining_capacity(), 1);
+        let t1 = t0 + Duration::from_millis(500);
+        assert!(inflight.insert(1, t1));
+        assert!(inflight.contains(1));
+
+        // Pruning at t0 + 1.1s expires sid=2 (from t0) and stale order entry for sid=1,
+        // while keeping the newer sid=1 (from t1) active.
+        inflight.prune(t0 + Duration::from_millis(1_100));
+        assert!(!inflight.contains(2));
+        assert!(inflight.contains(1));
+
+        // Out-of-order receipts behind a live oldest entry must compact `order` within 2*cap.
+        let mut ooo = Txrr2InflightPulls::new(4, Duration::from_secs(60));
+        let start = Instant::now();
+        assert!(ooo.insert(100, start));
+        for i in 1..=30u64 {
+            assert!(ooo.insert(100 + i, start));
+            assert!(ooo.remove(100 + i));
+        }
+        assert!(ooo.contains(100));
+        assert!(ooo.order.len() <= 8);
     }
 }
