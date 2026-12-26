@@ -1750,15 +1750,19 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
     let mut ws_buf = WsReadBuf::new(initial_buf, max_ws_frame_bytes);
     let mut tip_rx = handle.subscribe_validated_tip();
     let mut proposed_rx: Option<tokio::sync::broadcast::Receiver<Arc<String>>> = None;
-    let mut subscribed_ledger = false;
-    let mut subscribed_proposed = false;
+    let mut validation_rx: Option<tokio::sync::broadcast::Receiver<Arc<String>>> = None;
+    let mut validated_tx_rx: Option<
+        tokio::sync::broadcast::Receiver<crate::handle::ValidatedTxStreamItem>,
+    > = None;
+    let mut consensus_rx: Option<tokio::sync::broadcast::Receiver<Arc<String>>> = None;
+    let mut subs = WsSubscriptions::default();
     let mut active_path_find: Option<Value> = None;
     let mut path_find_gen: u64 = 0;
     let mut path_find_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (pf_tx, mut pf_rx) = tokio::sync::mpsc::channel::<(u64, Vec<u8>)>(4);
     let mut last_pushed_seq: u32 = tip_rx.borrow().validated_seq;
     // Track client-frame idle timeout independently so outbound server pushes
-    // (ledgerClosed, transactions_proposed, path_find) cannot reset it indefinitely.
+    // (ledgerClosed, validations, transactions, consensusPhase, path_find) cannot reset it indefinitely.
     let idle_sleep = tokio::time::sleep(WS_READ_IDLE_TIMEOUT);
     tokio::pin!(idle_sleep);
 
@@ -1811,8 +1815,7 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                                     parsed,
                                     handle,
                                     is_admin,
-                                    &mut subscribed_ledger,
-                                    &mut subscribed_proposed,
+                                    &mut subs,
                                     &mut active_path_find,
                                     &mut path_find_gen,
                                 )
@@ -1820,10 +1823,26 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                             }
                             Err(err_resp) => err_resp,
                         };
-                        if subscribed_proposed && proposed_rx.is_none() {
+                        if subs.transactions_proposed && proposed_rx.is_none() {
                             proposed_rx = Some(handle.subscribe_proposed_txs());
-                        } else if !subscribed_proposed && proposed_rx.is_some() {
+                        } else if !subs.transactions_proposed && proposed_rx.is_some() {
                             proposed_rx = None;
+                        }
+                        if subs.validations && validation_rx.is_none() {
+                            validation_rx = Some(handle.subscribe_validations());
+                        } else if !subs.validations && validation_rx.is_some() {
+                            validation_rx = None;
+                        }
+                        let need_validated_txs = subs.transactions || !subs.accounts.is_empty();
+                        if need_validated_txs && validated_tx_rx.is_none() {
+                            validated_tx_rx = Some(handle.subscribe_validated_txs());
+                        } else if !need_validated_txs && validated_tx_rx.is_some() {
+                            validated_tx_rx = None;
+                        }
+                        if subs.consensus && consensus_rx.is_none() {
+                            consensus_rx = Some(handle.subscribe_consensus_phase());
+                        } else if !subs.consensus && consensus_rx.is_some() {
+                            consensus_rx = None;
                         }
                         if path_find_gen != prev_pf_gen {
                             while pf_rx.try_recv().is_ok() {}
@@ -1849,7 +1868,7 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                     _ => {}
                 }
             }
-            changed = tip_rx.changed(), if subscribed_ledger || active_path_find.is_some() => {
+            changed = tip_rx.changed(), if subs.ledger || active_path_find.is_some() => {
                 if changed.is_err() {
                     break;
                 }
@@ -1857,21 +1876,8 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                 let seq = tip.validated_seq;
                 if seq > last_pushed_seq {
                     last_pushed_seq = seq;
-                    if subscribed_ledger {
-                        let close_time = tip
-                            .validated_header
-                            .as_ref()
-                            .map(|h| h.close_time)
-                            .unwrap_or(0);
-                        let event = json!({
-                            "type": "ledgerClosed",
-                            "ledger_index": seq,
-                            "ledger_hash": hex::encode_upper(tip.validated_hash.0),
-                            "ledger_time": close_time,
-                            "fee_base": tip.fees.base_drops,
-                            "reserve_base": tip.fees.reserve_base_drops,
-                            "reserve_inc": tip.fees.reserve_increment_drops,
-                        });
+                    if subs.ledger {
+                        let event = build_ledger_closed_event(&tip);
                         let bytes = serde_json::to_vec(&event).unwrap_or_default();
                         if write_ws_frame(stream, 0x01, &bytes).await.is_err() {
                             break;
@@ -1935,10 +1941,158 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
+            val_ev = async {
+                match validation_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if validation_rx.is_some() => {
+                match val_ev {
+                    Ok(json_text) => {
+                        if write_ws_frame(stream, 0x01, json_text.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            vtx_ev = async {
+                match validated_tx_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if validated_tx_rx.is_some() => {
+                match vtx_ev {
+                    Ok(crate::handle::ValidatedTxStreamItem::Event { json, accounts }) => {
+                        if (subs.transactions || ws_accounts_match(&accounts, &subs.accounts))
+                            && write_ws_frame(stream, 0x01, json.as_bytes()).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(crate::handle::ValidatedTxStreamItem::Gap)
+                    | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // Disconnect lagging or gap-affected validated-tx clients so watchers
+                        // never silently miss a validated transaction.
+                        let _ = write_ws_frame(stream, 0x08, &[]).await;
+                        break;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            phase_ev = async {
+                match consensus_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if consensus_rx.is_some() => {
+                match phase_ev {
+                    Ok(json_text) => {
+                        if write_ws_frame(stream, 0x01, json_text.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
         }
     }
 }
 
+const MAX_WS_SUBSCRIBED_ACCOUNTS: usize = 64;
+
+#[derive(Debug, Default)]
+struct WsSubscriptions {
+    ledger: bool,
+    transactions_proposed: bool,
+    transactions: bool,
+    validations: bool,
+    consensus: bool,
+    accounts: std::collections::HashSet<xrpl_crypto::AccountId>,
+}
+
+fn ws_accounts_match(
+    event_accounts: &[xrpl_crypto::AccountId],
+    subscribed: &std::collections::HashSet<xrpl_crypto::AccountId>,
+) -> bool {
+    if subscribed.is_empty() {
+        return false;
+    }
+    event_accounts.iter().any(|acct| subscribed.contains(acct))
+}
+
+fn build_ledger_subscribe_result(tip: &crate::handle::PublishedTip) -> Value {
+    if tip.validated_seq == 0 {
+        return json!({});
+    }
+    let close_time = tip
+        .validated_header
+        .as_ref()
+        .map(|h| h.close_time)
+        .unwrap_or(0);
+    let mut obj = serde_json::Map::new();
+    obj.insert("fee_base".to_owned(), json!(tip.fees.base_drops));
+    if !tip.rules.enabled(&xrpl_tx_engine::feature_ids::XRP_FEES) {
+        obj.insert("fee_ref".to_owned(), json!(10u64));
+    }
+    obj.insert(
+        "ledger_hash".to_owned(),
+        json!(hex::encode_upper(tip.validated_hash.0)),
+    );
+    obj.insert("ledger_index".to_owned(), json!(tip.validated_seq));
+    obj.insert("ledger_time".to_owned(), json!(close_time));
+    obj.insert(
+        "reserve_base".to_owned(),
+        json!(tip.fees.reserve_base_drops),
+    );
+    obj.insert(
+        "reserve_inc".to_owned(),
+        json!(tip.fees.reserve_increment_drops),
+    );
+    obj.insert(
+        "validated_ledgers".to_owned(),
+        json!(tip.complete_ledgers.as_ref()),
+    );
+    Value::Object(obj)
+}
+
+fn build_ledger_closed_event(tip: &crate::handle::PublishedTip) -> Value {
+    let close_time = tip
+        .validated_header
+        .as_ref()
+        .map(|h| h.close_time)
+        .unwrap_or(0);
+    let mut obj = serde_json::Map::new();
+    obj.insert("type".to_owned(), json!("ledgerClosed"));
+    obj.insert("ledger_index".to_owned(), json!(tip.validated_seq));
+    obj.insert(
+        "ledger_hash".to_owned(),
+        json!(hex::encode_upper(tip.validated_hash.0)),
+    );
+    obj.insert("ledger_time".to_owned(), json!(close_time));
+    obj.insert("fee_base".to_owned(), json!(tip.fees.base_drops));
+    if !tip.rules.enabled(&xrpl_tx_engine::feature_ids::XRP_FEES) {
+        obj.insert("fee_ref".to_owned(), json!(10u64));
+    }
+    obj.insert(
+        "reserve_base".to_owned(),
+        json!(tip.fees.reserve_base_drops),
+    );
+    obj.insert(
+        "reserve_inc".to_owned(),
+        json!(tip.fees.reserve_increment_drops),
+    );
+    if let Some(txn_count) = tip.validated_txn_count {
+        obj.insert("txn_count".to_owned(), json!(txn_count));
+    }
+    obj.insert(
+        "validated_ledgers".to_owned(),
+        json!(tip.complete_ledgers.as_ref()),
+    );
+    Value::Object(obj)
+}
 fn parse_ws_rpc_frame(payload: &[u8], is_admin: bool) -> Result<Value, Value> {
     if !is_admin {
         if let Err(msg) = validate_public_json_limits(payload) {
@@ -1967,8 +2121,7 @@ async fn process_ws_rpc_frame(
     payload: &[u8],
     handle: &ValidatorHandle,
     is_admin: bool,
-    subscribed_ledger: &mut bool,
-    subscribed_proposed: &mut bool,
+    subs: &mut WsSubscriptions,
     active_path_find: &mut Option<Value>,
     path_find_gen: &mut u64,
 ) -> Value {
@@ -1980,8 +2133,7 @@ async fn process_ws_rpc_frame(
         parsed,
         handle,
         is_admin,
-        subscribed_ledger,
-        subscribed_proposed,
+        subs,
         active_path_find,
         path_find_gen,
     )
@@ -1992,8 +2144,7 @@ async fn dispatch_ws_rpc_value(
     parsed: Value,
     handle: &ValidatorHandle,
     is_admin: bool,
-    subscribed_ledger: &mut bool,
-    subscribed_proposed: &mut bool,
+    subs: &mut WsSubscriptions,
     active_path_find: &mut Option<Value>,
     path_find_gen: &mut u64,
 ) -> Value {
@@ -2021,21 +2172,91 @@ async fn dispatch_ws_rpc_value(
     };
 
     if cmd == "subscribe" {
-        if let Some(streams) = obj.get("streams").and_then(Value::as_array) {
-            if streams.iter().any(|s| s.as_str() == Some("ledger")) {
-                *subscribed_ledger = true;
+        if let Some(accts_val) = obj.get("accounts") {
+            let Some(accts) = accts_val.as_array() else {
+                let mut err = json!({
+                    "status": "error",
+                    "type": "response",
+                    "error": "invalidParams",
+                    "error_message": "accounts must be an array.",
+                });
+                if let Some(id_val) = id {
+                    err["id"] = id_val;
+                }
+                return err;
+            };
+            let mut new_accts = std::collections::HashSet::with_capacity(accts.len());
+            for a in accts {
+                let Some(s) = a.as_str() else {
+                    let mut err = json!({
+                        "status": "error",
+                        "type": "response",
+                        "error": "actMalformed",
+                        "error_message": "Account malformed.",
+                    });
+                    if let Some(id_val) = id {
+                        err["id"] = id_val;
+                    }
+                    return err;
+                };
+                let Ok(acct_id) = xrpl_crypto::AccountId::from_base58(s) else {
+                    let mut err = json!({
+                        "status": "error",
+                        "type": "response",
+                        "error": "actMalformed",
+                        "error_message": "Account malformed.",
+                    });
+                    if let Some(id_val) = id {
+                        err["id"] = id_val;
+                    }
+                    return err;
+                };
+                new_accts.insert(acct_id);
             }
-            if streams
+            let projected = new_accts
                 .iter()
-                .any(|s| s.as_str() == Some("transactions_proposed"))
-            {
-                *subscribed_proposed = true;
+                .filter(|a| !subs.accounts.contains(*a))
+                .count();
+            if subs.accounts.len().saturating_add(projected) > MAX_WS_SUBSCRIBED_ACCOUNTS {
+                let mut err = json!({
+                    "status": "error",
+                    "type": "response",
+                    "error": "invalidParams",
+                    "error_message": format!("Too many subscribed accounts (max {MAX_WS_SUBSCRIBED_ACCOUNTS})."),
+                });
+                if let Some(id_val) = id {
+                    err["id"] = id_val;
+                }
+                return err;
+            }
+            subs.accounts.extend(new_accts);
+        }
+        let mut requested_ledger = false;
+        if let Some(streams) = obj.get("streams").and_then(Value::as_array) {
+            for s in streams.iter().filter_map(Value::as_str) {
+                match s {
+                    "ledger" => {
+                        subs.ledger = true;
+                        requested_ledger = true;
+                    }
+                    "transactions_proposed" => subs.transactions_proposed = true,
+                    "transactions" => subs.transactions = true,
+                    "validations" => subs.validations = true,
+                    "consensus" => subs.consensus = true,
+                    _ => {}
+                }
             }
         }
+        let result = if requested_ledger {
+            let tip = handle.subscribe_validated_tip().borrow().clone();
+            build_ledger_subscribe_result(&tip)
+        } else {
+            json!({})
+        };
         let mut resp = json!({
             "status": "success",
             "type": "response",
-            "result": {},
+            "result": result,
         });
         if let Some(id_val) = id {
             resp["id"] = id_val;
@@ -2043,16 +2264,55 @@ async fn dispatch_ws_rpc_value(
         return resp;
     }
     if cmd == "unsubscribe" {
+        // Validate accounts before mutating any stream or account subscription state.
+        let mut rem_accts = Vec::new();
+        if let Some(accts_val) = obj.get("accounts") {
+            let Some(accts) = accts_val.as_array() else {
+                let mut err = json!({
+                    "status": "error",
+                    "type": "response",
+                    "error": "invalidParams",
+                    "error_message": "accounts must be an array.",
+                });
+                if let Some(id_val) = id {
+                    err["id"] = id_val;
+                }
+                return err;
+            };
+            rem_accts.reserve(accts.len());
+            for a in accts {
+                let Some(acct_id) = a
+                    .as_str()
+                    .and_then(|s| xrpl_crypto::AccountId::from_base58(s).ok())
+                else {
+                    let mut err = json!({
+                        "status": "error",
+                        "type": "response",
+                        "error": "actMalformed",
+                        "error_message": "Account malformed.",
+                    });
+                    if let Some(id_val) = id {
+                        err["id"] = id_val;
+                    }
+                    return err;
+                };
+                rem_accts.push(acct_id);
+            }
+        }
         if let Some(streams) = obj.get("streams").and_then(Value::as_array) {
-            if streams.iter().any(|s| s.as_str() == Some("ledger")) {
-                *subscribed_ledger = false;
+            for s in streams.iter().filter_map(Value::as_str) {
+                match s {
+                    "ledger" => subs.ledger = false,
+                    "transactions_proposed" => subs.transactions_proposed = false,
+                    "transactions" => subs.transactions = false,
+                    "validations" => subs.validations = false,
+                    "consensus" => subs.consensus = false,
+                    _ => {}
+                }
             }
-            if streams
-                .iter()
-                .any(|s| s.as_str() == Some("transactions_proposed"))
-            {
-                *subscribed_proposed = false;
-            }
+        }
+        for acct_id in rem_accts {
+            subs.accounts.remove(&acct_id);
         }
         let mut resp = json!({
             "status": "success",
@@ -3567,8 +3827,7 @@ mod tests {
         let dest_a = xrpl_crypto::AccountId::from_bytes([0x11; 20]).to_base58();
         let dest_b = xrpl_crypto::AccountId::from_bytes([0x22; 20]).to_base58();
 
-        let mut sub_lgr = false;
-        let mut sub_prop = false;
+        let mut subs = WsSubscriptions::default();
         let mut active_pf: Option<Value> = None;
         let mut pf_gen: u64 = 0;
 
@@ -3586,8 +3845,7 @@ mod tests {
             &create_a,
             &handle,
             true,
-            &mut sub_lgr,
-            &mut sub_prop,
+            &mut subs,
             &mut active_pf,
             &mut pf_gen,
         )
@@ -3613,8 +3871,7 @@ mod tests {
             &close,
             &handle,
             true,
-            &mut sub_lgr,
-            &mut sub_prop,
+            &mut subs,
             &mut active_pf,
             &mut pf_gen,
         )
@@ -3639,8 +3896,7 @@ mod tests {
             &create_b,
             &handle,
             true,
-            &mut sub_lgr,
-            &mut sub_prop,
+            &mut subs,
             &mut active_pf,
             &mut pf_gen,
         )
@@ -3769,6 +4025,8 @@ mod tests {
                 recent_validated: Arc::from([]),
                 recent_snapshots: Arc::from([]),
                 network_id: None,
+                complete_ledgers: Arc::from("empty"),
+                validated_txn_count: None,
             })
         };
 
@@ -3777,14 +4035,14 @@ mod tests {
         let (admin_cmd_tx, mut admin_cmd_rx) = mpsc::channel::<QueuedCommand>(1);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (_telemetry_tx, telemetry_rx) = watch::channel::<Option<Arc<CachedTelemetry>>>(None);
-        let (proposed_tx_tx, _) = tokio::sync::broadcast::channel::<Arc<String>>(4);
+        let ws_streams = crate::handle::WsBroadcastChannels::new();
         let (_tip_tx, tip_rx) = watch::channel(make_tip());
         let handle = ValidatorHandle::new(
             cmd_tx,
             admin_cmd_tx.clone(),
             shutdown_tx.clone(),
             telemetry_rx,
-            proposed_tx_tx,
+            ws_streams,
             tip_rx,
             Arc::new(RpcRuntimeMetrics::default()),
             Arc::new(history::RecentTxCache::default()),
@@ -3854,7 +4112,7 @@ mod tests {
             })
             .unwrap();
         let (_t2_tx, t2_rx) = watch::channel::<Option<Arc<CachedTelemetry>>>(None);
-        let (p2_tx, _) = tokio::sync::broadcast::channel::<Arc<String>>(4);
+        let ws2 = crate::handle::WsBroadcastChannels::new();
         let (c2_tx, _c2_rx) = mpsc::channel::<QueuedCommand>(1);
         let (s2_tx, _s2_rx) = watch::channel(false);
         let (_tip2_tx, tip2_rx) = watch::channel(make_tip());
@@ -3863,7 +4121,7 @@ mod tests {
             full_tx,
             s2_tx,
             t2_rx,
-            p2_tx,
+            ws2,
             tip2_rx,
             Arc::new(RpcRuntimeMetrics::default()),
             Arc::new(history::RecentTxCache::default()),
@@ -4076,21 +4334,105 @@ Sec-WebSocket-Version: 13\r\n\r\n";
         assert_eq!(ok_val["result"]["status"], "success");
 
         // Public WS frame with deep nesting is rejected with badSyntax before DOM expansion.
-        let mut sub_l = false;
-        let mut sub_p = false;
+        let mut subs = WsSubscriptions::default();
         let mut pf = None;
         let mut pf_gen = 0;
         let ws_resp = process_ws_rpc_frame(
             deep_nested.as_bytes(),
             &running.handle(),
             false,
-            &mut sub_l,
-            &mut sub_p,
+            &mut subs,
             &mut pf,
             &mut pf_gen,
         )
         .await;
         assert_eq!(ws_resp["error"], "badSyntax");
+
+        // Subscribe to ledger, validations, transactions, consensus, and verify typed AccountId + cap.
+        let genesis_acct = crate::ledger_store::genesis_account_id();
+        let sub_req = serde_json::to_vec(&json!({
+            "id": 7,
+            "command": "subscribe",
+            "streams": ["ledger", "validations", "transactions", "consensus"],
+            "accounts": [genesis_acct.to_base58()],
+        }))
+        .unwrap();
+        let sub_resp = process_ws_rpc_frame(
+            &sub_req,
+            &running.handle(),
+            false,
+            &mut subs,
+            &mut pf,
+            &mut pf_gen,
+        )
+        .await;
+        assert_eq!(sub_resp["status"], "success");
+        assert!(subs.ledger && subs.validations && subs.transactions && subs.consensus);
+        assert!(subs.accounts.contains(&genesis_acct));
+
+        // Malformed account string is rejected with actMalformed (prevents substring false positives).
+        let bad_acct_req = serde_json::to_vec(&json!({
+            "id": 8,
+            "command": "subscribe",
+            "accounts": ["r"],
+        }))
+        .unwrap();
+        let bad_acct_resp = process_ws_rpc_frame(
+            &bad_acct_req,
+            &running.handle(),
+            false,
+            &mut subs,
+            &mut pf,
+            &mut pf_gen,
+        )
+        .await;
+        assert_eq!(bad_acct_resp["error"], "actMalformed");
+
+        // Exceeding MAX_WS_SUBSCRIBED_ACCOUNTS with valid checksummed AccountIds fails with invalidParams.
+        let too_many: Vec<String> = (1..=(MAX_WS_SUBSCRIBED_ACCOUNTS + 1))
+            .map(|i| {
+                let mut b = [0u8; 20];
+                b[19] = i as u8;
+                xrpl_crypto::AccountId::from_bytes(b).to_base58()
+            })
+            .collect();
+        let cap_req = serde_json::to_vec(&json!({
+            "id": 9,
+            "command": "subscribe",
+            "accounts": too_many,
+        }))
+        .unwrap();
+        let cap_resp = process_ws_rpc_frame(
+            &cap_req,
+            &running.handle(),
+            false,
+            &mut subs,
+            &mut pf,
+            &mut pf_gen,
+        )
+        .await;
+        assert_eq!(cap_resp["error"], "invalidParams");
+
+        // Non-array accounts in unsubscribe must fail atomically without clearing subs.ledger.
+        let bad_unsub_req = serde_json::to_vec(&json!({
+            "id": 10,
+            "command": "unsubscribe",
+            "streams": ["ledger"],
+            "accounts": "not-an-array",
+        }))
+        .unwrap();
+        let bad_unsub_resp = process_ws_rpc_frame(
+            &bad_unsub_req,
+            &running.handle(),
+            false,
+            &mut subs,
+            &mut pf,
+            &mut pf_gen,
+        )
+        .await;
+        assert_eq!(bad_unsub_resp["error"], "invalidParams");
+        assert!(subs.ledger, "failed unsubscribe must not mutate streams");
+        assert!(subs.accounts.contains(&genesis_acct));
 
         // Admin RPC is NOT blocked by the public body/token cap.
         let admin_wide_req = format!(

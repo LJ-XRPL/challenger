@@ -7,7 +7,7 @@ use super::*;
 // ---------------------------------------------------------------------------
 
 /// Matches TxMeta::getAffectedAccounts for both the cache and the query filter.
-pub(super) fn affected_accounts(meta: &STObject) -> impl Iterator<Item = AccountId> + '_ {
+pub(crate) fn affected_accounts(meta: &STObject) -> impl Iterator<Item = AccountId> + '_ {
     meta.get_array(&sf::AFFECTED_NODES)
         .into_iter()
         .flat_map(|arr| arr.iter())

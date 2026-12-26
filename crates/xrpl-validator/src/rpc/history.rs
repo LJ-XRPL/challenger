@@ -3014,7 +3014,7 @@ pub(crate) fn try_account_info_raw_cached(
 }
 
 mod sign;
-mod tx;
+pub(crate) mod tx;
 
 #[cfg(test)]
 mod tests;

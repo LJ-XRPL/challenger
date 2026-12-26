@@ -36,7 +36,10 @@ use crate::config::ValidatorConfig;
 use crate::decider_plugin::DeciderPlugin;
 use crate::error::ValidatorError;
 pub use crate::handle::ValidatorHandle;
-use crate::handle::{build_published_tip, CachedTelemetry, PublishedTip, QueuedCommand};
+use crate::handle::{
+    build_published_tip, CachedTelemetry, PublishedTip, QueuedCommand, ValidatedTxStreamItem,
+    WsBroadcastChannels,
+};
 use crate::ledger_store::{
     ExecutedLedgerClose, LedgerManager, PersistedLedger, PreparedLedgerStore, StoreJobKind,
     SwitchLclResult,
@@ -367,8 +370,30 @@ impl ValidatorNode {
         let (admin_cmd_tx, admin_cmd_rx) = mpsc::channel(64);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (telemetry_tx, telemetry_rx) = watch::channel(None);
-        let (proposed_tx_tx, _proposed_tx_rx) =
-            tokio::sync::broadcast::channel::<Arc<String>>(2048);
+        let ws_streams = WsBroadcastChannels::new();
+        // Dedicated off-loop worker for decoding & broadcasting validated ledger transactions
+        // to WebSocket subscribers so consensus never stalls under high-TPS load.
+        let (ws_tx_work_tx, mut ws_tx_work_rx) =
+            mpsc::channel::<(Hash256, u32, Arc<xrpl_shamap::SHAMap>)>(8);
+        {
+            let validated_tx_tx = ws_streams.validated_tx_tx.clone();
+            tokio::spawn(async move {
+                while let Some((ledger_hash, ledger_seq, tx_map)) = ws_tx_work_rx.recv().await {
+                    if validated_tx_tx.receiver_count() == 0 {
+                        continue;
+                    }
+                    let tx_out = validated_tx_tx.clone();
+                    if tokio::task::spawn_blocking(move || {
+                        publish_validated_txs_blocking(ledger_hash, ledger_seq, &tx_map, &tx_out);
+                    })
+                    .await
+                    .is_err()
+                    {
+                        let _ = validated_tx_tx.send(ValidatedTxStreamItem::Gap);
+                    }
+                }
+            });
+        }
         let (validated_tip_tx, validated_tip_rx) = watch::channel(build_published_tip(&ledger_mgr));
         let rpc_metrics = Arc::new(RpcRuntimeMetrics::default());
         let recent_tx_cache = Arc::new(crate::rpc::history::RecentTxCache::default());
@@ -378,7 +403,7 @@ impl ValidatorNode {
             admin_cmd_tx,
             shutdown_tx.clone(),
             telemetry_rx,
-            proposed_tx_tx.clone(),
+            ws_streams.clone(),
             validated_tip_rx,
             Arc::clone(&rpc_metrics),
             Arc::clone(&recent_tx_cache),
@@ -503,6 +528,7 @@ impl ValidatorNode {
             init_open_floor,
             &[],
         );
+        let initial_validated_seq = ledger_mgr.validated().0;
         let state = NodeRuntime {
             tx_queue,
             cfg,
@@ -578,7 +604,10 @@ impl ValidatorNode {
             admin_cmd_rx,
             shutdown_rx,
             telemetry_tx,
-            proposed_tx_tx,
+            ws_streams,
+            ws_tx_work_tx: Some(ws_tx_work_tx),
+            last_ws_streamed_validated_seq: initial_validated_seq,
+            last_broadcast_phase_str: "open",
             validated_tip_tx,
             rpc_metrics,
             last_telemetry_publish: Instant::now()
@@ -833,7 +862,10 @@ pub(crate) struct NodeRuntime {
     admin_cmd_rx: mpsc::Receiver<QueuedCommand>,
     shutdown_rx: watch::Receiver<bool>,
     telemetry_tx: watch::Sender<Option<Arc<CachedTelemetry>>>,
-    proposed_tx_tx: tokio::sync::broadcast::Sender<Arc<String>>,
+    ws_streams: WsBroadcastChannels,
+    ws_tx_work_tx: Option<mpsc::Sender<(Hash256, u32, Arc<xrpl_shamap::SHAMap>)>>,
+    last_ws_streamed_validated_seq: u32,
+    last_broadcast_phase_str: &'static str,
     validated_tip_tx: watch::Sender<Arc<PublishedTip>>,
     rpc_metrics: Arc<RpcRuntimeMetrics>,
     last_telemetry_publish: Instant,
@@ -884,6 +916,201 @@ const ADAPTIVE_CUTOVER_MIN_OPEN_RUNWAY_MS: u64 = 45;
 /// Upper bound applied to each smoothed peer RTT sample (ms) so a single delayed pong cannot
 /// disproportionately skew the adaptive cutover calculation.
 const ADAPTIVE_CUTOVER_MAX_RTT_SAMPLE_MS: u64 = 1_000;
+
+/// Formats a verified [`SignedValidation`] into a `rippled`-compatible WebSocket
+/// `validationReceived` JSON event string.
+pub(crate) fn format_validation_received_json(
+    val: &SignedValidation,
+    master_key: Option<&NodePublicKey>,
+) -> String {
+    let mut map = serde_json::Map::new();
+    map.insert("type".to_owned(), serde_json::json!("validationReceived"));
+    map.insert("flags".to_owned(), serde_json::json!(val.flags));
+    map.insert("full".to_owned(), serde_json::json!(val.is_full));
+    map.insert(
+        "ledger_hash".to_owned(),
+        serde_json::json!(hex::encode_upper(val.ledger_hash.0)),
+    );
+    map.insert(
+        "ledger_index".to_owned(),
+        serde_json::json!(val.ledger_seq.to_string()),
+    );
+    map.insert(
+        "signing_time".to_owned(),
+        serde_json::json!(val.signing_time),
+    );
+    map.insert(
+        "validation_public_key".to_owned(),
+        serde_json::json!(val.signer_pub_key.to_base58()),
+    );
+    if let Some(mk) = master_key {
+        map.insert("master_key".to_owned(), serde_json::json!(mk.to_base58()));
+    }
+    if let Some(sig) = val.stobject.get_vl(&xrpl_codec::sf::SIGNATURE) {
+        map.insert(
+            "signature".to_owned(),
+            serde_json::json!(hex::encode_upper(sig)),
+        );
+    }
+    if val.cookie != 0 {
+        map.insert(
+            "cookie".to_owned(),
+            serde_json::json!(val.cookie.to_string()),
+        );
+    }
+    if let Some(vh) = val.validated_hash {
+        map.insert(
+            "validated_hash".to_owned(),
+            serde_json::json!(hex::encode_upper(vh.0)),
+        );
+    }
+    if let Some(fee) = val
+        .stobject
+        .get_amount(&xrpl_codec::sf::BASE_FEE_DROPS)
+        .and_then(|a| match a {
+            xrpl_codec::STAmount::Xrp {
+                drops,
+                negative: false,
+            } => Some(drops),
+            _ => None,
+        })
+        .or_else(|| val.stobject.get_u64(&xrpl_codec::sf::BASE_FEE))
+    {
+        map.insert("base_fee".to_owned(), serde_json::json!(fee));
+    }
+    if let Some(rb) = val
+        .stobject
+        .get_amount(&xrpl_codec::sf::RESERVE_BASE_DROPS)
+        .and_then(|a| match a {
+            xrpl_codec::STAmount::Xrp {
+                drops,
+                negative: false,
+            } => Some(drops),
+            _ => None,
+        })
+        .or_else(|| {
+            val.stobject
+                .get_u32(&xrpl_codec::sf::RESERVE_BASE)
+                .map(u64::from)
+        })
+    {
+        map.insert("reserve_base".to_owned(), serde_json::json!(rb));
+    }
+    if let Some(ri) = val
+        .stobject
+        .get_amount(&xrpl_codec::sf::RESERVE_INCREMENT_DROPS)
+        .and_then(|a| match a {
+            xrpl_codec::STAmount::Xrp {
+                drops,
+                negative: false,
+            } => Some(drops),
+            _ => None,
+        })
+        .or_else(|| {
+            val.stobject
+                .get_u32(&xrpl_codec::sf::RESERVE_INCREMENT)
+                .map(u64::from)
+        })
+    {
+        map.insert("reserve_inc".to_owned(), serde_json::json!(ri));
+    }
+    if let Some(lf) = val.stobject.get_u32(&xrpl_codec::sf::LOAD_FEE) {
+        map.insert("load_fee".to_owned(), serde_json::json!(lf));
+    }
+    if let Some(sv) = val.stobject.get_u64(&xrpl_codec::sf::SERVER_VERSION) {
+        map.insert(
+            "server_version".to_owned(),
+            serde_json::json!(sv.to_string()),
+        );
+    }
+    serde_json::Value::Object(map).to_string()
+}
+
+/// Off-loop worker helper: decodes, sorts by `TransactionIndex`, extracts affected accounts,
+/// and broadcasts every validated transaction in a ledger to WebSocket subscribers.
+fn publish_validated_txs_blocking(
+    ledger_hash: Hash256,
+    ledger_seq: u32,
+    tx_map: &xrpl_shamap::SHAMap,
+    out: &tokio::sync::broadcast::Sender<ValidatedTxStreamItem>,
+) {
+    if out.receiver_count() == 0 {
+        return;
+    }
+    let ledger_hash_hex = hex::encode_upper(ledger_hash.0);
+    let mut items: Vec<(u32, Hash256, xrpl_codec::STObject, xrpl_codec::STObject)> = Vec::new();
+    for (tx_key, payload) in tx_map.iter() {
+        let mut cursor = payload;
+        let Ok(tx_bytes) = xrpl_codec::read_vl(&mut cursor) else {
+            continue;
+        };
+        let Ok(meta_bytes) = xrpl_codec::read_vl(&mut cursor) else {
+            continue;
+        };
+        let Ok(tx_obj) = xrpl_codec::deserialize(tx_bytes) else {
+            continue;
+        };
+        let Ok(meta_obj) = xrpl_codec::deserialize(meta_bytes) else {
+            continue;
+        };
+        let tx_index = meta_obj
+            .get_u32(&xrpl_codec::sf::TRANSACTION_INDEX)
+            .unwrap_or(0);
+        items.push((tx_index, Hash256(*tx_key), tx_obj, meta_obj));
+    }
+    items.sort_by_key(|(idx, _, _, _)| *idx);
+    for (_, tx_hash, tx_obj, meta_obj) in items {
+        if out.receiver_count() == 0 {
+            break;
+        }
+        let mut acct_set = std::collections::HashSet::new();
+        for acct in crate::rpc::history::tx::affected_accounts(&meta_obj) {
+            acct_set.insert(acct);
+        }
+        if let Some(acct) = tx_obj.get_account(&xrpl_codec::sf::ACCOUNT) {
+            acct_set.insert(acct);
+        }
+        if let Some(dest) = tx_obj.get_account(&xrpl_codec::sf::DESTINATION) {
+            acct_set.insert(dest);
+        }
+        let accounts: Arc<[AccountId]> = acct_set.into_iter().collect::<Vec<_>>().into();
+        let Ok(mut tx_val) = xrpl_codec::stobject_to_json(&tx_obj) else {
+            continue;
+        };
+        let Ok(meta_val) = xrpl_codec::stobject_to_json(&meta_obj) else {
+            continue;
+        };
+        if let Some(obj) = tx_val.as_object_mut() {
+            obj.insert(
+                "hash".to_owned(),
+                serde_json::Value::String(hex::encode_upper(tx_hash.0)),
+            );
+        }
+        let mut ev = serde_json::Map::new();
+        ev.insert("type".to_owned(), serde_json::json!("transaction"));
+        ev.insert("validated".to_owned(), serde_json::json!(true));
+        ev.insert("status".to_owned(), serde_json::json!("closed"));
+        if let Some(res) = meta_val
+            .get("TransactionResult")
+            .and_then(serde_json::Value::as_str)
+        {
+            ev.insert("engine_result".to_owned(), serde_json::json!(res));
+        }
+        ev.insert("ledger_index".to_owned(), serde_json::json!(ledger_seq));
+        ev.insert(
+            "ledger_hash".to_owned(),
+            serde_json::json!(&ledger_hash_hex),
+        );
+        ev.insert("transaction".to_owned(), tx_val);
+        ev.insert("meta".to_owned(), meta_val);
+        if let Ok(text) = serde_json::to_string(&serde_json::Value::Object(ev)) {
+            let _ = out.send(ValidatedTxStreamItem::Event {
+                json: Arc::new(text),
+                accounts,
+            });
+        }
+    }
+}
 
 fn next_compaction_check_interval(salt: &[u8]) -> Duration {
     let nanos = SystemTime::now()
@@ -1690,6 +1917,8 @@ impl NodeRuntime {
                 recent_validated: Arc::clone(&prev.recent_validated),
                 recent_snapshots: Arc::clone(&prev.recent_snapshots),
                 network_id: prev.network_id,
+                complete_ledgers: Arc::from(self.ledger_mgr.complete_ledgers()),
+                validated_txn_count: prev.validated_txn_count,
             })
         } else {
             build_published_tip(&self.ledger_mgr)
@@ -2695,7 +2924,7 @@ impl NodeRuntime {
         self.seen_txs.insert(tx_id);
         self.ledger_mgr
             .cache_tx_leaf(tx_id, &tx_msg.raw_transaction);
-        if self.proposed_tx_tx.receiver_count() > 0 {
+        if self.ws_streams.proposed_tx_tx.receiver_count() > 0 {
             if let Ok(mut tx_val) = xrpl_codec::stobject_to_json(&tx_obj) {
                 if let Some(obj) = tx_val.as_object_mut() {
                     obj.insert(
@@ -2710,7 +2939,7 @@ impl NodeRuntime {
                     "transaction": tx_val,
                 });
                 if let Ok(text) = serde_json::to_string(&ev) {
-                    let _ = self.proposed_tx_tx.send(Arc::new(text));
+                    let _ = self.ws_streams.proposed_tx_tx.send(Arc::new(text));
                 }
             }
         }
@@ -3076,6 +3305,7 @@ impl NodeRuntime {
                     self.emit_self_validation(val, &mut queue).await;
                 }
                 ConsensusAction::RelayValidation(val) => {
+                    self.broadcast_validation_event(&val);
                     let tm_val = TMValidation {
                         validation: val.raw_bytes,
                         checked_signature: Some(true),
@@ -3117,6 +3347,7 @@ impl NodeRuntime {
                         self.recent_tx_cache
                             .insert_if_absent(ledger_hash, header, tx_map);
                     }
+                    self.enqueue_validated_ledgers_for_ws(ledger_hash, ledger_seq);
                     self.publish_validated_tip();
                     if let Some(header) = self.ledger_mgr.get_header(&ledger_hash) {
                         self.sync
@@ -3176,6 +3407,7 @@ impl NodeRuntime {
             }
         }
         self.sync_round_phase_timer();
+        self.maybe_broadcast_consensus_phase();
     }
 
     async fn handle_closed_ledger(&mut self, done: CompletedLedgerClose) {
@@ -3186,6 +3418,7 @@ impl NodeRuntime {
             self.process_actions(queue).await;
         } else {
             self.sync_round_phase_timer();
+            self.maybe_broadcast_consensus_phase();
         }
     }
 
@@ -3217,10 +3450,127 @@ impl NodeRuntime {
             sig_preverified: false,
         };
         self.record_validation_arrival(&val, true);
+        self.broadcast_validation_event(&val);
         self.seen_validations.insert(tm_val.key());
         self.last_self_validation = Some(val);
         let sent = self.overlay.broadcast_validation(tm_val).await;
         self.inc_tx("mtVALIDATION", sent as u64);
+    }
+
+    fn broadcast_validation_event(&self, val: &SignedValidation) {
+        if self.ws_streams.validation_tx.receiver_count() == 0 {
+            return;
+        }
+        let master_key = self
+            .validator_list
+            .resolve_master_key(&val.signer_pub_key)
+            .filter(|m| *m != val.signer_pub_key);
+        let text = format_validation_received_json(val, master_key.as_ref());
+        let _ = self.ws_streams.validation_tx.send(Arc::new(text));
+    }
+
+    /// Queues newly validated ledgers (including any skipped ancestors validated via jump)
+    /// onto the off-loop WebSocket broadcast worker. If a ledger is uncached or the worker
+    /// queue is full, emits [`ValidatedTxStreamItem::Gap`] so subscribers disconnect and
+    /// resync rather than silently missing validated transactions.
+    fn enqueue_validated_ledgers_for_ws(&mut self, tip_hash: Hash256, tip_seq: u32) {
+        let prev_seq = self.last_ws_streamed_validated_seq;
+        if tip_seq <= prev_seq {
+            return;
+        }
+        self.last_ws_streamed_validated_seq = tip_seq;
+        if self.ws_streams.validated_tx_tx.receiver_count() == 0 {
+            return;
+        }
+        let Some(work_tx) = &self.ws_tx_work_tx else {
+            let _ = self
+                .ws_streams
+                .validated_tx_tx
+                .send(ValidatedTxStreamItem::Gap);
+            return;
+        };
+        let start_seq = if prev_seq > 0 {
+            prev_seq.saturating_add(1)
+        } else {
+            tip_seq
+        };
+        // Bound catch-up walk so a huge jump signals Gap immediately instead of stalling.
+        if tip_seq.saturating_sub(start_seq) >= 8 {
+            warn!(
+                start_seq,
+                tip_seq, "WS validated-tx stream jump exceeds worker queue capacity; signaling gap"
+            );
+            let _ = self
+                .ws_streams
+                .validated_tx_tx
+                .send(ValidatedTxStreamItem::Gap);
+            return;
+        }
+        let mut to_queue = Vec::with_capacity((tip_seq - start_seq + 1) as usize);
+        for seq in start_seq..=tip_seq {
+            let hash_opt = if seq == tip_seq {
+                Some(tip_hash)
+            } else {
+                self.ledger_mgr.hash_for_seq(seq)
+            };
+            let Some(h) = hash_opt else {
+                warn!(seq, "WS validated-tx ancestor hash missing; signaling gap");
+                let _ = self
+                    .ws_streams
+                    .validated_tx_tx
+                    .send(ValidatedTxStreamItem::Gap);
+                return;
+            };
+            let Some((header, tx_map)) = self.ledger_mgr.get_cached_header_and_tx_map(&h) else {
+                warn!(seq, %h, "WS validated-tx map not cached; signaling gap");
+                let _ = self
+                    .ws_streams
+                    .validated_tx_tx
+                    .send(ValidatedTxStreamItem::Gap);
+                return;
+            };
+            if !header.validated {
+                warn!(seq, %h, "WS validated-tx ancestor is not validated; signaling gap");
+                let _ = self
+                    .ws_streams
+                    .validated_tx_tx
+                    .send(ValidatedTxStreamItem::Gap);
+                return;
+            }
+            to_queue.push((h, seq, tx_map));
+        }
+        for (h, seq, tx_map) in to_queue {
+            if work_tx.try_send((h, seq, Arc::new(tx_map))).is_err() {
+                warn!(seq, %h, "WS validated-tx worker queue full; signaling gap");
+                let _ = self
+                    .ws_streams
+                    .validated_tx_tx
+                    .send(ValidatedTxStreamItem::Gap);
+                return;
+            }
+        }
+    }
+
+    fn maybe_broadcast_consensus_phase(&mut self) {
+        let phase_str = match self.engine.phase() {
+            ConsensusPhase::Open => "open",
+            ConsensusPhase::Establish => "establish",
+            ConsensusPhase::Accepted | ConsensusPhase::Processing => "accepted",
+        };
+        if phase_str == self.last_broadcast_phase_str {
+            return;
+        }
+        self.last_broadcast_phase_str = phase_str;
+        if self.ws_streams.consensus_phase_tx.receiver_count() == 0 {
+            return;
+        }
+        let ev = serde_json::json!({
+            "type": "consensusPhase",
+            "consensus": phase_str,
+        });
+        if let Ok(text) = serde_json::to_string(&ev) {
+            let _ = self.ws_streams.consensus_phase_tx.send(Arc::new(text));
+        }
     }
 
     /// Dispatches closed-ledger NodeStore/Bonneville persistence to `ledger-writer` (or runs
@@ -4813,7 +5163,7 @@ mod tests {
         let (_admin_cmd_tx, admin_cmd_rx) = mpsc::channel(16);
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let (telemetry_tx, _telemetry_rx) = watch::channel(None);
-        let (proposed_tx_tx, _proposed_tx_rx) = tokio::sync::broadcast::channel::<Arc<String>>(64);
+        let ws_streams = WsBroadcastChannels::new();
         let (validated_tip_tx, _validated_tip_rx) =
             watch::channel(build_published_tip(&ledger_mgr));
         let rpc_metrics = Arc::new(RpcRuntimeMetrics::default());
@@ -4889,7 +5239,10 @@ mod tests {
             admin_cmd_rx,
             shutdown_rx,
             telemetry_tx,
-            proposed_tx_tx,
+            ws_streams,
+            ws_tx_work_tx: None,
+            last_ws_streamed_validated_seq: 0,
+            last_broadcast_phase_str: "open",
             validated_tip_tx,
             rpc_metrics,
             recent_tx_cache: Arc::new(crate::rpc::history::RecentTxCache::default()),
@@ -7748,6 +8101,109 @@ mod tests {
         assert!(received);
 
         peer.shutdown().await;
+        rt.overlay.shutdown().await;
+    }
+
+    #[test]
+    fn format_validation_received_matches_rippled_ws_schema() {
+        let (pk, sk) = Seed::from_passphrase("ws-val-parity")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (master_pk, _) = Seed::from_passphrase("ws-val-master")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let payload = xrpl_consensus::ValidationPayload {
+            ledger_seq: 49_500,
+            ledger_hash: Hash256([0xAB; 32]),
+            signing_time: 851_584_120,
+            is_full: true,
+            consensus_hash: None,
+            close_time: None,
+            cookie: Some(42),
+            validated_hash: Some(Hash256([0xCD; 32])),
+            load_fee: Some(256),
+            server_version: None,
+            base_fee_drops: Some(10),
+            reserve_base_drops: Some(10_000_000),
+            reserve_increment_drops: Some(2_000_000),
+            amendments: None,
+        };
+        let signed = SignedValidation::build_and_sign(&payload, &pk, &sk).unwrap();
+        let json_str = format_validation_received_json(&signed, Some(&master_pk));
+        let v: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(v["type"], "validationReceived");
+        assert_eq!(v["full"], true);
+        assert_eq!(v["ledger_index"], "49500");
+        assert_eq!(v["ledger_hash"], hex::encode_upper([0xAB; 32]));
+        assert_eq!(v["signing_time"], 851_584_120);
+        assert_eq!(v["validation_public_key"], pk.to_base58());
+        assert_eq!(v["master_key"], master_pk.to_base58());
+        assert_eq!(v["cookie"], "42");
+        assert_eq!(v["validated_hash"], hex::encode_upper([0xCD; 32]));
+        assert_eq!(v["base_fee"], 10);
+        assert_eq!(v["reserve_base"], 10_000_000);
+        assert_eq!(v["reserve_inc"], 2_000_000);
+        assert_eq!(v["load_fee"], 256);
+        assert!(v["signature"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn ws_validated_tx_queue_full_and_missing_ancestor_signal_gap() {
+        let mut rt = build_test_runtime(true).await;
+        let (work_tx, mut work_rx) = mpsc::channel::<(Hash256, u32, Arc<xrpl_shamap::SHAMap>)>(2);
+        rt.ws_tx_work_tx = Some(work_tx);
+        let mut sub = rt.ws_streams.validated_tx_tx.subscribe();
+
+        // Missing/uncached ledger signals Gap immediately instead of silent drop.
+        rt.enqueue_validated_ledgers_for_ws(Hash256([0x11; 32]), 5);
+        assert!(matches!(sub.try_recv(), Ok(ValidatedTxStreamItem::Gap)));
+        assert!(work_rx.try_recv().is_err());
+
+        // Unvalidated ancestor (e.g., losing local fork cached at seq N when N+1 validates)
+        // must signal Gap and queue nothing.
+        let lcl_snap = rt.ledger_mgr.lcl_snapshot().unwrap();
+        let lcl_hash = lcl_snap.header.hash256();
+        let lcl_seq = lcl_snap.header.ledger_seq;
+        // Close a local unvalidated ledger at lcl_seq + 1 (not marked validated).
+        let unval_hdr = rt
+            .ledger_mgr
+            .close_ledger(&xrpl_consensus::CloseLedgerRequest {
+                parent_header: lcl_snap.header.clone(),
+                tx_set: xrpl_consensus::TxSet::new(),
+                ordered_txs: Vec::new(),
+                close_time: lcl_snap.header.close_time + 1,
+                close_time_resolution: 10,
+                close_time_agreed: true,
+                consensus_fail: false,
+            })
+            .unwrap();
+        let unval_hash = unval_hdr.hash256();
+        let unval_seq = unval_hdr.ledger_seq;
+        rt.last_ws_streamed_validated_seq = lcl_seq;
+        // Jump directly to unval_seq (which is cached in LCL but NOT validated): must emit Gap
+        // and enqueue nothing.
+        rt.enqueue_validated_ledgers_for_ws(unval_hash, unval_seq);
+        assert!(matches!(sub.try_recv(), Ok(ValidatedTxStreamItem::Gap)));
+        assert!(work_rx.try_recv().is_err());
+
+        // Mark unval_seq validated, fill the 2-slot worker queue, and verify full queue signals Gap.
+        let _ = rt
+            .ledger_mgr
+            .mark_validated_deferred_io(unval_hash, unval_seq)
+            .unwrap();
+        rt.ws_tx_work_tx
+            .as_ref()
+            .unwrap()
+            .try_send((lcl_hash, lcl_seq, Arc::new(lcl_snap.tx_map.clone())))
+            .unwrap();
+        rt.ws_tx_work_tx
+            .as_ref()
+            .unwrap()
+            .try_send((lcl_hash, lcl_seq, Arc::new(lcl_snap.tx_map.clone())))
+            .unwrap();
+        rt.last_ws_streamed_validated_seq = lcl_seq;
+        rt.enqueue_validated_ledgers_for_ws(unval_hash, unval_seq);
+        assert!(matches!(sub.try_recv(), Ok(ValidatedTxStreamItem::Gap)));
         rt.overlay.shutdown().await;
     }
 }

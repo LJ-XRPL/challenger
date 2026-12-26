@@ -340,6 +340,12 @@ impl ValidatorList {
             .collect()
     }
 
+    pub(crate) fn resolve_master_key(&self, signing_key: &NodePublicKey) -> Option<NodePublicKey> {
+        self.manifests
+            .iter()
+            .find_map(|(&master, m)| (m.signing == Some(*signing_key)).then_some(master))
+    }
+
     pub(crate) fn clear_expired(&mut self, now: u32) -> bool {
         if self.expires != 0 && now >= self.expires {
             self.expires = 0;

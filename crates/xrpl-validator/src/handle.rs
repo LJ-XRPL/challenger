@@ -75,6 +75,8 @@ pub(crate) struct PublishedTip {
     pub recent_validated: Arc<[(u32, Hash256)]>,
     pub recent_snapshots: Arc<[(Arc<LedgerHeader>, Arc<xrpl_bonneville::StateSnapshot>)]>,
     pub network_id: Option<u32>,
+    pub complete_ledgers: Arc<str>,
+    pub validated_txn_count: Option<u32>,
 }
 
 impl std::fmt::Debug for PublishedTip {
@@ -157,6 +159,10 @@ pub(crate) fn build_published_tip(ledger_mgr: &LedgerManager) -> Arc<PublishedTi
         } else {
             (None, None, None)
         };
+    let complete_ledgers: Arc<str> = Arc::from(ledger_mgr.complete_ledgers());
+    let validated_txn_count = ledger_mgr
+        .get_cached_header_and_tx_map(&validated_hash)
+        .map(|(_, tm)| u32::try_from(tm.len()).unwrap_or(u32::MAX));
     Arc::new(PublishedTip {
         validated_seq,
         validated_hash,
@@ -176,6 +182,8 @@ pub(crate) fn build_published_tip(ledger_mgr: &LedgerManager) -> Arc<PublishedTi
         recent_validated,
         recent_snapshots,
         network_id: ledger_mgr.network_id(),
+        complete_ledgers,
+        validated_txn_count,
     })
 }
 
@@ -335,6 +343,42 @@ pub(crate) enum NodeCommand {
     },
 }
 
+/// Pre-formatted validated transaction WebSocket item with pre-extracted affected accounts
+/// (or a `Gap` sentinel when a validated ledger could not be queued for streaming, signaling
+/// subscribers to disconnect and resync rather than silently missing validated transactions).
+#[derive(Debug, Clone)]
+pub(crate) enum ValidatedTxStreamItem {
+    Event {
+        json: Arc<String>,
+        accounts: Arc<[xrpl_crypto::AccountId]>,
+    },
+    Gap,
+}
+
+/// Broadcast channels backing `rippled`-compatible WebSocket subscriptions.
+#[derive(Debug, Clone)]
+pub(crate) struct WsBroadcastChannels {
+    pub proposed_tx_tx: tokio::sync::broadcast::Sender<Arc<String>>,
+    pub validation_tx: tokio::sync::broadcast::Sender<Arc<String>>,
+    pub validated_tx_tx: tokio::sync::broadcast::Sender<ValidatedTxStreamItem>,
+    pub consensus_phase_tx: tokio::sync::broadcast::Sender<Arc<String>>,
+}
+
+impl WsBroadcastChannels {
+    pub(crate) fn new() -> Self {
+        let (proposed_tx_tx, _) = tokio::sync::broadcast::channel::<Arc<String>>(2048);
+        let (validation_tx, _) = tokio::sync::broadcast::channel::<Arc<String>>(512);
+        let (validated_tx_tx, _) = tokio::sync::broadcast::channel::<ValidatedTxStreamItem>(4096);
+        let (consensus_phase_tx, _) = tokio::sync::broadcast::channel::<Arc<String>>(128);
+        Self {
+            proposed_tx_tx,
+            validation_tx,
+            validated_tx_tx,
+            consensus_phase_tx,
+        }
+    }
+}
+
 /// Cloneable handle for querying and controlling a running [`crate::ValidatorNode`].
 #[derive(Debug, Clone)]
 pub struct ValidatorHandle {
@@ -342,7 +386,7 @@ pub struct ValidatorHandle {
     admin_cmd_tx: mpsc::Sender<QueuedCommand>,
     shutdown_tx: watch::Sender<bool>,
     telemetry_rx: watch::Receiver<Option<Arc<CachedTelemetry>>>,
-    proposed_tx_tx: tokio::sync::broadcast::Sender<Arc<String>>,
+    ws_streams: WsBroadcastChannels,
     validated_tip_rx: watch::Receiver<Arc<PublishedTip>>,
     rpc_metrics: Arc<RpcRuntimeMetrics>,
     rpc_read_sem: Arc<Semaphore>,
@@ -362,7 +406,7 @@ impl ValidatorHandle {
         admin_cmd_tx: mpsc::Sender<QueuedCommand>,
         shutdown_tx: watch::Sender<bool>,
         telemetry_rx: watch::Receiver<Option<Arc<CachedTelemetry>>>,
-        proposed_tx_tx: tokio::sync::broadcast::Sender<Arc<String>>,
+        ws_streams: WsBroadcastChannels,
         validated_tip_rx: watch::Receiver<Arc<PublishedTip>>,
         rpc_metrics: Arc<RpcRuntimeMetrics>,
         recent_tx_cache: Arc<RecentTxCache>,
@@ -375,7 +419,7 @@ impl ValidatorHandle {
             admin_cmd_tx,
             shutdown_tx,
             telemetry_rx,
-            proposed_tx_tx,
+            ws_streams,
             validated_tip_rx,
             rpc_metrics,
             rpc_read_sem: Arc::new(Semaphore::new(MAX_INFLIGHT_RPC_READS)),
@@ -1235,13 +1279,35 @@ impl ValidatorHandle {
     /// Subscribes to live admitted P2P mempool transactions (`transactions_proposed`).
     #[must_use]
     pub(crate) fn subscribe_proposed_txs(&self) -> tokio::sync::broadcast::Receiver<Arc<String>> {
-        self.proposed_tx_tx.subscribe()
+        self.ws_streams.proposed_tx_tx.subscribe()
+    }
+
+    /// Subscribes to verified `validationReceived` events (`validations` stream).
+    #[must_use]
+    pub(crate) fn subscribe_validations(&self) -> tokio::sync::broadcast::Receiver<Arc<String>> {
+        self.ws_streams.validation_tx.subscribe()
+    }
+
+    /// Subscribes to validated `transaction` events (`transactions` / `accounts` streams).
+    #[must_use]
+    pub(crate) fn subscribe_validated_txs(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<ValidatedTxStreamItem> {
+        self.ws_streams.validated_tx_tx.subscribe()
+    }
+
+    /// Subscribes to `consensusPhase` transitions (`consensus` stream).
+    #[must_use]
+    pub(crate) fn subscribe_consensus_phase(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<Arc<String>> {
+        self.ws_streams.consensus_phase_tx.subscribe()
     }
 
     #[cfg(test)]
     #[must_use]
     pub(crate) fn proposed_tx_receiver_count(&self) -> usize {
-        self.proposed_tx_tx.receiver_count()
+        self.ws_streams.proposed_tx_tx.receiver_count()
     }
 
     /// Subscribes to instant validated-tip updates (fires immediately on ledger validation, zero telemetry-tick lag).
