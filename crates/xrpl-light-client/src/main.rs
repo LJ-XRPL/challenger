@@ -145,6 +145,8 @@ struct CliConfig {
     max_tip_age_secs: u64,
     stateless_propose: bool,
     stateless_verify: bool,
+    /// Drop inbound `PRP\0` proposals without verifying them (`--no-proposals`).
+    skip_proposals: bool,
     proposer_seed: Option<String>,
     tui: Option<bool>,
     callsign: Option<String>,
@@ -176,6 +178,7 @@ where
     let mut stateless_propose = false;
     let mut allow_mainnet_propose = false;
     let mut stateless_verify = false;
+    let mut skip_proposals = false;
     let mut proposer_seed: Option<String> = None;
     let mut tui: Option<bool> = None;
     let mut callsign: Option<String> = None;
@@ -216,6 +219,7 @@ OPTIONS:
   --allow-mainnet-propose  Allow --stateless-propose PRP\\0 broadcasts on Mainnet (off by default to protect public hubs)
   --stateless-verify       Shadow stateless validator: execute closed ledgers via xrpl-tx-engine + SparseSHAMap and verify LWR\\0 hash against UNL quorum
   --proposer-seed <HEX>    Optional 32-byte hex Ed25519 seed for --stateless-propose (ephemeral if omitted)
+  --no-proposals           Do not verify inbound PRP\\0 proposals (saves CPU; consensus_round / verified_proposals stay empty)
   --tui                    Force interactive terminal dashboard on (default: auto when attached to a TTY)
   --no-tui, --logs         Disable TUI and emit plain tracing logs (for daemons / pipes)
   --callsign <NAME>        Set and save your custom node callsign on the Uptime Leaderboard
@@ -332,6 +336,9 @@ OPTIONS:
             "--stateless-propose" => {
                 stateless_propose = true;
             }
+            "--no-proposals" => {
+                skip_proposals = true;
+            }
             "--allow-mainnet-propose" => {
                 allow_mainnet_propose = true;
             }
@@ -413,6 +420,7 @@ OPTIONS:
         max_tip_age_secs,
         stateless_propose,
         stateless_verify,
+        skip_proposals,
         proposer_seed,
         tui,
         callsign,
@@ -737,6 +745,8 @@ struct ClientState {
     rpc_requests: AtomicU64,
     header_requests: HeaderRequestStats,
     duplicate_signed_messages: AtomicU64,
+    /// Inbound proposals dropped unverified because of `--no-proposals`.
+    skipped_proposals: AtomicU64,
     started_at: Instant,
     ledger_tx: tokio::sync::broadcast::Sender<wallet_ws::LedgerClosedEvent>,
     last_broadcast_seq: AtomicU32,
@@ -895,6 +905,7 @@ async fn main() {
         rpc_requests: AtomicU64::new(0),
         header_requests: HeaderRequestStats::default(),
         duplicate_signed_messages: AtomicU64::new(0),
+        skipped_proposals: AtomicU64::new(0),
         started_at: Instant::now(),
         ledger_tx,
         last_broadcast_seq: AtomicU32::new(0),
@@ -1251,6 +1262,12 @@ async fn run_overlay_loop(
                     }
                 }
                 PeerMessage::ProposeSet(prop) => {
+                    // Proposals only feed `consensus_round` / `verified_proposals` reporting;
+                    // quorum and proofs never depend on them, so an operator may opt out.
+                    if state.config.skip_proposals {
+                        state.skipped_proposals.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     if let Ok(wire) = try_pack_proposal_wire(
                         prop.propose_seq,
                         prop.close_time,
@@ -2535,6 +2552,7 @@ async fn health_handler(State(state): State<Arc<ClientState>>, headers: HeaderMa
             "signatures": {
                 "skipped_non_unl": v.skipped_untrusted_sigs(),
                 "skipped_duplicate": state.duplicate_signed_messages.load(Ordering::Relaxed),
+                "skipped_proposals": state.skipped_proposals.load(Ordering::Relaxed),
             },
             "header_requests": {
                 "sent": state.header_requests.sent.load(Ordering::Relaxed),
@@ -3869,6 +3887,17 @@ mod tests {
     }
 
     #[test]
+    fn no_proposals_flag_is_off_by_default_and_opt_in() {
+        let default_cfg = parse_args_from(std::iter::empty::<&str>()).expect("default args valid");
+        assert!(
+            !default_cfg.skip_proposals,
+            "proposals must be verified unless the operator opts out"
+        );
+        let cfg = parse_args_from(["--no-proposals"]).expect("flag accepted");
+        assert!(cfg.skip_proposals);
+    }
+
+    #[test]
     fn unl_refresh_interval_is_60m_plus_bounded_jitter() {
         assert_eq!(UNL_REFRESH_INTERVAL, Duration::from_secs(3600));
         for _ in 0..64 {
@@ -4417,6 +4446,7 @@ mod tests {
             rpc_requests: AtomicU64::new(0),
             header_requests: HeaderRequestStats::default(),
             duplicate_signed_messages: AtomicU64::new(0),
+            skipped_proposals: AtomicU64::new(0),
             started_at: Instant::now(),
             ledger_tx: tokio::sync::broadcast::channel(16).0,
             last_broadcast_seq: AtomicU32::new(0),
@@ -4703,6 +4733,7 @@ mod tests {
             rpc_requests: AtomicU64::new(0),
             header_requests: HeaderRequestStats::default(),
             duplicate_signed_messages: AtomicU64::new(0),
+            skipped_proposals: AtomicU64::new(0),
             started_at: Instant::now(),
             ledger_tx: tokio::sync::broadcast::channel(16).0,
             last_broadcast_seq: AtomicU32::new(0),
@@ -4842,6 +4873,7 @@ mod tests {
             rpc_requests: AtomicU64::new(0),
             header_requests: HeaderRequestStats::default(),
             duplicate_signed_messages: AtomicU64::new(0),
+            skipped_proposals: AtomicU64::new(0),
             started_at: Instant::now(),
             ledger_tx: tokio::sync::broadcast::channel(16).0,
             last_broadcast_seq: AtomicU32::new(0),

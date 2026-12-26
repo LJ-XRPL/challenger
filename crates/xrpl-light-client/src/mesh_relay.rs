@@ -1551,6 +1551,7 @@ mod tests {
             rpc_requests: AtomicU64::new(0),
             header_requests: crate::HeaderRequestStats::default(),
             duplicate_signed_messages: AtomicU64::new(0),
+            skipped_proposals: AtomicU64::new(0),
             started_at: Instant::now(),
             ledger_tx: broadcast::channel(16).0,
             last_broadcast_seq: AtomicU32::new(0),
