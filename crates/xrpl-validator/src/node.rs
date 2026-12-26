@@ -487,6 +487,8 @@ impl ValidatorNode {
             held_txs: BTreeMap::new(),
             peer_bad_tx_strikes: HashMap::new(),
             seen_txs: RotatingSet::new(MAX_SEEN_CACHE),
+            rebroadcasted_txs: RotatingSet::new(MAX_SEEN_CACHE),
+            deferred_rebroadcast_budget: (0, 0),
             seen_proposals: RotatingSet::new(MAX_SEEN_CACHE),
             relayed_proposals: RotatingSet::new(MAX_SEEN_CACHE),
             seen_validations: RotatingSet::new(MAX_SEEN_CACHE),
@@ -721,12 +723,14 @@ pub(crate) struct NodeRuntime {
     last_endpoints_gossip: Instant,
     open_started: Instant,
     establish_started: Option<Instant>,
-    pub(crate) deferred_txs: BTreeMap<Hash256, (Vec<u8>, AccountId, SeqProxy)>,
+    pub(crate) deferred_txs: BTreeMap<Hash256, DeferredTxEntry>,
     deferred_slots: HashMap<(AccountId, SeqProxy), usize>,
     pub(crate) held_txs: BTreeMap<Hash256, (Vec<u8>, u8)>,
     peer_bad_tx_strikes: HashMap<PeerId, (Instant, u32)>,
     pub(crate) tx_queue: TxQueue,
     pub(crate) seen_txs: RotatingSet<Hash256>,
+    rebroadcasted_txs: RotatingSet<Hash256>,
+    deferred_rebroadcast_budget: (u32, usize),
     seen_proposals: RotatingSet<Hash256>,
     relayed_proposals: RotatingSet<Hash256>,
     seen_validations: RotatingSet<Hash256>,
@@ -760,6 +764,23 @@ const OVERLAY_CLASSIFY_DRAIN_CAP: usize = 256;
 /// Max transactions processed from a single `TMTransactions` batch before yielding back
 /// to the event loop so consensus proposals/validations can preempt bulk tx floods.
 pub(crate) const TX_BATCH_SLICE_CAP: usize = 16;
+/// Maximum number of ledger sequence advancements a transaction may remain in `deferred_txs`
+/// without being included in a validated ledger before expiring cleanly from the local open view.
+const DEFERRED_TX_TTL_LEDGERS: u32 = 8;
+/// Ledger-sequence age at which a surviving un-validated transaction becomes eligible for a
+/// one-time rebroadcast to peers (recovers from transient peer handshakes or packet loss).
+const DEFERRED_TX_REBROADCAST_AGE: u32 = 2;
+/// Per-ledger cap on one-time `deferred_txs` rebroadcasts emitted by `sync_open_view_to_engine`.
+const MAX_DEFERRED_REBROADCAST_PER_LEDGER: usize = 256;
+
+#[derive(Debug, Clone)]
+pub(crate) struct DeferredTxEntry {
+    pub(crate) raw_tx: Vec<u8>,
+    pub(crate) acct: AccountId,
+    pub(crate) seq_proxy: SeqProxy,
+    pub(crate) admitted_seq: u32,
+    pub(crate) rebroadcasted: bool,
+}
 /// Max wall-clock time spent replaying `deferred_txs` / `held_txs` / `tx_queue` inside
 /// `sync_open_view_to_engine` so a burst of pending transactions never stalls consensus.
 const OPEN_VIEW_REPLAY_BUDGET_MS: u64 = 20;
@@ -2320,17 +2341,31 @@ impl NodeRuntime {
         acct: AccountId,
         seq_proxy: SeqProxy,
     ) {
-        if let Some((_, old_acct, old_seq)) =
-            self.deferred_txs.insert(tx_id, (raw_tx, acct, seq_proxy))
-        {
-            self.dec_deferred_slot(old_acct, old_seq);
+        let admitted_seq = self.ledger_mgr.lcl().0;
+        let rebroadcasted = self.rebroadcasted_txs.contains(&tx_id);
+        self.insert_deferred_tx_entry(
+            tx_id,
+            DeferredTxEntry {
+                raw_tx,
+                acct,
+                seq_proxy,
+                admitted_seq,
+                rebroadcasted,
+            },
+        );
+    }
+
+    fn insert_deferred_tx_entry(&mut self, tx_id: Hash256, entry: DeferredTxEntry) {
+        let (acct, seq_proxy) = (entry.acct, entry.seq_proxy);
+        if let Some(old) = self.deferred_txs.insert(tx_id, entry) {
+            self.dec_deferred_slot(old.acct, old.seq_proxy);
         }
         *self.deferred_slots.entry((acct, seq_proxy)).or_insert(0) += 1;
     }
 
-    fn remove_deferred_tx(&mut self, tx_id: &Hash256) -> Option<(Vec<u8>, AccountId, SeqProxy)> {
+    fn remove_deferred_tx(&mut self, tx_id: &Hash256) -> Option<DeferredTxEntry> {
         let removed = self.deferred_txs.remove(tx_id)?;
-        self.dec_deferred_slot(removed.1, removed.2);
+        self.dec_deferred_slot(removed.acct, removed.seq_proxy);
         Some(removed)
     }
 
@@ -2758,7 +2793,7 @@ impl NodeRuntime {
                     self.held_txs.remove(tx_id);
                 }
                 for tx_id in &outcome.retried_txs {
-                    let removed_deferred = self.remove_deferred_tx(tx_id).map(|(raw, _, _)| raw);
+                    let removed_deferred = self.remove_deferred_tx(tx_id).map(|e| e.raw_tx);
                     if !self.held_txs.contains_key(tx_id) && self.held_txs.len() < 1024 {
                         if let Some(raw_tx) = removed_deferred.or_else(|| {
                             done.req
@@ -2971,9 +3006,15 @@ impl NodeRuntime {
         let replay_budget = Duration::from_millis(OPEN_VIEW_REPLAY_BUDGET_MS);
 
         if !self.deferred_txs.is_empty() || !self.held_txs.is_empty() {
-            let pending = std::mem::take(&mut self.deferred_txs);
-            let mut remaining_pending = pending.len();
+            let mut pending = std::mem::take(&mut self.deferred_txs);
             self.deferred_slots.clear();
+            // Prune expired deferred entries up front (before deserialization, sorting, and the
+            // replay-budget loop) based on actual ledger-sequence advancement so replay-budget
+            // exhaustion can never keep stale transactions wedging `deferred_txs` or `open_view`.
+            pending.retain(|_, entry| {
+                prev.ledger_seq.saturating_sub(entry.admitted_seq) < DEFERRED_TX_TTL_LEDGERS
+            });
+            let mut remaining_pending = pending.len();
             let held = std::mem::take(&mut self.held_txs);
 
             struct CandidateTx {
@@ -2984,20 +3025,24 @@ impl NodeRuntime {
                 seq_proxy: SeqProxy,
                 tx_obj: xrpl_codec::STObject,
                 held_ttl: Option<u8>,
+                admitted_seq: u32,
+                rebroadcasted: bool,
             }
 
             let mut candidates: Vec<CandidateTx> = Vec::with_capacity(pending.len() + held.len());
-            for (tx_id, (raw_tx, acct, seq_proxy)) in pending {
-                if let Ok(tx_obj) = deserialize(&raw_tx) {
-                    let sort_key = (acct.0, seq_proxy, false, tx_id);
+            for (tx_id, entry) in pending {
+                if let Ok(tx_obj) = deserialize(&entry.raw_tx) {
+                    let sort_key = (entry.acct.0, entry.seq_proxy, false, tx_id);
                     candidates.push(CandidateTx {
                         sort_key,
                         tx_id,
-                        raw_tx,
-                        acct,
-                        seq_proxy,
+                        raw_tx: entry.raw_tx,
+                        acct: entry.acct,
+                        seq_proxy: entry.seq_proxy,
                         tx_obj,
                         held_ttl: None,
+                        admitted_seq: entry.admitted_seq,
+                        rebroadcasted: entry.rebroadcasted,
                     });
                 }
             }
@@ -3013,6 +3058,8 @@ impl NodeRuntime {
                         seq_proxy,
                         tx_obj,
                         held_ttl: Some(ttl),
+                        admitted_seq: prev.ledger_seq,
+                        rebroadcasted: false,
                     });
                 }
             }
@@ -3022,21 +3069,28 @@ impl NodeRuntime {
             if let Some(nid) = self.cfg.network_id {
                 engine = engine.with_network_id(nid);
             }
+            if self.deferred_rebroadcast_budget.0 != prev.ledger_seq {
+                self.deferred_rebroadcast_budget = (prev.ledger_seq, 0);
+            }
             let mut iter = candidates.into_iter();
             while let Some(cand) = iter.next() {
                 if cand.held_ttl.is_none() {
                     remaining_pending = remaining_pending.saturating_sub(1);
                 }
                 if replay_started.elapsed() >= replay_budget {
-                    // Time-budget exceeded: preserve remaining candidates up to MAX_OPEN_TXS
-                    // instead of stalling the validator event loop.
+                    // Time-budget exceeded: preserve remaining (already age-pruned) candidates
+                    // up to MAX_OPEN_TXS instead of stalling the validator event loop.
                     match cand.held_ttl {
                         None if self.deferred_txs.len() < MAX_OPEN_TXS => {
-                            self.insert_deferred_tx(
+                            self.insert_deferred_tx_entry(
                                 cand.tx_id,
-                                cand.raw_tx,
-                                cand.acct,
-                                cand.seq_proxy,
+                                DeferredTxEntry {
+                                    raw_tx: cand.raw_tx,
+                                    acct: cand.acct,
+                                    seq_proxy: cand.seq_proxy,
+                                    admitted_seq: cand.admitted_seq,
+                                    rebroadcasted: cand.rebroadcasted,
+                                },
                             );
                         }
                         None => {}
@@ -3048,11 +3102,15 @@ impl NodeRuntime {
                     for rest in iter {
                         match rest.held_ttl {
                             None if self.deferred_txs.len() < MAX_OPEN_TXS => {
-                                self.insert_deferred_tx(
+                                self.insert_deferred_tx_entry(
                                     rest.tx_id,
-                                    rest.raw_tx,
-                                    rest.acct,
-                                    rest.seq_proxy,
+                                    DeferredTxEntry {
+                                        raw_tx: rest.raw_tx,
+                                        acct: rest.acct,
+                                        seq_proxy: rest.seq_proxy,
+                                        admitted_seq: rest.admitted_seq,
+                                        rebroadcasted: rest.rebroadcasted,
+                                    },
                                 );
                             }
                             None => {}
@@ -3087,10 +3145,32 @@ impl NodeRuntime {
                     if res.applied {
                         let newly_seen = self.seen_txs.insert(cand.tx_id);
                         let _ = self.engine.submit_open_tx(cand.raw_tx.clone());
-                        if cand.held_ttl.is_some() && newly_seen {
+                        let mut rebroadcasted =
+                            cand.rebroadcasted || self.rebroadcasted_txs.contains(&cand.tx_id);
+                        let age = prev.ledger_seq.saturating_sub(cand.admitted_seq);
+                        if cand.held_ttl.is_some() && newly_seen && !rebroadcasted {
                             promoted.push((cand.tx_id, cand.raw_tx.clone()));
+                        } else if cand.held_ttl.is_none()
+                            && !rebroadcasted
+                            && age >= DEFERRED_TX_REBROADCAST_AGE
+                            && self.deferred_rebroadcast_budget.1
+                                < MAX_DEFERRED_REBROADCAST_PER_LEDGER
+                        {
+                            promoted.push((cand.tx_id, cand.raw_tx.clone()));
+                            self.rebroadcasted_txs.insert(cand.tx_id);
+                            rebroadcasted = true;
+                            self.deferred_rebroadcast_budget.1 += 1;
                         }
-                        self.insert_deferred_tx(cand.tx_id, cand.raw_tx, cand.acct, cand.seq_proxy);
+                        self.insert_deferred_tx_entry(
+                            cand.tx_id,
+                            DeferredTxEntry {
+                                raw_tx: cand.raw_tx,
+                                acct: cand.acct,
+                                seq_proxy: cand.seq_proxy,
+                                admitted_seq: cand.admitted_seq,
+                                rebroadcasted,
+                            },
+                        );
                     } else if res.ter.is_ter_retry() && self.held_txs.len() < 1024 {
                         match cand.held_ttl {
                             None => {
@@ -3128,7 +3208,7 @@ impl NodeRuntime {
                     self.held_txs.remove(&id);
                     let newly_seen = self.seen_txs.insert(id);
                     let _ = self.engine.submit_open_tx(item.raw.clone());
-                    if newly_seen {
+                    if newly_seen && !self.rebroadcasted_txs.contains(&id) {
                         promoted.push((id, item.raw.clone()));
                     }
                     let (acct, seq_proxy) = tx_account_seq(&tx);
@@ -4155,6 +4235,8 @@ mod tests {
             held_txs: BTreeMap::new(),
             peer_bad_tx_strikes: HashMap::new(),
             seen_txs: RotatingSet::new(MAX_SEEN_CACHE),
+            rebroadcasted_txs: RotatingSet::new(MAX_SEEN_CACHE),
+            deferred_rebroadcast_budget: (0, 0),
             seen_proposals: RotatingSet::new(MAX_SEEN_CACHE),
             relayed_proposals: RotatingSet::new(MAX_SEEN_CACHE),
             seen_validations: RotatingSet::new(MAX_SEEN_CACHE),
@@ -4189,8 +4271,8 @@ mod tests {
         // sync_open_view_to_engine applies seq 1 -> seq 2 -> seq 3 deterministically.
         let (acct1, seq1) = tx_account_seq(&deserialize(&raw1).unwrap());
         let (acct2, seq2) = tx_account_seq(&deserialize(&raw2).unwrap());
-        rt.deferred_txs.insert(id2, (raw2, acct2, seq2));
-        rt.deferred_txs.insert(id1, (raw1, acct1, seq1));
+        rt.insert_deferred_tx(id2, raw2, acct2, seq2);
+        rt.insert_deferred_tx(id1, raw1, acct1, seq1);
         rt.held_txs.insert(id3, (raw3.clone(), 6));
         let promoted = rt.sync_open_view_to_engine();
         assert_eq!(promoted, vec![(id3, raw3)]);
@@ -4251,9 +4333,8 @@ mod tests {
 
         let (acct1, seq1) = tx_account_seq(&deserialize(&raw1).unwrap());
         let (acct_f, seq_f) = tx_account_seq(&deserialize(&raw_future).unwrap());
-        rt.deferred_txs.insert(id1, (raw1.clone(), acct1, seq1));
-        rt.deferred_txs
-            .insert(id_future, (raw_future.clone(), acct_f, seq_f));
+        rt.insert_deferred_tx(id1, raw1.clone(), acct1, seq1);
+        rt.insert_deferred_tx(id_future, raw_future.clone(), acct_f, seq_f);
         rt.engine.submit_open_tx(raw1).unwrap();
         rt.engine.submit_open_tx(raw_future).unwrap();
 
@@ -4265,6 +4346,76 @@ mod tests {
         assert!(!rt.deferred_txs.contains_key(&id1));
         assert!(!rt.deferred_txs.contains_key(&id_future));
         assert!(rt.held_txs.contains_key(&id_future));
+
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn deferred_tx_rebroadcasts_once_and_expires_after_ttl() {
+        let mut rt = build_test_runtime(false).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+
+        let dst = Seed::from_passphrase("dst-deferred-ttl")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id();
+
+        let (id1, raw1) = make_signed_payment("masterpassphrase", dst, 20_000_000, 1);
+        let (acct1, seq1) = tx_account_seq(&deserialize(&raw1).unwrap());
+        rt.insert_deferred_tx(id1, raw1.clone(), acct1, seq1);
+
+        // Repeated syncs at the same ledger sequence must NOT advance age or rebroadcast.
+        for _ in 0..3 {
+            assert!(rt.sync_open_view_to_engine().is_empty());
+            assert!(rt.deferred_txs.contains_key(&id1));
+            assert!(!rt.deferred_txs[&id1].rebroadcasted);
+            assert_eq!(rt.open_view.tx_count(), 1);
+        }
+
+        let mut now_s = rt.now_s();
+        for close_idx in 1..=DEFERRED_TX_TTL_LEDGERS {
+            let prev = rt.engine.prev_ledger().clone();
+            let close_time = prev.close_time.saturating_add(10);
+            let req = CloseLedgerRequest {
+                parent_header: prev.clone(),
+                tx_set: TxSet::new(),
+                ordered_txs: Vec::new(),
+                close_time,
+                close_time_agreed: true,
+                close_time_resolution: 10,
+                consensus_fail: false,
+            };
+            let outcome = rt.ledger_mgr.close_ledger_with_outcome(&req).unwrap();
+            let closed = outcome.header;
+            rt.engine.start_round(
+                now_s,
+                u64::from(close_idx) * 1_000,
+                closed.hash256(),
+                closed,
+                &[],
+                true,
+            );
+            now_s += 10;
+
+            let promoted = rt.sync_open_view_to_engine();
+            if close_idx == DEFERRED_TX_REBROADCAST_AGE {
+                assert_eq!(promoted, vec![(id1, raw1.clone())]);
+                assert!(rt.deferred_txs[&id1].rebroadcasted);
+                assert_eq!(rt.open_view.tx_count(), 1);
+            } else if close_idx < DEFERRED_TX_TTL_LEDGERS {
+                assert!(promoted.is_empty());
+                assert!(rt.deferred_txs.contains_key(&id1));
+                assert_eq!(rt.open_view.tx_count(), 1);
+            } else {
+                // Close DEFERRED_TX_TTL_LEDGERS: age == 8 -> pruned before mutating open_view.
+                assert!(promoted.is_empty());
+                assert!(!rt.deferred_txs.contains_key(&id1));
+                assert!(!rt.has_deferred_slot(acct1, seq1));
+                assert_eq!(rt.open_view.tx_count(), 0);
+            }
+        }
 
         rt.overlay.shutdown().await;
         let _ = std::fs::remove_dir_all(db_dir);
@@ -4286,7 +4437,7 @@ mod tests {
         let (id_future, raw_future) = make_signed_payment("masterpassphrase", dst, 10_000_000, 50);
 
         let (acct1, seq1) = tx_account_seq(&deserialize(&raw1).unwrap());
-        rt.deferred_txs.insert(id1, (raw1, acct1, seq1));
+        rt.insert_deferred_tx(id1, raw1, acct1, seq1);
         rt.held_txs.insert(id2, (raw2.clone(), 6));
         rt.held_txs.insert(id_future, (raw_future.clone(), 6));
 
@@ -5008,9 +5159,8 @@ mod tests {
 
         let (acct1, seq1) = tx_account_seq(&deserialize(&raw1).unwrap());
         let (acct_f, seq_f) = tx_account_seq(&deserialize(&raw_future).unwrap());
-        rt.deferred_txs.insert(id1, (raw1.clone(), acct1, seq1));
-        rt.deferred_txs
-            .insert(id_future, (raw_future.clone(), acct_f, seq_f));
+        rt.insert_deferred_tx(id1, raw1.clone(), acct1, seq1);
+        rt.insert_deferred_tx(id_future, raw_future.clone(), acct_f, seq_f);
         rt.engine.submit_open_tx(raw1).unwrap();
         rt.engine.submit_open_tx(raw_future).unwrap();
 
