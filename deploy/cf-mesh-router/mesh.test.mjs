@@ -871,3 +871,94 @@ test('HTTP failover cancels 5xx response bodies and sets security headers on 503
   assert.equal(resp.headers.get('Content-Security-Policy'), "default-src 'none'")
 })
 
+test('R2 storage exceptions on manifest, dictionary, state manifest, and ledger routes return 502 JSON upstream_storage_error', async () => {
+  const failingArchive = {
+    async get() {
+      throw new Error('R2 backend timeout')
+    },
+  }
+  const { send } = await fixture([], undefined, failingArchive)
+
+  for (const route of [
+    '/archive/manifest',
+    '/archive/dicts/xrpl-v1.zdict',
+    '/archive/state_v3/manifest.json',
+    '/archive/ledger/32570',
+    '/archive/ledger/90000000',
+  ]) {
+    const resp = await send(route)
+    assert.equal(resp.status, 502, route)
+    assert.match(resp.headers.get('Content-Type') || '', /^application\/json/)
+    assert.equal(resp.headers.get('Cache-Control'), 'no-store')
+    assert.equal(resp.headers.get('X-Content-Type-Options'), 'nosniff')
+    assert.equal(resp.headers.get('Content-Security-Policy'), "default-src 'none'")
+    assert.deepEqual(await resp.json(), { error: 'upstream_storage_error' })
+  }
+
+  // Footer arrayBuffer() rejection also returns 502 upstream_storage_error
+  const failingFooterRead = {
+    async get() {
+      return {
+        async arrayBuffer() {
+          throw new Error('stream aborted')
+        },
+      }
+    },
+  }
+  const { send: sendFooterErr } = await fixture([], undefined, failingFooterRead)
+  const footerErrResp = await sendFooterErr('/archive/ledger/32570')
+  assert.equal(footerErrResp.status, 502)
+  assert.equal(footerErrResp.headers.get('Cache-Control'), 'no-store')
+  assert.deepEqual(await footerErrResp.json(), { error: 'upstream_storage_error' })
+
+  // Segment read rejection after valid footer also returns 502 upstream_storage_error
+  const pack = fakePack()
+  let calls = 0
+  const failingSegment = {
+    async get(key, opts) {
+      calls++
+      if (calls === 1) return pack.get(key, opts)
+      throw new Error('R2 segment read failed')
+    },
+  }
+  const { send: sendSegErr } = await fixture([], undefined, failingSegment)
+  const segErrResp = await sendSegErr('/archive/ledger/32570')
+  assert.equal(segErrResp.status, 502)
+  assert.equal(segErrResp.headers.get('Cache-Control'), 'no-store')
+  assert.deepEqual(await segErrResp.json(), { error: 'upstream_storage_error' })
+})
+
+test('/archive/ledger/:seq rejects non-canonical and out-of-range sequences with 400 invalid_ledger_seq without hitting R2', async () => {
+  const reads = []
+  const archive = {
+    async get(key) {
+      reads.push(key)
+      return null
+    },
+  }
+  const { send } = await fixture([], undefined, archive)
+
+  for (const badSeq of [
+    '0x7f3a',
+    '32570.0',
+    '032570',
+    '+32570',
+    '1e5',
+    '32569',
+    '0',
+    '-1',
+    '4294967296',
+    '9007199254740991',
+    '32570/extra',
+    '',
+  ]) {
+    const resp = await send('/archive/ledger/' + badSeq)
+    assert.equal(resp.status, 400, badSeq)
+    assert.match(resp.headers.get('Content-Type') || '', /^application\/json/)
+    assert.equal(resp.headers.get('Cache-Control'), 'no-store')
+    assert.equal(resp.headers.get('X-Content-Type-Options'), 'nosniff')
+    assert.deepEqual(await resp.json(), { error: 'invalid_ledger_seq' })
+  }
+  assert.equal(reads.length, 0)
+})
+

@@ -1696,26 +1696,42 @@ pub const DEFAULT_WRITE_QUEUE_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Default per-peer reserved outbound bulk byte allowance exempt from the global
 /// semaphore so slow peers cannot starve honest peers' sync/gossip traffic (256 KiB).
 pub const DEFAULT_PEER_RESERVED_WRITE_QUEUE_BYTES: usize = 256 * 1024;
+/// Maximum per-peer reserved outbound bulk byte allowance for outbound peers when
+/// `write_queue_max_bytes` is scaled up (e.g., 32 MiB in sub-second mode) (2 MiB).
+pub const MAX_PEER_RESERVED_WRITE_QUEUE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum per-peer reserved outbound bulk byte allowance for inbound peers (1 MiB).
+pub const MAX_INBOUND_PEER_RESERVED_WRITE_QUEUE_BYTES: usize = 1024 * 1024;
 /// Default global outbound bulk write queue byte budget across all peers (128 MiB).
 pub const DEFAULT_GLOBAL_WRITE_QUEUE_MAX_BYTES: usize = 128 * 1024 * 1024;
 
-/// Outbound bulk frame carrying RAII per-peer, per-peer-reserve, and global byte-budget
-/// permits that are automatically released when the frame is written or dropped.
+/// RAII byte-budget permits acquired for a queued outbound bulk/transaction frame.
+#[derive(Debug)]
+pub(crate) struct BulkWritePermits {
+    pub(crate) peer: OwnedSemaphorePermit,
+    pub(crate) reserve: Option<OwnedSemaphorePermit>,
+    pub(crate) inbound: Option<OwnedSemaphorePermit>,
+    pub(crate) global: Option<OwnedSemaphorePermit>,
+}
+
+/// Outbound bulk frame carrying RAII per-peer, per-peer-reserve, inbound, and global
+/// byte-budget permits that are automatically released when the frame is written or dropped.
 #[derive(Debug)]
 pub(crate) struct OutboundBulkFrame {
     pub(crate) bytes: Bytes,
     _peer_permit: Option<OwnedSemaphorePermit>,
     _reserve_permit: Option<OwnedSemaphorePermit>,
+    _inbound_permit: Option<OwnedSemaphorePermit>,
     _global_permit: Option<OwnedSemaphorePermit>,
 }
 
-/// Outbound transaction frame carrying RAII per-peer, per-peer-reserve, and global
+/// Outbound transaction frame carrying RAII per-peer, per-peer-reserve, inbound, and global
 /// byte-budget permits that are automatically released when written/batched or dropped.
 #[derive(Debug)]
 pub(crate) struct OutboundTxFrame {
     pub(crate) tx: TMTransaction,
     _peer_permit: OwnedSemaphorePermit,
     _reserve_permit: Option<OwnedSemaphorePermit>,
+    _inbound_permit: Option<OwnedSemaphorePermit>,
     _global_permit: Option<OwnedSemaphorePermit>,
 }
 
@@ -1739,6 +1755,7 @@ pub(crate) struct BulkWriteSender {
     tx: mpsc::Sender<OutboundBulkFrame>,
     peer_byte_sem: Arc<Semaphore>,
     peer_reserve_sem: Arc<Semaphore>,
+    inbound_byte_sem: Option<Arc<Semaphore>>,
     global_byte_sem: Arc<Semaphore>,
 }
 
@@ -1749,24 +1766,27 @@ impl BulkWriteSender {
         peer_byte_sem: Arc<Semaphore>,
         global_byte_sem: Arc<Semaphore>,
     ) -> Self {
-        Self::new_with_reserve(
+        Self::new_with_reserve_and_inbound(
             tx,
             peer_byte_sem,
             Arc::new(Semaphore::new(0)),
+            None,
             global_byte_sem,
         )
     }
 
-    pub(crate) fn new_with_reserve(
+    pub(crate) fn new_with_reserve_and_inbound(
         tx: mpsc::Sender<OutboundBulkFrame>,
         peer_byte_sem: Arc<Semaphore>,
         peer_reserve_sem: Arc<Semaphore>,
+        inbound_byte_sem: Option<Arc<Semaphore>>,
         global_byte_sem: Arc<Semaphore>,
     ) -> Self {
         Self {
             tx,
             peer_byte_sem,
             peer_reserve_sem,
+            inbound_byte_sem,
             global_byte_sem,
         }
     }
@@ -1808,30 +1828,40 @@ impl BulkWriteSender {
             .clone()
             .try_acquire_many_owned(len)
             .map_err(|_| OverlayError::WriteQueueFull)?;
-        let (reserve_permit, global_permit) = if exempt_global {
-            (None, None)
+        let (reserve_permit, inbound_permit, global_permit) = if exempt_global {
+            (None, None, None)
         } else {
             let reserve_permit = self.try_acquire_reserve(len);
             let reserved = reserve_permit
                 .as_ref()
                 .map_or(0, |p| p.num_permits() as u32);
             let global_needed = len.saturating_sub(reserved);
-            let global_permit = if global_needed > 0 {
-                Some(
+            let (inbound_permit, global_permit) = if global_needed > 0 {
+                let inbound_permit = match &self.inbound_byte_sem {
+                    Some(sem) => Some(
+                        sem.clone()
+                            .try_acquire_many_owned(global_needed)
+                            .map_err(|_| OverlayError::WriteQueueFull)?,
+                    ),
+                    None => None,
+                };
+                let global_permit = Some(
                     self.global_byte_sem
                         .clone()
                         .try_acquire_many_owned(global_needed)
                         .map_err(|_| OverlayError::WriteQueueFull)?,
-                )
+                );
+                (inbound_permit, global_permit)
             } else {
-                None
+                (None, None)
             };
-            (reserve_permit, global_permit)
+            (reserve_permit, inbound_permit, global_permit)
         };
         let frame = OutboundBulkFrame {
             bytes,
             _peer_permit: Some(peer_permit),
             _reserve_permit: reserve_permit,
+            _inbound_permit: inbound_permit,
             _global_permit: global_permit,
         };
         self.tx.try_send(frame).map_err(|e| match e {
@@ -1852,10 +1882,12 @@ impl BulkWriteSender {
         if self.tx.capacity() == 0 {
             return 0;
         }
-        let global_plus_reserve = self
-            .global_byte_sem
-            .available_permits()
-            .saturating_add(self.peer_reserve_sem.available_permits());
+        let mut global_avail = self.global_byte_sem.available_permits();
+        if let Some(inbound_sem) = &self.inbound_byte_sem {
+            global_avail = global_avail.min(inbound_sem.available_permits());
+        }
+        let global_plus_reserve =
+            global_avail.saturating_add(self.peer_reserve_sem.available_permits());
         self.peer_byte_sem
             .available_permits()
             .min(global_plus_reserve)
@@ -1864,14 +1896,7 @@ impl BulkWriteSender {
     pub(crate) fn acquire_tx_permits(
         &self,
         raw_len: usize,
-    ) -> Result<
-        (
-            OwnedSemaphorePermit,
-            Option<OwnedSemaphorePermit>,
-            Option<OwnedSemaphorePermit>,
-        ),
-        OverlayError,
-    > {
+    ) -> Result<BulkWritePermits, OverlayError> {
         let len = u32::try_from(raw_len.max(1)).unwrap_or(u32::MAX);
         let peer_permit = self
             .peer_byte_sem
@@ -1883,17 +1908,31 @@ impl BulkWriteSender {
             .as_ref()
             .map_or(0, |p| p.num_permits() as u32);
         let global_needed = len.saturating_sub(reserved);
-        let global_permit = if global_needed > 0 {
-            Some(
+        let (inbound_permit, global_permit) = if global_needed > 0 {
+            let inbound_permit = match &self.inbound_byte_sem {
+                Some(sem) => Some(
+                    sem.clone()
+                        .try_acquire_many_owned(global_needed)
+                        .map_err(|_| OverlayError::WriteQueueFull)?,
+                ),
+                None => None,
+            };
+            let global_permit = Some(
                 self.global_byte_sem
                     .clone()
                     .try_acquire_many_owned(global_needed)
                     .map_err(|_| OverlayError::WriteQueueFull)?,
-            )
+            );
+            (inbound_permit, global_permit)
         } else {
-            None
+            (None, None)
         };
-        Ok((peer_permit, reserve_permit, global_permit))
+        Ok(BulkWritePermits {
+            peer: peer_permit,
+            reserve: reserve_permit,
+            inbound: inbound_permit,
+            global: global_permit,
+        })
     }
 }
 
@@ -1901,6 +1940,7 @@ impl BulkWriteSender {
 #[derive(Debug, Clone)]
 pub(crate) struct PeerHandle {
     info: Arc<RwLock<PeerInfo>>,
+    direction: PeerDirection,
     priority_write_tx: mpsc::Sender<Bytes>,
     bulk_write_tx: BulkWriteSender,
     tx_batch_tx: mpsc::Sender<OutboundTxFrame>,
@@ -1911,6 +1951,10 @@ pub(crate) struct PeerHandle {
 impl PeerHandle {
     pub(crate) fn snapshot(&self) -> PeerInfo {
         self.info.read().expect("peer info lock poisoned").clone()
+    }
+
+    pub(crate) fn direction(&self) -> PeerDirection {
+        self.direction
     }
 
     pub(crate) fn latency(&self) -> Option<Duration> {
@@ -1960,14 +2004,15 @@ impl PeerHandle {
     }
 
     pub(crate) fn try_send_tx(&self, tx: TMTransaction) -> Result<(), OverlayError> {
-        let (peer_permit, reserve_permit, global_permit) = self
+        let permits = self
             .bulk_write_tx
             .acquire_tx_permits(tx.raw_transaction.len())?;
         let frame = OutboundTxFrame {
             tx,
-            _peer_permit: peer_permit,
-            _reserve_permit: reserve_permit,
-            _global_permit: global_permit,
+            _peer_permit: permits.peer,
+            _reserve_permit: permits.reserve,
+            _inbound_permit: permits.inbound,
+            _global_permit: permits.global,
         };
         self.tx_batch_tx.try_send(frame).map_err(|e| match e {
             mpsc::error::TrySendError::Full(_) => OverlayError::WriteQueueFull,
@@ -2453,6 +2498,8 @@ pub(crate) struct PeerSessionArgs<S> {
     pub(crate) ping_timeout: Duration,
     pub(crate) write_queue_capacity: usize,
     pub(crate) write_queue_max_bytes: usize,
+    pub(crate) subsecond_bulk_isolation: bool,
+    pub(crate) inbound_bulk_write_sem: Option<Arc<Semaphore>>,
     pub(crate) global_bulk_write_sem: Arc<Semaphore>,
     pub(crate) tx_batch_linger: Duration,
     pub(crate) max_tx_admit_per_sec: u32,
@@ -2463,7 +2510,7 @@ pub(crate) struct PeerSessionArgs<S> {
     pub(crate) manager_shutdown_rx: watch::Receiver<bool>,
     pub(crate) verify_consensus_signatures: bool,
     pub(crate) tx_dedup: Option<Arc<TxDedupFilter>>,
-    pub(crate) recent_tx_cache: Arc<RecentTxCache>,
+    pub(crate) recent_tx_cache: Option<Arc<RecentTxCache>>,
     pub(crate) trusted_signers: Arc<std::sync::RwLock<Option<std::collections::HashSet<Vec<u8>>>>>,
     pub(crate) consensus_dedup: Arc<SharedConsensusDedup>,
 }
@@ -2513,12 +2560,23 @@ where
     let (priority_write_tx, priority_write_rx) = mpsc::channel::<Bytes>(priority_cap);
     let (bulk_write_raw_tx, bulk_write_rx) = mpsc::channel::<OutboundBulkFrame>(bulk_cap);
     let peer_budget = args.write_queue_max_bytes.max(1);
-    let peer_reserve = DEFAULT_PEER_RESERVED_WRITE_QUEUE_BYTES.min(peer_budget);
+    let peer_reserve = if args.subsecond_bulk_isolation {
+        let max_reserve = match args.direction {
+            PeerDirection::Outbound => MAX_PEER_RESERVED_WRITE_QUEUE_BYTES,
+            PeerDirection::Inbound => MAX_INBOUND_PEER_RESERVED_WRITE_QUEUE_BYTES,
+        };
+        (peer_budget / 16)
+            .clamp(DEFAULT_PEER_RESERVED_WRITE_QUEUE_BYTES, max_reserve)
+            .min(peer_budget)
+    } else {
+        DEFAULT_PEER_RESERVED_WRITE_QUEUE_BYTES.min(peer_budget)
+    };
     let peer_bulk_write_sem = Arc::new(Semaphore::new(peer_budget));
-    let bulk_write_tx = BulkWriteSender::new_with_reserve(
+    let bulk_write_tx = BulkWriteSender::new_with_reserve_and_inbound(
         bulk_write_raw_tx,
         peer_bulk_write_sem,
         Arc::new(Semaphore::new(peer_reserve)),
+        args.inbound_bulk_write_sem,
         args.global_bulk_write_sem,
     );
     let (tx_batch_tx, tx_batch_rx) = mpsc::channel::<OutboundTxFrame>(tx_batch_cap);
@@ -2534,7 +2592,11 @@ where
             TXRR2_SHORT_ID_CHANNEL_CAP
         };
         let (sid_tx, sid_rx) = mpsc::channel::<u64>(sid_cap);
-        let seed_hashes = args.recent_tx_cache.recent_hashes();
+        let seed_hashes = args
+            .recent_tx_cache
+            .as_deref()
+            .map(RecentTxCache::recent_hashes)
+            .unwrap_or_default();
         let (announced_cap, known_cap) = if high_tps {
             (
                 HIGH_TPS_TXRR2_ANNOUNCED_CAP,
@@ -2559,6 +2621,7 @@ where
 
     let handle = PeerHandle {
         info: Arc::clone(&info),
+        direction: args.direction,
         priority_write_tx: priority_write_tx.clone(),
         bulk_write_tx: bulk_write_tx.clone(),
         tx_batch_tx,
@@ -2634,7 +2697,7 @@ async fn run_peer_session<S>(
     table: Arc<RwLock<PeerTable>>,
     verify_consensus_signatures: bool,
     tx_dedup: Option<Arc<TxDedupFilter>>,
-    recent_tx_cache: Arc<RecentTxCache>,
+    recent_tx_cache: Option<Arc<RecentTxCache>>,
     trusted_signers: Arc<std::sync::RwLock<Option<std::collections::HashSet<Vec<u8>>>>>,
     consensus_dedup: Arc<SharedConsensusDedup>,
     pings_sent: Arc<AtomicU64>,
@@ -2863,18 +2926,15 @@ async fn run_peer_session<S>(
             let batch_frames = std::mem::take(pending_txs);
             let batch_len = batch_frames.len();
             let mut batch: Vec<TMTransaction> = Vec::with_capacity(batch_len);
-            let mut _permits: Vec<(
-                OwnedSemaphorePermit,
-                Option<OwnedSemaphorePermit>,
-                Option<OwnedSemaphorePermit>,
-            )> = Vec::with_capacity(batch_len);
+            let mut _permits: Vec<BulkWritePermits> = Vec::with_capacity(batch_len);
             for frame in batch_frames {
                 batch.push(frame.tx);
-                _permits.push((
-                    frame._peer_permit,
-                    frame._reserve_permit,
-                    frame._global_permit,
-                ));
+                _permits.push(BulkWritePermits {
+                    peer: frame._peer_permit,
+                    reserve: frame._reserve_permit,
+                    inbound: frame._inbound_permit,
+                    global: frame._global_permit,
+                });
             }
             let mut sent_tm_transactions_frame = false;
             let mut frame = BytesMut::new();
@@ -3435,7 +3495,7 @@ async fn run_peer_session<S>(
         &mut manager_shutdown_rx,
         verify_consensus_signatures,
         tx_dedup.as_deref(),
-        Some(recent_tx_cache.as_ref()),
+        recent_tx_cache.as_deref(),
         txrr2_reader.as_mut(),
         &trusted_signers,
         Some(&consensus_dedup),
@@ -3536,7 +3596,7 @@ async fn run_peer_session<S>(
                             &mut manager_shutdown_rx,
                             verify_consensus_signatures,
                             tx_dedup.as_deref(),
-                            Some(recent_tx_cache.as_ref()),
+                            recent_tx_cache.as_deref(),
                             txrr2_reader.as_mut(),
                             &trusted_signers,
                             Some(&consensus_dedup),
@@ -7748,6 +7808,7 @@ mod tests {
                 peer_id,
                 PeerHandle {
                     info: Arc::clone(&info),
+                    direction: PeerDirection::Outbound,
                     priority_write_tx: pw_tx,
                     bulk_write_tx: bw_tx,
                     tx_batch_tx: tb_tx,
@@ -8526,6 +8587,7 @@ mod tests {
                 let (sd_tx, _sd_rx) = watch::channel(false);
                 let handle = PeerHandle {
                     info: test_peer_info(PeerId(id), pk),
+                    direction: PeerDirection::Outbound,
                     priority_write_tx: pw_tx,
                     bulk_write_tx: bw_tx,
                     tx_batch_tx: tb_tx,

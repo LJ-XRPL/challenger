@@ -70,6 +70,25 @@ pub(crate) const fn is_subsecond_parms(parms: &xrpl_consensus::ConsensusParms) -
     parms.is_subsecond()
 }
 
+/// Applies sub-second (<1s block time) overlay tuning to `overlay_cfg`: disables `txrr2=1`
+/// short-ID pull gossip in favor of 0.5-RTT eager push with 2ms micro-batching, caps eager
+/// fanout at 16 (outbound validator peers prioritized ahead of inbound observers), and scales
+/// `global_write_queue_max_bytes` proportionally with the 32 MiB per-peer write queue.
+pub(crate) fn apply_subsecond_overlay_tuning(overlay_cfg: &mut OverlayConfig) {
+    overlay_cfg.txrr2_enabled = false;
+    overlay_cfg.tx_relay_fanout = 0;
+    overlay_cfg.tx_batch_linger = Duration::from_millis(2);
+    overlay_cfg.ping_interval = Duration::from_secs(5);
+    overlay_cfg.max_tx_admit_per_sec = 16_384;
+    overlay_cfg.write_queue_capacity = overlay_cfg.write_queue_capacity.max(512);
+    overlay_cfg.write_queue_max_bytes = overlay_cfg.write_queue_max_bytes.max(32 * 1024 * 1024);
+    overlay_cfg.global_write_queue_max_bytes = overlay_cfg
+        .global_write_queue_max_bytes
+        .max(256 * 1024 * 1024);
+    overlay_cfg.event_channel_capacity = overlay_cfg.event_channel_capacity.max(2_048);
+    overlay_cfg.subsecond_bulk_isolation = true;
+}
+
 /// Hard per-account cap on `ter`-retry transactions held in `held_txs` so a single account
 /// cannot flood `held_txs` with future-sequence transactions and starve open-ledger replay.
 pub(crate) const MAX_HELD_TXS_PER_ACCOUNT: usize = 32;
@@ -339,23 +358,20 @@ impl ValidatorNode {
         overlay_cfg.tx_relay_fanout = 0;
         // On sub-second consensus networks (<1s target block time), disable `txrr2=1`
         // short-ID pull gossip and use direct eager push (`try_send_tx` with 2ms
-        // micro-batching and `tx_relay_fanout = 0`), targeting approximately 0.5 RTT
-        // propagation to eligible peers (plus batching, queueing, and transport overhead)
-        // rather than falling back to 1.5-RTT `TMHaveShortTxs` -> `TMGetShortTxs` ->
-        // `TMTransactions` pull once >4 peers (e.g. a local observer) are connected.
+        // micro-batching), targeting approximately 0.5 RTT propagation to eligible
+        // peers (plus batching, queueing, and transport overhead) rather than falling
+        // back to 1.5-RTT `TMHaveShortTxs` -> `TMGetShortTxs` -> `TMTransactions` pull
+        // once >4 peers (e.g. a local observer) are connected. Cap eager fanout at 16
+        // (outbound validator peers prioritized ahead of inbound observers) and scale
+        // `global_write_queue_max_bytes` proportionally with the 32 MiB per-peer queue
+        // so slow inbound peers cannot exhaust global bulk write budgets or amplify
+        // per-peer zstd compression CPU.
         // Traditional Mainnet (`!is_subsecond`) keeps `txrr2=1` enabled for duplicate-tx
         // bandwidth savings across 50+ peers.
         let is_subsecond = is_subsecond_parms(&cfg.effective_consensus_parms());
         if is_subsecond {
             ledger_mgr.set_tx_set_node_cache_cap(32_768);
-            overlay_cfg.txrr2_enabled = false;
-            overlay_cfg.tx_batch_linger = Duration::from_millis(2);
-            overlay_cfg.ping_interval = Duration::from_secs(5);
-            overlay_cfg.max_tx_admit_per_sec = 16_384;
-            overlay_cfg.write_queue_capacity = overlay_cfg.write_queue_capacity.max(512);
-            overlay_cfg.write_queue_max_bytes =
-                overlay_cfg.write_queue_max_bytes.max(32 * 1024 * 1024);
-            overlay_cfg.event_channel_capacity = overlay_cfg.event_channel_capacity.max(2_048);
+            apply_subsecond_overlay_tuning(&mut overlay_cfg);
         }
         if let Some(header) = &lcl_header {
             overlay_cfg.closed_ledger = Some(lcl_hash);
@@ -8825,6 +8841,24 @@ mod tests {
         fast_idle.ledger_min_close_ms = 1_000;
         fast_idle.ledger_min_consensus_ms = 200;
         assert!(is_subsecond_parms(&fast_idle));
+
+        // Verify sub-second overlay tuning bounds eager fanout and scales global write budget,
+        // while Mainnet defaults keep txrr2=1 enabled.
+        let (pk, sk) = Seed::from_passphrase("subsec-overlay-tuning")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let mut overlay_cfg = OverlayConfig::new(pk, sk, "127.0.0.1:0".parse().unwrap());
+        assert!(overlay_cfg.txrr2_enabled);
+        assert!(!overlay_cfg.subsecond_bulk_isolation);
+        assert_eq!(overlay_cfg.write_queue_max_bytes, 16 * 1024 * 1024);
+        assert_eq!(overlay_cfg.global_write_queue_max_bytes, 128 * 1024 * 1024);
+
+        apply_subsecond_overlay_tuning(&mut overlay_cfg);
+        assert!(!overlay_cfg.txrr2_enabled);
+        assert!(overlay_cfg.subsecond_bulk_isolation);
+        assert_eq!(overlay_cfg.tx_relay_fanout, 0);
+        assert_eq!(overlay_cfg.write_queue_max_bytes, 32 * 1024 * 1024);
+        assert_eq!(overlay_cfg.global_write_queue_max_bytes, 256 * 1024 * 1024);
     }
 
     #[tokio::test]

@@ -863,7 +863,8 @@ fn is_cacheable_hub_result(cmd: &str, result: &serde_json::Value) -> bool {
 }
 
 fn is_heavy_hub_rpc(cmd: &str, ws_req: &serde_json::Value) -> bool {
-    let is_historical = parse_numeric_ledger_index(ws_req).is_some();
+    let is_historical =
+        parse_numeric_ledger_index(ws_req).is_some() || ws_req.get("ledger_hash").is_some();
     cmd == "ledger_data"
         || cmd == "ripple_path_find"
         || ((cmd == "gateway_balances"
@@ -2058,15 +2059,33 @@ async fn refresh_cheap_rpc_snapshot(state: &Arc<AppState>) -> Option<CheapRpcSna
     Some(snap)
 }
 
+fn sanitized_hot_hub_req(
+    cmd: &str,
+    param_obj: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Value {
+    let mut sanitized = param_obj.clone();
+    sanitized.insert(
+        "command".to_owned(),
+        serde_json::Value::String(cmd.to_owned()),
+    );
+    serde_json::Value::Object(sanitized)
+}
+
 /// Zero-copy fast path for WS RPCs hitting either the cheap-RPC snapshot cache or the
 /// per-ledger pre-serialized hub/lakehouse cache.
 fn record_hot_hub_rpc(
     state: &AppState,
     cmd: &str,
     param_obj: &serde_json::Map<String, serde_json::Value>,
-    ws_req: &serde_json::Value,
+    tip_seq: u32,
 ) {
     if !is_swr_eligible_cmd(cmd) {
+        return;
+    }
+    let Some(cache_key) = hub_read_cache_key(cmd, param_obj, tip_seq) else {
+        return;
+    };
+    if cache_key.starts_with("hist:") {
         return;
     }
     let Ok(canonical) = serde_json::to_string(param_obj) else {
@@ -2089,7 +2108,14 @@ fn record_hot_hub_rpc(
                 *ts = now;
                 *cnt = cnt.saturating_add(1);
             })
-            .or_insert_with(|| (now, 1, cmd.to_owned(), ws_req.clone()));
+            .or_insert_with(|| {
+                (
+                    now,
+                    1,
+                    cmd.to_owned(),
+                    sanitized_hot_hub_req(cmd, param_obj),
+                )
+            });
     }
 }
 
@@ -2184,6 +2210,31 @@ fn splice_ws_error_reply(
 fn account_lines_prefetch_sem() -> &'static Arc<tokio::sync::Semaphore> {
     static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
     SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4)))
+}
+
+const SWR_REFRESH_MAX_CONCURRENT: usize = 8;
+
+fn swr_refresh_sem() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(SWR_REFRESH_MAX_CONCURRENT)))
+}
+
+fn swr_refresh_inflight() -> &'static std::sync::Mutex<HashSet<(usize, String)>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<HashSet<(usize, String)>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+struct SwrInflightGuard {
+    entry: (usize, String),
+}
+
+impl Drop for SwrInflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = swr_refresh_inflight().lock() {
+            set.remove(&self.entry);
+        }
+    }
 }
 
 /// Fires a bounded, non-blocking 1-page background prefetch for the next `account_lines`
@@ -2392,7 +2443,7 @@ pub(super) async fn try_fast_ws_rpc_cache(
         let cache = state.hub_read_cache.read().await;
         cache.get_fresh(&key, tip_seq)
     } {
-        record_hot_hub_rpc(state, cmd, &param_obj, ws_req);
+        record_hot_hub_rpc(state, cmd, &param_obj, tip_seq);
         if cmd == "account_lines" && !key.starts_with("hist:") {
             if let Some(marker) = extract_account_lines_marker_raw(&raw_result) {
                 maybe_prefetch_next_account_lines_page(state, ws_req, &marker, tip_seq);
@@ -2410,25 +2461,39 @@ pub(super) async fn try_fast_ws_rpc_cache(
                 cache.get_swr(&prev_key, tip_seq - 1)
             };
             if let Some((backend, raw_result)) = swr_hit {
-                record_hot_hub_rpc(state, cmd, &param_obj, ws_req);
+                record_hot_hub_rpc(state, cmd, &param_obj, tip_seq);
                 let already_inflight = state
                     .hub_read_inflight
                     .lock()
                     .ok()
                     .is_some_and(|m| m.contains_key(&key));
                 if !already_inflight {
-                    let st = Arc::clone(state);
-                    let cmd_owned = cmd.to_owned();
-                    let req_owned = ws_req.clone();
-                    tokio::spawn(async move {
-                        let _ = proxy_rippled_rpc(
-                            &st,
-                            &cmd_owned,
-                            &req_owned,
-                            &serde_json::Value::Null,
-                        )
-                        .await;
-                    });
+                    let entry = (Arc::as_ptr(state) as usize, key.clone());
+                    let swr_permit_and_guard =
+                        swr_refresh_inflight().lock().ok().and_then(|mut set| {
+                            if set.contains(&entry) {
+                                return None;
+                            }
+                            let permit = Arc::clone(swr_refresh_sem()).try_acquire_owned().ok()?;
+                            set.insert(entry.clone());
+                            Some((permit, SwrInflightGuard { entry }))
+                        });
+                    if let Some((permit, guard)) = swr_permit_and_guard {
+                        let st = Arc::clone(state);
+                        let cmd_owned = cmd.to_owned();
+                        let req_owned = sanitized_hot_hub_req(cmd, &param_obj);
+                        tokio::spawn(async move {
+                            let _swr_permit = permit;
+                            let _swr_guard = guard;
+                            let _ = proxy_rippled_rpc(
+                                &st,
+                                &cmd_owned,
+                                &req_owned,
+                                &serde_json::Value::Null,
+                            )
+                            .await;
+                        });
+                    }
                 }
                 let id = ws_req.get("id").unwrap_or(&serde_json::Value::Null);
                 return Some((splice_ws_cached_reply(id, &raw_result), backend));
@@ -2452,7 +2517,7 @@ pub(super) async fn try_fast_ws_rpc_cache(
         if let Ok(Ok((backend, raw_result))) =
             tokio::time::timeout(Duration::from_secs(15), rx).await
         {
-            record_hot_hub_rpc(state, cmd, &param_obj, ws_req);
+            record_hot_hub_rpc(state, cmd, &param_obj, tip_seq);
             if cmd == "account_lines" && !key.starts_with("hist:") {
                 if let Some(marker) = extract_account_lines_marker_raw(&raw_result) {
                     maybe_prefetch_next_account_lines_page(state, ws_req, &marker, tip_seq);
@@ -2474,7 +2539,7 @@ pub(super) async fn try_fast_ws_rpc_cache(
         let id = ws_req.get("id").unwrap_or(&serde_json::Value::Null);
         match fetch_account_lines_raw_to_cache(state, &param_obj, &key, tip_seq).await {
             RawAccountLinesOutcome::Hit(raw_result, backend) => {
-                record_hot_hub_rpc(state, cmd, &param_obj, ws_req);
+                record_hot_hub_rpc(state, cmd, &param_obj, tip_seq);
                 if let Some(marker) = extract_account_lines_marker_raw(&raw_result) {
                     maybe_prefetch_next_account_lines_page(state, ws_req, &marker, tip_seq);
                 }
@@ -2810,8 +2875,10 @@ async fn proxy_rippled_rpc_inner(
     };
 
     let param_obj = sanitize_forwarded_rpc_params(ws_req);
-    record_hot_hub_rpc(state, cmd, &param_obj, ws_req);
     let hub_cache_key = hub_read_cache_key(cmd, &param_obj, tip_seq);
+    if hub_cache_key.is_some() {
+        record_hot_hub_rpc(state, cmd, &param_obj, tip_seq);
+    }
     let mut is_singleflight_leader = false;
     let mut _hub_inflight_guard: Option<HubInflightGuard<'_>> = None;
     if let Some(ref key) = hub_cache_key {
@@ -3457,12 +3524,13 @@ async fn proxy_rippled_rpc_inner(
                     .unwrap_or(0)
                     .max(p.ledger_min.unwrap_or(lakehouse::XLS20_ACTIVATION_LEDGER))
                     .max(lakehouse::XLS20_ACTIVATION_LEDGER);
-                let route_to_lakehouse = if p.forward {
-                    effective_lo < open_pack_base
-                } else {
-                    p.ledger_max.is_some_and(|m| m < open_pack_base)
-                        || p.marker.is_some_and(|(l, _)| l < open_pack_base)
-                };
+                let route_to_lakehouse = !p.bypass_lakehouse
+                    && if p.forward {
+                        effective_lo < open_pack_base
+                    } else {
+                        p.ledger_max.is_some_and(|m| m < open_pack_base)
+                            || p.marker.is_some_and(|(l, _)| l < open_pack_base)
+                    };
                 if route_to_lakehouse {
                     tried_lakehouse_stage0 = true;
                     match lh
@@ -3776,7 +3844,8 @@ async fn proxy_rippled_rpc_inner(
                                         .get("ledger_index_min")
                                         .and_then(|v| v.as_u64())
                                         .and_then(|v| u32::try_from(v).ok());
-                                    if hub_txs.is_some()
+                                    if !p.bypass_lakehouse
+                                        && hub_txs.is_some()
                                         && hub_len < p.limit
                                         && hub_marker_none
                                         && !p.forward
@@ -4106,48 +4175,50 @@ async fn proxy_rippled_rpc_inner(
                         parse_nft_history_params(ws_req),
                         ws_req.get("nft_id").and_then(|v| v.as_str()),
                     ) {
-                        match lh
-                            .handle_nft_history_rpc(lakehouse::NftHistoryQuery {
-                                nft_id,
-                                ledger_min: p.ledger_min,
-                                ledger_max: p.ledger_max,
-                                limit: p.limit,
-                                tip_seq,
-                                binary: p.binary,
-                                forward: p.forward,
-                                api_version: p.api_version,
-                                marker: p.marker,
-                            })
-                            .await
-                        {
-                            Ok(Some(res)) => {
-                                if is_singleflight_leader {
-                                    if let Some(ref key) = hub_cache_key {
-                                        if is_cacheable_hub_result(cmd, &res) {
-                                            store_hub_read_cache(
-                                                state,
-                                                key,
-                                                tip_seq,
-                                                RpcBackend::Lakehouse,
-                                                &res,
-                                            )
-                                            .await;
+                        if !p.bypass_lakehouse {
+                            match lh
+                                .handle_nft_history_rpc(lakehouse::NftHistoryQuery {
+                                    nft_id,
+                                    ledger_min: p.ledger_min,
+                                    ledger_max: p.ledger_max,
+                                    limit: p.limit,
+                                    tip_seq,
+                                    binary: p.binary,
+                                    forward: p.forward,
+                                    api_version: p.api_version,
+                                    marker: p.marker,
+                                })
+                                .await
+                            {
+                                Ok(Some(res)) => {
+                                    if is_singleflight_leader {
+                                        if let Some(ref key) = hub_cache_key {
+                                            if is_cacheable_hub_result(cmd, &res) {
+                                                store_hub_read_cache(
+                                                    state,
+                                                    key,
+                                                    tip_seq,
+                                                    RpcBackend::Lakehouse,
+                                                    &res,
+                                                )
+                                                .await;
+                                            }
                                         }
                                     }
+                                    return (
+                                        serde_json::json!({
+                                            "id": id,
+                                            "status": "success",
+                                            "type": "response",
+                                            "result": res,
+                                        }),
+                                        RpcBackend::Lakehouse,
+                                    );
                                 }
-                                return (
-                                    serde_json::json!({
-                                        "id": id,
-                                        "status": "success",
-                                        "type": "response",
-                                        "result": res,
-                                    }),
-                                    RpcBackend::Lakehouse,
-                                );
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                lakehouse_nft_history_err = Some(e);
+                                Ok(None) => {}
+                                Err(e) => {
+                                    lakehouse_nft_history_err = Some(e);
+                                }
                             }
                         }
                     }
@@ -7048,5 +7119,402 @@ mod tests {
 
         hub_handle.abort();
         hub2_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn hot_hub_rpcs_stores_only_sanitized_bounded_request_and_skips_uncacheable() {
+        let state = make_test_rpc_state(vec![], None, None).await;
+        let tip_seq = 100_000_500u32;
+
+        // Build a ~60 KiB nested-array `id` plus secret fields.
+        let big_id: Vec<serde_json::Value> =
+            (0..7_500).map(|_| serde_json::json!({"": 0})).collect();
+        let req = serde_json::json!({
+            "id": big_id,
+            "command": "amm_info",
+            "asset": {"currency": "XRP"},
+            "asset2": {"currency": "USD", "issuer": "rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B"},
+            "ledger_index": "validated",
+            "secret": "sEdSuperSecretDoNotRetain",
+            "seed": "sEdAlsoSecret",
+        });
+        let param_obj = sanitize_forwarded_rpc_params(&req);
+        record_hot_hub_rpc(&state, "amm_info", &param_obj, tip_seq);
+
+        {
+            let map = state.hot_hub_rpcs.lock().unwrap();
+            assert_eq!(map.len(), 1);
+            let (_, _, stored_cmd, stored_req) = map.values().next().unwrap();
+            assert_eq!(stored_cmd, "amm_info");
+            assert!(stored_req.get("id").is_none());
+            assert!(stored_req.get("secret").is_none());
+            assert!(stored_req.get("seed").is_none());
+            assert_eq!(stored_req["command"], "amm_info");
+            let ser = serde_json::to_string(stored_req).unwrap();
+            assert!(
+                ser.len() <= 1024,
+                "stored hot_hub_rpcs entry exceeded 1 KiB: {} bytes",
+                ser.len()
+            );
+        }
+
+        // Uncacheable requests (`ledger_hash`, unknown extra fields, or `tip_seq == 0`) must be skipped.
+        let uncacheable_hash = serde_json::json!({
+            "command": "amm_info",
+            "asset": {"currency": "XRP"},
+            "ledger_hash": "AA".repeat(32),
+        });
+        record_hot_hub_rpc(
+            &state,
+            "amm_info",
+            &sanitize_forwarded_rpc_params(&uncacheable_hash),
+            tip_seq,
+        );
+        let uncacheable_extra = serde_json::json!({
+            "command": "amm_info",
+            "asset": {"currency": "XRP"},
+            "unexpected_client_blob": "x".repeat(200),
+        });
+        record_hot_hub_rpc(
+            &state,
+            "amm_info",
+            &sanitize_forwarded_rpc_params(&uncacheable_extra),
+            tip_seq,
+        );
+        record_hot_hub_rpc(&state, "amm_info", &param_obj, 0);
+        assert_eq!(state.hot_hub_rpcs.lock().unwrap().len(), 1);
+
+        // Repeat with 256 distinct accounts carrying 60 KiB `id` payloads and verify total size <= 256 KiB.
+        state.hot_hub_rpcs.lock().unwrap().clear();
+        let big_id_val = serde_json::Value::Array(big_id);
+        for i in 0..256u32 {
+            let acct_req = serde_json::json!({
+                "id": big_id_val,
+                "command": "account_lines",
+                "account": format!("rTestAccount{i:022}"),
+                "ledger_index": "validated",
+                "secret": "sEdShouldNeverBeStored",
+            });
+            let p = sanitize_forwarded_rpc_params(&acct_req);
+            record_hot_hub_rpc(&state, "account_lines", &p, tip_seq);
+        }
+        let map = state.hot_hub_rpcs.lock().unwrap();
+        assert_eq!(map.len(), 256);
+        let total_serialized: usize = map
+            .values()
+            .map(|(_, _, _, v)| {
+                assert!(v.get("id").is_none());
+                assert!(v.get("secret").is_none());
+                serde_json::to_string(v).unwrap().len()
+            })
+            .sum();
+        assert!(
+            total_serialized <= 256 * 1024,
+            "256 hot_hub_rpcs entries exceeded 256 KiB: {total_serialized} bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn nft_history_bypasses_lakehouse_on_ledger_hash_and_conflicting_selectors() {
+        let tip_seq = 100_000_500u32;
+        let nft_id = "00080000B4F4AFC5FBCBD76873F18006173D2193467D3EE70000099B00000000";
+
+        // 1) Hub returns an empty result with `ledger_index_min` above XLS-20 activation so
+        //    reverse stitching would trigger if `bypass_lakehouse` were ignored.
+        let (hub_url, hub_hits, hub_handle) = spawn_mock_hub(
+            "200 OK",
+            r#"{"result":{"nft_id":"00080000B4F4AFC5FBCBD76873F18006173D2193467D3EE70000099B00000000","ledger_index_min":100000100,"ledger_index_max":100000100,"status":"success","transactions":[],"validated":true}}"#,
+        )
+        .await;
+        let lh = lakehouse::LakehouseReader::new_for_test(90_000_000);
+        let state = make_test_rpc_state(vec![hub_url], Some(lh), None).await;
+        state
+            .latest_ledger_seq
+            .store(u64::from(tip_seq), Ordering::Relaxed);
+
+        {
+            // Saturate Lakehouse op_sem so any accidental Stage 0 or reverse-stitch Lakehouse call
+            // fails with slowDown.
+            let lh_ref = state.lakehouse.as_ref().unwrap();
+            let n = lh_ref.op_sem.available_permits();
+            let _held = lh_ref.op_sem.acquire_many(n as u32).await.unwrap();
+
+            let bypass_cases = [
+                serde_json::json!({
+                    "id": 20,
+                    "command": "nft_history",
+                    "nft_id": nft_id,
+                    "ledger_hash": "BB".repeat(32),
+                    "forward": false,
+                }),
+                serde_json::json!({
+                    "id": 21,
+                    "command": "nft_history",
+                    "nft_id": nft_id,
+                    "ledger_hash": "BB".repeat(32),
+                    "forward": true,
+                }),
+                serde_json::json!({
+                    "id": 22,
+                    "command": "nft_history",
+                    "nft_id": nft_id,
+                    "ledger_index": "validated",
+                    "forward": true,
+                }),
+                serde_json::json!({
+                    "id": 23,
+                    "command": "nft_history",
+                    "nft_id": nft_id,
+                    "ledger_index": 99_990_000,
+                    "ledger_index_min": 99_980_000,
+                    "forward": true,
+                }),
+            ];
+            for req in bypass_cases {
+                let (resp, backend) =
+                    proxy_rippled_rpc(&state, "nft_history", &req, &req["id"]).await;
+                assert_eq!(backend, RpcBackend::Hub, "req={req}");
+                assert_eq!(resp["status"], "success", "req={req}");
+                assert!(resp["result"].get("stitched_lakehouse").is_none());
+            }
+        }
+        assert!(hub_hits.load(Ordering::Relaxed) >= 4);
+
+        // 2) Stage 2 fallback: when Hub returns `lgrNotFound`, `ledger_hash` must bypass Lakehouse
+        //    Stage 2 and return Hub's `lgrNotFound` instead of Lakehouse `slowDown`.
+        let (hub2_url, _hub2_hits, hub2_handle) = spawn_mock_hub(
+            "200 OK",
+            r#"{"result":{"status":"error","error":"lgrNotFound","error_message":"ledgerNotFound"}}"#,
+        )
+        .await;
+        let lh2 = lakehouse::LakehouseReader::new_for_test(90_000_000);
+        let state2 = make_test_rpc_state(vec![hub2_url], Some(lh2), None).await;
+        state2
+            .latest_ledger_seq
+            .store(u64::from(tip_seq), Ordering::Relaxed);
+        {
+            let lh_ref = state2.lakehouse.as_ref().unwrap();
+            let n = lh_ref.op_sem.available_permits();
+            let _held = lh_ref.op_sem.acquire_many(n as u32).await.unwrap();
+            let req = serde_json::json!({
+                "id": 24,
+                "command": "nft_history",
+                "nft_id": nft_id,
+                "ledger_hash": "CC".repeat(32),
+            });
+            let (resp, backend) =
+                proxy_rippled_rpc(&state2, "nft_history", &req, &serde_json::json!(24)).await;
+            assert_eq!(backend, RpcBackend::Hub);
+            assert_eq!(resp["status"], "error");
+            assert_eq!(resp["error"], "lgrNotFound");
+        }
+
+        hub_handle.abort();
+        hub2_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn is_heavy_hub_rpc_gates_ledger_hash_requests_with_heavy_hub_sem() {
+        let hash = "AA".repeat(32);
+        let always_historical_cmds = [
+            "gateway_balances",
+            "account_currencies",
+            "noripple_check",
+            "book_offers",
+            "get_aggregate_price",
+            "nft_buy_offers",
+            "nft_sell_offers",
+            "account_offers",
+            "account_channels",
+        ];
+        for cmd in always_historical_cmds {
+            assert!(
+                !is_heavy_hub_rpc(cmd, &serde_json::json!({"command": cmd})),
+                "{cmd} without ledger selector should not be heavy"
+            );
+            assert!(
+                is_heavy_hub_rpc(
+                    cmd,
+                    &serde_json::json!({"command": cmd, "ledger_hash": hash})
+                ),
+                "{cmd} with ledger_hash must be heavy"
+            );
+        }
+        assert!(is_heavy_hub_rpc(
+            "account_objects",
+            &serde_json::json!({"command": "account_objects", "ledger_hash": hash, "type": "offer"})
+        ));
+        assert!(is_heavy_hub_rpc(
+            "account_objects",
+            &serde_json::json!({"command": "account_objects", "ledger_hash": hash, "deletion_blockers_only": true})
+        ));
+        assert!(is_heavy_hub_rpc(
+            "account_lines",
+            &serde_json::json!({"command": "account_lines", "ledger_hash": hash, "peer": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"})
+        ));
+
+        // Saturate heavy_hub_sem and verify gateway_balances with ledger_hash fails fast with
+        // slowDown without touching the hub or hub_rpc_sem.
+        let (hub_url, hub_hits, hub_handle) = spawn_mock_hub(
+            "200 OK",
+            r#"{"result":{"status":"success","validated":true}}"#,
+        )
+        .await;
+        let state = make_test_rpc_state(vec![hub_url], None, None).await;
+        let heavy_permits = state.heavy_hub_sem.available_permits();
+        let _held_heavy = state
+            .heavy_hub_sem
+            .acquire_many(heavy_permits as u32)
+            .await
+            .unwrap();
+        let hub_sem_before = state.hub_rpc_sem.available_permits();
+
+        let req = serde_json::json!({
+            "id": 30,
+            "command": "gateway_balances",
+            "account": "rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B",
+            "ledger_hash": hash,
+        });
+        let (resp, backend) =
+            proxy_rippled_rpc(&state, "gateway_balances", &req, &serde_json::json!(30)).await;
+        assert_eq!(backend, RpcBackend::Relay);
+        assert_eq!(resp["status"], "error");
+        assert_eq!(resp["error"], "slowDown");
+        assert_eq!(hub_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(state.hub_rpc_sem.available_permits(), hub_sem_before);
+
+        hub_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn swr_refresh_deduplicates_concurrent_hits_and_bounds_spawns() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak_active = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let active_bg = Arc::clone(&active);
+        let peak_bg = Arc::clone(&peak_active);
+        let hub_handle = tokio::spawn(async move {
+            let body = r#"{"result":{"amm":{"amount":"100"},"status":"success","validated":true}}"#;
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_c = Arc::clone(&hits_bg);
+                let active_c = Arc::clone(&active_bg);
+                let peak_c = Arc::clone(&peak_bg);
+                tokio::spawn(async move {
+                    hits_c.fetch_add(1, Ordering::Relaxed);
+                    let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak_c.fetch_max(cur, Ordering::SeqCst);
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                    active_c.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let state = make_test_rpc_state(vec![format!("http://{addr}/")], None, None).await;
+        let prev_seq = 100_000_500u32;
+        let tip_seq = prev_seq + 1;
+
+        // Part A: 64 concurrent SWR hits for the same key must spawn at most 1 refresh.
+        let req = serde_json::json!({
+            "id": 1,
+            "command": "amm_info",
+            "asset": {"currency": "XRP"},
+            "asset2": {"currency": "USD", "issuer": "rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B"},
+            "ledger_index": "validated",
+        });
+        let param_obj = sanitize_forwarded_rpc_params(&req);
+        let prev_key = hub_read_cache_key("amm_info", &param_obj, prev_seq).unwrap();
+        store_hub_read_cache_raw(
+            &state,
+            &prev_key,
+            prev_seq,
+            RpcBackend::Hub,
+            Arc::new(r#"{"amm":{"amount":"99"},"validated":true}"#.to_owned()),
+        )
+        .await;
+        state
+            .latest_ledger_seq
+            .store(u64::from(tip_seq), Ordering::Relaxed);
+
+        let mut tasks = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let st = Arc::clone(&state);
+            let r = req.clone();
+            tasks.push(tokio::spawn(async move {
+                try_fast_ws_rpc_cache(&st, "amm_info", &r).await
+            }));
+        }
+        for t in tasks {
+            let res = t.await.unwrap();
+            assert!(res.is_some(), "expected SWR hit");
+        }
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            1,
+            "64 concurrent SWR hits for same key must trigger at most 1 hub refresh"
+        );
+
+        // Part B: Burst of distinct SWR keys must be bounded by SWR_REFRESH_MAX_CONCURRENT.
+        hits.store(0, Ordering::Relaxed);
+        peak_active.store(0, Ordering::Relaxed);
+        let burst_n = SWR_REFRESH_MAX_CONCURRENT + 8;
+        let mut distinct_reqs = Vec::with_capacity(burst_n);
+        for i in 0..burst_n {
+            let r = serde_json::json!({
+                "id": i,
+                "command": "amm_info",
+                "asset": {"currency": "XRP"},
+                "asset2": {"currency": format!("U{i:02}"), "issuer": "rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B"},
+                "ledger_index": "validated",
+            });
+            let p = sanitize_forwarded_rpc_params(&r);
+            let pk = hub_read_cache_key("amm_info", &p, prev_seq).unwrap();
+            store_hub_read_cache_raw(
+                &state,
+                &pk,
+                prev_seq,
+                RpcBackend::Hub,
+                Arc::new(r#"{"amm":{"amount":"99"},"validated":true}"#.to_owned()),
+            )
+            .await;
+            distinct_reqs.push(r);
+        }
+        let mut burst_tasks = Vec::with_capacity(burst_n);
+        for r in distinct_reqs {
+            let st = Arc::clone(&state);
+            burst_tasks.push(tokio::spawn(async move {
+                try_fast_ws_rpc_cache(&st, "amm_info", &r).await
+            }));
+        }
+        for t in burst_tasks {
+            assert!(t.await.unwrap().is_some());
+        }
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert!(
+            peak_active.load(Ordering::SeqCst) <= SWR_REFRESH_MAX_CONCURRENT,
+            "peak concurrent SWR refreshes exceeded semaphore cap"
+        );
+        assert!(
+            hits.load(Ordering::Relaxed) <= SWR_REFRESH_MAX_CONCURRENT,
+            "excess SWR refreshes were not shed when semaphore was full"
+        );
+
+        hub_handle.abort();
     }
 }

@@ -492,7 +492,11 @@ async function handleR2ArchiveLedger(request, env, ctx, seq) {
   if (!env || !env.ARCHIVE) {
     return new Response(JSON.stringify({ error: "r2_archive_not_bound" }), {
       status: 503,
-      headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+        "Access-Control-Allow-Origin": "*",
+      },
     });
   }
   const cache = caches.default;
@@ -517,15 +521,27 @@ async function handleR2ArchiveLedger(request, env, ctx, seq) {
   if (cachedFoot) {
     footBuf = new Uint8Array(await cachedFoot.arrayBuffer());
   } else {
-    const footObj = await env.ARCHIVE.get(key, { range: { suffix: footerBytes } });
+    const footRes = await safeArchiveGet(env.ARCHIVE, key, { range: { suffix: footerBytes } });
+    if (!footRes.ok) {
+      return makeUpstreamStorageErrorResponse();
+    }
+    const footObj = footRes.obj;
     if (!footObj) {
       return new Response(JSON.stringify({ error: "ledger_not_archived", seq, pack: key }), {
         status: 404,
-        headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+          "Access-Control-Allow-Origin": "*",
+        },
       });
     }
-    footBuf = new Uint8Array(await footObj.arrayBuffer());
-    if (footBuf.length >= footerBytes) {
+    try {
+      footBuf = new Uint8Array(await footObj.arrayBuffer());
+    } catch {
+      return makeUpstreamStorageErrorResponse();
+    }
+    if (footBuf.length >= footerBytes && ctx?.waitUntil) {
       ctx.waitUntil(
         cache.put(
           footCacheKey,
@@ -537,7 +553,14 @@ async function handleR2ArchiveLedger(request, env, ctx, seq) {
     }
   }
   if (footBuf.length < footerBytes) {
-    return new Response(JSON.stringify({ error: "corrupt_pack_footer" }), { status: 500 });
+    return new Response(JSON.stringify({ error: "corrupt_pack_footer" }), {
+      status: 500,
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+        "Access-Control-Allow-Origin": "*",
+      },
+    });
   }
   const fdv = new DataView(footBuf.buffer, footBuf.byteOffset, footBuf.byteLength);
   const trailerOff = footBuf.length - 20;
@@ -545,7 +568,14 @@ async function handleR2ArchiveLedger(request, env, ctx, seq) {
   const packBase = fdv.getUint32(trailerOff + 12, true);
   const packCount = fdv.getUint32(trailerOff + 16, true);
   if (version !== 2 || seq < packBase || seq >= packBase + packCount) {
-    return new Response(JSON.stringify({ error: "unsupported_pack_or_oob", version, packBase }), { status: 500 });
+    return new Response(JSON.stringify({ error: "unsupported_pack_or_oob", version, packBase }), {
+      status: 500,
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+        "Access-Control-Allow-Origin": "*",
+      },
+    });
   }
 
   const slotOff = (seq - packBase) * 12;
@@ -554,13 +584,28 @@ async function handleR2ArchiveLedger(request, env, ctx, seq) {
   if (length === 0 || length > MAX_DECOMPRESSED_LEDGER_BYTES + 65_536) {
     return new Response(JSON.stringify({ error: "ledger_missing_or_oversized_in_pack", seq }), {
       status: length === 0 ? 404 : 413,
-      headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+        "Access-Control-Allow-Origin": "*",
+      },
     });
   }
 
-  const segObj = await env.ARCHIVE.get(key, { range: { offset, length } });
+  const segRes = await safeArchiveGet(env.ARCHIVE, key, { range: { offset, length } });
+  if (!segRes.ok) {
+    return makeUpstreamStorageErrorResponse();
+  }
+  const segObj = segRes.obj;
   if (!segObj) {
-    return new Response(JSON.stringify({ error: "r2_range_read_failed" }), { status: 502 });
+    return new Response(JSON.stringify({ error: "r2_range_read_failed" }), {
+      status: 502,
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+        "Access-Control-Allow-Origin": "*",
+      },
+    });
   }
   let parsed;
   try {
@@ -576,7 +621,11 @@ async function handleR2ArchiveLedger(request, env, ctx, seq) {
       JSON.stringify({ error: exceeded ? "decompressed_ledger_too_large" : "corrupt_archive_ledger" }),
       {
         status: exceeded ? 413 : 502,
-        headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+          "Access-Control-Allow-Origin": "*",
+        },
       }
     );
   }
@@ -592,7 +641,9 @@ async function handleR2ArchiveLedger(request, env, ctx, seq) {
       "Content-Security-Policy": "default-src 'none'",
     },
   });
-  ctx.waitUntil(cache.put(cacheKey, resp.clone()));
+  if (ctx?.waitUntil) {
+    ctx.waitUntil(cache.put(cacheKey, resp.clone()));
+  }
   return resp;
 }
 
@@ -708,6 +759,17 @@ function makeUpstreamStorageErrorResponse() {
       "Access-Control-Allow-Origin": "*",
     },
   });
+}
+
+async function safeArchiveGet(archive, key, options) {
+  try {
+    const obj = options === undefined
+      ? await archive.get(key)
+      : await archive.get(key, options);
+    return { ok: true, obj };
+  } catch {
+    return { ok: false, obj: null };
+  }
 }
 
 export default {
@@ -841,13 +903,28 @@ export default {
 
     // Native Cloudflare R2 Lakehouse edge endpoints (zero origin hops!)
     if (normPath === "/archive/manifest" && env && env.ARCHIVE) {
-      const m = (await env.ARCHIVE.get("manifest_v3.json")) || (await env.ARCHIVE.get("manifest.json"));
+      const m3 = await safeArchiveGet(env.ARCHIVE, "manifest_v3.json");
+      if (!m3.ok) {
+        return finalizeSafeResponse(request, makeUpstreamStorageErrorResponse());
+      }
+      let m = m3.obj;
+      if (!m) {
+        const m1 = await safeArchiveGet(env.ARCHIVE, "manifest.json");
+        if (!m1.ok) {
+          return finalizeSafeResponse(request, makeUpstreamStorageErrorResponse());
+        }
+        m = m1.obj;
+      }
       if (!m) {
         return finalizeSafeResponse(
           request,
           new Response(JSON.stringify({ error: "manifest_not_found" }), {
             status: 404,
-            headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+            headers: {
+              "Content-Type": "application/json",
+              "Cache-Control": "no-store",
+              "Access-Control-Allow-Origin": "*",
+            },
           })
         );
       }
@@ -864,13 +941,21 @@ export default {
     }
     // Public read-only CHALPACK v3 pack & dictionary mirror routes (for `challenger-archive --from-archive`)
     if (normPath === "/archive/dicts/xrpl-v1.zdict" && env && env.ARCHIVE) {
-      const obj = await env.ARCHIVE.get("dicts/xrpl-v1.zdict");
+      const dictRes = await safeArchiveGet(env.ARCHIVE, "dicts/xrpl-v1.zdict");
+      if (!dictRes.ok) {
+        return finalizeSafeResponse(request, makeUpstreamStorageErrorResponse());
+      }
+      const obj = dictRes.obj;
       if (!obj) {
         return finalizeSafeResponse(
           request,
           new Response(JSON.stringify({ error: "dict_not_found" }), {
             status: 404,
-            headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+            headers: {
+              "Content-Type": "application/json",
+              "Cache-Control": "no-store",
+              "Access-Control-Allow-Origin": "*",
+            },
           })
         );
       }
@@ -943,13 +1028,21 @@ export default {
     }
     // Direct Edge-Native CHALSTATE v1 & CHALBLOOM v1 R2 routes (zero origin hops!)
     if (normPath === "/archive/state_v3/manifest.json" && env && env.ARCHIVE) {
-      const m = await env.ARCHIVE.get("state_v3/manifest.json");
+      const stateManifestRes = await safeArchiveGet(env.ARCHIVE, "state_v3/manifest.json");
+      if (!stateManifestRes.ok) {
+        return finalizeSafeResponse(request, makeUpstreamStorageErrorResponse());
+      }
+      const m = stateManifestRes.obj;
       if (!m) {
         return finalizeSafeResponse(
           request,
           new Response(JSON.stringify({ error: "state_manifest_not_found" }), {
             status: 404,
-            headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+            headers: {
+              "Content-Type": "application/json",
+              "Cache-Control": "no-store",
+              "Access-Control-Allow-Origin": "*",
+            },
           })
         );
       }
@@ -1041,15 +1134,22 @@ export default {
       return finalizeSafeResponse(request, resp);
     }
     if (normPath.startsWith("/archive/ledger/")) {
-      const seq = Number(normPath.slice("/archive/ledger/".length));
-      if (Number.isInteger(seq) && seq >= 32570) {
-        return finalizeSafeResponse(request, await handleR2ArchiveLedger(request, env, ctx, seq));
+      const rawSeq = normPath.slice("/archive/ledger/".length);
+      if (/^[1-9][0-9]{0,9}$/.test(rawSeq)) {
+        const seq = Number(rawSeq);
+        if (Number.isSafeInteger(seq) && seq >= 32570 && seq <= 0xffffffff) {
+          return finalizeSafeResponse(request, await handleR2ArchiveLedger(request, env, ctx, seq));
+        }
       }
       return finalizeSafeResponse(
         request,
         new Response(JSON.stringify({ error: "invalid_ledger_seq" }), {
           status: 400,
-          headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+          headers: {
+            "Content-Type": "application/json",
+            "Cache-Control": "no-store",
+            "Access-Control-Allow-Origin": "*",
+          },
         })
       );
     }
