@@ -37,8 +37,9 @@ validate_tag() {
   case "$1" in
     *".."*) return 1 ;;
   esac
+  [ "${#1}" -le 122 ] || return 1
   [ "$(printf '%s\n' "$1" | wc -l)" -eq 1 ] || return 1
-  printf '%s\n' "$1" | grep -Eq '^(light-)?v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9]+)?$'
+  printf '%s\n' "$1" | grep -Eq '^(light-)?v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'
 }
 
 # Resolve the latest light-v* release tag (GitHub /releases/latest may point to relay-v* tags).
@@ -52,6 +53,10 @@ if [ -z "$TAG" ] || [ "$TAG" = "latest" ]; then
     TAG="$DEFAULT_TAG"
   fi
 fi
+
+case "$TAG" in
+  v*) TAG="light-${TAG}" ;;
+esac
 
 if ! validate_tag "$TAG"; then
   echo "Error: Invalid release tag '${TAG}': expected format vX.Y.Z, light-vX.Y.Z, or latest." >&2

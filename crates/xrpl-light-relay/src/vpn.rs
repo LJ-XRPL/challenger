@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Maximum concurrent sessions an exit node can allocate from the 10.66.0.0/16 pool.
 pub const DEFAULT_VPN_MAX_SESSIONS: usize = 512;
@@ -739,16 +739,16 @@ impl VpnExitState {
                 )
             })?;
             // Encapsulate BEFORE reserving a session slot so failure cannot leak reservations.
-            let (ssk, ct) = ek.try_encaps().map_err(|_| {
+            // Delegate to a synchronous helper that zeroizes the raw shared-secret bytes in-place
+            // and encodes directly into `Zeroizing<String>` so no unzeroized stack copy or async
+            // state-machine slot retains ML-KEM-1024 secret material.
+            let (psk_b64, ct_b64) = encapsulate_mlkem_psk_b64(&ek).map_err(|_| {
                 (
                     500,
                     "MLKEM_ENCAPS_FAILED",
                     "ML-KEM-1024 encapsulation failed".to_string(),
                 )
             })?;
-            let ssk_raw = Zeroizing::new(ssk.into_bytes());
-            let psk_b64 = Zeroizing::new(b64_encode(&ssk_raw[..]));
-            let ct_b64 = b64_encode(&ct.into_bytes());
             (Some(psk_b64), Some(ct_b64), Some("ML-KEM-1024"))
         } else {
             (None, None, None)
@@ -1238,9 +1238,31 @@ fn generate_session_id() -> String {
     hex::encode(&raw[..])
 }
 
-fn b64_encode(input: &[u8]) -> String {
+struct ZeroizeOnDropSlice<'a>(&'a mut [u8]);
+
+impl Drop for ZeroizeOnDropSlice<'_> {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// Encapsulates a fresh ML-KEM-1024 shared secret into a `Zeroizing<String>` WireGuard PSK
+/// and Base64 ciphertext, zeroizing the `ssk.into_bytes()` stack buffer in-place via an
+/// unwind-safe drop guard instead of moving the raw secret array by value.
+fn encapsulate_mlkem_psk_b64(
+    ek: &ml_kem_1024::EncapsKey,
+) -> Result<(Zeroizing<String>, String), &'static str> {
+    let (ssk, ct) = ek.try_encaps()?;
+    let mut ssk_bytes = ssk.into_bytes();
+    let ssk_guard = ZeroizeOnDropSlice(&mut ssk_bytes);
+    let psk_b64 = b64_encode_zeroizing(ssk_guard.0);
+    drop(ssk_guard);
+    let ct_b64 = b64_encode(&ct.into_bytes());
+    Ok((psk_b64, ct_b64))
+}
+
+fn b64_encode_into(input: &[u8], out: &mut String) {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     let mut i = 0;
     while i < input.len() {
         let b0 = input[i] as u32;
@@ -1269,6 +1291,17 @@ fn b64_encode(input: &[u8]) -> String {
         }
         i += 3;
     }
+}
+
+fn b64_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    b64_encode_into(input, &mut out);
+    out
+}
+
+fn b64_encode_zeroizing(input: &[u8]) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(input.len().div_ceil(3) * 4));
+    b64_encode_into(input, &mut out);
     out
 }
 
@@ -2237,5 +2270,32 @@ mod tests {
             .expect("expired session must allow reconnect in free-preview mode");
         assert_eq!(reconnected_free.assigned_ip, first_free.assigned_ip);
         assert_ne!(reconnected_free.session_id, first_free.session_id);
+    }
+
+    #[test]
+    fn mlkem_encaps_helper_matches_decaps_and_zeroizes_stack_buffer() {
+        let (ek, dk) = ml_kem_1024::KG::try_keygen().unwrap();
+        let (psk_b64, ct_b64) = encapsulate_mlkem_psk_b64(&ek).unwrap();
+        assert_eq!(psk_b64.len(), 44);
+
+        let ct_bytes: [u8; ml_kem_1024::CT_LEN] =
+            b64_decode_exact_canonical(&ct_b64, ml_kem_1024::CT_LEN)
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let ct = ml_kem_1024::CipherText::try_from_bytes(ct_bytes).unwrap();
+        let decaps_ssk = dk.try_decaps(&ct).unwrap();
+        let mut decaps_bytes = decaps_ssk.into_bytes();
+        let expected_psk = b64_encode_zeroizing(&decaps_bytes);
+        decaps_bytes.zeroize();
+        assert_eq!(psk_b64.as_str(), expected_psk.as_str());
+
+        // Verify ZeroizeOnDropSlice wipes the underlying stack buffer in-place on drop.
+        let mut secret = [0xA5u8; 32];
+        {
+            let guard = ZeroizeOnDropSlice(&mut secret);
+            assert_eq!(guard.0, &[0xA5u8; 32]);
+        }
+        assert_eq!(secret, [0u8; 32]);
     }
 }

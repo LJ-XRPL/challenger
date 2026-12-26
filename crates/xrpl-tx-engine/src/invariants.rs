@@ -2777,25 +2777,38 @@ impl InvariantCheck for NoModifiedUnmodifiableFields {
 // 25. ValidAmounts
 // ----------------------------------------------------------------------------
 
-fn has_invalid_stvalue(val: &STValue, depth: usize) -> bool {
+fn has_invalid_stvalue(val: &STValue, depth: usize, skip_tx_fields: bool) -> bool {
     if depth > 10 {
         return true;
     }
     match val {
         STValue::Amount(amt) => !amt.is_legal_mpt() || !amt.is_legal_net(),
-        STValue::Object(obj) => has_invalid_amount_obj(obj, depth + 1),
+        STValue::Object(obj) => has_invalid_amount_obj_inner(obj, depth + 1, skip_tx_fields),
         STValue::Array(arr) => arr
             .iter()
-            .any(|(_w, obj)| has_invalid_amount_obj(obj, depth + 1)),
+            .any(|(_w, obj)| has_invalid_amount_obj_inner(obj, depth + 1, skip_tx_fields)),
         _ => false,
     }
 }
 
-pub(crate) fn has_invalid_amount_obj(obj: &STObject, depth: usize) -> bool {
+fn has_invalid_amount_obj_inner(obj: &STObject, depth: usize, skip_tx_fields: bool) -> bool {
     if depth > 10 {
         return true;
     }
-    obj.iter().any(|(_f, v)| has_invalid_stvalue(v, depth))
+    obj.iter().any(|(f, v)| {
+        if skip_tx_fields && (*f == sf::RAW_TRANSACTIONS || (depth == 0 && *f == sf::FEE)) {
+            return false;
+        }
+        has_invalid_stvalue(v, depth, skip_tx_fields)
+    })
+}
+
+pub(crate) fn has_invalid_amount_obj(obj: &STObject, depth: usize) -> bool {
+    has_invalid_amount_obj_inner(obj, depth, false)
+}
+
+pub(crate) fn has_invalid_amount_tx(tx: &STObject) -> bool {
+    has_invalid_amount_obj_inner(tx, 0, true)
 }
 
 /// Verifies modified/created SLEs contain only canonical, in-bounds XRP and MPT `STAmount`s

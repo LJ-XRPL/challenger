@@ -37,6 +37,7 @@ function activeClient() {
   return c;
 }
 let _pushFeed = () => {};
+let _onSendComplete = null;
 let _unlockedSeedHex = null;
 let _wallet = null; // { address, pub_key_hex }
 let _myHandle = null; // string without '@'
@@ -737,6 +738,7 @@ async function handleSendPayment() {
     setStatus("pay-send-status", "Unlock your wallet first", "err");
     return;
   }
+  const senderAddress = _wallet.address;
   const snap = _pendingConfirm;
   if (!snap || !snap.address || !snap.handle || !snap.amountDrops || !snap.feeDrops) {
     setStatus("pay-send-status", "Click Review Payment first to confirm recipient and amount.", "err");
@@ -777,6 +779,9 @@ async function handleSendPayment() {
     }
     const lastLedgerSeq = currentSeq + 20;
 
+    if (!_unlockedSeedHex || !_wallet || _wallet.address !== senderAddress) {
+      throw new Error("Wallet was locked or changed during payment preparation — please retry");
+    }
     setProgressStep(2);
     setStatus(
       "pay-send-status",
@@ -794,12 +799,19 @@ async function handleSendPayment() {
 
     setProgressStep(3);
     setStatus("pay-send-status", "3/4 Broadcasting across all connected Challenger relays…");
-    await activeClient().request({ command: "submit", tx_blob: signed.tx_blob });
+    let submitErr = null;
+    try {
+      await activeClient().request({ command: "submit", tx_blob: signed.tx_blob });
+    } catch (err) {
+      submitErr = err?.message || String(err);
+    }
 
     setProgressStep(4);
     setStatus(
       "pay-send-status",
-      `4/4 Waiting for quorum-verified SHAMap inclusion (tx ${signed.tx_hash.slice(0, 12)}…)…`
+      submitErr
+        ? `4/4 Broadcast uncertain (${submitErr}) — verifying SHAMap inclusion & Sequence finality (tx ${signed.tx_hash.slice(0, 12)}…)…`
+        : `4/4 Waiting for quorum-verified SHAMap inclusion (tx ${signed.tx_hash.slice(0, 12)}…)…`
     );
 
     let confirmed = null;
@@ -846,7 +858,7 @@ async function handleSendPayment() {
         if (confirmed) break;
 
         const checkAcct = await activeClient()
-          .request({ command: "account_info", account: _wallet.address })
+          .request({ command: "account_info", account: senderAddress })
           .catch(() => null);
         const acctProofVerified =
           checkAcct?.result?.challenger_proof?.verified === true ||
@@ -867,8 +879,9 @@ async function handleSendPayment() {
             status: "expired",
             ts: Date.now(),
           });
+          const submitNote = submitErr ? `; submit error: ${submitErr}` : "";
           throw new Error(
-            `Payment expired before ledger #${lastLedgerSeq} (verified Sequence ${postSeq} unchanged — safe to retry)`
+            `Payment expired before ledger #${lastLedgerSeq} (verified Sequence ${postSeq} unchanged — safe to retry${submitNote})`
           );
         }
         saveReceipt({
@@ -879,12 +892,13 @@ async function handleSendPayment() {
           status: "unknown",
           ts: Date.now(),
         });
+        const submitNote = submitErr ? ` (submit error: ${submitErr})` : "";
         throw new Error(
           postSeq > acctState.sequence
-            ? `OutcomeUnknown: Sequence ${acctState.sequence} was consumed (do NOT retry; refresh balance to confirm)`
+            ? `OutcomeUnknown: Sequence ${acctState.sequence} was consumed (do NOT retry; refresh balance to confirm)${submitNote}`
             : timedOut && tipSeq <= lastLedgerSeq
-              ? `OutcomeUnknown: Finality polling timed out after 120s (tip #${tipSeq || "?"} vs LastLedgerSequence #${lastLedgerSeq}); check balance before retrying`
-              : `OutcomeUnknown: Ledger passed #${lastLedgerSeq} without a confirmed tx proof; check balance before retrying`
+              ? `OutcomeUnknown: Finality polling timed out after 120s (tip #${tipSeq || "?"} vs LastLedgerSequence #${lastLedgerSeq}); check balance before retrying${submitNote}`
+              : `OutcomeUnknown: Ledger passed #${lastLedgerSeq} without a confirmed tx proof; check balance before retrying${submitNote}`
         );
       }
     }
@@ -924,14 +938,20 @@ async function handleSendPayment() {
     _sendInFlight = false;
     if (btn) btn.disabled = false;
     if (reviewBtn) reviewBtn.disabled = !_selectedRecipient;
+    if (_onSendComplete) {
+      try {
+        _onSendComplete();
+      } catch {}
+    }
   }
 }
 
-export function initChallengerPay({ client, getClient, apiBase, pushFeed, onSwitchToPay }) {
+export function initChallengerPay({ client, getClient, apiBase, pushFeed, onSwitchToPay, onSendComplete }) {
   _client = client || null;
   _getClient = typeof getClient === "function" ? getClient : null;
   _apiBase = apiBase || "";
   _pushFeed = pushFeed || (() => {});
+  _onSendComplete = typeof onSendComplete === "function" ? onSendComplete : null;
   _myHandle = localStorage.getItem(HANDLE_KEY) || null;
 
   renderPayHeader();

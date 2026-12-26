@@ -4,9 +4,10 @@ import {
   normalizeRelay,
   parseRelayList,
 } from "./challenger-light.js";
-import { initChallengerPay } from "./pay.js?v=81";
+import { initChallengerPay } from "./pay.js?v=82";
 
 let payController = null;
+let pendingRelayReconnect = null;
 
 const el = (id) => document.getElementById(id);
 
@@ -1077,6 +1078,12 @@ function updateQuorumUI(res, unl) {
 
 /* ---------- ChallengerLightClient Lifecycle ---------- */
 function connectRelays(rawList) {
+  if (state.client && payController?.isSendInFlight()) {
+    pendingRelayReconnect = rawList;
+    pushFeed("Relay switch deferred until in-flight Challenger Pay payment settles");
+    return;
+  }
+  pendingRelayReconnect = null;
   if (state.client) state.client.disconnect();
   let cfgs = [];
   try {
@@ -1112,6 +1119,13 @@ function connectRelays(rawList) {
       apiBase: "https://challenger.sh",
       pushFeed,
       onSwitchToPay: () => switchTab("pay"),
+      onSendComplete: () => {
+        if (pendingRelayReconnect) {
+          const nextRelays = pendingRelayReconnect;
+          pendingRelayReconnect = null;
+          connectRelays(nextRelays);
+        }
+      },
     });
   } else {
     payController.setClient(client);
@@ -1906,7 +1920,7 @@ document.addEventListener("visibilitychange", () => {
       otaState.reg.update().catch(() => {});
     }
     if (!state.client || !state.client.isConnected()) {
-      connectRelays(state.activeRelays || defaultRelayList());
+      connectRelays(pendingRelayReconnect || state.activeRelays || defaultRelayList());
     }
     if (typeof fetchLeaderboard === "function" && Date.now() - (lbState?.lastFetchAt || 0) > 15000) {
       fetchLeaderboard();

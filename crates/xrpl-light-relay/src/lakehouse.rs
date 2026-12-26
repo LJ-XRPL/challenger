@@ -202,6 +202,26 @@ pub struct LakehouseReader {
     stats: LakehouseStats,
 }
 
+struct SharedTxOpPermit {
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    local_done: bool,
+    hint_in_lakehouse: bool,
+}
+
+struct HintLakehouseGuard<'a> {
+    state: &'a std::sync::Mutex<SharedTxOpPermit>,
+}
+
+impl Drop for HintLakehouseGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.hint_in_lakehouse = false;
+        if st.local_done {
+            st.permit.take();
+        }
+    }
+}
+
 impl LakehouseReader {
     /// Initializes an R2 Lakehouse reader from either:
     /// 1. Authenticated R2 S3 credentials (`R2_ENDPOINT`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`,
@@ -1080,10 +1100,9 @@ impl LakehouseReader {
         api_version: u32,
         hint_upstreams: &[&str],
     ) -> Result<Option<Value>, &'static str> {
-        let Ok(permit) = self.op_sem.try_acquire() else {
+        let Ok(permit) = self.op_sem.clone().try_acquire_owned() else {
             return Err("lakehouse concurrency limit");
         };
-        let mut permit = Some(permit);
         let cache_key = (tx_hash_hex.trim().to_ascii_uppercase(), binary, api_version);
         if let Some(hit) = self.tx_cache.write().await.get(&cache_key) {
             if min_ledger.is_some() || max_ledger.is_some() {
@@ -1114,6 +1133,18 @@ impl LakehouseReader {
         }
         if let Ok(hash_bytes) = hex::decode(&cache_key.0) {
             if hash_bytes.len() == 32 {
+                let op_state = std::sync::Mutex::new(SharedTxOpPermit {
+                    permit: Some(permit),
+                    local_done: false,
+                    hint_in_lakehouse: false,
+                });
+                let release_local_permit = || {
+                    let mut st = op_state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.local_done = true;
+                    if !st.hint_in_lakehouse {
+                        st.permit.take();
+                    }
+                };
                 let global_fut =
                     self.lookup_tx_global(&hash_bytes, &cache_key, binary, api_version);
                 let recent_fut = self.handle_tx_rpc_inner(
@@ -1131,13 +1162,29 @@ impl LakehouseReader {
                     let Ok(_hint_permit) = self.hint_sem.try_acquire() else {
                         return None;
                     };
-                    self.resolve_historical_tx_via_hint_from(
-                        tx_hash_hex,
-                        binary,
-                        api_version,
-                        hint_upstreams,
-                    )
-                    .await
+                    for upstream in hint_upstreams {
+                        let Some((hinted_seq, fallback)) = self
+                            .fetch_tx_hint_from_upstream(&cache_key.0, binary, api_version, upstream)
+                            .await
+                        else {
+                            continue;
+                        };
+                        if let Some(v) = self
+                            .finish_tx_hint_resolution(
+                                &cache_key,
+                                &hash_bytes,
+                                binary,
+                                api_version,
+                                hinted_seq,
+                                fallback,
+                                Some(&op_state),
+                            )
+                            .await
+                        {
+                            return Some(v);
+                        }
+                    }
+                    None
                 };
                 tokio::pin!(global_fut);
                 tokio::pin!(recent_fut);
@@ -1153,7 +1200,7 @@ impl LakehouseReader {
                                 return Ok(Some(v));
                             }
                             if r_done {
-                                permit.take();
+                                release_local_permit();
                             }
                         }
                         r = &mut recent_fut, if !r_done => {
@@ -1162,7 +1209,7 @@ impl LakehouseReader {
                                 return Ok(Some(v));
                             }
                             if g_done {
-                                permit.take();
+                                release_local_permit();
                             }
                         }
                         h = &mut hint_fut, if !h_done => {
@@ -1176,7 +1223,7 @@ impl LakehouseReader {
                 return Ok(None);
             }
         }
-        permit.take();
+        drop(permit);
         Ok(None)
     }
 
@@ -1199,6 +1246,109 @@ impl LakehouseReader {
         .await
     }
 
+    async fn fetch_tx_hint_from_upstream(
+        &self,
+        tx_hash_upper: &str,
+        binary: bool,
+        api_version: u32,
+        upstream: &str,
+    ) -> Option<(Option<u32>, Option<Value>)> {
+        let body = json!({
+            "method": "tx",
+            "params": [{ "transaction": tx_hash_upper, "binary": binary, "api_version": api_version }]
+        });
+        let resp = self
+            .http
+            .post(upstream)
+            .json(&body)
+            .timeout(std::time::Duration::from_secs(4))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body_bytes = read_response_bounded(resp, 8 * 1024 * 1024).await.ok()?;
+        let v = serde_json::from_slice::<Value>(&body_bytes).ok()?;
+        let result = v.get("result")?;
+        if result.get("status").and_then(|s| s.as_str()) != Some("success") {
+            return None;
+        }
+        let seq = result
+            .get("ledger_index")
+            .and_then(|n| n.as_u64())
+            .and_then(|n| u32::try_from(n).ok());
+        // Only accept an external hint fallback when it is explicitly validated
+        // and matches the requested transaction hash.
+        let hash_ok = result
+            .get("hash")
+            .and_then(|h| h.as_str())
+            .is_some_and(|h| h.eq_ignore_ascii_case(tx_hash_upper));
+        let fallback = if result.get("validated").and_then(|b| b.as_bool()) == Some(true)
+            && hash_ok
+        {
+            Some(result.clone())
+        } else {
+            None
+        };
+        if seq.is_some() || fallback.is_some() {
+            Some((seq, fallback))
+        } else {
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_tx_hint_resolution(
+        &self,
+        cache_key: &(String, bool, u32),
+        hash_bytes: &[u8],
+        binary: bool,
+        api_version: u32,
+        hinted_seq: Option<u32>,
+        fallback: Option<Value>,
+        shared_op: Option<&std::sync::Mutex<SharedTxOpPermit>>,
+    ) -> Option<Value> {
+        if let Some(seq) = hinted_seq {
+            let mut shared_guard = None;
+            let mut local_permit = None;
+            if let Some(state) = shared_op {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.permit.is_some() {
+                    st.hint_in_lakehouse = true;
+                    shared_guard = Some(HintLakehouseGuard { state });
+                }
+            }
+            if shared_guard.is_none() {
+                local_permit = self.op_sem.try_acquire().ok();
+            }
+            if shared_guard.is_some() || local_permit.is_some() {
+                let ledger_res = self.get_ledger(seq).await;
+                drop(shared_guard);
+                drop(local_permit);
+                if let Ok(Some(bl)) = ledger_res {
+                    if let Ok(Some(res)) =
+                        extract_tx_from_ledger(&bl, hash_bytes, binary, api_version)
+                    {
+                        self.tx_cache
+                            .write()
+                            .await
+                            .insert(cache_key.clone(), res.clone());
+                        return Some(res);
+                    }
+                }
+            }
+        }
+        if let Some(res) = fallback {
+            self.tx_cache
+                .write()
+                .await
+                .insert(cache_key.clone(), res.clone());
+            return Some(res);
+        }
+        None
+    }
+
     async fn resolve_historical_tx_via_hint_from(
         &self,
         tx_hash_hex: &str,
@@ -1214,66 +1364,27 @@ impl LakehouseReader {
         if hash_bytes.len() != 32 {
             return None;
         }
-        let body = json!({
-            "method": "tx",
-            "params": [{ "transaction": &cache_key.0, "binary": binary, "api_version": api_version }]
-        });
         for upstream in upstreams {
-            let Ok(resp) = self
-                .http
-                .post(*upstream)
-                .json(&body)
-                .timeout(std::time::Duration::from_secs(4))
-                .send()
+            let Some((hinted_seq, fallback)) = self
+                .fetch_tx_hint_from_upstream(&cache_key.0, binary, api_version, upstream)
                 .await
             else {
                 continue;
             };
-            if !resp.status().is_success() {
-                continue;
-            }
-            let Ok(body_bytes) = read_response_bounded(resp, 8 * 1024 * 1024).await else {
-                continue;
-            };
-            let Ok(v) = serde_json::from_slice::<Value>(&body_bytes) else {
-                continue;
-            };
-            let Some(result) = v.get("result") else {
-                continue;
-            };
-            if result.get("status").and_then(|s| s.as_str()) != Some("success") {
-                continue;
-            }
-            if let Some(seq) = result
-                .get("ledger_index")
-                .and_then(|n| n.as_u64())
-                .map(|n| n as u32)
-            {
-                if let Ok(_ledger_permit) = self.op_sem.try_acquire() {
-                    if let Ok(Some(bl)) = self.get_ledger(seq).await {
-                        if let Ok(Some(res)) =
-                            extract_tx_from_ledger(&bl, &hash_bytes, binary, api_version)
-                        {
-                            self.tx_cache.write().await.insert(cache_key, res.clone());
-                            return Some(res);
-                        }
-                    }
-                }
-            }
-            // Only cache and return an external hint fallback when it is explicitly validated
-            // and matches the requested transaction hash.
-            let hash_ok = result
-                .get("hash")
-                .and_then(|h| h.as_str())
-                .is_some_and(|h| h.eq_ignore_ascii_case(&cache_key.0));
-            if result.get("validated").and_then(|b| b.as_bool()) != Some(true) || !hash_ok {
-                continue;
-            }
-            self.tx_cache
-                .write()
+            if let Some(res) = self
+                .finish_tx_hint_resolution(
+                    &cache_key,
+                    &hash_bytes,
+                    binary,
+                    api_version,
+                    hinted_seq,
+                    fallback,
+                    None,
+                )
                 .await
-                .insert(cache_key, result.clone());
-            return Some(result.clone());
+            {
+                return Some(res);
+            }
         }
         None
     }
@@ -11533,5 +11644,334 @@ mod local_tests {
         assert_eq!(lh.hint_sem.available_permits(), 1);
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn handle_tx_rpc_fast_reuses_op_sem_for_canonical_hint_extraction_under_saturation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (bl, _acct, _expected_hash) = make_synthetic_ledger();
+        let target_seq = bl.seq;
+        let tx_hash_hex = hex::encode_upper(sha512_half_prefixed(b"TXN\0", &bl.txs[0].0));
+
+        // Stall R2 index fetches so global_fut/recent_fut stay pending past the 35ms hint delay
+        // and keep the sole op_sem permit held when the racing hint upstream responds.
+        let r2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let r2_addr = r2_listener.local_addr().unwrap();
+        let r2_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = r2_listener.accept().await {
+                held.push(sock);
+            }
+        });
+
+        // Mock hint upstream returning a tampered/non-canonical JSON body alongside ledger_index.
+        let hint_body = serde_json::to_vec(&json!({
+            "result": {
+                "status": "success",
+                "validated": true,
+                "hash": tx_hash_hex,
+                "ledger_index": target_seq,
+                "tx_json": {
+                    "TransactionType": "AccountSet",
+                    "Fee": "999999999",
+                    "Sequence": 999999
+                },
+                "non_canonical_marker": "from_mock_upstream"
+            }
+        }))
+        .unwrap();
+        let hint_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hint_addr = hint_listener.local_addr().unwrap();
+        let hint_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = hint_listener.accept().await {
+                let mut req_buf = [0u8; 4096];
+                let _ = sock.read(&mut req_buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    hint_body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&hint_body).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let mut lh = make_test_reader_with_checkpoint(80_000_000);
+        lh.public_base_url = Some(format!("http://{r2_addr}"));
+        lh.op_sem = Arc::new(Semaphore::new(1));
+        lh.ledger_cache
+            .write()
+            .await
+            .insert(target_seq, Arc::new(bl));
+
+        let hint_url = format!("http://{hint_addr}");
+        let upstreams = [hint_url.as_str()];
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            lh.handle_tx_rpc_fast_with_hint_upstreams(
+                &tx_hash_hex,
+                None,
+                None,
+                target_seq + 100,
+                false,
+                2,
+                &upstreams,
+            ),
+        )
+        .await
+        .expect("racing hint lookup should complete promptly")
+        .expect("lookup should succeed")
+        .expect("canonical transaction should be returned");
+
+        assert!(
+            res.get("non_canonical_marker").is_none(),
+            "must return canonical ledger extraction instead of mock upstream JSON: {res}"
+        );
+        assert_eq!(res["hash"], tx_hash_hex);
+        assert_eq!(res["ledger_index"], target_seq);
+        assert_eq!(res["tx_json"]["Fee"], "12");
+        assert_eq!(res["tx_json"]["Sequence"], 102);
+        assert_eq!(lh.op_sem.available_permits(), 1);
+
+        r2_task.abort();
+        hint_task.abort();
+    }
+
+    #[tokio::test]
+    async fn handle_tx_rpc_fast_slow_dict_cold_start_does_not_deadlock() {
+        use challenger_archive::binary::encode_binary_ledger;
+        use std::io::Write;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (bl, _acct, _expected_hash) = make_synthetic_ledger();
+        let target_seq = bl.seq;
+        let base = (target_seq / PACK_SIZE) * PACK_SIZE;
+        let target_idx = (target_seq - base) as usize;
+        let collision_seq = target_seq + 1;
+        let collision_idx = (collision_seq - base) as usize;
+
+        let mut collision_bl = bl.clone();
+        collision_bl.seq = collision_seq;
+        collision_bl.txs.clear();
+
+        let tx_hash_bytes = sha512_half_prefixed(b"TXN\0", &bl.txs[0].0);
+        let tx_hash_hex = hex::encode_upper(tx_hash_bytes);
+
+        let dict_bytes = b"xrpl-lakehouse-test-zstd-dictionary-payload-0123456789".to_vec();
+        let compress_with_dict = |raw: &[u8]| -> Vec<u8> {
+            let mut enc = zstd::stream::Encoder::with_dictionary(Vec::new(), 0, &dict_bytes)
+                .expect("zstd dict encoder");
+            enc.write_all(raw).unwrap();
+            enc.finish().unwrap()
+        };
+        let target_comp = compress_with_dict(&encode_binary_ledger(&bl));
+        let collision_comp = compress_with_dict(&encode_binary_ledger(&collision_bl));
+
+        // Build a synthetic .cpack buffer containing both compressed ledgers.
+        let mut cpack = Vec::new();
+        let target_off = cpack.len() as u64;
+        cpack.extend_from_slice(&target_comp);
+        let collision_off = cpack.len() as u64;
+        cpack.extend_from_slice(&collision_comp);
+        let cpack = Arc::new(cpack);
+
+        let mut slots = vec![(0u64, 0u32); (collision_idx + 1).max(target_idx + 1)];
+        slots[target_idx] = (target_off, target_comp.len() as u32);
+        slots[collision_idx] = (collision_off, collision_comp.len() as u32);
+
+        // Pre-seed tx_global header for tx_hash_bytes[0] so global_fut reads tx_global/{shard}.idx
+        // pointing at collision_seq and enters get_ledger(collision_seq) -> get_dict() FIRST.
+        let shard = tx_hash_bytes[0];
+        let sub = ((tx_hash_bytes[1] as usize) << 4) | ((tx_hash_bytes[2] as usize) >> 4);
+        let mut offsets = vec![0u32; 4097];
+        for o in offsets.iter_mut().skip(sub + 1) {
+            *o = 1;
+        }
+        let mut idx_entry = Vec::with_capacity(12);
+        idx_entry.extend_from_slice(&tx_hash_bytes[..8]);
+        idx_entry.extend_from_slice(&collision_seq.to_le_bytes());
+        let idx_entry = Arc::new(idx_entry);
+
+        // Mock R2 server: serves tx_global idx & .cpack ranges immediately, but delays
+        // dicts/xrpl-v1.zdict by 150ms so global_fut holds the dict OnceCell when hint_fut fires.
+        let r2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let r2_addr = r2_listener.local_addr().unwrap();
+        let dict_bytes_srv = Arc::new(dict_bytes);
+        let cpack_srv = Arc::clone(&cpack);
+        let idx_entry_srv = Arc::clone(&idx_entry);
+        let r2_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = r2_listener.accept().await else {
+                    break;
+                };
+                let dict_b = Arc::clone(&dict_bytes_srv);
+                let cpack_b = Arc::clone(&cpack_srv);
+                let idx_b = Arc::clone(&idx_entry_srv);
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 4096];
+                    let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                    let range_hdr = req.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("range").then(|| v.trim())
+                    });
+
+                    let (status, body): (&str, Vec<u8>) = if path == "/dicts/xrpl-v1.zdict" {
+                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                        ("200 OK", (*dict_b).clone())
+                    } else if path.starts_with("/tx_global/") {
+                        ("206 Partial Content", (*idx_b).clone())
+                    } else if path.starts_with("/ledgers_v3/") {
+                        if let Some(r) = range_hdr.and_then(|r| r.strip_prefix("bytes=")) {
+                            let (s, e) = r.split_once('-').unwrap();
+                            let start: usize = s.parse().unwrap();
+                            let end: usize = e.parse().unwrap();
+                            ("206 Partial Content", cpack_b[start..=end].to_vec())
+                        } else {
+                            ("200 OK", (*cpack_b).clone())
+                        }
+                    } else {
+                        ("404 Not Found", Vec::new())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        // Mock hint upstream replies immediately with ledger_index = target_seq (no fallback JSON).
+        let hint_body = serde_json::to_vec(&json!({
+            "result": {
+                "status": "success",
+                "ledger_index": target_seq
+            }
+        }))
+        .unwrap();
+        let hint_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hint_addr = hint_listener.local_addr().unwrap();
+        let hint_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = hint_listener.accept().await {
+                let mut req_buf = [0u8; 4096];
+                let _ = sock.read(&mut req_buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    hint_body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&hint_body).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let mut lh = make_test_reader_with_checkpoint(80_000_000);
+        lh.public_base_url = Some(format!("http://{r2_addr}"));
+        lh.op_sem = Arc::new(Semaphore::new(1));
+        lh.footer_cache.write().await.insert(base, slots);
+        lh.tx_global_headers
+            .write()
+            .await
+            .insert(shard, Arc::new(offsets));
+
+        let hint_url = format!("http://{hint_addr}");
+        let upstreams = [hint_url.as_str()];
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            lh.handle_tx_rpc_fast_with_hint_upstreams(
+                &tx_hash_hex,
+                None,
+                None,
+                target_seq + 100,
+                false,
+                2,
+                &upstreams,
+            ),
+        )
+        .await
+        .expect("slow dict cold start must not deadlock select!")
+        .expect("lookup should succeed")
+        .expect("canonical transaction should be extracted via hint");
+
+        assert_eq!(res["hash"], tx_hash_hex);
+        assert_eq!(res["ledger_index"], target_seq);
+        assert_eq!(lh.op_sem.available_permits(), 1);
+
+        r2_task.abort();
+        hint_task.abort();
+    }
+
+    #[tokio::test]
+    async fn resolve_historical_tx_via_hint_continues_after_unextractable_hint_without_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (bl, _acct, _expected_hash) = make_synthetic_ledger();
+        let target_seq = bl.seq;
+        let bad_seq = target_seq + 77;
+        let tx_hash_hex = hex::encode_upper(sha512_half_prefixed(b"TXN\0", &bl.txs[0].0));
+
+        let spawn_hint_server = |body: Vec<u8>| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut req_buf = [0u8; 4096];
+                    let _ = sock.read(&mut req_buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            (format!("http://{addr}"), task)
+        };
+
+        // First upstream returns a ledger_index that fails canonical extraction with no fallback.
+        let body1 = serde_json::to_vec(&json!({
+            "result": {
+                "status": "success",
+                "ledger_index": bad_seq
+            }
+        }))
+        .unwrap();
+        // Second upstream returns the valid ledger_index.
+        let body2 = serde_json::to_vec(&json!({
+            "result": {
+                "status": "success",
+                "ledger_index": target_seq
+            }
+        }))
+        .unwrap();
+
+        let (url1, task1) = spawn_hint_server(body1).await;
+        let (url2, task2) = spawn_hint_server(body2).await;
+
+        let lh = make_test_reader_with_checkpoint(80_000_000);
+        lh.ledger_cache
+            .write()
+            .await
+            .insert(target_seq, Arc::new(bl));
+
+        let upstreams = [url1.as_str(), url2.as_str()];
+        let res = lh
+            .resolve_historical_tx_via_hint_from(&tx_hash_hex, false, 2, &upstreams)
+            .await
+            .expect("should continue to second upstream and extract canonical tx");
+
+        assert_eq!(res["hash"], tx_hash_hex);
+        assert_eq!(res["ledger_index"], target_seq);
+        assert_eq!(lh.op_sem.available_permits(), 4);
+
+        task1.abort();
+        task2.abort();
     }
 }

@@ -672,12 +672,6 @@ pub fn run_preflight<T: Transactor + ?Sized>(transactor: &T, ctx: &PreflightCont
         return fmt_ter;
     }
 
-    if ctx.rules.enabled(&feature_ids::FIX_CLEANUP3_2_0)
-        && crate::invariants::has_invalid_amount_obj(ctx.tx, 0)
-    {
-        return TER::TemBadAmount;
-    }
-
     let pseudo = is_pseudo_tx(ctx.tx);
     if pseudo && (ctx.tx.flags() & TF_INNER_BATCH_TXN) != 0 {
         return TER::TemInvalidFlag;
@@ -780,6 +774,12 @@ pub fn run_preflight<T: Transactor + ?Sized>(transactor: &T, ctx: &PreflightCont
         if !sponsor_ter.is_tes_success() {
             return sponsor_ter;
         }
+    }
+
+    if ctx.rules.enabled(&feature_ids::FIX_CLEANUP3_2_0)
+        && crate::invariants::has_invalid_amount_tx(ctx.tx)
+    {
+        return TER::TemBadAmount;
     }
 
     let tx_pf = transactor.preflight(ctx);
@@ -2988,5 +2988,204 @@ mod tests {
         let res = crate::apply_transaction(&mut view, tx, ApplyFlags::NONE).unwrap();
         assert_eq!(res.ter, TER::TemBadAmount);
         assert!(!res.applied);
+    }
+
+    #[test]
+    fn fix_cleanup3_2_0_preflight_ordering_and_batch_regression() {
+        use crate::flags::{TF_ALL_OR_NOTHING, TF_INNER_BATCH_TXN};
+
+        let oversized = STAmount::Xrp {
+            drops: K_MAX_NATIVE_N + 1,
+            negative: false,
+        };
+        let acct = AccountId([0x51; 20]);
+        let dst = AccountId([0x52; 20]);
+
+        let mut rules_with_fix = Rules::mainnet_defaults();
+        rules_with_fix.enable(feature_ids::FIX_CLEANUP3_2_0);
+        rules_with_fix.enable(feature_ids::BATCH_V1_1);
+        rules_with_fix.enable(feature_ids::SINGLE_ASSET_VAULT);
+        rules_with_fix.enable(feature_ids::SPONSOR);
+
+        let mut rules_without_fix = rules_with_fix.clone();
+        rules_without_fix.disable(&feature_ids::FIX_CLEANUP3_2_0);
+
+        // 1. Payment with Fee > K_MAX_NATIVE_N returns TemBadFee (not TemBadAmount).
+        let mut bad_fee_pmt = STObject::new();
+        bad_fee_pmt
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+            .unwrap();
+        bad_fee_pmt.set_account(sf::ACCOUNT, acct).unwrap();
+        bad_fee_pmt.set_account(sf::DESTINATION, dst).unwrap();
+        bad_fee_pmt.set_u32(sf::SEQUENCE, 1).unwrap();
+        bad_fee_pmt
+            .set_amount(sf::AMOUNT, STAmount::xrp(100).unwrap())
+            .unwrap();
+        bad_fee_pmt.set_amount(sf::FEE, oversized).unwrap();
+        bad_fee_pmt.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+        assert_eq!(
+            crate::preflight_tx(
+                &rules_with_fix,
+                &bad_fee_pmt,
+                ApplyFlags::PREVERIFIED_SIG,
+                None,
+                None
+            ),
+            TER::TemBadFee
+        );
+
+        // 2. Batch with inner Payment having Amount > K_MAX_NATIVE_N returns TemInvalidInnerBatch.
+        let make_inner_pmt = |seq: u32, amt: STAmount, fee: STAmount| {
+            let mut inner = STObject::new();
+            inner
+                .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+                .unwrap();
+            inner.set_account(sf::ACCOUNT, acct).unwrap();
+            inner.set_account(sf::DESTINATION, dst).unwrap();
+            inner.set_u32(sf::SEQUENCE, seq).unwrap();
+            inner.set_u32(sf::FLAGS, TF_INNER_BATCH_TXN).unwrap();
+            inner.set_amount(sf::AMOUNT, amt).unwrap();
+            inner.set_amount(sf::FEE, fee).unwrap();
+            inner.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+            inner
+        };
+
+        let mut batch_tx = STObject::new();
+        batch_tx
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Batch.as_u16())
+            .unwrap();
+        batch_tx.set_account(sf::ACCOUNT, acct).unwrap();
+        batch_tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        batch_tx.set_u32(sf::FLAGS, TF_ALL_OR_NOTHING).unwrap();
+        batch_tx
+            .set_amount(sf::FEE, STAmount::xrp(50).unwrap())
+            .unwrap();
+        batch_tx.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+        batch_tx
+            .set_array(
+                sf::RAW_TRANSACTIONS,
+                xrpl_codec::STArray(vec![
+                    (
+                        sf::RAW_TRANSACTION,
+                        make_inner_pmt(2, oversized, STAmount::xrp(0).unwrap()),
+                    ),
+                    (
+                        sf::RAW_TRANSACTION,
+                        make_inner_pmt(3, STAmount::xrp(100).unwrap(), STAmount::xrp(0).unwrap()),
+                    ),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(
+            crate::preflight_tx(
+                &rules_with_fix,
+                &batch_tx,
+                ApplyFlags::PREVERIFIED_SIG,
+                None,
+                None
+            ),
+            TER::TemInvalidInnerBatch
+        );
+
+        // 2b. Batch with inner Payment having Fee > K_MAX_NATIVE_N returns TemBadFee.
+        let mut batch_bad_fee = batch_tx.clone();
+        batch_bad_fee
+            .set_array(
+                sf::RAW_TRANSACTIONS,
+                xrpl_codec::STArray(vec![
+                    (
+                        sf::RAW_TRANSACTION,
+                        make_inner_pmt(2, STAmount::xrp(100).unwrap(), oversized),
+                    ),
+                    (
+                        sf::RAW_TRANSACTION,
+                        make_inner_pmt(3, STAmount::xrp(100).unwrap(), STAmount::xrp(0).unwrap()),
+                    ),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(
+            crate::preflight_tx(
+                &rules_with_fix,
+                &batch_bad_fee,
+                ApplyFlags::PREVERIFIED_SIG,
+                None,
+                None
+            ),
+            TER::TemBadFee
+        );
+
+        // 3. VaultDeposit and SponsorshipSet with valid Fee and oversized Amount still return
+        // TemBadAmount when FIX_CLEANUP3_2_0 is enabled, and TesSuccess when disabled.
+        let mut vault_dep = STObject::new();
+        vault_dep
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::VaultDeposit.as_u16())
+            .unwrap();
+        vault_dep.set_account(sf::ACCOUNT, acct).unwrap();
+        vault_dep.set_u32(sf::SEQUENCE, 1).unwrap();
+        vault_dep
+            .set_amount(sf::FEE, STAmount::xrp(10).unwrap())
+            .unwrap();
+        vault_dep.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+        vault_dep
+            .set_h256(sf::VAULT_ID, Hash256([0x11; 32]))
+            .unwrap();
+        vault_dep.set_amount(sf::AMOUNT, oversized).unwrap();
+        assert_eq!(
+            crate::preflight_tx(
+                &rules_with_fix,
+                &vault_dep,
+                ApplyFlags::PREVERIFIED_SIG,
+                None,
+                None
+            ),
+            TER::TemBadAmount
+        );
+        assert_eq!(
+            crate::preflight_tx(
+                &rules_without_fix,
+                &vault_dep,
+                ApplyFlags::PREVERIFIED_SIG,
+                None,
+                None
+            ),
+            TER::TesSuccess
+        );
+
+        let mut sponsor_set = STObject::new();
+        sponsor_set
+            .set_u16(
+                sf::TRANSACTION_TYPE,
+                TransactionType::SponsorshipSet.as_u16(),
+            )
+            .unwrap();
+        sponsor_set.set_account(sf::ACCOUNT, acct).unwrap();
+        sponsor_set.set_account(sf::SPONSEE, dst).unwrap();
+        sponsor_set.set_u32(sf::SEQUENCE, 1).unwrap();
+        sponsor_set
+            .set_amount(sf::FEE, STAmount::xrp(10).unwrap())
+            .unwrap();
+        sponsor_set.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+        sponsor_set.set_amount(sf::MAX_FEE, oversized).unwrap();
+        assert_eq!(
+            crate::preflight_tx(
+                &rules_with_fix,
+                &sponsor_set,
+                ApplyFlags::PREVERIFIED_SIG,
+                None,
+                None
+            ),
+            TER::TemBadAmount
+        );
+        assert_eq!(
+            crate::preflight_tx(
+                &rules_without_fix,
+                &sponsor_set,
+                ApplyFlags::PREVERIFIED_SIG,
+                None,
+                None
+            ),
+            TER::TesSuccess
+        );
     }
 }

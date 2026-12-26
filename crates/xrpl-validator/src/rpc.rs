@@ -1964,6 +1964,7 @@ fn parse_ws_rpc_frame(payload: &[u8], is_admin: bool) -> Result<Value, Value> {
     })
 }
 
+#[cfg(test)]
 async fn process_ws_rpc_frame(
     payload: &[u8],
     handle: &ValidatorHandle,

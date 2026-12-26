@@ -23,6 +23,13 @@ use crate::validation::{SignedValidation, ValStatus, ValidationPayload, Validati
 
 /// Maximum number of recent proposals retained per peer for wrong-ledger playback.
 const MAX_RECENT_PROPOSALS_PER_PEER: usize = 10;
+/// Dedicated quota of `close_time == 0` (close-time disagreement) entries per peer so
+/// replayed `close_time == 0` proposals can never evict live positive-`close_time` entries
+/// and positive-`close_time` replays can never evict live `close_time == 0` entries.
+const MAX_ZERO_CLOSE_TIME_PROPOSALS_PER_PEER: usize = 2;
+/// Remaining per-peer quota for positive-`close_time` entries.
+const MAX_POSITIVE_CLOSE_TIME_PROPOSALS_PER_PEER: usize =
+    MAX_RECENT_PROPOSALS_PER_PEER - MAX_ZERO_CLOSE_TIME_PROPOSALS_PER_PEER;
 /// Maximum allowed clock skew between a peer proposal's `close_time` and `now_s` (5 minutes).
 const MAX_PROPOSAL_CLOSE_TIME_SKEW_S: u32 = 300;
 /// Maximum non-bow-out proposal updates accepted from a single validator within one round.
@@ -862,8 +869,8 @@ impl ConsensusEngine {
         // 2. Reject wildly skewed proposal close_times (preserving `close_time == 0`,
         //    which is the XRPL protocol sentinel for close-time disagreement; `close_time == 0`
         //    is excluded from `preferred_ledger_from_proposals` so it cannot drive WrongLedger).
-        if !peer_pos.proposal.is_bow_out()
-            && peer_pos.proposal.close_time != 0
+        //    Apply this bound to bow-out proposals as well so historical bow-outs cannot bypass it.
+        if peer_pos.proposal.close_time != 0
             && peer_pos.proposal.close_time.abs_diff(now_s) > MAX_PROPOSAL_CLOSE_TIME_SKEW_S
         {
             return Err(ConsensusError::InvalidProposal(
@@ -885,12 +892,21 @@ impl ConsensusEngine {
         let is_stale_replay = peer_pos.proposal.is_stale(peer_cutoff);
         if !is_stale_replay {
             let validation_tracker = &self.validation_tracker;
-            let recency_key = |p: &PeerProposal| {
+            let prev_ledger_id = self.prev_ledger_id;
+            let pos_recency_key = |p: &PeerProposal| {
                 let known_seq = validation_tracker
                     .get_ledger(&p.proposal.prev_ledger)
                     .map(|h| h.ledger_seq)
                     .unwrap_or(0);
                 (p.proposal.close_time, known_seq, p.proposal.propose_seq)
+            };
+            let zero_recency_key = |p: &PeerProposal| {
+                let is_current = u8::from(p.proposal.prev_ledger == prev_ledger_id);
+                let known_seq = validation_tracker
+                    .get_ledger(&p.proposal.prev_ledger)
+                    .map(|h| h.ledger_seq)
+                    .unwrap_or(0);
+                (is_current, known_seq, p.proposal.propose_seq)
             };
             let recent = self.recent_peer_positions.entry(peer_id).or_default();
             let dominated_or_dup = recent.iter().any(|existing| {
@@ -900,25 +916,54 @@ impl ConsensusEngine {
                             && existing.proposal.propose_seq == peer_pos.proposal.propose_seq
                             && existing.proposal.close_time == peer_pos.proposal.close_time)
                             || (!peer_pos.proposal.is_bow_out()
-                                && (existing.proposal.close_time, existing.proposal.propose_seq)
-                                    > (peer_pos.proposal.close_time, peer_pos.proposal.propose_seq))))
+                                && (existing.proposal.propose_seq, existing.proposal.close_time)
+                                    > (peer_pos.proposal.propose_seq, peer_pos.proposal.close_time))))
             });
             if !dominated_or_dup {
-                if recent.len() >= MAX_RECENT_PROPOSALS_PER_PEER {
-                    let incoming_key = recency_key(&peer_pos);
-                    if let Some((min_idx, min_key)) = recent
+                if peer_pos.proposal.close_time == 0 {
+                    let zero_count = recent
                         .iter()
-                        .enumerate()
-                        .map(|(idx, p)| (idx, recency_key(p)))
-                        .min_by_key(|&(_, key)| key)
-                    {
-                        if incoming_key > min_key {
-                            recent.remove(min_idx);
-                            recent.push_back(peer_pos.clone());
+                        .filter(|p| p.proposal.close_time == 0)
+                        .count();
+                    if zero_count >= MAX_ZERO_CLOSE_TIME_PROPOSALS_PER_PEER {
+                        let incoming_key = zero_recency_key(&peer_pos);
+                        if let Some((min_idx, min_key)) = recent
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, p)| p.proposal.close_time == 0)
+                            .map(|(idx, p)| (idx, zero_recency_key(p)))
+                            .min_by_key(|&(_, key)| key)
+                        {
+                            if incoming_key > min_key {
+                                recent.remove(min_idx);
+                                recent.push_back(peer_pos.clone());
+                            }
                         }
+                    } else {
+                        recent.push_back(peer_pos.clone());
                     }
                 } else {
-                    recent.push_back(peer_pos.clone());
+                    let pos_count = recent
+                        .iter()
+                        .filter(|p| p.proposal.close_time > 0)
+                        .count();
+                    if pos_count >= MAX_POSITIVE_CLOSE_TIME_PROPOSALS_PER_PEER {
+                        let incoming_key = pos_recency_key(&peer_pos);
+                        if let Some((min_idx, min_key)) = recent
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, p)| p.proposal.close_time > 0)
+                            .map(|(idx, p)| (idx, pos_recency_key(p)))
+                            .min_by_key(|&(_, key)| key)
+                        {
+                            if incoming_key > min_key {
+                                recent.remove(min_idx);
+                                recent.push_back(peer_pos.clone());
+                            }
+                        }
+                    } else {
+                        recent.push_back(peer_pos.clone());
+                    }
                 }
             }
         }
@@ -4911,6 +4956,87 @@ mod tests {
     }
 
     #[test]
+    fn live_zero_close_time_proposal_not_evicted_and_skewed_bow_out_rejected() {
+        let keys: Vec<_> = (0..5)
+            .map(|i| make_key(&format!("zero-ct-evict-{i}")))
+            .collect();
+        let now_s = 1_000u32;
+        let mut l10 = make_genesis();
+        l10.ledger_seq = 10;
+        l10.close_time = now_s - 4;
+        l10.hash = xrpl_crypto::sha512_half(b"zero-ct-evict-l10");
+
+        let mut live_l11 = make_genesis();
+        live_l11.ledger_seq = 11;
+        live_l11.parent_hash = l10.hash;
+        live_l11.close_time = now_s;
+        live_l11.hash = xrpl_crypto::sha512_half(b"zero-ct-evict-l11");
+        let empty_tx = Hash256::from_bytes([0xBB; 32]);
+
+        let mut engine = ConsensusEngine::new(
+            ConsensusConfig {
+                validator_keys: Some(keys[0].clone()),
+                parms: ConsensusParms::rippled_modern(),
+                trusted_unl: keys.iter().map(|(pk, _)| *pk).collect(),
+                proposing: true,
+                require_trusted_proposals: true,
+                validation_cookie: 89,
+                quorum_override: None,
+            },
+            l10.clone(),
+            now_s,
+            0,
+        );
+        let _ = engine.start_round(now_s, 1_000, l10.hash256(), l10.clone(), &[], true);
+
+        let (ref peer_pk, ref peer_sk) = keys[1];
+        let peer_id = peer_pk.node_id();
+
+        // (a) Peer submits a live close-time-disagreement (`close_time == 0`) proposal at `now_s`.
+        let live_zero_ct = Proposal::new_initial(peer_id, live_l11.hash256(), empty_tx, 0, now_s);
+        let live_signed = PeerProposal::sign_new(live_zero_ct, peer_pk, peer_sk).unwrap();
+        let _ = engine.peer_proposal(now_s, live_signed).unwrap();
+
+        // Replay `MAX_RECENT_PROPOSALS_PER_PEER + 5` older positive-close_time historical proposals.
+        for i in 1..=(MAX_RECENT_PROPOSALS_PER_PEER + 5) {
+            let old_hash = Hash256::from_bytes([(i as u8).wrapping_add(0x20); 32]);
+            let old_ct = now_s - (i as u32);
+            let old_prop = Proposal::new_initial(peer_id, old_hash, empty_tx, old_ct, now_s);
+            let old_signed = PeerProposal::sign_new(old_prop, peer_pk, peer_sk).unwrap();
+            let _ = engine.peer_proposal(now_s, old_signed).unwrap();
+        }
+
+        let recent = engine
+            .recent_peer_positions
+            .get(&peer_id)
+            .expect("peer should retain live close_time == 0 proposal");
+        assert!(
+            recent.len() <= MAX_RECENT_PROPOSALS_PER_PEER,
+            "recent_peer_positions must remain bounded"
+        );
+        assert!(
+            recent
+                .iter()
+                .any(|p| p.proposal.prev_ledger == live_l11.hash256()
+                    && p.proposal.close_time == 0),
+            "replayed historical proposals must never evict a live close_time == 0 proposal"
+        );
+
+        // (b) Historical bow-out with non-zero skewed `close_time = 100` must fail clock-skew check.
+        let mut skewed_bow_out =
+            Proposal::new_initial(peer_id, live_l11.hash256(), empty_tx, 100, now_s);
+        skewed_bow_out.bow_out(now_s);
+        let signed_bow_out = PeerProposal::sign_new(skewed_bow_out, peer_pk, peer_sk).unwrap();
+        let err = engine
+            .peer_proposal(now_s, signed_bow_out)
+            .expect_err("historical bow-out with skewed close_time must be rejected");
+        assert!(
+            matches!(err, ConsensusError::InvalidProposal(ref msg) if msg.contains("clock skew")),
+            "expected clock-skew InvalidProposal, got: {err:?}"
+        );
+    }
+
+    #[test]
     fn handle_wrong_ledger_refuses_switch_conflicting_with_validated_seq() {
         let keys: Vec<_> = (0..5)
             .map(|i| make_key(&format!("finality-guard-{i}")))
@@ -4993,6 +5119,143 @@ mod tests {
                 .iter()
                 .any(|a| matches!(a, ConsensusAction::SwitchedLedger(_))),
             "must not emit SwitchedLedger for ledger below validated_seq"
+        );
+    }
+
+    #[test]
+    fn replayed_zero_close_time_proposals_cannot_evict_live_positive_close_time() {
+        let keys: Vec<_> = (0..5)
+            .map(|i| make_key(&format!("zero-replay-evict-{i}")))
+            .collect();
+        let now_s = 1_000u32;
+        let mut l10 = make_genesis();
+        l10.ledger_seq = 10;
+        l10.close_time = now_s - 4;
+        l10.hash = xrpl_crypto::sha512_half(b"zero-replay-evict-l10");
+
+        let mut live_l11 = make_genesis();
+        live_l11.ledger_seq = 11;
+        live_l11.parent_hash = l10.hash;
+        live_l11.close_time = now_s;
+        live_l11.hash = xrpl_crypto::sha512_half(b"zero-replay-evict-l11");
+        let empty_tx = Hash256::from_bytes([0xCC; 32]);
+
+        let mut engine = ConsensusEngine::new(
+            ConsensusConfig {
+                validator_keys: Some(keys[0].clone()),
+                parms: ConsensusParms::rippled_modern(),
+                trusted_unl: keys.iter().map(|(pk, _)| *pk).collect(),
+                proposing: true,
+                require_trusted_proposals: true,
+                validation_cookie: 90,
+                quorum_override: None,
+            },
+            l10.clone(),
+            now_s,
+            0,
+        );
+        let _ = engine.start_round(now_s, 1_000, l10.hash256(), l10.clone(), &[], true);
+
+        let (ref peer_pk, ref peer_sk) = keys[1];
+        let peer_id = peer_pk.node_id();
+
+        // 1. Peer submits a live positive-close_time proposal on `live_l11` at `now_s`.
+        let live_prop = Proposal::new_initial(peer_id, live_l11.hash256(), empty_tx, now_s, now_s);
+        let live_signed = PeerProposal::sign_new(live_prop, peer_pk, peer_sk).unwrap();
+        let _ = engine.peer_proposal(now_s, live_signed).unwrap();
+
+        // 2. Flood 12 replayed `close_time == 0` proposals with advancing `time_seen`.
+        for i in 1..=12u32 {
+            let replay_hash = Hash256::from_bytes([(i as u8).wrapping_add(0x50); 32]);
+            let replay_prop =
+                Proposal::new_initial(peer_id, replay_hash, empty_tx, 0, now_s + i);
+            let replay_signed = PeerProposal::sign_new(replay_prop, peer_pk, peer_sk).unwrap();
+            let _ = engine.peer_proposal(now_s + i, replay_signed).unwrap();
+        }
+
+        let recent = engine
+            .recent_peer_positions
+            .get(&peer_id)
+            .expect("peer should retain live positive-close_time proposal");
+        assert!(
+            recent.len() <= MAX_RECENT_PROPOSALS_PER_PEER,
+            "recent_peer_positions must remain bounded"
+        );
+        let zero_count = recent.iter().filter(|p| p.proposal.close_time == 0).count();
+        assert!(
+            zero_count <= MAX_ZERO_CLOSE_TIME_PROPOSALS_PER_PEER,
+            "close_time == 0 entries must stay within dedicated quota"
+        );
+        assert!(
+            recent
+                .iter()
+                .any(|p| p.proposal.prev_ledger == live_l11.hash256()
+                    && p.proposal.close_time == now_s),
+            "12 replayed close_time == 0 proposals must never evict a live positive-close_time proposal"
+        );
+    }
+
+    #[test]
+    fn same_ledger_zero_close_time_higher_seq_not_dropped_as_dominated() {
+        let keys: Vec<_> = (0..5)
+            .map(|i| make_key(&format!("seq-dom-{i}")))
+            .collect();
+        let now_s = 1_000u32;
+        let mut l10 = make_genesis();
+        l10.ledger_seq = 10;
+        l10.close_time = now_s - 4;
+        l10.hash = xrpl_crypto::sha512_half(b"seq-dom-l10");
+
+        let mut live_l11 = make_genesis();
+        live_l11.ledger_seq = 11;
+        live_l11.parent_hash = l10.hash;
+        live_l11.close_time = now_s;
+        live_l11.hash = xrpl_crypto::sha512_half(b"seq-dom-l11");
+        let tx_a = Hash256::from_bytes([0xD1; 32]);
+        let tx_b = Hash256::from_bytes([0xD2; 32]);
+
+        let mut engine = ConsensusEngine::new(
+            ConsensusConfig {
+                validator_keys: Some(keys[0].clone()),
+                parms: ConsensusParms::rippled_modern(),
+                trusted_unl: keys.iter().map(|(pk, _)| *pk).collect(),
+                proposing: true,
+                require_trusted_proposals: true,
+                validation_cookie: 91,
+                quorum_override: None,
+            },
+            l10.clone(),
+            now_s,
+            0,
+        );
+        let _ = engine.start_round(now_s, 1_000, l10.hash256(), l10.clone(), &[], true);
+
+        let (ref peer_pk, ref peer_sk) = keys[1];
+        let peer_id = peer_pk.node_id();
+
+        // 1. Peer submits initial proposal `(close_time = T, propose_seq = 0)` on `live_l11`.
+        let mut prop = Proposal::new_initial(peer_id, live_l11.hash256(), tx_a, now_s, now_s);
+        let signed_seq0 = PeerProposal::sign_new(prop.clone(), peer_pk, peer_sk).unwrap();
+        let _ = engine.peer_proposal(now_s, signed_seq0).unwrap();
+
+        // 2. Peer updates on the same `prev_ledger` to `(close_time = 0, propose_seq = 1)`
+        //    (close-time disagreement after advancing proposal sequence).
+        prop.change_position(tx_b, 0, now_s + 1);
+        assert_eq!(prop.propose_seq, 1);
+        assert_eq!(prop.close_time, 0);
+        let signed_seq1 = PeerProposal::sign_new(prop, peer_pk, peer_sk).unwrap();
+        let _ = engine.peer_proposal(now_s + 1, signed_seq1).unwrap();
+
+        let recent = engine
+            .recent_peer_positions
+            .get(&peer_id)
+            .expect("peer should have recent proposals");
+        assert!(
+            recent.iter().any(|p| p.proposal.prev_ledger == live_l11.hash256()
+                && p.proposal.propose_seq == 1
+                && p.proposal.close_time == 0
+                && p.proposal.position == tx_b),
+            "(close_time=T, seq=0) -> (close_time=0, seq=1) on same prev_ledger must not be dropped as dominated"
         );
     }
 }

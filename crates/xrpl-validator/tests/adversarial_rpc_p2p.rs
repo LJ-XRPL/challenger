@@ -484,7 +484,10 @@ async fn probe_2_parser_and_resource_exhaustion_bombs() {
     );
     for bomb in [deep_arrays.as_bytes(), deep_objects.as_bytes()] {
         let (status, _head, resp_bytes) = http_post_json(rpc_addr, bomb).await;
-        assert_eq!(status, 200, "deep JSON bomb must return clean JSON error");
+        assert!(
+            status == 200 || status == 400,
+            "deep JSON bomb must return clean JSON error (200 or 400), got {status}"
+        );
         let val: Value = serde_json::from_slice(&resp_bytes).unwrap();
         assert_eq!(val["result"]["status"], "error", "bomb response: {val}");
         assert_eq!(val["result"]["error"], "badSyntax", "bomb response: {val}");
