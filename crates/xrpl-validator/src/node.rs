@@ -485,6 +485,7 @@ impl ValidatorNode {
             deferred_txs: BTreeMap::new(),
             deferred_slots: HashMap::new(),
             held_txs: BTreeMap::new(),
+            peer_bad_tx_strikes: HashMap::new(),
             seen_txs: RotatingSet::new(MAX_SEEN_CACHE),
             seen_proposals: RotatingSet::new(MAX_SEEN_CACHE),
             relayed_proposals: RotatingSet::new(MAX_SEEN_CACHE),
@@ -723,6 +724,7 @@ pub(crate) struct NodeRuntime {
     pub(crate) deferred_txs: BTreeMap<Hash256, (Vec<u8>, AccountId, SeqProxy)>,
     deferred_slots: HashMap<(AccountId, SeqProxy), usize>,
     pub(crate) held_txs: BTreeMap<Hash256, (Vec<u8>, u8)>,
+    peer_bad_tx_strikes: HashMap<PeerId, (Instant, u32)>,
     pub(crate) tx_queue: TxQueue,
     pub(crate) seen_txs: RotatingSet<Hash256>,
     seen_proposals: RotatingSet<Hash256>,
@@ -740,6 +742,9 @@ pub(crate) struct NodeRuntime {
     decider: DeciderPlugin,
 }
 
+/// Fixed-duration strike window and threshold for disconnecting peers flooding invalid/bad-signature txs.
+const BAD_TX_STRIKE_WINDOW: Duration = Duration::from_secs(60);
+const BAD_TX_DISCONNECT_THRESHOLD: u32 = 32;
 /// Periodic `mtENDPOINTS` v2 self/peer gossip interval (matches `rippled` PeerFinder).
 const ENDPOINTS_GOSSIP_INTERVAL_S: u64 = 60;
 /// Periodic check interval for automatic background Bonneville segment compaction.
@@ -2176,6 +2181,32 @@ impl NodeRuntime {
         Ok(result)
     }
 
+    async fn record_peer_bad_tx(&mut self, peer_id: PeerId, bad_count: u32) {
+        if bad_count == 0 {
+            return;
+        }
+        let now = Instant::now();
+        if self.peer_bad_tx_strikes.len() > 1024 {
+            self.peer_bad_tx_strikes
+                .retain(|_, (ts, _)| now.duration_since(*ts) < BAD_TX_STRIKE_WINDOW);
+        }
+        let entry = self.peer_bad_tx_strikes.entry(peer_id).or_insert((now, 0));
+        if now.duration_since(entry.0) >= BAD_TX_STRIKE_WINDOW {
+            *entry = (now, 0);
+        }
+        entry.1 = entry.1.saturating_add(bad_count);
+        let total = entry.1;
+        if total >= BAD_TX_DISCONNECT_THRESHOLD {
+            self.peer_bad_tx_strikes.remove(&peer_id);
+            tracing::warn!(
+                %peer_id,
+                bad_tx_strikes = total,
+                "disconnecting peer after repeated invalid/bad-signature transactions"
+            );
+            let _ = self.overlay.disconnect(peer_id).await;
+        }
+    }
+
     async fn handle_inbound_transaction(
         &mut self,
         from_peer: Option<PeerId>,
@@ -2186,9 +2217,15 @@ impl NodeRuntime {
             return;
         }
         let Ok(tx_obj) = tx_msg.decode_stobject() else {
+            if let Some(pid) = from_peer {
+                self.record_peer_bad_tx(pid, 1).await;
+            }
             return;
         };
         if is_pseudo_tx(&tx_obj) {
+            if let Some(pid) = from_peer {
+                self.record_peer_bad_tx(pid, 1).await;
+            }
             return;
         }
 
@@ -2213,6 +2250,17 @@ impl NodeRuntime {
                     self.held_txs
                         .entry(tx_id)
                         .or_insert_with(|| (tx_msg.raw_transaction, 6));
+                }
+                return;
+            }
+            Ok(r)
+                if matches!(
+                    r.ter,
+                    TER::TemInvalid | TER::TemBadSignature | TER::TemBadSigner | TER::TemMalformed
+                ) =>
+            {
+                if let Some(pid) = from_peer {
+                    self.record_peer_bad_tx(pid, 1).await;
                 }
                 return;
             }
@@ -4105,6 +4153,7 @@ mod tests {
             deferred_txs: BTreeMap::new(),
             deferred_slots: HashMap::new(),
             held_txs: BTreeMap::new(),
+            peer_bad_tx_strikes: HashMap::new(),
             seen_txs: RotatingSet::new(MAX_SEEN_CACHE),
             seen_proposals: RotatingSet::new(MAX_SEEN_CACHE),
             relayed_proposals: RotatingSet::new(MAX_SEEN_CACHE),
@@ -5640,7 +5689,11 @@ mod tests {
         let total = 40usize;
         let items: Vec<Result<crate::rpc::handlers::PreverifiedSubmit, crate::error::RpcError>> =
             (0..total)
-                .map(|i| Err(crate::error::RpcError::invalid_params(format!("bad tx {i}"))))
+                .map(|i| {
+                    Err(crate::error::RpcError::invalid_params(format!(
+                        "bad tx {i}"
+                    )))
+                })
                 .collect();
         let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
 
@@ -5652,8 +5705,14 @@ mod tests {
         .await;
         assert!(reply_rx.try_recv().is_err());
         assert_eq!(rt.pending_submit_batches.len(), 1);
-        assert_eq!(rt.pending_submit_batches[0].remaining.len(), total - TX_BATCH_SLICE_CAP);
-        assert_eq!(rt.pending_submit_batches[0].results.len(), TX_BATCH_SLICE_CAP);
+        assert_eq!(
+            rt.pending_submit_batches[0].remaining.len(),
+            total - TX_BATCH_SLICE_CAP
+        );
+        assert_eq!(
+            rt.pending_submit_batches[0].results.len(),
+            TX_BATCH_SLICE_CAP
+        );
 
         // Turn 2: processes 16 more, requeues 8.
         let batch = rt.pending_submit_batches.pop_front().unwrap();
@@ -5673,7 +5732,10 @@ mod tests {
         assert_eq!(resp["total"], total);
         assert_eq!(resp["results"].as_array().unwrap().len(), total);
         assert_eq!(resp["results"][0]["error_message"], "bad tx 0");
-        assert_eq!(resp["results"][total - 1]["error_message"], format!("bad tx {}", total - 1));
+        assert_eq!(
+            resp["results"][total - 1]["error_message"],
+            format!("bad tx {}", total - 1)
+        );
 
         rt.overlay.shutdown().await;
     }

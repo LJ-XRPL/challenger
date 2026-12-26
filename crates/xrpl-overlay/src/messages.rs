@@ -877,8 +877,16 @@ impl TMTransactions {
                     }
                     saw_zstd_field = true;
                     let compressed = reader.read_bytes(wt)?;
-                    let decoder = zstd::stream::read::Decoder::new(compressed).map_err(|e| {
-                        OverlayError::Protobuf(format!("invalid zstd TMTransactions payload: {e}"))
+                    let mut decoder =
+                        zstd::stream::read::Decoder::new(compressed).map_err(|e| {
+                            OverlayError::Protobuf(format!(
+                                "invalid zstd TMTransactions payload: {e}"
+                            ))
+                        })?;
+                    decoder.window_log_max(21).map_err(|e| {
+                        OverlayError::Protobuf(format!(
+                            "failed to configure zstd window_log_max: {e}"
+                        ))
                     })?;
                     let mut decompressed = Vec::new();
                     decoder
@@ -907,7 +915,11 @@ impl TMTransactions {
                                 let sub = inner.read_bytes(inner_wt)?;
                                 transactions.push(TMTransaction::decode_proto(sub)?);
                             }
-                            _ => inner.skip_field(inner_wt)?,
+                            _ => {
+                                return Err(OverlayError::Protobuf(format!(
+                                    "unexpected field {inner_field} in zstd TMTransactions payload"
+                                )));
+                            }
                         }
                     }
                 }
