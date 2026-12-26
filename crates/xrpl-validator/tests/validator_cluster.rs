@@ -2022,6 +2022,8 @@ async fn five_validator_subsecond_consensus_benchmark() {
     let fast_parms = xrpl_consensus::ConsensusParms {
         ledger_idle_interval_ms: 250,
         enforce_resolution_idle_floor: false,
+        use_monotonic_idle_timer: true,
+        allow_subsecond_validation_signing_time: true,
         ledger_min_close_ms: 150,
         ledger_min_consensus_ms: 150,
         av_min_rounds: 1,
@@ -2101,6 +2103,8 @@ async fn five_validator_subsecond_consensus_isolated_under_rpc_flood() {
     let fast_parms = xrpl_consensus::ConsensusParms {
         ledger_idle_interval_ms: 250,
         enforce_resolution_idle_floor: false,
+        use_monotonic_idle_timer: true,
+        allow_subsecond_validation_signing_time: true,
         ledger_min_close_ms: 150,
         ledger_min_consensus_ms: 150,
         av_min_rounds: 1,

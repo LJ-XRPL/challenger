@@ -12,8 +12,8 @@ use tracing::{debug, error, info, warn};
 use xrpl_codec::{deserialize, sf, K_MAX_NATIVE_N};
 use xrpl_consensus::{
     AvalancheState, CloseLedgerRequest, ConsensusAction, ConsensusConfig, ConsensusEngine,
-    ConsensusError, ConsensusMode, ConsensusParms, ConsensusPhase, PeerProposal, Proposal,
-    SeqProxy, SignedValidation, TxSet,
+    ConsensusError, ConsensusMode, ConsensusPhase, PeerProposal, Proposal, SeqProxy,
+    SignedValidation, TxSet,
 };
 use xrpl_crypto::{sha512_half, AccountId, Hash256, NodePublicKey};
 use xrpl_nodestore::LedgerSnapshot;
@@ -72,28 +72,78 @@ const STANDALONE_TX_BATCH_MS: u64 = 250;
 const STANDALONE_IDLE_CLOSE_MS: u64 = 2_000;
 const PEER_RECONNECT_INTERVAL_MS: u64 = 1_500;
 const MAX_SEEN_CACHE: usize = 16_384;
+/// Expanded `seen_txs` dedup capacity for sub-second high-TPS mode (`131_072` ≈ 13 s at 10k TPS).
+const SUBSECOND_MAX_SEEN_CACHE: usize = 131_072;
+
+/// Dedicated Rayon thread pool for P2P signature pre-verification and open-view replay,
+/// isolated from the global Rayon pool used by Block-STM ledger closes so inbound signature
+/// bursts never delay 350 ms consensus closes.
+pub(crate) fn sig_verify_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let threads = (cores / 2).clamp(2, 8);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("sig-verify-{i}"))
+            .build()
+            .expect("failed to build dedicated sig-verify Rayon pool")
+    })
+}
+
+/// Dedicated Rayon thread pool for admin RPC `submit_batch` decoding and signature
+/// pre-verification, isolated from both the global Block-STM pool and `sig_verify_pool()`
+/// so RPC bursts can never stall the consensus event loop's P2P signature verification.
+pub(crate) fn rpc_verify_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let threads = (cores / 2).clamp(2, 8);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("rpc-verify-{i}"))
+            .build()
+            .expect("failed to build dedicated rpc-verify Rayon pool")
+    })
+}
 /// Refresh interval for the lock-free `watch` telemetry cache served to `/api/telemetry` & `/metrics`.
 const TELEMETRY_PUBLISH_INTERVAL_MS: u64 = 500;
 /// Maximum queued consensus-priority overlay events before shedding excess traffic.
 const MAX_CONSENSUS_OVERLAY_QUEUE: usize = 2048;
 /// Maximum queued bytes for consensus-priority overlay events before shedding.
 const MAX_CONSENSUS_OVERLAY_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+/// Expanded consensus-priority overlay byte cap in sub-second high-TPS mode.
+const SUBSECOND_MAX_CONSENSUS_OVERLAY_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum consecutive consensus overlay events processed before returning to `tokio::select!`.
 const MAX_CONSENSUS_OVERLAY_BURST: usize = 32;
 /// Maximum queued `LedgerData` replies (TxSet chunks & sync nodes) isolated from tx gossip.
 const MAX_LEDGER_DATA_OVERLAY_QUEUE: usize = 4096;
 /// Maximum queued bytes for `LedgerData` overlay events before shedding.
 const MAX_LEDGER_DATA_OVERLAY_QUEUE_BYTES: usize = 28 * 1024 * 1024;
+/// Expanded `LedgerData` overlay byte cap in sub-second high-TPS mode.
+const SUBSECOND_MAX_LEDGER_DATA_OVERLAY_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum consecutive `LedgerData` replies processed before re-checking consensus ticks/messages.
 const MAX_LEDGER_DATA_OVERLAY_BURST: usize = 16;
 /// Maximum queued non-consensus bulk overlay events (`Transaction`, `GetLedger`, etc.) before shedding.
 const MAX_BULK_OVERLAY_QUEUE: usize = 4096;
 /// Maximum queued bytes for non-consensus bulk overlay events before shedding.
 const MAX_BULK_OVERLAY_QUEUE_BYTES: usize = 28 * 1024 * 1024;
+/// Expanded bulk overlay byte cap in sub-second high-TPS mode.
+const SUBSECOND_MAX_BULK_OVERLAY_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum consecutive bulk overlay events processed before re-checking higher-priority lanes.
 const MAX_BULK_OVERLAY_BURST: usize = 16;
 /// Maximum transactions admitted to the open/deferred transaction pool per round.
 pub(crate) const MAX_OPEN_TXS: usize = 1024;
+/// Expanded open/deferred transaction pool cap in sub-second high-TPS mode.
+pub(crate) const SUBSECOND_MAX_OPEN_TXS: usize = 32_768;
+/// Hard byte cap for each of `deferred_txs` and `held_txs` on Mainnet.
+pub(crate) const MAX_TX_POOL_BYTES: usize = 16 * 1024 * 1024;
+/// Expanded byte cap for each of `deferred_txs` and `held_txs` in sub-second high-TPS mode.
+pub(crate) const SUBSECOND_MAX_TX_POOL_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum FIFO-buffered closed ledger persistence jobs when `store_tx` is temporarily full.
 const MAX_PENDING_STORE_QUEUE: usize = 64;
 
@@ -211,6 +261,25 @@ impl ValidatorNode {
             cfg.peers_max_inbound
         };
         overlay_cfg.tx_relay_fanout = 0;
+        // On sub-second consensus networks (<1s target block time), disable pull-based
+        // `txrr2=1` (20ms linger + 1 extra RTT = ~200ms across continents) and use 2ms
+        // micro-batched push (`TMTransactions`) so bursts reach all validators in 0.5 RTT.
+        let is_subsecond = cfg.consensus_parms_override.as_ref().is_some_and(|p| {
+            p.ledger_idle_interval_ms
+                .min(p.ledger_min_close_ms)
+                .saturating_add(p.ledger_min_consensus_ms)
+                < 1_000
+        });
+        if is_subsecond {
+            ledger_mgr.set_tx_set_node_cache_cap(32_768);
+            overlay_cfg.txrr2_enabled = false;
+            overlay_cfg.tx_batch_linger = Duration::from_millis(2);
+            overlay_cfg.max_tx_admit_per_sec = 16_384;
+            overlay_cfg.write_queue_capacity = overlay_cfg.write_queue_capacity.max(512);
+            overlay_cfg.write_queue_max_bytes =
+                overlay_cfg.write_queue_max_bytes.max(32 * 1024 * 1024);
+            overlay_cfg.event_channel_capacity = overlay_cfg.event_channel_capacity.max(2_048);
+        }
         if let Some(header) = &lcl_header {
             overlay_cfg.closed_ledger = Some(lcl_hash);
             overlay_cfg.previous_ledger = Some(Hash256(header.parent_hash));
@@ -238,14 +307,10 @@ impl ValidatorNode {
             }
         }
 
-        let parms = cfg
-            .consensus_parms_override
-            .clone()
-            .unwrap_or_else(|| ConsensusParms {
-                ledger_idle_interval_ms: cfg.idle_interval_ms,
-                enforce_resolution_idle_floor: cfg.enforce_resolution_idle_floor,
-                ..ConsensusParms::rippled_modern()
-            });
+        let parms = cfg.effective_consensus_parms();
+        parms.validate().map_err(|msg| {
+            ValidatorError::Config(format!("invalid consensus parameters: {msg}"))
+        })?;
         let consensus_cfg = ConsensusConfig {
             validator_keys: validator_keys.clone(),
             parms,
@@ -295,7 +360,7 @@ impl ValidatorNode {
             OpenView::genesis(ledger_mgr.rules(), ledger_mgr.fees(), false)
         };
 
-        let (cmd_tx, cmd_rx) = mpsc::channel(256);
+        let (cmd_tx, cmd_rx) = mpsc::channel(if is_subsecond { 1_024 } else { 256 });
         let (admin_cmd_tx, admin_cmd_rx) = mpsc::channel(64);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (telemetry_tx, telemetry_rx) = watch::channel(None);
@@ -405,6 +470,25 @@ impl ValidatorNode {
         let (close_tx, close_rx) = mpsc::channel::<CompletedLedgerClose>(4);
 
         let decider = DeciderPlugin::new(cfg.node_db.path.as_deref());
+        let seen_txs_cap = if cfg.effective_consensus_parms().ledger_min_close_ms < 1_000 {
+            ledger_mgr.set_verified_sig_cache_cap(SUBSECOND_MAX_SEEN_CACHE);
+            SUBSECOND_MAX_SEEN_CACHE
+        } else {
+            MAX_SEEN_CACHE
+        };
+        let (consensus_q_bytes, ledger_data_q_bytes, bulk_q_bytes) = if is_subsecond {
+            (
+                SUBSECOND_MAX_CONSENSUS_OVERLAY_QUEUE_BYTES,
+                SUBSECOND_MAX_LEDGER_DATA_OVERLAY_QUEUE_BYTES,
+                SUBSECOND_MAX_BULK_OVERLAY_QUEUE_BYTES,
+            )
+        } else {
+            (
+                MAX_CONSENSUS_OVERLAY_QUEUE_BYTES,
+                MAX_LEDGER_DATA_OVERLAY_QUEUE_BYTES,
+                MAX_BULK_OVERLAY_QUEUE_BYTES,
+            )
+        };
         let state = NodeRuntime {
             tx_queue,
             cfg,
@@ -463,16 +547,13 @@ impl ValidatorNode {
             overlay_rx,
             consensus_overlay_queue: BoundedEventQueue::new(
                 MAX_CONSENSUS_OVERLAY_QUEUE,
-                MAX_CONSENSUS_OVERLAY_QUEUE_BYTES,
+                consensus_q_bytes,
             ),
             ledger_data_overlay_queue: BoundedEventQueue::new(
                 MAX_LEDGER_DATA_OVERLAY_QUEUE,
-                MAX_LEDGER_DATA_OVERLAY_QUEUE_BYTES,
+                ledger_data_q_bytes,
             ),
-            bulk_overlay_queue: BoundedEventQueue::new(
-                MAX_BULK_OVERLAY_QUEUE,
-                MAX_BULK_OVERLAY_QUEUE_BYTES,
-            ),
+            bulk_overlay_queue: BoundedEventQueue::new(MAX_BULK_OVERLAY_QUEUE, bulk_q_bytes),
             pending_submit_batches: VecDeque::new(),
             get_ledger_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_GET_LEDGER_READS)),
             cmd_rx,
@@ -489,11 +570,13 @@ impl ValidatorNode {
             open_started: Instant::now(),
             establish_started: None,
             deferred_txs: BTreeMap::new(),
+            deferred_txs_bytes: 0,
             deferred_slots: HashMap::new(),
             held_txs: BTreeMap::new(),
+            held_txs_bytes: 0,
             peer_bad_tx_strikes: HashMap::new(),
-            seen_txs: RotatingSet::new(MAX_SEEN_CACHE),
-            rebroadcasted_txs: RotatingSet::new(MAX_SEEN_CACHE),
+            seen_txs: RotatingSet::new(seen_txs_cap),
+            rebroadcasted_txs: RotatingSet::new(seen_txs_cap),
             deferred_rebroadcast_budget: (0, 0),
             last_open_view_seq: None,
             lcl_advance_epoch: 0,
@@ -736,8 +819,10 @@ pub(crate) struct NodeRuntime {
     open_started: Instant,
     establish_started: Option<Instant>,
     pub(crate) deferred_txs: BTreeMap<Hash256, DeferredTxEntry>,
+    pub(crate) deferred_txs_bytes: usize,
     deferred_slots: HashMap<(AccountId, SeqProxy), usize>,
     pub(crate) held_txs: BTreeMap<Hash256, (Vec<u8>, u8)>,
+    pub(crate) held_txs_bytes: usize,
     peer_bad_tx_strikes: HashMap<PeerId, (Instant, u32)>,
     pub(crate) tx_queue: TxQueue,
     pub(crate) seen_txs: RotatingSet<Hash256>,
@@ -805,6 +890,7 @@ struct PromotedTx {
 /// Max wall-clock time spent replaying `deferred_txs` / `held_txs` / `tx_queue` inside
 /// `sync_open_view_to_engine` so a burst of pending transactions never stalls consensus.
 const OPEN_VIEW_REPLAY_BUDGET_MS: u64 = 20;
+const SUBSECOND_OPEN_VIEW_REPLAY_BUDGET_MS: u64 = 60;
 
 const LAST_VAL_FILENAME: &str = "last_validation.dat";
 const LAST_VAL_MAGIC: [u8; 4] = *b"XLV1";
@@ -1046,7 +1132,9 @@ impl NodeRuntime {
         if list_task.is_some() || !self.static_unl.is_empty() {
             self.refresh_validator_list();
         }
-        let tick_period = Duration::from_millis(CONSENSUS_TICK_MS);
+        let tick_ms =
+            (self.engine.parms().effective_establish_step_ms() / 2).clamp(5, CONSENSUS_TICK_MS);
+        let tick_period = Duration::from_millis(tick_ms);
         let mut next_tick = tokio::time::Instant::now();
         let mut consensus_burst: usize = 0;
         let mut ledger_data_burst: usize = 0;
@@ -1057,11 +1145,10 @@ impl NodeRuntime {
             }
             let now = tokio::time::Instant::now();
             // 1. Consensus timer tick always runs first. Skip missed ticks.
+            //    Do not reset overlay burst counters here so shorter sub-second ticks
+            //    cannot weaken event-loop fairness before returning to `tokio::select!`.
             if now >= next_tick {
                 next_tick = now + tick_period;
-                consensus_burst = 0;
-                ledger_data_burst = 0;
-                bulk_burst = 0;
                 let started = Instant::now();
                 self.on_tick().await;
                 self.record_handler_elapsed("tick", started);
@@ -1182,12 +1269,22 @@ impl NodeRuntime {
                     self.record_handler_elapsed("rpc", started);
                 }
                 Some(queued) = self.cmd_rx.recv() => {
-                    let wait_us = u64::try_from(queued.enqueued_at.elapsed().as_micros())
-                        .unwrap_or(u64::MAX);
-                    self.rpc_metrics.record_queue_wait_us(wait_us);
-                    let started = Instant::now();
-                    self.handle_command(queued.cmd).await;
-                    self.record_handler_elapsed("rpc", started);
+                    let batch_started = Instant::now();
+                    let mut next = Some(queued);
+                    let mut handled = 0usize;
+                    while let Some(item) = next {
+                        let wait_us = u64::try_from(item.enqueued_at.elapsed().as_micros())
+                            .unwrap_or(u64::MAX);
+                        self.rpc_metrics.record_queue_wait_us(wait_us);
+                        let started = Instant::now();
+                        self.handle_command(item.cmd).await;
+                        self.record_handler_elapsed("rpc", started);
+                        handled += 1;
+                        if handled >= 32 || batch_started.elapsed() >= Duration::from_millis(4) {
+                            break;
+                        }
+                        next = self.cmd_rx.try_recv().ok();
+                    }
                 }
             }
         }
@@ -1755,7 +1852,12 @@ impl NodeRuntime {
                 self.handle_inbound_transaction(Some(peer_id), tx_msg).await;
             }
             PeerMessage::Transactions(mut batch) if self.bootstrap.is_none() => {
-                let take = batch.transactions.len().min(TX_BATCH_SLICE_CAP);
+                let slice_cap = if self.engine.parms().ledger_min_close_ms < 1_000 {
+                    256
+                } else {
+                    TX_BATCH_SLICE_CAP
+                };
+                let take = batch.transactions.len().min(slice_cap);
                 let slice: Vec<_> = batch.transactions.drain(..take).collect();
                 if !batch.transactions.is_empty() {
                     self.bulk_overlay_queue.push_front(OverlayEvent::Message {
@@ -1764,8 +1866,109 @@ impl NodeRuntime {
                         message: PeerMessage::Transactions(batch),
                     });
                 }
-                for tx_msg in slice {
-                    self.handle_inbound_transaction(Some(peer_id), tx_msg).await;
+                let max_open = self.effective_max_open_txs();
+                let max_bytes = self.effective_max_tx_pool_bytes();
+                if self.deferred_txs.len() >= max_open || self.deferred_txs_bytes >= max_bytes {
+                    return;
+                }
+                let mut projected_count = self.deferred_txs.len();
+                let mut projected_bytes = self.deferred_txs_bytes;
+                let mut batch_seen = HashSet::with_capacity(slice.len());
+                let unseen: Vec<(Hash256, TMTransaction)> = slice
+                    .into_iter()
+                    .filter_map(|tx_msg| {
+                        let raw_len = tx_msg.raw_transaction.len();
+                        if raw_len > 1_048_576 {
+                            return None;
+                        }
+                        let tx_id = tx_msg.transaction_id();
+                        if self.seen_txs.contains(&tx_id) || !batch_seen.insert(tx_id) {
+                            return None;
+                        }
+                        if projected_count >= max_open
+                            || projected_bytes.saturating_add(raw_len) > max_bytes
+                        {
+                            return None;
+                        }
+                        projected_count = projected_count.saturating_add(1);
+                        projected_bytes = projected_bytes.saturating_add(raw_len);
+                        Some((tx_id, tx_msg))
+                    })
+                    .collect();
+                if unseen.len() >= 4 {
+                    use rayon::prelude::*;
+                    enum PreverifyOutcome {
+                        Verified(Hash256, TMTransaction, xrpl_codec::STObject, ApplyFlags),
+                        Shed,
+                        Bad,
+                    }
+                    let rules = self.open_view.rules().clone();
+                    let is_open = self.engine.phase() == ConsensusPhase::Open;
+                    let deferred_slots = &self.deferred_slots;
+                    let outcomes: Vec<PreverifyOutcome> = sig_verify_pool().install(|| {
+                        unseen
+                            .into_par_iter()
+                            .map(|(tx_id, tx_msg)| {
+                                let Ok(tx_obj) = tx_msg.decode_stobject() else {
+                                    return PreverifyOutcome::Bad;
+                                };
+                                if is_pseudo_tx(&tx_obj) {
+                                    return PreverifyOutcome::Bad;
+                                }
+                                if !is_open {
+                                    let (acct, seq_proxy) = tx_account_seq(&tx_obj);
+                                    if deferred_slots.contains_key(&(acct, seq_proxy)) {
+                                        return PreverifyOutcome::Shed;
+                                    }
+                                }
+                                if !xrpl_tx_engine::check_preflight_signatures(
+                                    &tx_obj,
+                                    ApplyFlags::NONE,
+                                    &rules,
+                                )
+                                .is_tes_success()
+                                {
+                                    return PreverifyOutcome::Bad;
+                                }
+                                PreverifyOutcome::Verified(
+                                    tx_id,
+                                    tx_msg,
+                                    tx_obj,
+                                    ApplyFlags::PREVERIFIED_SIG,
+                                )
+                            })
+                            .collect()
+                    });
+                    let mut bad_count: u32 = 0;
+                    let mut verified = Vec::with_capacity(outcomes.len());
+                    for outcome in outcomes {
+                        match outcome {
+                            PreverifyOutcome::Verified(tx_id, tx_msg, tx_obj, flags) => {
+                                verified.push((tx_id, tx_msg, tx_obj, flags));
+                            }
+                            PreverifyOutcome::Shed => {}
+                            PreverifyOutcome::Bad => {
+                                bad_count = bad_count.saturating_add(1);
+                            }
+                        }
+                    }
+                    if bad_count > 0 {
+                        self.record_peer_bad_tx(peer_id, bad_count).await;
+                    }
+                    for (tx_id, tx_msg, tx_obj, flags) in verified {
+                        self.handle_inbound_transaction_decoded(
+                            Some(peer_id),
+                            tx_id,
+                            tx_msg,
+                            tx_obj,
+                            flags,
+                        )
+                        .await;
+                    }
+                } else {
+                    for (_tx_id, tx_msg) in unseen {
+                        self.handle_inbound_transaction(Some(peer_id), tx_msg).await;
+                    }
                 }
             }
             PeerMessage::ProposeSet(tm_prop) if self.bootstrap.is_none() => {
@@ -2238,10 +2441,15 @@ impl NodeRuntime {
                 tx_id: id,
             });
         }
-        let result = if matches!(
-            self.engine.phase(),
-            ConsensusPhase::Open | ConsensusPhase::Establish
-        ) {
+        // Preserve phase-dependent `probe()` during Processing/Accepted on Mainnet so
+        // open_view is not mutated mid-close; in sub-second mode, apply speculatively across
+        // Processing/Accepted so sequential same-account transactions arriving mid-close
+        // advance `AccountRoot.Sequence` smoothly instead of bouncing on `terPRE_SEQ`.
+        let result = if self.is_subsecond()
+            || matches!(
+                self.engine.phase(),
+                ConsensusPhase::Open | ConsensusPhase::Establish
+            ) {
             engine.apply(&mut self.open_view, tx, flags)?
         } else {
             engine.probe(&mut self.open_view, tx, flags)?
@@ -2287,6 +2495,9 @@ impl NodeRuntime {
         from_peer: Option<PeerId>,
         tx_msg: TMTransaction,
     ) {
+        if tx_msg.raw_transaction.len() > 1_048_576 {
+            return;
+        }
         let tx_id = tx_msg.transaction_id();
         if self.seen_txs.contains(&tx_id) {
             return;
@@ -2303,29 +2514,38 @@ impl NodeRuntime {
             }
             return;
         }
+        self.handle_inbound_transaction_decoded(from_peer, tx_id, tx_msg, tx_obj, ApplyFlags::NONE)
+            .await;
+    }
 
+    async fn handle_inbound_transaction_decoded(
+        &mut self,
+        from_peer: Option<PeerId>,
+        tx_id: Hash256,
+        tx_msg: TMTransaction,
+        tx_obj: xrpl_codec::STObject,
+        apply_flags: ApplyFlags,
+    ) {
+        if self.seen_txs.contains(&tx_id) {
+            return;
+        }
         let is_open = self.engine.phase() == ConsensusPhase::Open;
         let (acct, seq_proxy) = tx_account_seq(&tx_obj);
-        if self.deferred_txs.len() >= self.effective_max_open_txs() {
+        if !self.can_insert_deferred_tx(&tx_id, tx_msg.raw_transaction.len()) {
             return;
         }
         if !is_open && self.deferred_slots.contains_key(&(acct, seq_proxy)) {
             return;
         }
 
-        let outcome =
-            self.admit_transaction(tx_id, &tx_msg.raw_transaction, &tx_obj, ApplyFlags::NONE);
+        let outcome = self.admit_transaction(tx_id, &tx_msg.raw_transaction, &tx_obj, apply_flags);
         match outcome {
             Ok(r) if r.ter == TER::TerQueued => return,
             Ok(r) if r.applied => {
-                self.held_txs.remove(&tx_id);
+                self.remove_held_tx(&tx_id);
             }
             Ok(r) if r.ter.is_ter_retry() => {
-                if self.held_txs.len() < 1024 {
-                    self.held_txs
-                        .entry(tx_id)
-                        .or_insert_with(|| (tx_msg.raw_transaction, 6));
-                }
+                self.insert_held_tx_if_absent(tx_id, tx_msg.raw_transaction, 6);
                 return;
             }
             Ok(r)
@@ -2342,6 +2562,8 @@ impl NodeRuntime {
             _ => return,
         }
         self.seen_txs.insert(tx_id);
+        self.ledger_mgr
+            .cache_tx_leaf(tx_id, &tx_msg.raw_transaction);
         if self.proposed_tx_tx.receiver_count() > 0 {
             if let Ok(mut tx_val) = xrpl_codec::stobject_to_json(&tx_obj) {
                 if let Some(obj) = tx_val.as_object_mut() {
@@ -2361,8 +2583,10 @@ impl NodeRuntime {
                 }
             }
         }
-        self.insert_deferred_tx(tx_id, tx_msg.raw_transaction.clone(), acct, seq_proxy);
-        if is_open {
+        if !self.insert_deferred_tx(tx_id, tx_msg.raw_transaction.clone(), acct, seq_proxy) {
+            return;
+        }
+        if self.should_admit_into_current_open_round() {
             let _ = self.engine.submit_open_tx(tx_msg.raw_transaction.clone());
         }
 
@@ -2384,8 +2608,45 @@ impl NodeRuntime {
         self.deferred_slots.contains_key(&(acct, seq_proxy))
     }
 
+    pub(crate) fn is_subsecond(&self) -> bool {
+        self.engine.parms().ledger_min_close_ms < 1_000
+    }
+
     pub(crate) fn effective_max_open_txs(&self) -> usize {
-        MAX_OPEN_TXS
+        if self.is_subsecond() {
+            SUBSECOND_MAX_OPEN_TXS
+        } else {
+            MAX_OPEN_TXS
+        }
+    }
+
+    pub(crate) fn effective_max_tx_pool_bytes(&self) -> usize {
+        if self.is_subsecond() {
+            SUBSECOND_MAX_TX_POOL_BYTES
+        } else {
+            MAX_TX_POOL_BYTES
+        }
+    }
+
+    pub(crate) fn can_insert_deferred_tx(&self, tx_id: &Hash256, raw_len: usize) -> bool {
+        let max_open = self.effective_max_open_txs();
+        let max_bytes = self.effective_max_tx_pool_bytes();
+        if let Some(existing) = self.deferred_txs.get(tx_id) {
+            self.deferred_txs_bytes
+                .saturating_sub(existing.raw_tx.len())
+                .saturating_add(raw_len)
+                <= max_bytes
+        } else {
+            self.deferred_txs.len() < max_open
+                && self.deferred_txs_bytes.saturating_add(raw_len) <= max_bytes
+        }
+    }
+
+    /// Returns `true` if a newly received transaction should be admitted into the
+    /// currently closing round's `tx_set`, or `false` if it should wait in
+    /// `deferred_txs` for the next open ledger (pre-close tx cutover buffer).
+    pub(crate) fn should_admit_into_current_open_round(&self) -> bool {
+        self.engine.should_admit_open_tx(self.now_mono_ms())
     }
 
     pub(crate) fn insert_deferred_tx(
@@ -2394,7 +2655,7 @@ impl NodeRuntime {
         raw_tx: Vec<u8>,
         acct: AccountId,
         seq_proxy: SeqProxy,
-    ) {
+    ) -> bool {
         if self.last_open_view_seq.is_none() {
             self.last_open_view_seq = Some(self.ledger_mgr.lcl().0);
         }
@@ -2409,21 +2670,97 @@ impl NodeRuntime {
                 admitted_epoch,
                 rebroadcasted,
             },
-        );
+        )
     }
 
-    fn insert_deferred_tx_entry(&mut self, tx_id: Hash256, entry: DeferredTxEntry) {
+    fn insert_deferred_tx_entry(&mut self, tx_id: Hash256, entry: DeferredTxEntry) -> bool {
+        let new_len = entry.raw_tx.len();
+        if !self.can_insert_deferred_tx(&tx_id, new_len) {
+            return false;
+        }
         let (acct, seq_proxy) = (entry.acct, entry.seq_proxy);
         if let Some(old) = self.deferred_txs.insert(tx_id, entry) {
+            self.deferred_txs_bytes = self.deferred_txs_bytes.saturating_sub(old.raw_tx.len());
             self.dec_deferred_slot(old.acct, old.seq_proxy);
         }
+        self.deferred_txs_bytes = self.deferred_txs_bytes.saturating_add(new_len);
         *self.deferred_slots.entry((acct, seq_proxy)).or_insert(0) += 1;
+        true
     }
 
-    fn remove_deferred_tx(&mut self, tx_id: &Hash256) -> Option<DeferredTxEntry> {
+    pub(crate) fn remove_deferred_tx(&mut self, tx_id: &Hash256) -> Option<DeferredTxEntry> {
         let removed = self.deferred_txs.remove(tx_id)?;
+        self.deferred_txs_bytes = self.deferred_txs_bytes.saturating_sub(removed.raw_tx.len());
         self.dec_deferred_slot(removed.acct, removed.seq_proxy);
         Some(removed)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn clear_deferred_txs(&mut self) {
+        self.deferred_txs.clear();
+        self.deferred_txs_bytes = 0;
+        self.deferred_slots.clear();
+    }
+
+    fn take_deferred_txs(&mut self) -> BTreeMap<Hash256, DeferredTxEntry> {
+        self.deferred_txs_bytes = 0;
+        self.deferred_slots.clear();
+        std::mem::take(&mut self.deferred_txs)
+    }
+
+    pub(crate) fn can_insert_held_tx(&self, tx_id: &Hash256, raw_len: usize) -> bool {
+        let max_open = self.effective_max_open_txs();
+        let max_bytes = self.effective_max_tx_pool_bytes();
+        if let Some((existing, _)) = self.held_txs.get(tx_id) {
+            self.held_txs_bytes
+                .saturating_sub(existing.len())
+                .saturating_add(raw_len)
+                <= max_bytes
+        } else {
+            self.held_txs.len() < max_open
+                && self.held_txs_bytes.saturating_add(raw_len) <= max_bytes
+        }
+    }
+
+    pub(crate) fn insert_held_tx(&mut self, tx_id: Hash256, raw_tx: Vec<u8>, ttl: u8) -> bool {
+        let new_len = raw_tx.len();
+        if !self.can_insert_held_tx(&tx_id, new_len) {
+            return false;
+        }
+        if let Some((old, _)) = self.held_txs.insert(tx_id, (raw_tx, ttl)) {
+            self.held_txs_bytes = self.held_txs_bytes.saturating_sub(old.len());
+        }
+        self.held_txs_bytes = self.held_txs_bytes.saturating_add(new_len);
+        true
+    }
+
+    pub(crate) fn insert_held_tx_if_absent(
+        &mut self,
+        tx_id: Hash256,
+        raw_tx: Vec<u8>,
+        ttl: u8,
+    ) -> bool {
+        if self.held_txs.contains_key(&tx_id) {
+            return true;
+        }
+        self.insert_held_tx(tx_id, raw_tx, ttl)
+    }
+
+    pub(crate) fn remove_held_tx(&mut self, tx_id: &Hash256) -> Option<(Vec<u8>, u8)> {
+        let removed = self.held_txs.remove(tx_id)?;
+        self.held_txs_bytes = self.held_txs_bytes.saturating_sub(removed.0.len());
+        Some(removed)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn clear_held_txs(&mut self) {
+        self.held_txs.clear();
+        self.held_txs_bytes = 0;
+    }
+
+    fn take_held_txs(&mut self) -> BTreeMap<Hash256, (Vec<u8>, u8)> {
+        self.held_txs_bytes = 0;
+        std::mem::take(&mut self.held_txs)
     }
 
     fn dec_deferred_slot(&mut self, acct: AccountId, seq_proxy: SeqProxy) {
@@ -2843,21 +3180,21 @@ impl NodeRuntime {
                 let closed = outcome.header;
                 for tx_id in &outcome.applied_txs {
                     self.remove_deferred_tx(tx_id);
-                    self.held_txs.remove(tx_id);
+                    self.remove_held_tx(tx_id);
                 }
                 for tx_id in &outcome.failed_txs {
                     self.remove_deferred_tx(tx_id);
-                    self.held_txs.remove(tx_id);
+                    self.remove_held_tx(tx_id);
                 }
                 for tx_id in &outcome.retried_txs {
                     let removed_deferred = self.remove_deferred_tx(tx_id).map(|e| e.raw_tx);
-                    if !self.held_txs.contains_key(tx_id) && self.held_txs.len() < 1024 {
+                    if !self.held_txs.contains_key(tx_id) {
                         if let Some(raw_tx) = removed_deferred.or_else(|| {
                             done.req
                                 .as_ref()
                                 .and_then(|req| req.tx_set.get(tx_id).map(|s| s.to_vec()))
                         }) {
-                            self.held_txs.insert(*tx_id, (raw_tx, 6));
+                            self.insert_held_tx(*tx_id, raw_tx, 6);
                         }
                     }
                 }
@@ -3075,11 +3412,16 @@ impl NodeRuntime {
         self.refresh_flag_pseudo_txs();
 
         let replay_started = Instant::now();
-        let replay_budget = Duration::from_millis(OPEN_VIEW_REPLAY_BUDGET_MS);
+        let replay_budget_ms = if self.engine.parms().ledger_min_close_ms < 1_000 {
+            SUBSECOND_OPEN_VIEW_REPLAY_BUDGET_MS
+        } else {
+            OPEN_VIEW_REPLAY_BUDGET_MS
+        };
+        let replay_budget = Duration::from_millis(replay_budget_ms);
+        let max_held = self.effective_max_open_txs();
 
         if !self.deferred_txs.is_empty() || !self.held_txs.is_empty() {
-            let mut pending = std::mem::take(&mut self.deferred_txs);
-            self.deferred_slots.clear();
+            let mut pending = self.take_deferred_txs();
             // Prune expired deferred entries up front (before deserialization, sorting, and the
             // replay-budget loop) based on distinct observed LCL advances so catch-up jumps
             // never drop fresh transactions and expired IDs are unblocked in seen_txs/overlay.
@@ -3094,7 +3436,9 @@ impl NodeRuntime {
                 keep
             });
             let mut remaining_pending = pending.len();
-            let held = std::mem::take(&mut self.held_txs);
+            let mut remaining_pending_bytes: usize =
+                pending.values().map(|e| e.raw_tx.len()).sum();
+            let held = self.take_held_txs();
 
             struct CandidateTx {
                 sort_key: ([u8; 20], SeqProxy, bool, Hash256),
@@ -3108,40 +3452,87 @@ impl NodeRuntime {
                 rebroadcasted: bool,
             }
 
-            let mut candidates: Vec<CandidateTx> = Vec::with_capacity(pending.len() + held.len());
-            for (tx_id, entry) in pending {
-                if let Ok(tx_obj) = deserialize(&entry.raw_tx) {
-                    let sort_key = (entry.acct.0, entry.seq_proxy, false, tx_id);
-                    candidates.push(CandidateTx {
-                        sort_key,
-                        tx_id,
-                        raw_tx: entry.raw_tx,
-                        acct: entry.acct,
-                        seq_proxy: entry.seq_proxy,
-                        tx_obj,
-                        held_ttl: None,
-                        admitted_epoch: entry.admitted_epoch,
-                        rebroadcasted: entry.rebroadcasted,
-                    });
+            let total_cands = pending.len() + held.len();
+            let mut candidates: Vec<CandidateTx> = if total_cands >= 16 {
+                use rayon::prelude::*;
+                sig_verify_pool().install(|| {
+                    let mut out: Vec<CandidateTx> = pending
+                        .into_par_iter()
+                        .filter_map(|(tx_id, entry)| {
+                            let tx_obj = deserialize(&entry.raw_tx).ok()?;
+                            let sort_key = (entry.acct.0, entry.seq_proxy, false, tx_id);
+                            Some(CandidateTx {
+                                sort_key,
+                                tx_id,
+                                raw_tx: entry.raw_tx,
+                                acct: entry.acct,
+                                seq_proxy: entry.seq_proxy,
+                                tx_obj,
+                                held_ttl: None,
+                                admitted_epoch: entry.admitted_epoch,
+                                rebroadcasted: entry.rebroadcasted,
+                            })
+                        })
+                        .collect();
+                    let held_cands: Vec<CandidateTx> = held
+                        .into_par_iter()
+                        .filter_map(|(tx_id, (raw_tx, ttl))| {
+                            let tx_obj = deserialize(&raw_tx).ok()?;
+                            let (acct, seq_proxy) = tx_account_seq(&tx_obj);
+                            let sort_key = (acct.0, seq_proxy, true, tx_id);
+                            Some(CandidateTx {
+                                sort_key,
+                                tx_id,
+                                raw_tx,
+                                acct,
+                                seq_proxy,
+                                tx_obj,
+                                held_ttl: Some(ttl),
+                                admitted_epoch: current_epoch,
+                                rebroadcasted: false,
+                            })
+                        })
+                        .collect();
+                    out.extend(held_cands);
+                    out
+                })
+            } else {
+                let mut out = Vec::with_capacity(total_cands);
+                for (tx_id, entry) in pending {
+                    if let Ok(tx_obj) = deserialize(&entry.raw_tx) {
+                        let sort_key = (entry.acct.0, entry.seq_proxy, false, tx_id);
+                        out.push(CandidateTx {
+                            sort_key,
+                            tx_id,
+                            raw_tx: entry.raw_tx,
+                            acct: entry.acct,
+                            seq_proxy: entry.seq_proxy,
+                            tx_obj,
+                            held_ttl: None,
+                            admitted_epoch: entry.admitted_epoch,
+                            rebroadcasted: entry.rebroadcasted,
+                        });
+                    }
                 }
-            }
-            for (tx_id, (raw_tx, ttl)) in held {
-                if let Ok(tx_obj) = deserialize(&raw_tx) {
-                    let (acct, seq_proxy) = tx_account_seq(&tx_obj);
-                    let sort_key = (acct.0, seq_proxy, true, tx_id);
-                    candidates.push(CandidateTx {
-                        sort_key,
-                        tx_id,
-                        raw_tx,
-                        acct,
-                        seq_proxy,
-                        tx_obj,
-                        held_ttl: Some(ttl),
-                        admitted_epoch: current_epoch,
-                        rebroadcasted: false,
-                    });
+                for (tx_id, (raw_tx, ttl)) in held {
+                    if let Ok(tx_obj) = deserialize(&raw_tx) {
+                        let (acct, seq_proxy) = tx_account_seq(&tx_obj);
+                        let sort_key = (acct.0, seq_proxy, true, tx_id);
+                        out.push(CandidateTx {
+                            sort_key,
+                            tx_id,
+                            raw_tx,
+                            acct,
+                            seq_proxy,
+                            tx_obj,
+                            held_ttl: Some(ttl),
+                            admitted_epoch: current_epoch,
+                            rebroadcasted: false,
+                        });
+                    }
                 }
-            }
+                out
+            };
             candidates.sort_by_key(|a| a.sort_key);
 
             let mut engine = TransactionEngine::new();
@@ -3155,14 +3546,17 @@ impl NodeRuntime {
             while let Some(cand) = iter.next() {
                 if cand.held_ttl.is_none() {
                     remaining_pending = remaining_pending.saturating_sub(1);
+                    remaining_pending_bytes =
+                        remaining_pending_bytes.saturating_sub(cand.raw_tx.len());
                 }
                 if replay_started.elapsed() >= replay_budget {
                     // Time-budget exceeded: preserve remaining (already age-pruned) candidates
-                    // up to MAX_OPEN_TXS instead of stalling the validator event loop.
+                    // up to count & byte caps instead of stalling the validator event loop.
                     match cand.held_ttl {
-                        None if self.deferred_txs.len() < MAX_OPEN_TXS => {
-                            self.insert_deferred_tx_entry(
-                                cand.tx_id,
+                        None => {
+                            let tx_id = cand.tx_id;
+                            if !self.insert_deferred_tx_entry(
+                                tx_id,
                                 DeferredTxEntry {
                                     raw_tx: cand.raw_tx,
                                     acct: cand.acct,
@@ -3170,19 +3564,21 @@ impl NodeRuntime {
                                     admitted_epoch: cand.admitted_epoch,
                                     rebroadcasted: cand.rebroadcasted,
                                 },
-                            );
+                            ) {
+                                self.seen_txs.remove(&tx_id);
+                                self.overlay.unmark_tx_seen(tx_id.0);
+                            }
                         }
-                        None => {}
-                        Some(ttl) if self.held_txs.len() < 1024 => {
-                            self.held_txs.insert(cand.tx_id, (cand.raw_tx, ttl));
+                        Some(ttl) => {
+                            self.insert_held_tx(cand.tx_id, cand.raw_tx, ttl);
                         }
-                        Some(_) => {}
                     }
                     for rest in iter {
                         match rest.held_ttl {
-                            None if self.deferred_txs.len() < MAX_OPEN_TXS => {
-                                self.insert_deferred_tx_entry(
-                                    rest.tx_id,
+                            None => {
+                                let tx_id = rest.tx_id;
+                                if !self.insert_deferred_tx_entry(
+                                    tx_id,
                                     DeferredTxEntry {
                                         raw_tx: rest.raw_tx,
                                         acct: rest.acct,
@@ -3190,24 +3586,29 @@ impl NodeRuntime {
                                         admitted_epoch: rest.admitted_epoch,
                                         rebroadcasted: rest.rebroadcasted,
                                     },
-                                );
+                                ) {
+                                    self.seen_txs.remove(&tx_id);
+                                    self.overlay.unmark_tx_seen(tx_id.0);
+                                }
                             }
-                            None => {}
-                            Some(ttl) if self.held_txs.len() < 1024 => {
-                                self.held_txs.insert(rest.tx_id, (rest.raw_tx, ttl));
+                            Some(ttl) => {
+                                self.insert_held_tx(rest.tx_id, rest.raw_tx, ttl);
                             }
-                            Some(_) => {}
                         }
                     }
                     return promoted;
                 }
                 if cand.held_ttl.is_some()
-                    && self.deferred_txs.len().saturating_add(remaining_pending) >= MAX_OPEN_TXS
+                    && (self.deferred_txs.len().saturating_add(remaining_pending) >= max_held
+                        || self
+                            .deferred_txs_bytes
+                            .saturating_add(remaining_pending_bytes)
+                            .saturating_add(cand.raw_tx.len())
+                            > self.effective_max_tx_pool_bytes()
+                        || !self.can_insert_deferred_tx(&cand.tx_id, cand.raw_tx.len()))
                 {
                     if let Some(ttl) = cand.held_ttl {
-                        if self.held_txs.len() < 1024 {
-                            self.held_txs.insert(cand.tx_id, (cand.raw_tx, ttl));
-                        }
+                        self.insert_held_tx(cand.tx_id, cand.raw_tx, ttl);
                     }
                     continue;
                 }
@@ -3220,8 +3621,21 @@ impl NodeRuntime {
                     );
                     continue;
                 }
-                if let Ok(res) = engine.apply(&mut self.open_view, &cand.tx_obj, ApplyFlags::NONE) {
+                let replay_flags = if !is_pseudo_tx(&cand.tx_obj)
+                    && self
+                        .ledger_mgr
+                        .is_sig_verified(&cand.tx_id, self.open_view.rules())
+                {
+                    ApplyFlags::PREVERIFIED_SIG
+                } else {
+                    ApplyFlags::NONE
+                };
+                if let Ok(res) = engine.apply(&mut self.open_view, &cand.tx_obj, replay_flags) {
                     if res.applied {
+                        if replay_flags == ApplyFlags::NONE && !is_pseudo_tx(&cand.tx_obj) {
+                            self.ledger_mgr
+                                .record_verified_sig(cand.tx_id, self.open_view.rules());
+                        }
                         let newly_seen = self.seen_txs.insert(cand.tx_id);
                         let _ = self.engine.submit_open_tx(cand.raw_tx.clone());
                         let rebroadcasted =
@@ -3246,8 +3660,9 @@ impl NodeRuntime {
                             });
                             self.deferred_rebroadcast_budget.1 += 1;
                         }
-                        self.insert_deferred_tx_entry(
-                            cand.tx_id,
+                        let tx_id = cand.tx_id;
+                        if !self.insert_deferred_tx_entry(
+                            tx_id,
                             DeferredTxEntry {
                                 raw_tx: cand.raw_tx,
                                 acct: cand.acct,
@@ -3255,14 +3670,17 @@ impl NodeRuntime {
                                 admitted_epoch: cand.admitted_epoch,
                                 rebroadcasted,
                             },
-                        );
-                    } else if res.ter.is_ter_retry() && self.held_txs.len() < 1024 {
+                        ) {
+                            self.seen_txs.remove(&tx_id);
+                            self.overlay.unmark_tx_seen(tx_id.0);
+                        }
+                    } else if res.ter.is_ter_retry() {
                         match cand.held_ttl {
                             None => {
-                                self.held_txs.insert(cand.tx_id, (cand.raw_tx, 6));
+                                self.insert_held_tx(cand.tx_id, cand.raw_tx, 6);
                             }
                             Some(ttl) if ttl > 1 => {
-                                self.held_txs.insert(cand.tx_id, (cand.raw_tx, ttl - 1));
+                                self.insert_held_tx(cand.tx_id, cand.raw_tx, ttl - 1);
                             }
                             Some(_) => {}
                         }
@@ -3276,7 +3694,8 @@ impl NodeRuntime {
         }
         let mut drained = self.tx_queue.drain(&self.open_view).into_iter();
         while let Some((id, item, tx)) = drained.next() {
-            if replay_started.elapsed() >= replay_budget || self.deferred_txs.len() >= MAX_OPEN_TXS
+            if replay_started.elapsed() >= replay_budget
+                || !self.can_insert_deferred_tx(&id, item.raw.len())
             {
                 self.tx_queue.requeue_unattempted(id, item);
                 for (rid, ritem, _) in drained {
@@ -3290,7 +3709,7 @@ impl NodeRuntime {
             }
             match engine.apply(&mut self.open_view, &tx, ApplyFlags::NONE) {
                 Ok(res) if res.applied => {
-                    self.held_txs.remove(&id);
+                    self.remove_held_tx(&id);
                     let newly_seen = self.seen_txs.insert(id);
                     let _ = self.engine.submit_open_tx(item.raw.clone());
                     if newly_seen && !self.rebroadcasted_txs.contains(&id) {
@@ -4174,7 +4593,7 @@ mod tests {
     use xrpl_codec::{
         serialize, sign_transaction, transaction_id, STAmount, STObject, TransactionType,
     };
-    use xrpl_consensus::LedgerExecutor;
+    use xrpl_consensus::{ConsensusParms, LedgerExecutor};
     use xrpl_crypto::{KeyType, Seed};
 
     fn make_signed_payment(
@@ -4260,6 +4679,11 @@ mod tests {
         let (compact_tx, compact_rx) = mpsc::channel(1);
         let (_close_tx, close_rx) = mpsc::channel(4);
         let decider = DeciderPlugin::new(cfg.node_db.path.as_deref());
+        let seen_txs_cap = if cfg.effective_consensus_parms().ledger_min_close_ms < 1_000 {
+            SUBSECOND_MAX_SEEN_CACHE
+        } else {
+            MAX_SEEN_CACHE
+        };
         NodeRuntime {
             tx_queue: TxQueue::new(standalone),
             static_unl: cfg.validators.clone(),
@@ -4320,11 +4744,13 @@ mod tests {
             open_started: Instant::now(),
             establish_started: None,
             deferred_txs: BTreeMap::new(),
+            deferred_txs_bytes: 0,
             deferred_slots: HashMap::new(),
             held_txs: BTreeMap::new(),
+            held_txs_bytes: 0,
             peer_bad_tx_strikes: HashMap::new(),
-            seen_txs: RotatingSet::new(MAX_SEEN_CACHE),
-            rebroadcasted_txs: RotatingSet::new(MAX_SEEN_CACHE),
+            seen_txs: RotatingSet::new(seen_txs_cap),
+            rebroadcasted_txs: RotatingSet::new(seen_txs_cap),
             deferred_rebroadcast_budget: (0, 0),
             last_open_view_seq: None,
             lcl_advance_epoch: 0,
@@ -4364,7 +4790,7 @@ mod tests {
         let (acct2, seq2) = tx_account_seq(&deserialize(&raw2).unwrap());
         rt.insert_deferred_tx(id2, raw2, acct2, seq2);
         rt.insert_deferred_tx(id1, raw1, acct1, seq1);
-        rt.held_txs.insert(id3, (raw3.clone(), 6));
+        rt.insert_held_tx(id3, raw3.clone(), 6);
         let promoted = rt.sync_open_view_to_engine();
         assert_eq!(
             promoted,
@@ -4547,8 +4973,8 @@ mod tests {
 
         let (acct1, seq1) = tx_account_seq(&deserialize(&raw1).unwrap());
         rt.insert_deferred_tx(id1, raw1, acct1, seq1);
-        rt.held_txs.insert(id2, (raw2.clone(), 6));
-        rt.held_txs.insert(id_future, (raw_future.clone(), 6));
+        rt.insert_held_tx(id2, raw2.clone(), 6);
+        rt.insert_held_tx(id_future, raw_future.clone(), 6);
 
         let promoted = rt.sync_open_view_to_engine();
         assert_eq!(
@@ -6373,6 +6799,252 @@ mod tests {
             "re-relayed tx after TTL expiry must be re-admitted"
         );
         assert!(rt.seen_txs.contains(&id1));
+
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn mainnet_processing_phase_probes_without_mutating_open_view() {
+        let mut rt = build_test_runtime(false).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+        assert!(!rt.is_subsecond(), "default runtime must be Mainnet mode");
+
+        let dst = Seed::from_passphrase("dst-mainnet-processing")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id();
+        let genesis_acct = Seed::from_passphrase("masterpassphrase")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id();
+
+        // Transition consensus engine into Processing phase (close initiated, not yet completed).
+        let now_s = rt.now_s();
+        let _ = rt.engine.simulate(now_s + 26, 26_000, Some(100));
+        assert_eq!(rt.engine.phase(), ConsensusPhase::Processing);
+
+        let rules = rt.open_view.rules().clone();
+        let (id1, raw1) = make_signed_payment("masterpassphrase", dst, 10_000_000, 1);
+        let pre1 = crate::rpc::handlers::decode_and_preverify_submit(
+            &json!({ "tx_blob": hex::encode_upper(&raw1) }),
+            Some(rules.clone()),
+        )
+        .unwrap();
+        let res1 = rt.handle_submit_preverified(pre1).await.unwrap();
+        assert_eq!(res1["engine_result"], "tesSUCCESS");
+        assert_eq!(res1["applied"], true);
+        assert!(rt.deferred_txs.contains_key(&id1));
+
+        // On Mainnet, Processing uses engine.probe() so open_view must NOT be mutated.
+        assert_eq!(rt.open_view.tx_count(), 0);
+        let acct_seq = rt
+            .open_view
+            .read(&xrpl_tx_engine::Keylet::account(&genesis_acct))
+            .unwrap()
+            .unwrap()
+            .get_u32(&sf::SEQUENCE)
+            .unwrap();
+        assert_eq!(
+            acct_seq, 1,
+            "Mainnet Processing submission must probe without advancing open_view AccountRoot.Sequence"
+        );
+
+        // Sequential same-account seq 2 during Processing must therefore see seq 1 (terPRE_SEQ)
+        // and must not mutate open_view either.
+        let (_id2, raw2) = make_signed_payment("masterpassphrase", dst, 10_000_000, 2);
+        let pre2 = crate::rpc::handlers::decode_and_preverify_submit(
+            &json!({ "tx_blob": hex::encode_upper(&raw2) }),
+            Some(rules),
+        )
+        .unwrap();
+        let res2 = rt.handle_submit_preverified(pre2).await.unwrap();
+        assert_eq!(res2["engine_result"], "terPRE_SEQ");
+        assert_eq!(res2["applied"], false);
+        assert_eq!(rt.open_view.tx_count(), 0);
+
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn deferred_and_held_tx_pools_enforce_byte_budgets() {
+        let mut rt = build_test_runtime(false).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+        let cap = rt.effective_max_tx_pool_bytes();
+        assert_eq!(cap, MAX_TX_POOL_BYTES);
+
+        let acct = AccountId([0x11; 20]);
+        let chunk_size = 1024 * 1024; // 1 MiB
+        let num_chunks = cap / chunk_size;
+
+        // Fill deferred_txs to exact byte budget.
+        for i in 0..num_chunks {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            assert!(rt.insert_deferred_tx(
+                Hash256(id),
+                vec![0xAA; chunk_size],
+                acct,
+                SeqProxy::seq((i + 1) as u32),
+            ));
+        }
+        assert_eq!(rt.deferred_txs.len(), num_chunks);
+        assert_eq!(rt.deferred_txs_bytes, cap);
+
+        // Next insert must be rejected by byte cap.
+        let overflow_id = Hash256([0xFF; 32]);
+        assert!(!rt.insert_deferred_tx(
+            overflow_id,
+            vec![0xBB; 1],
+            acct,
+            SeqProxy::seq((num_chunks + 1) as u32),
+        ));
+        assert!(!rt.deferred_txs.contains_key(&overflow_id));
+        assert_eq!(rt.deferred_txs_bytes, cap);
+
+        // Removing one entry frees space and keeps byte accounting exact.
+        let first_id = Hash256([0u8; 32]);
+        assert!(rt.remove_deferred_tx(&first_id).is_some());
+        assert_eq!(rt.deferred_txs_bytes, cap - chunk_size);
+        assert!(rt.insert_deferred_tx(
+            overflow_id,
+            vec![0xBB; 1024],
+            acct,
+            SeqProxy::seq((num_chunks + 1) as u32),
+        ));
+        assert_eq!(rt.deferred_txs_bytes, cap - chunk_size + 1024);
+
+        rt.clear_deferred_txs();
+        assert!(rt.deferred_txs.is_empty());
+        assert_eq!(rt.deferred_txs_bytes, 0);
+
+        // Fill held_txs to exact byte budget.
+        for i in 0..num_chunks {
+            let mut id = [0u8; 32];
+            id[0] = 0x55;
+            id[1..9].copy_from_slice(&(i as u64).to_be_bytes());
+            assert!(rt.insert_held_tx(Hash256(id), vec![0xCC; chunk_size], 6));
+        }
+        assert_eq!(rt.held_txs.len(), num_chunks);
+        assert_eq!(rt.held_txs_bytes, cap);
+
+        // Next insert must be rejected by byte cap.
+        let held_overflow = Hash256([0xEE; 32]);
+        assert!(!rt.insert_held_tx(held_overflow, vec![0xDD; 1], 6));
+        assert!(!rt.insert_held_tx_if_absent(held_overflow, vec![0xDD; 1], 6));
+        assert!(!rt.held_txs.contains_key(&held_overflow));
+        assert_eq!(rt.held_txs_bytes, cap);
+
+        let mut first_held = [0u8; 32];
+        first_held[0] = 0x55;
+        assert!(rt.remove_held_tx(&Hash256(first_held)).is_some());
+        assert_eq!(rt.held_txs_bytes, cap - chunk_size);
+
+        rt.clear_held_txs();
+        assert!(rt.held_txs.is_empty());
+        assert_eq!(rt.held_txs_bytes, 0);
+
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn peer_transactions_sheds_when_full_or_slot_occupied_without_bad_tx_strikes() {
+        let mut rt = build_test_runtime(false).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+        let (peer_pk, _) = Seed::from_passphrase("shed-test-peer")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let peer_id = PeerId(99);
+
+        // Case A: deferred_txs byte budget is full -> PeerMessage::Transactions sheds before
+        // parallel verification and records zero bad_tx_strikes even for invalid blobs.
+        let cap = rt.effective_max_tx_pool_bytes();
+        let chunk = 1024 * 1024;
+        for i in 0..(cap / chunk) {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            assert!(rt.insert_deferred_tx(
+                Hash256(id),
+                vec![0xAA; chunk],
+                AccountId([0x22; 20]),
+                SeqProxy::seq((i + 1) as u32),
+            ));
+        }
+        assert_eq!(rt.deferred_txs_bytes, cap);
+
+        let invalid_batch = xrpl_overlay::TMTransactions {
+            transactions: (0..6u8)
+                .map(|b| TMTransaction {
+                    raw_transaction: vec![0xFF, b, 0x01, 0x02],
+                    status: TransactionStatus::TsNew,
+                    receive_timestamp: None,
+                    deferred: None,
+                })
+                .collect(),
+        };
+        rt.handle_overlay_event(OverlayEvent::Message {
+            peer_id,
+            public_key: peer_pk,
+            message: PeerMessage::Transactions(invalid_batch),
+        })
+        .await;
+        assert!(
+            !rt.peer_bad_tx_strikes.contains_key(&peer_id),
+            "shedding when deferred_txs is full must not count bad_tx_strikes"
+        );
+
+        // Case B: Outside Open (Establish), a deferred_slots collision sheds AFTER decode and
+        // BEFORE signature verification, recording zero bad_tx_strikes even if signatures are bad.
+        rt.clear_deferred_txs();
+        let now_s = rt.now_s();
+        let _ = rt.engine.timer_entry(now_s + 25, 25_000);
+        assert_eq!(rt.engine.phase(), ConsensusPhase::Establish);
+
+        let dst = Seed::from_passphrase("dst-shed-slot")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id();
+        let (base_id, base_raw) = make_signed_payment("masterpassphrase", dst, 10_000_000, 1);
+        let base_obj = deserialize(&base_raw).unwrap();
+        let (acct, seq_proxy) = tx_account_seq(&base_obj);
+        assert!(rt.insert_deferred_tx(base_id, base_raw, acct, seq_proxy));
+
+        // Build 4 distinct transactions occupying the exact same (acct, seq_proxy) slot with
+        // deliberately corrupted signatures.
+        let mut slot_colliding = Vec::new();
+        for i in 0..4u32 {
+            let (_id, raw) =
+                make_signed_payment("masterpassphrase", dst, 10_000_000 + u64::from(i + 1), 1);
+            let mut obj = deserialize(&raw).unwrap();
+            let mut sig = obj.get_vl(&sf::TXN_SIGNATURE).unwrap().to_vec();
+            sig[0] ^= 0xFF;
+            let _ = obj.set_vl(sf::TXN_SIGNATURE, sig);
+            let bad_sig_raw = xrpl_codec::serialize(&obj).unwrap();
+            slot_colliding.push(TMTransaction {
+                raw_transaction: bad_sig_raw,
+                status: TransactionStatus::TsNew,
+                receive_timestamp: None,
+                deferred: None,
+            });
+        }
+        rt.handle_overlay_event(OverlayEvent::Message {
+            peer_id,
+            public_key: peer_pk,
+            message: PeerMessage::Transactions(xrpl_overlay::TMTransactions {
+                transactions: slot_colliding,
+            }),
+        })
+        .await;
+        assert!(
+            !rt.peer_bad_tx_strikes.contains_key(&peer_id),
+            "shedding on occupied deferred_slots outside Open must not count bad_tx_strikes"
+        );
+        assert_eq!(rt.deferred_txs.len(), 1);
 
         rt.overlay.shutdown().await;
         let _ = std::fs::remove_dir_all(db_dir);

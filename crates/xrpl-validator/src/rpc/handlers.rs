@@ -2,7 +2,6 @@
 
 use serde_json::{json, Value};
 use xrpl_codec::{deserialize, sf, stobject_to_json, transaction_id};
-use xrpl_consensus::ConsensusPhase;
 #[cfg(test)]
 use xrpl_crypto::AccountId;
 use xrpl_crypto::Hash256;
@@ -139,50 +138,54 @@ pub(crate) fn decode_and_preverify_submit_batch(
     } else {
         ApplyFlags::NONE
     };
-    Ok(blobs
-        .par_iter()
-        .map(|val| {
-            let tx_blob_hex = val.as_str().ok_or_else(|| {
-                RpcError::invalid_params("Each entry in 'tx_blobs' must be a hex string.")
-            })?;
-            if tx_blob_hex.is_empty() || !tx_blob_hex.len().is_multiple_of(2) {
-                return Err(RpcError::invalid_params("Invalid tx_blob hex."));
-            }
-            if tx_blob_hex.len() > MAX_SUBMIT_TX_BYTES * 2 {
-                return Err(RpcError::invalid_transaction(
-                    "Transaction blob exceeds maximum size.",
-                ));
-            }
-            let raw_tx = hex::decode(tx_blob_hex)
-                .map_err(|_| RpcError::invalid_params("Invalid hex in tx_blob."))?;
-            let tx_obj = deserialize(&raw_tx)
-                .map_err(|e| RpcError::invalid_transaction(format!("Invalid transaction: {e}")))?;
-            let tx_id = transaction_id(&tx_obj).map_err(|e| {
-                RpcError::invalid_transaction(format!("Invalid transaction ID: {e}"))
-            })?;
-            let preverified_rules = if let Some(r) = rules.as_ref() {
-                let sig_ter = xrpl_tx_engine::check_preflight_signatures(&tx_obj, apply_flags, r);
-                if sig_ter != TER::TesSuccess {
-                    return Err(RpcError::invalid_transaction(format!(
-                        "Signature verification failed: {}",
-                        sig_ter.token()
-                    )));
+    Ok(crate::node::rpc_verify_pool().install(|| {
+        blobs
+            .par_iter()
+            .map(|val| {
+                let tx_blob_hex = val.as_str().ok_or_else(|| {
+                    RpcError::invalid_params("Each entry in 'tx_blobs' must be a hex string.")
+                })?;
+                if tx_blob_hex.is_empty() || !tx_blob_hex.len().is_multiple_of(2) {
+                    return Err(RpcError::invalid_params("Invalid tx_blob hex."));
                 }
-                Some(r.clone())
-            } else {
-                None
-            };
-            Ok(PreverifiedSubmit {
-                tx_blob_upper: String::new(),
-                raw_tx,
-                tx_obj,
-                tx_id,
-                tx_json: Value::Null,
-                fail_hard,
-                preverified_rules,
+                if tx_blob_hex.len() > MAX_SUBMIT_TX_BYTES * 2 {
+                    return Err(RpcError::invalid_transaction(
+                        "Transaction blob exceeds maximum size.",
+                    ));
+                }
+                let raw_tx = hex::decode(tx_blob_hex)
+                    .map_err(|_| RpcError::invalid_params("Invalid hex in tx_blob."))?;
+                let tx_obj = deserialize(&raw_tx).map_err(|e| {
+                    RpcError::invalid_transaction(format!("Invalid transaction: {e}"))
+                })?;
+                let tx_id = transaction_id(&tx_obj).map_err(|e| {
+                    RpcError::invalid_transaction(format!("Invalid transaction ID: {e}"))
+                })?;
+                let preverified_rules = if let Some(r) = rules.as_ref() {
+                    let sig_ter =
+                        xrpl_tx_engine::check_preflight_signatures(&tx_obj, apply_flags, r);
+                    if sig_ter != TER::TesSuccess {
+                        return Err(RpcError::invalid_transaction(format!(
+                            "Signature verification failed: {}",
+                            sig_ter.token()
+                        )));
+                    }
+                    Some(r.clone())
+                } else {
+                    None
+                };
+                Ok(PreverifiedSubmit {
+                    tx_blob_upper: String::new(),
+                    raw_tx,
+                    tx_obj,
+                    tx_id,
+                    tx_json: Value::Null,
+                    fail_hard,
+                    preverified_rules,
+                })
             })
-        })
-        .collect())
+            .collect()
+    }))
 }
 
 impl NodeRuntime {
@@ -2109,11 +2112,10 @@ impl NodeRuntime {
             preverified_rules,
         } = submit;
 
-        let max_open = self.effective_max_open_txs();
         let (acct, seq_proxy) = tx_account_seq(&tx_obj);
         let slot_blocked = self.engine.phase() != xrpl_consensus::ConsensusPhase::Open
             && self.has_deferred_slot(acct, seq_proxy);
-        if self.deferred_txs.len() >= max_open || slot_blocked {
+        if !self.can_insert_deferred_tx(&tx_id, raw_tx.len()) || slot_blocked {
             let (val_seq, _) = self.ledger_mgr.validated();
             let fee_metrics = self.tx_queue.metrics(&self.open_view);
             let acct_seq_avail = tx_obj
@@ -2157,7 +2159,7 @@ impl NodeRuntime {
             apply_flags |= ApplyFlags::PREVERIFIED_SIG;
         }
 
-        let is_open_phase = self.engine.phase() == ConsensusPhase::Open;
+        let admit_current_round = self.should_admit_into_current_open_round();
         let apply_res = self
             .admit_transaction(tx_id, &raw_tx, &tx_obj, apply_flags)
             .map_err(|e| RpcError::invalid_transaction(format!("Execution error: {e}")))?;
@@ -2165,12 +2167,15 @@ impl NodeRuntime {
         let mut broadcast = false;
         let mut kept = apply_res.ter == TER::TerQueued;
         let enforce_fail_hard = fail_hard && !apply_res.ter.is_tes_success();
-        if apply_res.applied && !enforce_fail_hard && self.deferred_txs.len() < max_open {
+        if apply_res.applied
+            && !enforce_fail_hard
+            && self.can_insert_deferred_tx(&tx_id, raw_tx.len())
+        {
             self.seen_txs.insert(tx_id);
-            self.held_txs.remove(&tx_id);
+            self.remove_held_tx(&tx_id);
             let (acct, seq_proxy) = tx_account_seq(&tx_obj);
             self.insert_deferred_tx(tx_id, raw_tx.clone(), acct, seq_proxy);
-            if is_open_phase {
+            if admit_current_round {
                 let _ = self.engine.submit_open_tx(raw_tx.clone());
             }
             kept = true;
@@ -2186,11 +2191,7 @@ impl NodeRuntime {
             self.inc_tx("mtTRANSACTION", sent as u64);
             broadcast = sent > 0;
         } else if !fail_hard && !kept && apply_res.ter.is_ter_retry() {
-            if self.held_txs.len() < 1024 {
-                self.held_txs
-                    .entry(tx_id)
-                    .or_insert_with(|| (raw_tx.clone(), 6));
-            }
+            self.insert_held_tx_if_absent(tx_id, raw_tx.clone(), 6);
             kept = self.held_txs.contains_key(&tx_id);
         }
 
@@ -2227,14 +2228,15 @@ impl NodeRuntime {
     }
 
     pub(crate) async fn step_submit_batch(&mut self, mut batch: crate::node::PendingSubmitBatch) {
-        let max_open = self.effective_max_open_txs();
+        let now_s = u64::from(self.now_s());
         let take = batch.remaining.len().min(crate::node::TX_BATCH_SLICE_CAP);
+        let mut to_broadcast: Vec<TMTransaction> = Vec::with_capacity(take);
 
         for _ in 0..take {
             let Some(item) = batch.remaining.pop_front() else {
                 break;
             };
-            let admit_current_round = self.engine.phase() == xrpl_consensus::ConsensusPhase::Open;
+            let admit_current_round = self.should_admit_into_current_open_round();
             let submit = match item {
                 Ok(s) => s,
                 Err(e) => {
@@ -2273,7 +2275,7 @@ impl NodeRuntime {
             let (acct, seq_proxy) = tx_account_seq(&tx_obj);
             let slot_blocked = self.engine.phase() != xrpl_consensus::ConsensusPhase::Open
                 && self.has_deferred_slot(acct, seq_proxy);
-            if self.deferred_txs.len() >= max_open || slot_blocked {
+            if !self.can_insert_deferred_tx(&tx_id, raw_tx.len()) || slot_blocked {
                 let ter = if slot_blocked {
                     TER::TefPastSeq
                 } else {
@@ -2312,36 +2314,32 @@ impl NodeRuntime {
                     continue;
                 }
             };
-            let mut broadcast = false;
             let mut kept = apply_res.ter == TER::TerQueued;
             let enforce_fail_hard = fail_hard && !apply_res.ter.is_tes_success();
-            if apply_res.applied && !enforce_fail_hard && self.deferred_txs.len() < max_open {
+            if apply_res.applied
+                && !enforce_fail_hard
+                && self.can_insert_deferred_tx(&tx_id, raw_tx.len())
+            {
                 self.seen_txs.insert(tx_id);
-                self.held_txs.remove(&tx_id);
+                self.remove_held_tx(&tx_id);
+                self.ledger_mgr.cache_tx_leaf(tx_id, &raw_tx);
                 let (acct, seq_proxy) = tx_account_seq(&tx_obj);
                 self.insert_deferred_tx(tx_id, raw_tx.clone(), acct, seq_proxy);
                 if admit_current_round {
                     let _ = self.engine.submit_open_tx(raw_tx.clone());
                 }
                 kept = true;
-                let sent = self
-                    .overlay
-                    .broadcast_transaction(TMTransaction {
-                        raw_transaction: raw_tx,
-                        status: TransactionStatus::TsNew,
-                        receive_timestamp: Some(u64::from(self.now_s())),
-                        deferred: Some(false),
-                    })
-                    .await;
-                self.inc_tx("mtTRANSACTION", sent as u64);
-                broadcast = sent > 0;
+                to_broadcast.push(TMTransaction {
+                    raw_transaction: raw_tx,
+                    status: TransactionStatus::TsNew,
+                    receive_timestamp: Some(now_s),
+                    deferred: Some(false),
+                });
             } else if !fail_hard && !kept && apply_res.ter.is_ter_retry() {
-                if self.held_txs.len() < max_open {
-                    self.held_txs.entry(tx_id).or_insert_with(|| (raw_tx, 6));
-                }
+                self.insert_held_tx_if_absent(tx_id, raw_tx, 6);
                 kept = self.held_txs.contains_key(&tx_id);
             }
-            let accepted = apply_res.applied || broadcast || kept;
+            let accepted = apply_res.applied || kept;
             if accepted {
                 batch.accepted_count += 1;
             }
@@ -2355,6 +2353,11 @@ impl NodeRuntime {
                 "accepted": accepted,
                 "applied": apply_res.applied,
             }));
+        }
+
+        if !to_broadcast.is_empty() {
+            let sent = self.overlay.broadcast_transactions(to_broadcast).await;
+            self.inc_tx("mtTRANSACTION", sent as u64);
         }
 
         if !batch.remaining.is_empty() {

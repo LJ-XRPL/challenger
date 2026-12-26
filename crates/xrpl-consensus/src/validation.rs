@@ -100,7 +100,12 @@ pub fn check_validation_pre_mutation(
 
     // Validate `signing_time` ordering before mutating `seq_enforcers` / `by_ledger`.
     if let Some(old_sign) = current_signing_time {
-        if signing_time <= old_sign {
+        let stale = if parms.allow_subsecond_validation_signing_time {
+            signing_time < old_sign
+        } else {
+            signing_time <= old_sign
+        };
+        if stale {
             return Err(ValStatus::Stale);
         }
     }
@@ -2128,5 +2133,66 @@ mod tests {
                 "ValidationTracker::get_preferred must never return Hash256::ZERO"
             );
         }
+    }
+
+    #[test]
+    fn subsecond_signing_time_allows_same_second_advancing_seq_without_drift() {
+        let keys: Vec<_> = (0..5)
+            .map(|i| make_key(&format!("subsec-st-{i}"), KeyType::Secp256k1))
+            .collect();
+        let unl: Vec<_> = keys.iter().map(|(pk, _)| *pk).collect();
+        let parms = ConsensusParms {
+            allow_subsecond_validation_signing_time: true,
+            ..ConsensusParms::rippled_modern()
+        };
+        let mut tracker = ValidationTracker::new(unl, parms);
+
+        let mut prev_hash = [1u8; 32];
+        let now_s = 10_000u32;
+        // Simulate 600 ledgers (~210s at 350ms/block) — 3 ledgers per wall-clock second.
+        // Without `allow_subsecond_validation_signing_time`, sign_time would exceed now + 300s.
+        for offset in 0..600u32 {
+            let seq = 2 + offset;
+            let wall_s = now_s + (offset / 3);
+            let hdr = make_header(seq, prev_hash, wall_s);
+            let h = hdr.hash256();
+            prev_hash = hdr.hash;
+            tracker.register_ledger_header(hdr);
+            for (i, (pk, sk)) in keys.iter().enumerate() {
+                let v = SignedValidation::build_and_sign(
+                    &make_payload(seq, h, wall_s, true, i as u64),
+                    pk,
+                    sk,
+                )
+                .unwrap();
+                assert_eq!(
+                    tracker.add(wall_s, v),
+                    ValStatus::Current,
+                    "seq={seq} validator={i} should remain Current with same-second signing_time"
+                );
+            }
+            assert!(tracker.trusted_full_count(&h) >= tracker.quorum());
+        }
+
+        // Regressing signing_time must still be rejected as Stale.
+        let hdr_regress = make_header(602, prev_hash, now_s + 200);
+        let h_regress = hdr_regress.hash256();
+        tracker.register_ledger_header(hdr_regress);
+        let v_regress = SignedValidation::build_and_sign(
+            &make_payload(602, h_regress, now_s + 100, true, 0),
+            &keys[0].0,
+            &keys[0].1,
+        )
+        .unwrap();
+        assert_eq!(tracker.add(now_s + 200, v_regress), ValStatus::Stale);
+
+        // Duplicate/conflicting seq must still be rejected by SeqEnforcer.
+        let v_dup = SignedValidation::build_and_sign(
+            &make_payload(601, Hash256([0xAA; 32]), now_s + 200, true, 0),
+            &keys[0].0,
+            &keys[0].1,
+        )
+        .unwrap();
+        assert_eq!(tracker.add(now_s + 200, v_dup), ValStatus::Conflicting);
     }
 }

@@ -1071,6 +1071,18 @@ impl ValidatorConfig {
             Vec::new()
         };
 
+        let consensus_parms_override = if let Some(lines) = sections.get("consensus") {
+            Some(parse_consensus(lines)?)
+        } else {
+            None
+        };
+        let idle_interval_ms = consensus_parms_override
+            .as_ref()
+            .map_or(15_000, |p| p.ledger_idle_interval_ms);
+        let enforce_resolution_idle_floor = consensus_parms_override
+            .as_ref()
+            .map_or(true, |p| p.enforce_resolution_idle_floor);
+
         Ok(Self {
             rpc_addr,
             rpc_admin,
@@ -1104,10 +1116,26 @@ impl ValidatorConfig {
             standalone: false,
             start_fresh: false,
             quorum_override: None,
-            idle_interval_ms: 15_000,
-            enforce_resolution_idle_floor: true,
-            consensus_parms_override: None,
+            idle_interval_ms,
+            enforce_resolution_idle_floor,
+            consensus_parms_override,
         })
+    }
+
+    /// Returns the effective [`xrpl_consensus::ConsensusParms`].
+    ///
+    /// Single source of truth used by `NodeRuntime`: returns `consensus_parms_override`
+    /// when configured, otherwise `ConsensusParms::rippled_modern()` with `idle_interval_ms`
+    /// and `enforce_resolution_idle_floor` applied.
+    #[must_use]
+    pub fn effective_consensus_parms(&self) -> xrpl_consensus::ConsensusParms {
+        self.consensus_parms_override
+            .clone()
+            .unwrap_or_else(|| xrpl_consensus::ConsensusParms {
+                ledger_idle_interval_ms: self.idle_interval_ms,
+                enforce_resolution_idle_floor: self.enforce_resolution_idle_floor,
+                ..xrpl_consensus::ConsensusParms::rippled_modern()
+            })
     }
 
     /// Returns the effective UNL validation quorum.
@@ -1569,6 +1597,89 @@ fn parse_voting(lines: &[String]) -> Result<FeeSettings, ValidatorError> {
         }
     }
     Ok(fees)
+}
+
+fn parse_consensus(lines: &[String]) -> Result<xrpl_consensus::ConsensusParms, ValidatorError> {
+    let mut parms = xrpl_consensus::ConsensusParms::rippled_modern();
+    let mut seen_keys = BTreeSet::new();
+    let parse_u64 = |key: &str, val: &str, min: u64, max: u64| -> Result<u64, ValidatorError> {
+        let n: u64 = val.parse().map_err(|_| {
+            ValidatorError::Config(format!("[consensus] invalid integer `{val}` for `{key}`"))
+        })?;
+        if !(min..=max).contains(&n) {
+            return Err(ValidatorError::Config(format!(
+                "[consensus] `{key}`={n} out of allowed range {min}..={max}"
+            )));
+        }
+        Ok(n)
+    };
+    let parse_usize =
+        |key: &str, val: &str, min: usize, max: usize| -> Result<usize, ValidatorError> {
+            let n: usize = val.parse().map_err(|_| {
+                ValidatorError::Config(format!("[consensus] invalid integer `{val}` for `{key}`"))
+            })?;
+            if !(min..=max).contains(&n) {
+                return Err(ValidatorError::Config(format!(
+                    "[consensus] `{key}`={n} out of allowed range {min}..={max}"
+                )));
+            }
+            Ok(n)
+        };
+    for line in lines {
+        let (key, val) = parse_kv_line("consensus", line)?;
+        if !seen_keys.insert(key) {
+            return Err(ValidatorError::Config(format!(
+                "[consensus] duplicate key `{key}`"
+            )));
+        }
+        match key {
+            "ledger_idle_interval_ms" => {
+                parms.ledger_idle_interval_ms = parse_u64(key, val, 20, 600_000)?;
+            }
+            "enforce_resolution_idle_floor" => {
+                parms.enforce_resolution_idle_floor = parse_bool_flag(val, key)?;
+            }
+            "use_monotonic_idle_timer" => {
+                parms.use_monotonic_idle_timer = parse_bool_flag(val, key)?;
+            }
+            "allow_subsecond_validation_signing_time" => {
+                parms.allow_subsecond_validation_signing_time = parse_bool_flag(val, key)?;
+            }
+            "ledger_min_close_ms" => {
+                parms.ledger_min_close_ms = parse_u64(key, val, 10, 600_000)?;
+            }
+            "ledger_min_consensus_ms" => {
+                parms.ledger_min_consensus_ms = parse_u64(key, val, 10, 600_000)?;
+            }
+            "ledger_max_consensus_ms" => {
+                parms.ledger_max_consensus_ms = parse_u64(key, val, 100, 600_000)?;
+            }
+            "ledger_granularity_ms" => {
+                parms.ledger_granularity_ms = parse_u64(key, val, 5, 10_000)?;
+            }
+            "ledger_abandon_consensus_ms" => {
+                parms.ledger_abandon_consensus_ms = parse_u64(key, val, 1_000, 600_000)?;
+            }
+            "av_min_consensus_time_ms" => {
+                parms.av_min_consensus_time_ms = parse_u64(key, val, 50, 60_000)?;
+            }
+            "av_min_rounds" => {
+                parms.av_min_rounds = parse_usize(key, val, 1, 10)?;
+            }
+            "tx_cutover_before_close_ms" => {
+                parms.tx_cutover_before_close_ms = parse_u64(key, val, 0, 60_000)?;
+            }
+            _ => {
+                return Err(ValidatorError::Config(format!(
+                    "[consensus] unknown key `{key}`"
+                )));
+            }
+        }
+    }
+    parms
+        .validate()
+        .map_err(|msg| ValidatorError::Config(format!("[consensus] {msg}")))?;
+    Ok(parms)
 }
 
 fn parse_transaction_queue(lines: &[String]) -> Result<TransactionQueueConfig, ValidatorError> {
@@ -2171,6 +2282,111 @@ protocol = peer
         let cfg2 = ValidatorConfig::from_ini_str(rpc_public_only_ini, Path::new(".")).unwrap();
         assert_eq!(cfg2.rpc_addr, Some("127.0.0.1:5006".parse().unwrap()));
         assert!(cfg2.rpc_admin.is_empty());
+    }
+
+    #[test]
+    fn parses_consensus_section_and_rejects_unknown_keys() {
+        let ini = "\
+[server]
+port_peer
+
+[port_peer]
+port = 51235
+ip = 127.0.0.1
+protocol = peer
+
+[consensus]
+ledger_idle_interval_ms = 160
+enforce_resolution_idle_floor = false
+use_monotonic_idle_timer = true
+allow_subsecond_validation_signing_time = true
+ledger_min_close_ms = 160
+ledger_min_consensus_ms = 175
+ledger_max_consensus_ms = 1500
+ledger_granularity_ms = 20
+ledger_abandon_consensus_ms = 10000
+av_min_consensus_time_ms = 350
+av_min_rounds = 1
+tx_cutover_before_close_ms = 70
+";
+        let cfg = ValidatorConfig::from_ini_str(ini, Path::new(".")).unwrap();
+        let parms = cfg.consensus_parms_override.expect("consensus override");
+        assert_eq!(parms.ledger_idle_interval_ms, 160);
+        assert!(!parms.enforce_resolution_idle_floor);
+        assert!(parms.use_monotonic_idle_timer);
+        assert!(parms.allow_subsecond_validation_signing_time);
+        assert_eq!(parms.ledger_min_close_ms, 160);
+        assert_eq!(parms.ledger_min_consensus_ms, 175);
+        assert_eq!(parms.ledger_max_consensus_ms, 1_500);
+        assert_eq!(parms.ledger_granularity_ms, 20);
+        assert_eq!(parms.ledger_abandon_consensus_ms, 10_000);
+        assert_eq!(parms.av_min_consensus_time_ms, 350);
+        assert_eq!(parms.av_min_rounds, 1);
+        assert_eq!(parms.tx_cutover_before_close_ms, 70);
+
+        let bad_ini = "\
+[server]
+port_peer
+
+[port_peer]
+port = 51235
+ip = 127.0.0.1
+protocol = peer
+
+[consensus]
+nonexistent_knob = 42
+";
+        assert!(ValidatorConfig::from_ini_str(bad_ini, Path::new(".")).is_err());
+
+        // H1: abandon timeout < max consensus timeout must be rejected.
+        let inverted_abandon_ini = "\
+[server]
+port_peer
+
+[port_peer]
+port = 51235
+ip = 127.0.0.1
+protocol = peer
+
+[consensus]
+ledger_max_consensus_ms = 5000
+ledger_abandon_consensus_ms = 1000
+";
+        assert!(ValidatorConfig::from_ini_str(inverted_abandon_ini, Path::new(".")).is_err());
+
+        // L1: duplicate keys must be rejected.
+        let dup_key_ini = "\
+[server]
+port_peer
+
+[port_peer]
+port = 51235
+ip = 127.0.0.1
+protocol = peer
+
+[consensus]
+av_min_rounds = 1
+av_min_rounds = 2
+";
+        assert!(ValidatorConfig::from_ini_str(dup_key_ini, Path::new(".")).is_err());
+
+        // M1: sub-second timing without required sub-second flags must be rejected.
+        let inconsistent_subsec_ini = "\
+[server]
+port_peer
+
+[port_peer]
+port = 51235
+ip = 127.0.0.1
+protocol = peer
+
+[consensus]
+ledger_idle_interval_ms = 166
+ledger_min_close_ms = 166
+ledger_min_consensus_ms = 175
+enforce_resolution_idle_floor = false
+";
+        assert!(ValidatorConfig::from_ini_str(inconsistent_subsec_ini, Path::new(".")).is_err());
     }
 
     #[test]

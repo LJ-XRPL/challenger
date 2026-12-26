@@ -276,6 +276,7 @@ pub(crate) struct PreparedLedgerStore {
     needs_write: bool,
     already_validated: bool,
     allow_replace_latest: bool,
+    validated_seq: u32,
 }
 
 /// Result of attempting to switch LCL via [`LedgerManager::switch_lcl`].
@@ -342,6 +343,7 @@ impl PreparedLedgerStore {
             needs_write,
             already_validated,
             allow_replace_latest,
+            validated_seq,
         } = self;
         let hash = header.hash256();
         let mut flat_retained = state_map.is_none();
@@ -357,6 +359,7 @@ impl PreparedLedgerStore {
                         smap,
                         &metrics,
                         allow_replace_latest,
+                        validated_seq,
                     )?;
                     flat_retained = retained;
                     staged_fork = staged;
@@ -641,6 +644,7 @@ fn commit_flat_locked(
     state: &SHAMap,
     metrics: &StorageMetrics,
     allow_replace_latest: bool,
+    _validated_seq: u32,
 ) -> Result<(bool, Option<PendingFlatFork>), ValidatorError> {
     let mut flat = flat_lock
         .lock()
@@ -834,18 +838,37 @@ const MAX_VERIFIED_SIG_CACHE: usize = 16_384;
 /// Bounded FIFO cache of `(tx_id, rules_fingerprint)` pairs whose stateless cryptographic
 /// signatures were already verified during P2P/RPC ingest, avoiding redundant verification
 /// at consensus ledger close.
-#[derive(Default)]
 pub(crate) struct VerifiedSigCache {
     set: HashSet<(Hash256, u64)>,
     order: VecDeque<(Hash256, u64)>,
+    max_entries: usize,
+}
+
+impl Default for VerifiedSigCache {
+    fn default() -> Self {
+        Self {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+            max_entries: MAX_VERIFIED_SIG_CACHE,
+        }
+    }
 }
 
 impl VerifiedSigCache {
+    pub(crate) fn set_max_entries(&mut self, cap: usize) {
+        self.max_entries = cap.max(1);
+        while self.order.len() > self.max_entries {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+    }
+
     pub(crate) fn insert(&mut self, tx_id: Hash256, rules_fp: u64) {
         let key = (tx_id, rules_fp);
         if self.set.insert(key) {
             self.order.push_back(key);
-            while self.order.len() > MAX_VERIFIED_SIG_CACHE {
+            while self.order.len() > self.max_entries {
                 if let Some(old) = self.order.pop_front() {
                     self.set.remove(&old);
                 }
@@ -894,6 +917,10 @@ pub struct LedgerManager {
     lcl_seq: u32,
     validated_hash: Hash256,
     validated_seq: u32,
+    /// Atomic mirror of the highest validated ledger sequence, shared with off-loop
+    /// `CloseLedgerJob` workers so a slow close can never roll back across a newly
+    /// validated ledger under the Bonneville flat-state lock.
+    validated_tip_seq: Arc<AtomicU32>,
     durable_validated_hash: Hash256,
     durable_validated_seq: u32,
     amendment_table: AmendmentTable,
@@ -1006,6 +1033,7 @@ impl LedgerManager {
                     lcl_seq: 0,
                     validated_hash: Hash256::ZERO,
                     validated_seq: 0,
+                    validated_tip_seq: Arc::new(AtomicU32::new(0)),
                     durable_validated_hash: Hash256::ZERO,
                     durable_validated_seq: 0,
                     amendment_table,
@@ -1104,7 +1132,16 @@ impl LedgerManager {
             .bonneville_validated_seq
             .store(1, Ordering::Release);
         let flat_retained = if let Some(flat_lock) = &flat {
-            commit_flat_locked(flat_lock, &header, None, &state_map, &store_metrics, true)?.0
+            commit_flat_locked(
+                flat_lock,
+                &header,
+                None,
+                &state_map,
+                &store_metrics,
+                true,
+                0,
+            )?
+            .0
         } else {
             false
         };
@@ -1142,6 +1179,7 @@ impl LedgerManager {
             lcl_seq: 1,
             validated_hash: lcl_hash,
             validated_seq: 1,
+            validated_tip_seq: Arc::new(AtomicU32::new(1)),
             durable_validated_hash: lcl_hash,
             durable_validated_seq: 1,
             amendment_table,
@@ -1505,6 +1543,7 @@ impl LedgerManager {
             lcl_seq: max_seq,
             validated_hash: max_hash,
             validated_seq: max_seq,
+            validated_tip_seq: Arc::new(AtomicU32::new(max_seq)),
             durable_validated_hash: max_hash,
             durable_validated_seq: max_seq,
             amendment_table: amendment_table.clone(),
@@ -1532,6 +1571,12 @@ impl LedgerManager {
         if let Ok(mut cache) = self.verified_sigs.lock() {
             cache.insert(tx_id, rules.fingerprint());
         }
+    }
+
+    pub(crate) fn is_sig_verified(&self, tx_id: &Hash256, rules: &Rules) -> bool {
+        self.verified_sigs
+            .lock()
+            .is_ok_and(|cache| cache.contains(*tx_id, rules.fingerprint()))
     }
 
     fn cache_snapshot(&mut self, hash: Hash256, snap: LedgerSnapshot) {
@@ -2514,6 +2559,12 @@ impl LedgerManager {
                 "cannot replace validated ledger {ledger_seq} with {ledger_hash}"
             )));
         }
+        // Publish the validated sequence floor BEFORE touching Bonneville so any concurrent
+        // off-loop `CloseLedgerJob` sees the new validated tip under the flat-state lock.
+        if ledger_seq > self.validated_seq {
+            self.validated_tip_seq
+                .fetch_max(ledger_seq, Ordering::AcqRel);
+        }
         // If this validated ledger was staged as a same-seq Bonneville fork candidate,
         // install it into Bonneville, check retention, and advance `bonneville_validated_seq`
         // under ONE `flat.lock()` hold so no racing `CloseLedgerJob` can observe the installed
@@ -2541,6 +2592,7 @@ impl LedgerManager {
                     self.deferred_validated_tip = None;
                 }
                 self.validated_seq = ledger_seq;
+                self.validated_tip_seq.store(ledger_seq, Ordering::Release);
                 self.validated_hash = ledger_hash;
             }
         }
@@ -2675,6 +2727,7 @@ impl LedgerManager {
         empty_tx_map.set_immutable();
 
         let flat_retained = if let Some(flat_lock) = &self.flat {
+            let validated_seq = self.validated_seqs.iter().next_back().copied().unwrap_or(0);
             commit_flat_locked(
                 flat_lock,
                 &header,
@@ -2682,6 +2735,7 @@ impl LedgerManager {
                 &state_map,
                 &self.store_metrics,
                 true,
+                validated_seq,
             )?
             .0
         } else {
@@ -2777,6 +2831,7 @@ impl LedgerManager {
             None
         };
 
+        let validated_seq = self.validated_seqs.iter().next_back().copied().unwrap_or(0);
         Ok(PreparedLedgerStore {
             kind: StoreJobKind::Acquired,
             store: Arc::clone(&self.store),
@@ -2790,6 +2845,7 @@ impl LedgerManager {
             needs_write,
             already_validated,
             allow_replace_latest: false,
+            validated_seq,
         })
     }
 
@@ -2825,6 +2881,14 @@ impl LedgerManager {
             }
         }
         Ok(())
+    }
+
+    /// Sets the maximum entries retained in `VerifiedSigCache` (default `16_384` for Mainnet;
+    /// callers in sub-second high-TPS mode can raise this to `131_072`).
+    pub(crate) fn set_verified_sig_cache_cap(&self, cap: usize) {
+        if let Ok(mut cache) = self.verified_sigs.lock() {
+            cache.set_max_entries(cap);
+        }
     }
 
     /// Marks a locally closed ledger as persisted by `ledger-writer`, releasing its
@@ -3175,6 +3239,7 @@ impl LedgerManager {
                 self.store_metrics
                     .bonneville_latest_seq
                     .store(actual_seq, Ordering::Relaxed);
+                self.staged_flat_forks.clear();
                 if let Some(hdr) = actual_hdr {
                     let actual_hash = hdr.hash256();
                     self.lcl_seq = actual_seq;
@@ -3343,9 +3408,19 @@ impl LedgerManager {
         self.tx_sets_cache.get(hash).cloned()
     }
 
-    /// Grafts matching subtrees from our `O(1)` content-addressed `TxSet` node cache
-    /// (indexed from our open-ledger `TxSet` and recently acquired candidate sets) into a
-    /// syncing candidate `TxSet` `SHAMap` so we only fetch missing transactions.
+    /// Resizes (replaces) `tx_set_node_cache` with a new node capacity (e.g. expanded in
+    /// sub-second high-TPS mode while keeping Mainnet's 8,192 default unchanged).
+    pub fn set_tx_set_node_cache_cap(&mut self, cap: usize) {
+        self.tx_set_node_cache = SHAMapNodeCache::new(SHAMapKind::TransactionNoMeta, cap);
+    }
+
+    /// Indexes a single locally admitted transaction leaf into `tx_set_node_cache` so
+    /// `graft_tx_set` can satisfy candidate `TxSet` leaves locally without extra WAN RTTs.
+    pub fn cache_tx_leaf(&mut self, tx_id: Hash256, raw_tx: &[u8]) {
+        let _ = self.tx_set_node_cache.insert_leaf(tx_id.0, raw_tx.to_vec());
+    }
+
+    /// Grafts any matching cached `TxSet` subtrees or leaves into `target`.
     pub fn graft_tx_set(&self, target: &mut SHAMap) -> usize {
         target.graft_from_cache(&self.tx_set_node_cache)
     }
@@ -3479,6 +3554,7 @@ impl LedgerManager {
         self.validated_ranges.clear();
         self.validated_hashes.clear();
         self.validated_seq = 0;
+        self.validated_tip_seq.store(0, Ordering::Release);
         self.validated_hash = Hash256::ZERO;
         if let Some(flat_lock) = &self.flat {
             if let Ok(_flat) = flat_lock.lock() {
@@ -4063,7 +4139,8 @@ mod h8_tests {
                 Some(&parent_pruned),
                 &child_full,
                 &metrics,
-                false
+                false,
+                0,
             )
             .unwrap()
             .0
@@ -4094,7 +4171,8 @@ mod h8_tests {
             Some(&child_full),
             &bad_pruned,
             &metrics,
-            false
+            false,
+            0,
         )
         .is_err());
 

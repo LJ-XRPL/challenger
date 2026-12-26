@@ -805,7 +805,10 @@ impl ProtoMessage for TMTransaction {
 }
 
 /// Maximum decompressed size accepted for a zstd-compressed `TMTransactions` payload (2 MiB).
+/// Senders cap raw batches at 1 MiB, so 2 MiB leaves 2x headroom while bounding CPU/RAM amplification.
 const MAX_ZSTD_TX_BATCH_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum zstd sliding window log (`2^21 = 2 MiB`) permitted for `TMTransactions` decompression.
+const MAX_ZSTD_TX_WINDOW_LOG: u32 = 21;
 
 /// Batched transaction relay (`mtTRANSACTIONS = 64`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -899,11 +902,13 @@ impl TMTransactions {
                                 "invalid zstd TMTransactions payload: {e}"
                             ))
                         })?;
-                    decoder.window_log_max(21).map_err(|e| {
-                        OverlayError::Protobuf(format!(
-                            "failed to configure zstd window_log_max: {e}"
-                        ))
-                    })?;
+                    decoder
+                        .window_log_max(MAX_ZSTD_TX_WINDOW_LOG)
+                        .map_err(|e| {
+                            OverlayError::Protobuf(format!(
+                                "failed to configure zstd window_log_max: {e}"
+                            ))
+                        })?;
                     let mut decompressed = Vec::new();
                     decoder
                         .take(MAX_ZSTD_TX_BATCH_BYTES as u64 + 1)
@@ -3218,6 +3223,16 @@ mod repeated_cap_tests {
         unknown_then_2.write_bytes(9, &vec![0xAA; 1024]);
         unknown_then_2.write_bytes(2, &compressed_inner);
         assert!(TMTransactions::decode_proto_with_options(&unknown_then_2.into_bytes(), true).is_err());
+
+        // Unknown inner fields inside zstd payload must be rejected cleanly (anti-CPU-amplification).
+        let mut unknown_inner = ProtoWriter::new();
+        unknown_inner.write_bytes(9, &vec![0x42; 1024]);
+        let unknown_zstd = zstd::bulk::compress(&unknown_inner.into_bytes(), 1).unwrap();
+        let mut unknown_writer = ProtoWriter::new();
+        unknown_writer.write_bytes(2, &unknown_zstd);
+        assert!(
+            TMTransactions::decode_proto_with_options(&unknown_writer.into_bytes(), true).is_err()
+        );
 
         let mut field2_then_unknown = ProtoWriter::new();
         field2_then_unknown.write_bytes(2, &compressed_inner);

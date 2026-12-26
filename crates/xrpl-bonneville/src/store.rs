@@ -1734,6 +1734,26 @@ impl FlatState {
                         loc.off()
                     )));
                 }
+                if loc.seg() > cut_seg {
+                    // Compaction can relocate surviving leaves into a newer segment whose ID
+                    // is above `cut_seg` (while the active segment remains `cut_seg`).
+                    // Verify that segment actually exists and bounds the leaf offset.
+                    let Some(seg) = self.log.seg(loc.seg()) else {
+                        return Err(FlatStateError::corrupt(format!(
+                            "surviving leaf loc ({}, {}) references missing segment",
+                            loc.seg(),
+                            loc.off()
+                        )));
+                    };
+                    if loc.off() >= seg.len {
+                        return Err(FlatStateError::corrupt(format!(
+                            "surviving leaf loc ({}, {}) exceeds segment len {}",
+                            loc.seg(),
+                            loc.off(),
+                            seg.len
+                        )));
+                    }
+                }
             }
             let size = match loc.len_hint() {
                 Some(n) => n as u64,
@@ -1832,6 +1852,9 @@ impl FlatState {
             }
         }
         if let Some((cut_seg, cut_off)) = cut {
+            // Only unlink `cut_seg` (if truncated down to its header) and any higher-numbered
+            // segments that actually contain rolled-back ledger ranges. Segments above `cut_seg`
+            // created by background compaction carry surviving relocated leaves and MUST stay.
             let mut remove_ids: Vec<u32> = rolled_back_segs.iter().copied().collect();
             remove_ids.sort_unstable();
             for id in remove_ids {
@@ -1849,17 +1872,20 @@ impl FlatState {
                 }
             }
             // Refresh exact live_bytes on surviving segments and restore `active` to `cut_seg`
-            // (or 0 if `cut_seg` was unlinked or staged replacement failed, so the next write
-            // rolls a fresh segment rather than appending onto a compacted output segment).
+            // if it survived intact (or 0 if `cut_seg` was unlinked or staged replacement failed,
+            // so the next write rolls a fresh segment rather than appending onto a compacted output segment).
             for id in self.log.ids() {
                 if let Some(seg) = self.log.seg_mut(id) {
                     seg.live_bytes = live_by_seg.get(&id).copied().unwrap_or(0);
                 }
             }
-            self.log.active = if staged_install_failed || cut_off == crate::log::SEG_HEADER_LEN {
-                0
-            } else {
+            self.log.active = if !staged_install_failed
+                && cut_off > crate::log::SEG_HEADER_LEN
+                && self.log.seg(cut_seg).is_some()
+            {
                 cut_seg
+            } else {
+                0
             };
             self.log.replace_cache();
         }
@@ -1932,6 +1958,220 @@ impl FlatState {
         self.apply_ledger_core(seq, changes, true, Some(expected_root), |_| {
             Ok(header_raw.to_vec())
         })
+    }
+
+    /// Returns `true` if `rollback_to_seq(target_seq, _)` is currently eligible
+    /// (no active compaction/relocation state and `target_seq` is retained below `latest_seq`).
+    #[must_use]
+    pub fn can_rollback_to_seq(&self, target_seq: u32) -> bool {
+        if self.compaction_commit_in_flight.load(Ordering::Acquire)
+            || !self.pending_undo_remap.is_empty()
+            || self.pending_ranges_stale
+        {
+            return false;
+        }
+        target_seq > 0 && target_seq < self.latest_seq() && self.version(target_seq).is_some()
+    }
+
+    /// Rolls back speculative unvalidated ledgers above retained `target_seq` and replaces
+    /// `target_seq` with the state produced by applying `changes_from_current` to the current
+    /// latest ledger tip.
+    ///
+    /// Pre-validates the merged state root via [`FlatState::preview_root_at`] against the
+    /// header's `account_hash` before mutating disk or rolling back, so a mismatched delta
+    /// never truncates retained state.
+    pub fn rollback_and_replace_ledger(
+        &mut self,
+        target_seq: u32,
+        header_raw: &[u8],
+        changes_from_current: &[(Key, Option<Vec<u8>>)],
+    ) -> Result<Hash, FlatStateError> {
+        let expected_root = check_header(target_seq, header_raw)?;
+        let latest_seq = self.latest_seq();
+        if target_seq == latest_seq {
+            return self.replace_latest_ledger(target_seq, header_raw, changes_from_current);
+        }
+        if target_seq == 0 || target_seq > latest_seq {
+            return Err(FlatStateError::invalid(format!(
+                "rollback_and_replace_ledger target seq {target_seq} is not below latest seq {latest_seq}"
+            )));
+        }
+        let Some((target_root, target_root_hash)) =
+            self.version(target_seq).map(|v| (v.root, v.root_hash))
+        else {
+            return Err(FlatStateError::invalid(format!(
+                "rollback_and_replace_ledger target seq {target_seq} is not retained in Bonneville"
+            )));
+        };
+        let latest_root = self.current_root();
+
+        let mut merged: std::collections::BTreeMap<Key, Option<Vec<u8>>> =
+            std::collections::BTreeMap::new();
+        for (k, v) in changes_from_current {
+            if merged.insert(*k, v.clone()).is_some() {
+                return Err(FlatStateError::invalid("duplicate key in ledger changes"));
+            }
+        }
+
+        fn collect_latest_values(
+            st: &FlatState,
+            slot: Slot,
+            out: &mut std::collections::BTreeMap<Key, Option<Vec<u8>>>,
+        ) -> Result<(), FlatStateError> {
+            match slot {
+                Slot::Empty => Ok(()),
+                Slot::Leaf(l) => {
+                    let rec = st.log.read(st.arena.leaf_loc(l))?;
+                    if rec.is_tombstone() {
+                        return Err(FlatStateError::corrupt("tree leaf points at a tombstone"));
+                    }
+                    out.entry(rec.key).or_insert_with(|| Some(rec.into_blob()));
+                    Ok(())
+                }
+                Slot::Inner(n) => {
+                    let mut stack = vec![n];
+                    while let Some(cur) = stack.pop() {
+                        for child in st.arena.inner(cur).expand() {
+                            match child {
+                                Slot::Empty => {}
+                                Slot::Leaf(l) => {
+                                    let rec = st.log.read(st.arena.leaf_loc(l))?;
+                                    if rec.is_tombstone() {
+                                        return Err(FlatStateError::corrupt(
+                                            "tree leaf points at a tombstone",
+                                        ));
+                                    }
+                                    out.entry(rec.key).or_insert_with(|| Some(rec.into_blob()));
+                                }
+                                Slot::Inner(c) => stack.push(c),
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+            }
+        }
+
+        fn collect_target_deletes(
+            st: &FlatState,
+            slot: Slot,
+            out: &mut std::collections::BTreeMap<Key, Option<Vec<u8>>>,
+        ) -> Result<(), FlatStateError> {
+            match slot {
+                Slot::Empty => Ok(()),
+                Slot::Leaf(l) => {
+                    let rec = st.log.read(st.arena.leaf_loc(l))?;
+                    if rec.is_tombstone() {
+                        return Err(FlatStateError::corrupt("tree leaf points at a tombstone"));
+                    }
+                    out.entry(rec.key).or_insert(None);
+                    Ok(())
+                }
+                Slot::Inner(n) => {
+                    let mut stack = vec![n];
+                    while let Some(cur) = stack.pop() {
+                        for child in st.arena.inner(cur).expand() {
+                            match child {
+                                Slot::Empty => {}
+                                Slot::Leaf(l) => {
+                                    let rec = st.log.read(st.arena.leaf_loc(l))?;
+                                    if rec.is_tombstone() {
+                                        return Err(FlatStateError::corrupt(
+                                            "tree leaf points at a tombstone",
+                                        ));
+                                    }
+                                    out.entry(rec.key).or_insert(None);
+                                }
+                                Slot::Inner(c) => stack.push(c),
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+            }
+        }
+
+        fn diff_slots(
+            st: &FlatState,
+            target_slot: Slot,
+            latest_slot: Slot,
+            out: &mut std::collections::BTreeMap<Key, Option<Vec<u8>>>,
+        ) -> Result<(), FlatStateError> {
+            match (target_slot, latest_slot) {
+                (Slot::Empty, Slot::Empty) => Ok(()),
+                (Slot::Inner(a), Slot::Inner(b))
+                    if a == b || st.arena.inner(a).hash() == st.arena.inner(b).hash() =>
+                {
+                    Ok(())
+                }
+                (Slot::Leaf(a), Slot::Leaf(b))
+                    if a == b || st.arena.leaf_hash(a) == st.arena.leaf_hash(b) =>
+                {
+                    Ok(())
+                }
+                (Slot::Empty, b) => collect_latest_values(st, b, out),
+                (a, Slot::Empty) => collect_target_deletes(st, a, out),
+                (Slot::Leaf(a), Slot::Leaf(b)) => {
+                    let rec_b = st.log.read(st.arena.leaf_loc(b))?;
+                    if rec_b.is_tombstone() {
+                        return Err(FlatStateError::corrupt("tree leaf points at a tombstone"));
+                    }
+                    let key_b = rec_b.key;
+                    out.entry(key_b).or_insert_with(|| Some(rec_b.into_blob()));
+                    let rec_a = st.log.read(st.arena.leaf_loc(a))?;
+                    if rec_a.is_tombstone() {
+                        return Err(FlatStateError::corrupt("tree leaf points at a tombstone"));
+                    }
+                    if rec_a.key != key_b {
+                        out.entry(rec_a.key).or_insert(None);
+                    }
+                    Ok(())
+                }
+                (Slot::Inner(a), Slot::Inner(b)) => {
+                    let ca = st.arena.inner(a).expand();
+                    let cb = st.arena.inner(b).expand();
+                    for i in 0..16 {
+                        diff_slots(st, ca[i], cb[i], out)?;
+                    }
+                    Ok(())
+                }
+                (Slot::Inner(a), Slot::Leaf(b)) => {
+                    collect_latest_values(st, Slot::Leaf(b), out)?;
+                    collect_target_deletes(st, Slot::Inner(a), out)
+                }
+                (Slot::Leaf(a), Slot::Inner(b)) => {
+                    collect_latest_values(st, Slot::Inner(b), out)?;
+                    collect_target_deletes(st, Slot::Leaf(a), out)
+                }
+            }
+        }
+
+        let target_slot = if target_root == NIL {
+            Slot::Empty
+        } else {
+            Slot::Inner(target_root)
+        };
+        let latest_slot = if latest_root == NIL {
+            Slot::Empty
+        } else {
+            Slot::Inner(latest_root)
+        };
+        diff_slots(self, target_slot, latest_slot, &mut merged)?;
+        let merged_vec: Vec<(Key, Option<Vec<u8>>)> = merged.into_iter().collect();
+
+        // Always run preview_root_at before rollback so invalid blobs or duplicate keys
+        // are rejected even for unrecognized/empty headers.
+        let preview = self.preview_root_at(target_seq, &merged_vec)?;
+        if let Some(expected) = expected_root {
+            if preview != Some(expected) {
+                return Err(FlatStateError::invalid(format!(
+                    "rollback_and_replace_ledger preview root mismatch for seq {target_seq}"
+                )));
+            }
+        }
+
+        self.rollback_to_seq(target_seq, target_root_hash)?;
+        self.replace_latest_ledger(target_seq, header_raw, &merged_vec)
     }
 
     fn apply_ledger_core<F>(
@@ -4084,6 +4324,103 @@ mod tests {
     }
 
     #[test]
+    fn rollback_and_replace_ledger_switches_lower_seq_fork_and_rejects_bad_root() {
+        let dir = std::env::temp_dir().join(format!(
+            "bonneville_rollback_replace_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut cfg = FlatStateConfig::new(&dir);
+        cfg.retention = 32;
+        cfg.hash_index = HashIndexMode::Full;
+        cfg.checkpoint_every = 0;
+
+        let mut st = FlatState::create(cfg.clone()).unwrap();
+        let k1 = [0x11u8; 32];
+        let k2 = [0x22u8; 32];
+        let k3 = [0x33u8; 32];
+        let k4 = [0x44u8; 32];
+        let k5 = [0x55u8; 32];
+
+        st.apply_ledger(
+            1,
+            &[],
+            &[(k1, Some(vec![0x01; 48])), (k2, Some(vec![0x02; 48]))],
+        )
+        .unwrap();
+        st.apply_ledger(2, &[], &[(k3, Some(vec![0x03; 48]))])
+            .unwrap();
+        // Speculative branch: 3 -> 4 -> 5
+        st.apply_ledger(
+            3,
+            &[],
+            &[(k1, Some(vec![0x31; 48])), (k4, Some(vec![0x34; 48]))],
+        )
+        .unwrap();
+        st.apply_ledger(
+            4,
+            &[],
+            &[(k2, Some(vec![0x42; 48])), (k5, Some(vec![0x45; 48]))],
+        )
+        .unwrap();
+        let root_5 = st
+            .apply_ledger(5, &[], &[(k3, None), (k4, Some(vec![0x54; 48]))])
+            .unwrap();
+
+        // Build target alternate ledger 3_alt in a SHAMap:
+        // - k1 = 0x91 (differs from both 3_old and 5)
+        // - k2 = 0x42 (equals 5, differs from 3_old!)
+        // - k3 = absent (equals 5, differs from 3_old!)
+        // - k4 = absent (differs from 5)
+        // - k5 = 0x45 (equals 5, absent in 3_old!)
+        let mut alt = xrpl_shamap::SHAMap::new(xrpl_shamap::SHAMapKind::State);
+        alt.insert(k1, vec![0x91; 48]).unwrap();
+        alt.insert(k2, vec![0x42; 48]).unwrap();
+        alt.insert(k5, vec![0x45; 48]).unwrap();
+        alt.set_immutable();
+        let alt_root = alt.root_hash();
+
+        // Compute delta from current tip (seq 5) to alt (seq 3_alt), just like commit_flat_locked.
+        let changes_from_5 = st.diff_to_shamap(&alt).unwrap();
+
+        // Construct a 118-byte raw XRPL header with seq=3 and WRONG account_hash first.
+        let mut bad_hdr = vec![0u8; 118];
+        bad_hdr[0..4].copy_from_slice(&3u32.to_be_bytes());
+        bad_hdr[76..108].copy_from_slice(&[0xFFu8; 32]);
+        assert!(st
+            .rollback_and_replace_ledger(3, &bad_hdr, &changes_from_5)
+            .is_err());
+        // Must NOT have rolled back on root mismatch!
+        assert_eq!(st.latest_seq(), 5);
+        assert_eq!(st.root_hash(), root_5);
+
+        // Now pass the valid header for 3_alt.
+        let mut good_hdr = vec![0u8; 118];
+        good_hdr[0..4].copy_from_slice(&3u32.to_be_bytes());
+        good_hdr[76..108].copy_from_slice(&alt_root);
+        let installed_root = st
+            .rollback_and_replace_ledger(3, &good_hdr, &changes_from_5)
+            .unwrap();
+        assert_eq!(installed_root, alt_root);
+        assert_eq!(st.latest_seq(), 3);
+        assert_eq!(st.root_hash(), alt_root);
+        assert_eq!(st.get(&k1).unwrap().as_deref(), Some(&[0x91u8; 48][..]));
+        assert_eq!(st.get(&k2).unwrap().as_deref(), Some(&[0x42u8; 48][..]));
+        assert_eq!(st.get(&k3).unwrap(), None);
+        assert_eq!(st.get(&k4).unwrap(), None);
+        assert_eq!(st.get(&k5).unwrap().as_deref(), Some(&[0x45u8; 48][..]));
+        st.verify_all().unwrap();
+
+        drop(st);
+        let reopened = FlatState::open(cfg).unwrap();
+        reopened.verify_all().unwrap();
+        assert_eq!(reopened.latest_seq(), 3);
+        assert_eq!(reopened.root_hash(), alt_root);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn rollback_to_seq_preserves_compacted_output_segments_when_active_kept() {
         let dir = std::env::temp_dir().join(format!(
             "bonneville_rollback_after_compact_{}",
@@ -4202,6 +4539,130 @@ mod tests {
             Some(&[0xE1u8; 512][..])
         );
         reopened.verify_all().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_after_compaction_preserves_relocated_leaves_and_recovers() {
+        let dir = std::env::temp_dir().join(format!(
+            "bonneville-rollback-after-compaction-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = FlatStateConfig::new(&dir);
+        cfg.segment_bytes = 6144;
+        cfg.retention = 16;
+        cfg.checkpoint_every = 100;
+        cfg.sync = SyncMode::PerLedger;
+
+        let mut st = FlatState::create(cfg.clone()).unwrap();
+
+        // Populate enough keys/overwrites across multiple small segments so sealed segments
+        // exist alongside an active segment that still has room (`include_active_segment: false`).
+        let keys: Vec<[u8; 32]> = (1u8..=24)
+            .map(|b| {
+                let mut k = [0u8; 32];
+                k[0] = b;
+                k
+            })
+            .collect();
+        for seq in 1u32..=10 {
+            let changes: Vec<([u8; 32], Option<Vec<u8>>)> = keys
+                .iter()
+                .enumerate()
+                .map(|(i, &k)| (k, Some(vec![(seq as u8).wrapping_add(i as u8); 128])))
+                .collect();
+            st.apply_ledger(seq, &[], &changes).unwrap();
+        }
+        let seq_10_root = st.root_hash();
+        let active_before = st.log.active;
+        assert!(active_before > 1);
+
+        // Run production-style compaction (`include_active_segment: false`): older sealed
+        // segments are compacted into a higher-numbered segment (> active_before) while
+        // active_before remains the active append segment!
+        let job = st
+            .begin_compaction(crate::CompactOptions {
+                force_all: false,
+                min_dead_ratio: 0.0,
+                min_reclaim_bytes: 0,
+                include_active_segment: false,
+                ..crate::CompactOptions::default()
+            })
+            .unwrap()
+            .expect("compaction job should be prepared across sealed segments");
+        let output = job.execute().unwrap();
+        let pending = st.prepare_compaction_commit(output).unwrap();
+        pending.write_checkpoint_tmp().unwrap();
+        let stats = st.finalize_compaction_commit(pending).unwrap();
+        assert!(stats.records_moved > 0);
+        assert_eq!(st.log.active, active_before);
+
+        // Confirm at least one surviving leaf now sits in a compacted segment > active_before.
+        let mut max_leaf_seg = 0u32;
+        st.arena
+            .for_each_leaf(|l| max_leaf_seg = max_leaf_seg.max(st.arena.leaf_loc(l).seg()));
+        assert!(
+            max_leaf_seg > active_before,
+            "expected compacted leaves in seg > active ({active_before}), got max_leaf_seg={max_leaf_seg}"
+        );
+
+        // Apply two speculative ledgers (11 with an overwrite, 12 with a deletion) into active_before.
+        st.apply_ledger(11, &[], &[(keys[0], Some(vec![0xE1; 128]))])
+            .unwrap();
+        st.apply_ledger(12, &[], &[(keys[1], None)]).unwrap();
+        assert_eq!(
+            st.log.active, active_before,
+            "ledgers 11-12 must stay in active_before so cut_seg < max_leaf_seg"
+        );
+
+        // Roll back to seq 10 — previously failed with "surviving leaf loc ... falls inside
+        // rollback cut" because compacted leaves lived in seg > cut_seg (active_before).
+        let rolled = st.rollback_to_seq(10, seq_10_root).unwrap();
+        assert_eq!(rolled, 2);
+        assert_eq!(st.latest_seq(), 10);
+        assert_eq!(st.root_hash(), seq_10_root);
+        assert!(st.get(&keys[1]).unwrap().is_some());
+        st.verify_all().unwrap();
+
+        // Apply an alternate seq 11' and simulate a CRASH (drop WITHOUT close()) so reopen
+        // must replay seq 11' from the checkpoint at seq 10!
+        let alt_11_root = st
+            .apply_ledger(11, &[], &[(keys[0], Some(vec![0xF1; 128]))])
+            .unwrap();
+        assert_eq!(
+            st.get(&keys[0]).unwrap().as_deref(),
+            Some(&[0xF1u8; 128][..])
+        );
+        st.verify_all().unwrap();
+        drop(st);
+
+        let mut reopened = FlatState::open(cfg.clone()).unwrap();
+        assert_eq!(reopened.recovery_report().replayed_ledgers, 1);
+        reopened.verify_all().unwrap();
+        assert_eq!(reopened.latest_seq(), 11);
+        assert_eq!(reopened.root_hash(), alt_11_root);
+        assert_eq!(
+            reopened.get(&keys[0]).unwrap().as_deref(),
+            Some(&[0xF1u8; 128][..])
+        );
+        assert!(reopened.get(&keys[1]).unwrap().is_some());
+
+        // Advance past seq 12 and verify full log-rebuild recovery when checkpoint is missing.
+        reopened
+            .apply_ledger(12, &[], &[(keys[2], Some(vec![0xF2; 128]))])
+            .unwrap();
+        let final_root = reopened
+            .apply_ledger(13, &[], &[(keys[3], Some(vec![0xF3; 128]))])
+            .unwrap();
+        reopened.close().unwrap();
+        let _ = std::fs::remove_file(dir.join(CHECKPOINT_FILE));
+        let rebuilt = FlatState::open(cfg).unwrap();
+        assert!(rebuilt.recovery_report().rebuilt_from_log);
+        rebuilt.verify_all().unwrap();
+        assert_eq!(rebuilt.latest_seq(), 13);
+        assert_eq!(rebuilt.root_hash(), final_root);
+        assert!(rebuilt.get(&keys[1]).unwrap().is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

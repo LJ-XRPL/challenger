@@ -131,6 +131,7 @@ pub(crate) struct CloseLedgerJob {
     parent_snap: Option<LedgerSnapshot>,
     flat_snap: Option<Arc<StateSnapshot>>,
     flat: Option<Arc<Mutex<FlatState>>>,
+    validated_tip_seq: Arc<AtomicU32>,
     store_metrics: Arc<StorageMetrics>,
     verified_sigs: Arc<Mutex<VerifiedSigCache>>,
     amendment_table: AmendmentTable,
@@ -168,6 +169,7 @@ impl CloseLedgerJob {
             parent_snap: parent_snap_opt,
             flat_snap: flat_snap_opt,
             flat,
+            validated_tip_seq,
             store_metrics,
             verified_sigs,
             amendment_table,
@@ -181,9 +183,9 @@ impl CloseLedgerJob {
             const PARALLEL_PREVERIFY_THRESHOLD: usize = 8;
             const PARALLEL_BLOCK_STM_THRESHOLD: usize = 12;
             const PARALLEL_ENCODE_THRESHOLD: usize = 16;
-            const BLOCK_STM_WINDOW_SIZE: usize = 256;
-            const BLOCK_STM_MIN_WAVE_SIZE: usize = 8;
-            const BLOCK_STM_MAX_WAVES: usize = 12;
+            const BLOCK_STM_WINDOW_SIZE: usize = 1_024;
+            const BLOCK_STM_MIN_WAVE_SIZE: usize = 4;
+            const BLOCK_STM_MAX_WAVES: usize = 24;
 
             update_skip_list(&mut view, &req.parent_header)
                 .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
@@ -301,16 +303,15 @@ impl CloseLedgerJob {
                 if let Some(d) = tx_obj.get_account(&sf::DESTINATION) {
                     push(d);
                 }
-                for field in [
-                    &sf::TAKER_PAYS,
-                    &sf::TAKER_GETS,
-                    &sf::LIMIT_AMOUNT,
-                    &sf::AMOUNT,
-                ] {
-                    if let Some(xrpl_codec::STAmount::Iou { issuer, .. }) = tx_obj.get_amount(field)
-                    {
-                        push(issuer);
-                    }
+                // Keep IOU Payment issuer as a conservative pre-scheduler hint, but treat
+                // OfferCreate (`TAKER_PAYS`/`TAKER_GETS`) and TrustSet (`LIMIT_AMOUNT`)
+                // issuers as read-only so non-crossing DEX offers & trustlines execute in
+                // parallel within the same wave (exact `read_keys`/`succ_ranges` validation
+                // still guarantees deterministic conflict detection).
+                if let Some(xrpl_codec::STAmount::Iou { issuer, .. }) =
+                    tx_obj.get_amount(&sf::AMOUNT)
+                {
+                    push(issuer);
                 }
                 (out, len)
             }
@@ -922,7 +923,8 @@ impl CloseLedgerJob {
                     })?;
                     let validated_seq = store_metrics
                         .bonneville_validated_seq
-                        .load(Ordering::Acquire);
+                        .load(Ordering::Acquire)
+                        .max(validated_tip_seq.load(Ordering::Acquire));
                     let header = if flat.latest_seq() == req.parent_header.ledger_seq
                         && flat.root_hash() == req.parent_header.account_hash
                     {
@@ -1138,6 +1140,7 @@ impl LedgerManager {
             parent_snap,
             flat_snap,
             flat: self.flat.as_ref().map(Arc::clone),
+            validated_tip_seq: Arc::clone(&self.validated_tip_seq),
             store_metrics: Arc::clone(&self.store_metrics),
             verified_sigs: Arc::clone(&self.verified_sigs),
             amendment_table: self.amendment_table.clone(),
@@ -1193,6 +1196,7 @@ impl LedgerManager {
                         needs_write: true,
                         already_validated: false,
                         allow_replace_latest: false,
+                        validated_seq: self.validated_seqs.iter().next_back().copied().unwrap_or(0),
                     })
                 } else {
                     None
@@ -1224,6 +1228,7 @@ impl LedgerManager {
                         needs_write: true,
                         already_validated: false,
                         allow_replace_latest: !self.validated_seqs.contains(&closed_seq),
+                        validated_seq: self.validated_seqs.iter().next_back().copied().unwrap_or(0),
                     })
                 } else {
                     None
@@ -1231,13 +1236,17 @@ impl LedgerManager {
             }
         };
 
+        let conflicts_validated = self.validated_seqs.contains(&closed_seq)
+            && self.seq_to_hash.get(&closed_seq) != Some(&closed_hash);
         if !self.validated_seqs.contains(&closed_seq) {
             self.seq_to_hash.insert(closed_seq, closed_hash);
         }
-        self.lcl_hash = closed_hash;
-        self.lcl_seq = closed_seq;
-        // A `SetFee` applied in this ledger takes effect for the next open/closing view.
-        self.fees = new_fees;
+        if !conflicts_validated {
+            self.lcl_hash = closed_hash;
+            self.lcl_seq = closed_seq;
+            // A `SetFee` applied in this ledger takes effect for the next open/closing view.
+            self.fees = new_fees;
+        }
 
         Ok((
             CloseLedgerResult {

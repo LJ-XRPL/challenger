@@ -69,7 +69,9 @@ pub struct CloseLedgerRequest {
     pub tx_set: TxSet,
     /// Deterministically sorted transaction list (`CanonicalTXSet` salted order).
     pub ordered_txs: Vec<OrderedTx>,
-    /// Effective ledger close time (Ripple seconds). If `!close_time_agreed`, equals `parent_close_time + 1`.
+    /// Effective ledger close time (Ripple seconds). When `!close_time_agreed`, equals
+    /// `parent_close_time + 1` in standard `rippled` mode, or `parent_close_time` when
+    /// `allow_subsecond_validation_signing_time` is enabled.
     pub close_time: u32,
     /// Whether close-time consensus succeeded (`false` sets `LCF_NO_CONSENSUS_TIME`).
     pub close_time_agreed: bool,

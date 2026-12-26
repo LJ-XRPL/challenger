@@ -834,10 +834,26 @@ struct PeerControlLimiter {
     transaction_window: Option<(Instant, u32, usize)>,
     transactions_window: Option<(Instant, u32, usize)>,
     tx_admit_window: Option<(Instant, u32)>,
+    max_tx_admit_per_sec: u32,
     consensus_dedup: ConsensusDedupCache,
 }
 
 impl PeerControlLimiter {
+    fn with_max_tx_admit_per_sec(max_tx_admit_per_sec: u32) -> Self {
+        Self {
+            max_tx_admit_per_sec,
+            ..Self::default()
+        }
+    }
+
+    fn effective_max_tx_admit(&self) -> u32 {
+        if self.max_tx_admit_per_sec == 0 {
+            DEFAULT_MAX_TX_ADMIT_PER_SEC
+        } else {
+            self.max_tx_admit_per_sec
+        }
+    }
+
     fn check(slot: &mut Option<(Instant, u32)>, max_per_window: u32, window: Duration) -> bool {
         let now = Instant::now();
         match slot {
@@ -1008,40 +1024,51 @@ impl PeerControlLimiter {
         )
     }
 
+    fn transactions_max_bytes(&self) -> usize {
+        if self.effective_max_tx_admit() > DEFAULT_MAX_TX_ADMIT_PER_SEC {
+            32 * 1024 * 1024
+        } else {
+            16 * 1024 * 1024
+        }
+    }
+
     fn allow_transactions(&mut self, bytes: usize) -> bool {
+        let high_tps = self.effective_max_tx_admit() > DEFAULT_MAX_TX_ADMIT_PER_SEC;
+        let max_frames = if high_tps { 512 } else { 128 };
+        let max_bytes = self.transactions_max_bytes();
         Self::check_frames_and_bytes(
             &mut self.transactions_window,
             bytes,
-            128,
-            16 * 1024 * 1024,
+            max_frames,
+            max_bytes,
             Duration::from_secs(1),
         )
     }
 
     fn charge_transactions_extra_bytes(&mut self, extra_bytes: usize) -> bool {
-        const MAX_BYTES: usize = 16 * 1024 * 1024;
         if extra_bytes == 0 {
             return true;
         }
+        let max_bytes = self.transactions_max_bytes();
         let now = Instant::now();
         match &mut self.transactions_window {
             Some((start, _frames, total_bytes))
                 if now.duration_since(*start) < Duration::from_secs(1) =>
             {
                 let next = total_bytes.saturating_add(extra_bytes);
-                if next > MAX_BYTES {
-                    // Saturate the window byte budget so subsequent compressed frames in this
-                    // window are rejected pre-decode by `allow_transactions` instead of
-                    // repeatedly decompressing and failing post-decode.
-                    *total_bytes = MAX_BYTES;
+                if next > max_bytes {
+                    // Saturate the window byte budget (never lowering an already-higher total)
+                    // so subsequent compressed frames in this window are rejected pre-decode by
+                    // `allow_transactions` instead of repeatedly decompressing and failing.
+                    *total_bytes = (*total_bytes).max(max_bytes);
                     return false;
                 }
                 *total_bytes = next;
                 true
             }
             _ => {
-                if extra_bytes > MAX_BYTES {
-                    self.transactions_window = Some((now, 1, MAX_BYTES));
+                if extra_bytes > max_bytes {
+                    self.transactions_window = Some((now, 1, max_bytes));
                     return false;
                 }
                 self.transactions_window = Some((now, 1, extra_bytes));
@@ -1051,13 +1078,13 @@ impl PeerControlLimiter {
     }
 
     fn take_tx_admit_budget(&mut self, requested: usize) -> usize {
-        const MAX_TX_ADMIT_PER_SEC: u32 = 2_048;
+        let max_per_sec = self.effective_max_tx_admit();
         let now = Instant::now();
         let (start, count) = match self.tx_admit_window {
             Some((s, c)) if now.duration_since(s) < Duration::from_secs(1) => (s, c),
             _ => (now, 0),
         };
-        let granted = requested.min(MAX_TX_ADMIT_PER_SEC.saturating_sub(count) as usize);
+        let granted = requested.min(max_per_sec.saturating_sub(count) as usize);
         self.tx_admit_window = Some((start, count.saturating_add(granted as u32)));
         granted
     }
@@ -1071,10 +1098,16 @@ impl PeerControlLimiter {
     }
 }
 
-/// Maximum transactions coalesced into a single outbound `TMTransactions` wire frame.
+/// Default per-peer inbound transaction admission cap per second (`2_048` tx/s).
+pub const DEFAULT_MAX_TX_ADMIT_PER_SEC: u32 = 2_048;
+/// Maximum transactions coalesced into a single outbound `TMTransactions` wire frame (Mainnet default).
 const MAX_OUTBOUND_TX_BATCH_COUNT: usize = 64;
-/// Maximum raw transaction payload bytes coalesced into a single outbound `TMTransactions` frame.
+/// Maximum raw transaction payload bytes coalesced into a single outbound `TMTransactions` frame (Mainnet default).
 const MAX_OUTBOUND_TX_BATCH_BYTES: usize = 256 * 1024;
+/// High-TPS sub-second outbound `TMTransactions` batch count cap.
+const HIGH_TPS_OUTBOUND_TX_BATCH_COUNT: usize = 256;
+/// High-TPS sub-second outbound `TMTransactions` batch byte cap (`1 MiB` raw; ~200 KiB with `txzstd=1`).
+const HIGH_TPS_OUTBOUND_TX_BATCH_BYTES: usize = 1024 * 1024;
 /// Default micro-linger window for coalescing outbound `TMTransaction` relays into `TMTransactions`.
 pub const DEFAULT_TX_BATCH_LINGER: Duration = Duration::from_millis(5);
 
@@ -1100,6 +1133,10 @@ const TXRR2_PULL_BUCKET_RATE_BYTES_PER_SEC: f64 = (1024 * 1024) as f64;
 const TXRR2_HAVE_SHORT_IDS_BURST: f64 = 1_024.0;
 /// Per-peer inbound `TMHaveShortTxs` short-ID pull sustained rate (`1024` IDs/sec).
 const TXRR2_HAVE_SHORT_IDS_RATE_PER_SEC: f64 = 1_024.0;
+/// High-TPS sub-second `txrr2=1` pull response burst/rate (`16 MiB`, `16 MiB/s`).
+const HIGH_TPS_TXRR2_PULL_BUCKET_BYTES: f64 = (16 * 1024 * 1024) as f64;
+/// High-TPS sub-second `txrr2=1` inbound short-ID pull burst/rate (`16_384` IDs/sec).
+const HIGH_TPS_TXRR2_HAVE_SHORT_IDS: f64 = 16_384.0;
 /// Maximum in-flight pull short IDs tracked per peer to dedup concurrent announcements.
 const TXRR2_INFLIGHT_PULL_CAP: usize = 1_024;
 /// Expiration window for in-flight pull short IDs.
@@ -1440,19 +1477,41 @@ struct Txrr2ReaderState {
 }
 
 impl Txrr2ReaderState {
+    #[cfg(test)]
     fn new(shared: Arc<Txrr2PeerState>) -> Self {
-        Self {
-            shared,
-            pull_bucket: Txrr2PullBucket::new(
+        Self::new_with_high_tps(shared, false)
+    }
+
+    fn new_with_high_tps(shared: Arc<Txrr2PeerState>, high_tps: bool) -> Self {
+        let (pull_burst, pull_rate) = if high_tps {
+            (
+                HIGH_TPS_TXRR2_PULL_BUCKET_BYTES,
+                HIGH_TPS_TXRR2_PULL_BUCKET_BYTES,
+            )
+        } else {
+            (
                 TXRR2_PULL_BUCKET_BURST_BYTES,
                 TXRR2_PULL_BUCKET_RATE_BYTES_PER_SEC,
-            ),
-            have_short_ids_bucket: Txrr2PullBucket::new(
+            )
+        };
+        let (have_burst, have_rate) = if high_tps {
+            (HIGH_TPS_TXRR2_HAVE_SHORT_IDS, HIGH_TPS_TXRR2_HAVE_SHORT_IDS)
+        } else {
+            (
                 TXRR2_HAVE_SHORT_IDS_BURST,
                 TXRR2_HAVE_SHORT_IDS_RATE_PER_SEC,
-            ),
+            )
+        };
+        Self {
+            shared,
+            pull_bucket: Txrr2PullBucket::new(pull_burst, pull_rate),
+            have_short_ids_bucket: Txrr2PullBucket::new(have_burst, have_rate),
             inflight_pulls: Txrr2InflightPulls::new(
-                TXRR2_INFLIGHT_PULL_CAP,
+                if high_tps {
+                    TXRR2_INFLIGHT_PULL_CAP * 4
+                } else {
+                    TXRR2_INFLIGHT_PULL_CAP
+                },
                 TXRR2_INFLIGHT_PULL_TTL,
             ),
         }
@@ -1548,6 +1607,15 @@ pub(crate) struct OutboundBulkFrame {
     _global_permit: Option<OwnedSemaphorePermit>,
 }
 
+/// Outbound transaction frame carrying RAII per-peer and global byte-budget permits
+/// that are automatically released when the transaction is written/batched or dropped.
+#[derive(Debug)]
+pub(crate) struct OutboundTxFrame {
+    pub(crate) tx: TMTransaction,
+    _peer_permit: OwnedSemaphorePermit,
+    _global_permit: OwnedSemaphorePermit,
+}
+
 impl std::ops::Deref for OutboundBulkFrame {
     type Target = Bytes;
 
@@ -1622,6 +1690,24 @@ impl BulkWriteSender {
             .available_permits()
             .min(self.global_byte_sem.available_permits())
     }
+
+    pub(crate) fn acquire_tx_permits(
+        &self,
+        raw_len: usize,
+    ) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), OverlayError> {
+        let len = u32::try_from(raw_len.max(1)).unwrap_or(u32::MAX);
+        let peer_permit = self
+            .peer_byte_sem
+            .clone()
+            .try_acquire_many_owned(len)
+            .map_err(|_| OverlayError::WriteQueueFull)?;
+        let global_permit = self
+            .global_byte_sem
+            .clone()
+            .try_acquire_many_owned(len)
+            .map_err(|_| OverlayError::WriteQueueFull)?;
+        Ok((peer_permit, global_permit))
+    }
 }
 
 /// Internal handle to an active peer session.
@@ -1630,7 +1716,7 @@ pub(crate) struct PeerHandle {
     info: Arc<RwLock<PeerInfo>>,
     priority_write_tx: mpsc::Sender<Bytes>,
     bulk_write_tx: BulkWriteSender,
-    tx_batch_tx: mpsc::Sender<TMTransaction>,
+    tx_batch_tx: mpsc::Sender<OutboundTxFrame>,
     txrr2: Option<Arc<Txrr2PeerState>>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -1685,7 +1771,15 @@ impl PeerHandle {
     }
 
     pub(crate) fn try_send_tx(&self, tx: TMTransaction) -> Result<(), OverlayError> {
-        self.tx_batch_tx.try_send(tx).map_err(|e| match e {
+        let (peer_permit, global_permit) = self
+            .bulk_write_tx
+            .acquire_tx_permits(tx.raw_transaction.len())?;
+        let frame = OutboundTxFrame {
+            tx,
+            _peer_permit: peer_permit,
+            _global_permit: global_permit,
+        };
+        self.tx_batch_tx.try_send(frame).map_err(|e| match e {
             mpsc::error::TrySendError::Full(_) => OverlayError::WriteQueueFull,
             mpsc::error::TrySendError::Closed(_) => OverlayError::ChannelClosed,
         })
@@ -2171,6 +2265,7 @@ pub(crate) struct PeerSessionArgs<S> {
     pub(crate) write_queue_max_bytes: usize,
     pub(crate) global_bulk_write_sem: Arc<Semaphore>,
     pub(crate) tx_batch_linger: Duration,
+    pub(crate) max_tx_admit_per_sec: u32,
     pub(crate) event_tx: OverlayEventSender,
     pub(crate) table: Arc<RwLock<PeerTable>>,
     pub(crate) pings_sent: Arc<AtomicU64>,
@@ -2220,7 +2315,11 @@ where
     let peer_supports_txzstd = args.handshake.txzstd_enabled;
     let bulk_cap = args.write_queue_capacity.max(8);
     let priority_cap = bulk_cap;
-    let tx_batch_cap = bulk_cap.max(64);
+    let tx_batch_cap = if args.max_tx_admit_per_sec > DEFAULT_MAX_TX_ADMIT_PER_SEC {
+        bulk_cap.max(8_192)
+    } else {
+        bulk_cap.max(64)
+    };
     let (priority_write_tx, priority_write_rx) = mpsc::channel::<Bytes>(priority_cap);
     let (bulk_write_raw_tx, bulk_write_rx) = mpsc::channel::<OutboundBulkFrame>(bulk_cap);
     let peer_bulk_write_sem = Arc::new(Semaphore::new(args.write_queue_max_bytes.max(1)));
@@ -2229,7 +2328,7 @@ where
         peer_bulk_write_sem,
         args.global_bulk_write_sem,
     );
-    let (tx_batch_tx, tx_batch_rx) = mpsc::channel::<TMTransaction>(tx_batch_cap);
+    let (tx_batch_tx, tx_batch_rx) = mpsc::channel::<OutboundTxFrame>(tx_batch_cap);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (ready_tx, ready_rx) = oneshot::channel();
 
@@ -2263,6 +2362,7 @@ where
         args.ping_interval,
         args.ping_timeout,
         args.tx_batch_linger,
+        args.max_tx_admit_per_sec,
         peer_supports_tx_batch,
         peer_supports_txzstd,
         info,
@@ -2303,6 +2403,7 @@ async fn run_peer_session<S>(
     ping_interval: Duration,
     ping_timeout: Duration,
     tx_batch_linger: Duration,
+    max_tx_admit_per_sec: u32,
     peer_supports_tx_batch: bool,
     peer_supports_txzstd: bool,
     info: Arc<RwLock<PeerInfo>>,
@@ -2310,7 +2411,7 @@ async fn run_peer_session<S>(
     mut priority_write_rx: mpsc::Receiver<Bytes>,
     bulk_write_tx: BulkWriteSender,
     mut bulk_write_rx: mpsc::Receiver<OutboundBulkFrame>,
-    mut tx_batch_rx: mpsc::Receiver<TMTransaction>,
+    mut tx_batch_rx: mpsc::Receiver<OutboundTxFrame>,
     txrr2_state: Option<Arc<Txrr2PeerState>>,
     mut short_id_rx: Option<mpsc::Receiver<u64>>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -2347,7 +2448,9 @@ async fn run_peer_session<S>(
     let _txrr2_peer_guard = txrr2_state
         .as_ref()
         .map(|_| Txrr2PeerCounterGuard::new(Arc::clone(&gossip_stats)));
-    let mut txrr2_reader = txrr2_state.map(Txrr2ReaderState::new);
+    let high_tps_txrr2 = max_tx_admit_per_sec > DEFAULT_MAX_TX_ADMIT_PER_SEC;
+    let mut txrr2_reader =
+        txrr2_state.map(|s| Txrr2ReaderState::new_with_high_tps(s, high_tps_txrr2));
 
     // Emit PeerConnected from inside the peer session task (before processing any
     // leftover or socket frames) so `OverlayHandle::connect()` and inbound handshakes
@@ -2386,7 +2489,18 @@ async fn run_peer_session<S>(
         const MAX_COALESCED_FRAMES: usize = 64;
         const MAX_COALESCED_BYTES: usize = 512 * 1024;
         let mut exit_reason: Option<&'static str> = None;
-        let mut pending_txs: Vec<TMTransaction> = Vec::new();
+        let high_tps = max_tx_admit_per_sec > DEFAULT_MAX_TX_ADMIT_PER_SEC;
+        let max_batch_count = if high_tps {
+            HIGH_TPS_OUTBOUND_TX_BATCH_COUNT
+        } else {
+            MAX_OUTBOUND_TX_BATCH_COUNT
+        };
+        let max_batch_bytes = if high_tps {
+            HIGH_TPS_OUTBOUND_TX_BATCH_BYTES
+        } else {
+            MAX_OUTBOUND_TX_BATCH_BYTES
+        };
+        let mut pending_txs: Vec<OutboundTxFrame> = Vec::new();
         let mut pending_tx_bytes: usize = 0;
         let mut tx_linger_deadline: Option<tokio::time::Instant> = None;
         let mut pending_short_ids: Vec<u64> = Vec::new();
@@ -2515,7 +2629,7 @@ async fn run_peer_session<S>(
         async fn flush_tx_batch<W: AsyncWrite + Unpin>(
             peer_id: PeerId,
             writer: &mut W,
-            pending_txs: &mut Vec<TMTransaction>,
+            pending_txs: &mut Vec<OutboundTxFrame>,
             pending_tx_bytes: &mut usize,
             tx_linger_deadline: &mut Option<tokio::time::Instant>,
             use_tm_transactions: bool,
@@ -2528,8 +2642,15 @@ async fn run_peer_session<S>(
             if pending_txs.is_empty() {
                 return Ok(());
             }
-            let batch = std::mem::take(pending_txs);
-            let batch_len = batch.len();
+            let batch_frames = std::mem::take(pending_txs);
+            let batch_len = batch_frames.len();
+            let mut batch: Vec<TMTransaction> = Vec::with_capacity(batch_len);
+            let mut _permits: Vec<(OwnedSemaphorePermit, OwnedSemaphorePermit)> =
+                Vec::with_capacity(batch_len);
+            for frame in batch_frames {
+                batch.push(frame.tx);
+                _permits.push((frame._peer_permit, frame._global_permit));
+            }
             let mut sent_tm_transactions_frame = false;
             let mut frame = BytesMut::new();
             if use_tm_transactions && batch_len > 1 {
@@ -2629,14 +2750,14 @@ async fn run_peer_session<S>(
                         let tx_deadline_expired = tx_linger_deadline
                             .is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
                         if tx_deadline_expired {
-                            while pending_txs.len() < MAX_OUTBOUND_TX_BATCH_COUNT
-                                && pending_tx_bytes < MAX_OUTBOUND_TX_BATCH_BYTES
+                            while pending_txs.len() < max_batch_count
+                                && pending_tx_bytes < max_batch_bytes
                             {
                                 let Ok(next_tx) = tx_batch_rx.try_recv() else {
                                     break;
                                 };
-                                pending_tx_bytes =
-                                    pending_tx_bytes.saturating_add(next_tx.raw_transaction.len());
+                                pending_tx_bytes = pending_tx_bytes
+                                    .saturating_add(next_tx.tx.raw_transaction.len());
                                 pending_txs.push(next_tx);
                             }
                             if let Err(reason) = flush_tx_batch(
@@ -2659,29 +2780,28 @@ async fn run_peer_session<S>(
                             serviced_non_priority = true;
                             break;
                         }
-                        if pending_txs.len() < MAX_OUTBOUND_TX_BATCH_COUNT
-                            && pending_tx_bytes < MAX_OUTBOUND_TX_BATCH_BYTES
+                        if pending_txs.len() < max_batch_count && pending_tx_bytes < max_batch_bytes
                         {
                             match tx_batch_rx.try_recv() {
                                 Ok(tx) => {
-                                    pending_tx_bytes =
-                                        pending_tx_bytes.saturating_add(tx.raw_transaction.len());
+                                    pending_tx_bytes = pending_tx_bytes
+                                        .saturating_add(tx.tx.raw_transaction.len());
                                     pending_txs.push(tx);
                                     if !tx_batch_linger.is_zero() {
-                                        while pending_txs.len() < MAX_OUTBOUND_TX_BATCH_COUNT
-                                            && pending_tx_bytes < MAX_OUTBOUND_TX_BATCH_BYTES
+                                        while pending_txs.len() < max_batch_count
+                                            && pending_tx_bytes < max_batch_bytes
                                         {
                                             let Ok(next_tx) = tx_batch_rx.try_recv() else {
                                                 break;
                                             };
                                             pending_tx_bytes = pending_tx_bytes
-                                                .saturating_add(next_tx.raw_transaction.len());
+                                                .saturating_add(next_tx.tx.raw_transaction.len());
                                             pending_txs.push(next_tx);
                                         }
                                     }
                                     if tx_batch_linger.is_zero()
-                                        || pending_txs.len() >= MAX_OUTBOUND_TX_BATCH_COUNT
-                                        || pending_tx_bytes >= MAX_OUTBOUND_TX_BATCH_BYTES
+                                        || pending_txs.len() >= max_batch_count
+                                        || pending_tx_bytes >= max_batch_bytes
                                     {
                                         if let Err(reason) = flush_tx_batch(
                                             peer_id,
@@ -2861,7 +2981,7 @@ async fn run_peer_session<S>(
                         break;
                     }
                 }
-                maybe_tx = tx_batch_rx.recv(), if pending_txs.len() < MAX_OUTBOUND_TX_BATCH_COUNT && pending_tx_bytes < MAX_OUTBOUND_TX_BATCH_BYTES => {
+                maybe_tx = tx_batch_rx.recv(), if pending_txs.len() < max_batch_count && pending_tx_bytes < max_batch_bytes => {
                     let Some(tx) = maybe_tx else {
                         if let Err(reason) = flush_tx_batch(
                             peer_id,
@@ -2880,23 +3000,23 @@ async fn run_peer_session<S>(
                         }
                         break;
                     };
-                    pending_tx_bytes = pending_tx_bytes.saturating_add(tx.raw_transaction.len());
+                    pending_tx_bytes = pending_tx_bytes.saturating_add(tx.tx.raw_transaction.len());
                     pending_txs.push(tx);
                     if !tx_batch_linger.is_zero() {
-                        while pending_txs.len() < MAX_OUTBOUND_TX_BATCH_COUNT
-                            && pending_tx_bytes < MAX_OUTBOUND_TX_BATCH_BYTES
+                        while pending_txs.len() < max_batch_count
+                            && pending_tx_bytes < max_batch_bytes
                         {
                             let Ok(next_tx) = tx_batch_rx.try_recv() else {
                                 break;
                             };
                             pending_tx_bytes =
-                                pending_tx_bytes.saturating_add(next_tx.raw_transaction.len());
+                                pending_tx_bytes.saturating_add(next_tx.tx.raw_transaction.len());
                             pending_txs.push(next_tx);
                         }
                     }
                     if tx_batch_linger.is_zero()
-                        || pending_txs.len() >= MAX_OUTBOUND_TX_BATCH_COUNT
-                        || pending_tx_bytes >= MAX_OUTBOUND_TX_BATCH_BYTES
+                        || pending_txs.len() >= max_batch_count
+                        || pending_tx_bytes >= max_batch_bytes
                     {
                         if let Err(reason) = flush_tx_batch(
                             peer_id,
@@ -2924,14 +3044,14 @@ async fn run_peer_session<S>(
                         tokio::time::sleep_until(deadline).await;
                     }
                 }, if tx_linger_deadline.is_some() => {
-                    while pending_txs.len() < MAX_OUTBOUND_TX_BATCH_COUNT
-                        && pending_tx_bytes < MAX_OUTBOUND_TX_BATCH_BYTES
+                    while pending_txs.len() < max_batch_count
+                        && pending_tx_bytes < max_batch_bytes
                     {
                         let Ok(next_tx) = tx_batch_rx.try_recv() else {
                             break;
                         };
                         pending_tx_bytes =
-                            pending_tx_bytes.saturating_add(next_tx.raw_transaction.len());
+                            pending_tx_bytes.saturating_add(next_tx.tx.raw_transaction.len());
                         pending_txs.push(next_tx);
                     }
                     if let Err(reason) = flush_tx_batch(
@@ -3061,7 +3181,7 @@ async fn run_peer_session<S>(
     });
 
     let mut pending_ping: Option<(u32, Instant)> = None;
-    let mut control_limiter = PeerControlLimiter::default();
+    let mut control_limiter = PeerControlLimiter::with_max_tx_admit_per_sec(max_tx_admit_per_sec);
     let mut read_buf_oversized = read_buf.capacity() > 1024 * 1024;
     let mut last_ping_sent: Option<Instant> = None;
     let tick_period = compute_tick_period(ping_interval, ping_timeout);
@@ -7335,7 +7455,7 @@ mod tests {
         let info = test_peer_info(peer_id, pk);
         let (pw_tx, _pw_rx) = mpsc::channel::<Bytes>(1);
         let (bw_tx, _bw_rx) = test_bulk_channel(1);
-        let (tb_tx, _tb_rx) = mpsc::channel::<TMTransaction>(1);
+        let (tb_tx, _tb_rx) = mpsc::channel::<OutboundTxFrame>(1);
         let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
         {
             let mut tbl = table.write().unwrap();
@@ -8074,5 +8194,124 @@ mod tests {
         let mut fresh = PeerControlLimiter::default();
         assert!(!fresh.charge_transactions_extra_bytes(16 * 1024 * 1024 + 1));
         assert!(!fresh.allow_transactions(64));
+
+        // High-TPS mode (alphanet-350ms: 16,384 tx/s -> 32 MiB/s window) must accept up to 32 MiB
+        // and saturate at 32 MiB on overflow without ever refunding/lowering the byte counter.
+        let mut high_tps = PeerControlLimiter::with_max_tx_admit_per_sec(16_384);
+        for _ in 0..15 {
+            assert!(high_tps.allow_transactions(1024));
+            assert!(high_tps.charge_transactions_extra_bytes(2 * 1024 * 1024 - 1024));
+        }
+        assert!(high_tps.allow_transactions(1024));
+        assert!(high_tps.charge_transactions_extra_bytes(1024 * 1024 - 1024));
+        // 31 MiB consumed; next 2 MiB batch overflows 32 MiB and saturates to 32 MiB.
+        assert!(high_tps.allow_transactions(1024));
+        assert!(!high_tps.charge_transactions_extra_bytes(2 * 1024 * 1024 - 1024));
+        assert!(
+            !high_tps.allow_transactions(64),
+            "high-TPS saturated transactions_window must reject subsequent wire frames pre-decode"
+        );
+    }
+
+    #[test]
+    fn try_send_tx_enforces_peer_and_global_byte_budgets_and_releases_on_drain_and_drop() {
+        let pk1 = test_pubkey();
+        let pk2 = test_pubkey();
+        let global_sem = Arc::new(Semaphore::new(250));
+
+        let make_handle = |id: u64,
+                           pk: NodePublicKey,
+                           peer_budget: usize,
+                           global_sem: Arc<Semaphore>|
+         -> (
+            PeerHandle,
+            Arc<Semaphore>,
+            mpsc::Receiver<OutboundTxFrame>,
+        ) {
+            let peer_sem = Arc::new(Semaphore::new(peer_budget));
+            let (pw_tx, _pw_rx) = mpsc::channel::<Bytes>(8);
+            let (bw_raw_tx, _bw_rx) = mpsc::channel::<OutboundBulkFrame>(8);
+            let bw_tx = BulkWriteSender::new(bw_raw_tx, Arc::clone(&peer_sem), global_sem);
+            let (tb_tx, tb_rx) = mpsc::channel::<OutboundTxFrame>(64);
+            let (sd_tx, _sd_rx) = watch::channel(false);
+            let handle = PeerHandle {
+                info: test_peer_info(PeerId(id), pk),
+                priority_write_tx: pw_tx,
+                bulk_write_tx: bw_tx,
+                tx_batch_tx: tb_tx,
+                txrr2: None,
+                shutdown_tx: sd_tx,
+            };
+            (handle, peer_sem, tb_rx)
+        };
+
+        let make_tx = |len: usize| TMTransaction {
+            raw_transaction: vec![0xAB; len],
+            status: TransactionStatus::TsNew,
+            receive_timestamp: None,
+            deferred: None,
+        };
+
+        // Per-peer budget = 200 bytes, global budget = 250 bytes.
+        let (peer1, peer1_sem, mut rx1) = make_handle(1, pk1, 200, Arc::clone(&global_sem));
+        let (peer2, peer2_sem, rx2) = make_handle(2, pk2, 200, Arc::clone(&global_sem));
+
+        // 1) Peer1 accepts two 100-byte txs (200 bytes total), exhausting peer1's budget.
+        assert!(peer1.try_send_tx(make_tx(100)).is_ok());
+        assert!(peer1.try_send_tx(make_tx(100)).is_ok());
+        assert_eq!(peer1_sem.available_permits(), 0);
+        assert_eq!(global_sem.available_permits(), 50);
+
+        // Third tx on peer1 fails with WriteQueueFull (peer budget exhausted) even though
+        // the tx_batch_tx channel still has 62 free slots.
+        assert!(matches!(
+            peer1.try_send_tx(make_tx(10)),
+            Err(OverlayError::WriteQueueFull)
+        ));
+
+        // 2) Peer2 has 200 bytes of peer budget, but global only has 50 bytes left.
+        // A 60-byte tx must fail with WriteQueueFull and NOT leak peer2's permits.
+        assert!(matches!(
+            peer2.try_send_tx(make_tx(60)),
+            Err(OverlayError::WriteQueueFull)
+        ));
+        assert_eq!(peer2_sem.available_permits(), 200);
+        assert_eq!(global_sem.available_permits(), 50);
+
+        // A 50-byte tx fits within both peer2 and global budgets.
+        assert!(peer2.try_send_tx(make_tx(50)).is_ok());
+        assert_eq!(peer2_sem.available_permits(), 150);
+        assert_eq!(global_sem.available_permits(), 0);
+
+        // Empty raw_transaction still charges at least 1 byte and fails when global is 0.
+        assert!(matches!(
+            peer2.try_send_tx(make_tx(0)),
+            Err(OverlayError::WriteQueueFull)
+        ));
+
+        // 3) Draining one frame from peer1 releases 100 bytes on both peer1 and global.
+        let drained = rx1.try_recv().expect("queued frame on peer1");
+        assert_eq!(drained.tx.raw_transaction.len(), 100);
+        // Permits remain held until the OutboundTxFrame is dropped.
+        assert_eq!(peer1_sem.available_permits(), 0);
+        assert_eq!(global_sem.available_permits(), 0);
+        drop(drained);
+        assert_eq!(peer1_sem.available_permits(), 100);
+        assert_eq!(global_sem.available_permits(), 100);
+
+        // 4) Dropping the remaining receivers releases all queued permits.
+        drop(rx1);
+        drop(rx2);
+        assert_eq!(peer1_sem.available_permits(), 200);
+        assert_eq!(peer2_sem.available_permits(), 200);
+        assert_eq!(global_sem.available_permits(), 250);
+
+        // Sending to a closed channel returns ChannelClosed and leaks zero permits.
+        assert!(matches!(
+            peer1.try_send_tx(make_tx(32)),
+            Err(OverlayError::ChannelClosed)
+        ));
+        assert_eq!(peer1_sem.available_permits(), 200);
+        assert_eq!(global_sem.available_permits(), 250);
     }
 }

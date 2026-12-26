@@ -22,6 +22,9 @@ enum CacheKey {
     Leaf([u8; 32]),
 }
 
+/// Default maximum byte budget for [`SHAMapNodeCache`] (64 MiB).
+pub const DEFAULT_NODE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
 /// Bounded `O(1)` content-addressed cache of complete `SHAMap` subtrees (`Inner` and `Leaf`
 /// `Arc`s) keyed by `(SHAMapNodeID, hash)` for inner nodes and node hash for leaves. Used to
 /// graft matching subtrees into a syncing candidate `TxSet` `SHAMap` in `O(unloaded_slots)`
@@ -30,19 +33,45 @@ enum CacheKey {
 pub struct SHAMapNodeCache {
     kind: SHAMapKind,
     max_entries: usize,
-    nodes: HashMap<CacheKey, BranchSlot>,
+    max_bytes: usize,
+    total_bytes: usize,
+    nodes: HashMap<CacheKey, (BranchSlot, usize)>,
     order: VecDeque<CacheKey>,
 }
 
 impl SHAMapNodeCache {
-    /// Creates an empty cache for maps of `kind`, holding at most `max_entries` node entries.
+    /// Creates an empty cache for maps of `kind`, holding at most `max_entries` node entries
+    /// and [`DEFAULT_NODE_CACHE_MAX_BYTES`] bytes.
     #[must_use]
     pub fn new(kind: SHAMapKind, max_entries: usize) -> Self {
+        Self::with_max_bytes(kind, max_entries, DEFAULT_NODE_CACHE_MAX_BYTES)
+    }
+
+    /// Creates an empty cache for maps of `kind`, holding at most `max_entries` node entries
+    /// and `max_bytes` total payload bytes.
+    #[must_use]
+    pub fn with_max_bytes(kind: SHAMapKind, max_entries: usize, max_bytes: usize) -> Self {
         Self {
             kind,
             max_entries: max_entries.max(1),
+            max_bytes,
+            total_bytes: 0,
             nodes: HashMap::new(),
             order: VecDeque::new(),
+        }
+    }
+
+    /// Updates the maximum number of cached entries, evicting oldest entries immediately if
+    /// the current count exceeds the new limit.
+    pub fn set_max_entries(&mut self, max_entries: usize) {
+        self.max_entries = max_entries.max(1);
+        while self.nodes.len() > self.max_entries {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((_, removed_bytes)) = self.nodes.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+            }
         }
     }
 
@@ -58,50 +87,100 @@ impl SHAMapNodeCache {
         self.nodes.is_empty()
     }
 
+    /// Total bytes currently accounted for across all cached nodes.
+    #[must_use]
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Maximum byte budget configured for this cache.
+    #[must_use]
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
     /// Indexes every complete non-empty inner and leaf node of `map` into the cache.
     pub fn index_map(&mut self, map: &SHAMap) {
         if map.kind != self.kind || map.is_syncing() || map.root.is_empty() {
             return;
         }
-        self.index_inner(SHAMapNodeID::root(), &map.root);
+        let _ = self.index_inner(SHAMapNodeID::root(), &map.root);
     }
 
-    fn insert_slot(&mut self, key: CacheKey, slot: BranchSlot) {
-        if self.nodes.contains_key(&key) {
-            return;
+    /// Indexes a single leaf directly into the cache (e.g. from P2P/RPC mempool admission)
+    /// so `graft_from_cache` can satisfy `LiTsCandidate` leaves locally without extra WAN RTTs.
+    /// Returns `false` and ignores the entry if `data.len() > max_bytes` or if
+    /// `self.kind == SHAMapKind::TransactionNoMeta` and the computed leaf hash does not match
+    /// `key`.
+    pub fn insert_leaf(&mut self, key: [u8; 32], data: Vec<u8>) -> bool {
+        let entry_bytes = data.len();
+        if entry_bytes > self.max_bytes {
+            return false;
         }
-        while self.nodes.len() >= self.max_entries {
+        let leaf = Arc::new(LeafNode::new(self.kind, key, data));
+        if self.kind == SHAMapKind::TransactionNoMeta && leaf.hash != key {
+            return false;
+        }
+        self.insert_slot(CacheKey::Leaf(leaf.hash), BranchSlot::Leaf(leaf), entry_bytes)
+    }
+
+    fn insert_slot(&mut self, key: CacheKey, slot: BranchSlot, entry_bytes: usize) -> bool {
+        if entry_bytes > self.max_bytes {
+            return false;
+        }
+        if self.nodes.contains_key(&key) {
+            return true;
+        }
+        while self.nodes.len() >= self.max_entries
+            || self.total_bytes.saturating_add(entry_bytes) > self.max_bytes
+        {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
-            self.nodes.remove(&oldest);
+            if let Some((_, removed_bytes)) = self.nodes.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+            }
         }
-        self.nodes.insert(key, slot);
+        if self.nodes.len() >= self.max_entries
+            || self.total_bytes.saturating_add(entry_bytes) > self.max_bytes
+        {
+            return false;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+        self.nodes.insert(key, (slot, entry_bytes));
         self.order.push_back(key);
+        true
     }
 
-    fn index_inner(&mut self, id: SHAMapNodeID, inner: &InnerNode) {
+    fn index_inner(&mut self, id: SHAMapNodeID, inner: &InnerNode) -> usize {
+        let mut subtree_bytes = std::mem::size_of::<InnerNode>();
         for (branch, slot) in inner.branches.iter().enumerate() {
             match slot {
                 BranchSlot::Inner(child) if !child.has_unloaded => {
                     let Ok(child_id) = id.child(branch as u8) else {
                         continue;
                     };
+                    let child_bytes = self.index_inner(child_id, child);
+                    subtree_bytes = subtree_bytes.saturating_add(child_bytes);
                     self.insert_slot(
                         CacheKey::Inner(child_id, child.hash()),
                         BranchSlot::Inner(Arc::clone(child)),
+                        child_bytes,
                     );
-                    self.index_inner(child_id, child);
                 }
                 BranchSlot::Leaf(leaf) => {
+                    let leaf_bytes = leaf.data.len();
+                    subtree_bytes = subtree_bytes.saturating_add(leaf_bytes);
                     self.insert_slot(
                         CacheKey::Leaf(leaf.hash),
                         BranchSlot::Leaf(Arc::clone(leaf)),
+                        leaf_bytes,
                     );
                 }
                 _ => {}
             }
         }
+        subtree_bytes
     }
 }
 
@@ -407,7 +486,7 @@ impl SHAMap {
         fn graft_inner(
             id: SHAMapNodeID,
             dst: &mut InnerNode,
-            nodes: &HashMap<CacheKey, BranchSlot>,
+            nodes: &HashMap<CacheKey, (BranchSlot, usize)>,
         ) -> usize {
             if !dst.has_unloaded {
                 return 0;
@@ -420,11 +499,14 @@ impl SHAMap {
                 match slot {
                     BranchSlot::Unloaded(h) => {
                         let h = **h;
-                        if let Some(BranchSlot::Inner(s)) = nodes.get(&CacheKey::Inner(child_id, h))
+                        if let Some((BranchSlot::Inner(s), _)) =
+                            nodes.get(&CacheKey::Inner(child_id, h))
                         {
                             *slot = BranchSlot::Inner(Arc::clone(s));
                             grafted += 1;
-                        } else if let Some(BranchSlot::Leaf(s)) = nodes.get(&CacheKey::Leaf(h)) {
+                        } else if let Some((BranchSlot::Leaf(s), _)) =
+                            nodes.get(&CacheKey::Leaf(h))
+                        {
                             if child_id.is_prefix_of(&s.key) {
                                 *slot = BranchSlot::Leaf(Arc::clone(s));
                                 grafted += 1;
@@ -989,5 +1071,90 @@ mod fat_tests {
         let mut map = SHAMap::new_syncing(SHAMapKind::State, h_v2);
         assert!(map.add_root_node_prefixed(&inr_bytes).is_err());
         assert!(!map.is_complete());
+    }
+
+    #[test]
+    fn node_cache_insert_leaf_grafts_tx_no_meta_and_rejects_mismatched_key() {
+        let mut donor = SHAMap::new(SHAMapKind::TransactionNoMeta);
+        let tx_a = b"tx-payload-alpha".to_vec();
+        let tx_b = b"tx-payload-beta".to_vec();
+        let key_a = crate::node::compute_leaf_hash(SHAMapKind::TransactionNoMeta, &[0u8; 32], &tx_a);
+        let key_b = crate::node::compute_leaf_hash(SHAMapKind::TransactionNoMeta, &[0u8; 32], &tx_b);
+        donor.put(key_a, tx_a.clone()).unwrap();
+        donor.put(key_b, tx_b.clone()).unwrap();
+
+        let mut cache = SHAMapNodeCache::new(SHAMapKind::TransactionNoMeta, 16);
+        assert!(!cache.insert_leaf([0xFFu8; 32], tx_a.clone()));
+        assert!(cache.is_empty());
+        assert!(cache.insert_leaf(key_a, tx_a.clone()));
+        assert!(cache.insert_leaf(key_b, tx_b.clone()));
+        assert_eq!(cache.len(), 2);
+
+        let mut syncing = SHAMap::new_syncing(SHAMapKind::TransactionNoMeta, donor.root_hash());
+        let root_nodes = donor.get_node_fat(&SHAMapNodeID::root(), 0, false).unwrap();
+        syncing.add_root_node_wire(&root_nodes[0].1).unwrap();
+        let grafted = syncing.graft_from_cache(&cache);
+        assert!(grafted >= 1);
+        assert!(syncing.is_complete());
+        assert_eq!(syncing.get(&key_a), Some(tx_a.as_slice()));
+        assert_eq!(syncing.get(&key_b), Some(tx_b.as_slice()));
+    }
+
+    #[test]
+    fn node_cache_enforces_max_bytes_across_index_map_and_insert_leaf() {
+        let max_bytes = 2_048;
+        let mut cache = SHAMapNodeCache::with_max_bytes(SHAMapKind::TransactionNoMeta, 1_024, max_bytes);
+        assert_eq!(cache.max_bytes(), max_bytes);
+        assert_eq!(cache.total_bytes(), 0);
+
+        // 1) Oversized single leaf (> max_bytes) is rejected without evicting existing entries.
+        let small_tx = vec![0x11u8; 512];
+        let small_key =
+            crate::node::compute_leaf_hash(SHAMapKind::TransactionNoMeta, &[0u8; 32], &small_tx);
+        assert!(cache.insert_leaf(small_key, small_tx));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), 512);
+
+        let huge_tx = vec![0x22u8; max_bytes + 1];
+        let huge_key =
+            crate::node::compute_leaf_hash(SHAMapKind::TransactionNoMeta, &[0u8; 32], &huge_tx);
+        assert!(!cache.insert_leaf(huge_key, huge_tx));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), 512);
+
+        // 2) Repeated `insert_leaf` calls evict oldest entries to stay <= max_bytes.
+        for i in 0u8..12 {
+            let mut payload = vec![i; 600];
+            payload[0] = i;
+            let key =
+                crate::node::compute_leaf_hash(SHAMapKind::TransactionNoMeta, &[0u8; 32], &payload);
+            assert!(cache.insert_leaf(key, payload));
+            assert!(
+                cache.total_bytes() <= max_bytes,
+                "total_bytes {} exceeded max_bytes {max_bytes}",
+                cache.total_bytes()
+            );
+        }
+        // At 600 bytes per leaf and max_bytes = 2048, at most 3 leaves (1800 bytes) fit.
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.total_bytes(), 1_800);
+
+        // 3) `index_map` (inner + leaf inserts) also respects max_bytes and evicts oldest entries.
+        let mut donor = SHAMap::new(SHAMapKind::TransactionNoMeta);
+        for i in 0u8..20 {
+            let mut payload = vec![0xA0u8.wrapping_add(i); 400];
+            payload[0] = i;
+            let key =
+                crate::node::compute_leaf_hash(SHAMapKind::TransactionNoMeta, &[0u8; 32], &payload);
+            donor.put(key, payload).unwrap();
+        }
+        cache.index_map(&donor);
+        assert!(cache.total_bytes() <= max_bytes);
+        assert!(!cache.is_empty());
+
+        // 4) `set_max_entries` evicts down to the new cap and keeps total_bytes accurate.
+        cache.set_max_entries(2);
+        assert!(cache.len() <= 2);
+        assert!(cache.total_bytes() <= max_bytes);
     }
 }
