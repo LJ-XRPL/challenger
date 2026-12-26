@@ -451,9 +451,15 @@ fn release_asset_info() -> Result<(&'static str, &'static str, bool), String> {
 
 fn parse_sha256sum_for_asset(sums_txt: &str, asset_name: &str) -> Option<String> {
     for line in sums_txt.lines() {
-        let mut parts = line.split_whitespace();
-        let hash = parts.next()?;
-        let name = parts.next()?.trim_start_matches('*');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let (Some(hash), Some(raw_name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let name = raw_name.trim_start_matches('*');
         if name == asset_name && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Some(hash.to_ascii_lowercase());
         }
@@ -4510,5 +4516,22 @@ mod tests {
         assert_eq!(retry["result"]["error"], "noNetwork");
         assert_ne!(retry["result"]["broadcast"], true);
         assert!(state.recent_submits.lock().await.is_empty());
+    }
+
+    #[test]
+    fn parse_sha256sum_skips_blank_comment_and_single_token_lines() {
+        let expected = "a".repeat(64);
+        let sums = format!(
+            "\n  \n# SHA256SUMS header\nSINGLE_TOKEN\n{}  *challenger-light-macos-arm64.tar.gz\n",
+            expected.to_ascii_uppercase()
+        );
+        assert_eq!(
+            parse_sha256sum_for_asset(&sums, "challenger-light-macos-arm64.tar.gz"),
+            Some(expected)
+        );
+        assert_eq!(
+            parse_sha256sum_for_asset(&sums, "challenger-light-linux-x86_64.tar.gz"),
+            None
+        );
     }
 }

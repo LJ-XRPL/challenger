@@ -365,6 +365,30 @@ fn parse_rpc_response(raw: &[u8]) -> Result<Value, RpcClientError> {
         .ok_or_else(|| RpcClientError::Protocol("missing HTTP header terminator".into()))?;
     let headers = std::str::from_utf8(&raw[..header_end])
         .map_err(|_| RpcClientError::Protocol("non-UTF8 HTTP headers".into()))?;
+    let status_line = headers
+        .lines()
+        .next()
+        .ok_or_else(|| RpcClientError::Protocol("missing HTTP status line".into()))?;
+    let mut status_parts = status_line.split_whitespace();
+    let version = status_parts
+        .next()
+        .ok_or_else(|| RpcClientError::Protocol("missing HTTP version".into()))?;
+    if !version.starts_with("HTTP/") {
+        return Err(RpcClientError::Protocol(format!(
+            "invalid HTTP status line: {status_line}"
+        )));
+    }
+    let status_code: u16 = status_parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| {
+            RpcClientError::Protocol(format!("invalid HTTP status code: {status_line}"))
+        })?;
+    if !(200..300).contains(&status_code) {
+        return Err(RpcClientError::Protocol(format!(
+            "HTTP status {status_code}: {status_line}"
+        )));
+    }
     let body_slice = &raw[header_end + 4..];
 
     let is_chunked = headers.lines().any(|l| {
@@ -381,16 +405,56 @@ fn parse_rpc_response(raw: &[u8]) -> Result<Value, RpcClientError> {
 
     let parsed: Value = serde_json::from_slice(json_bytes)
         .map_err(|e| RpcClientError::Protocol(format!("invalid JSON body: {e}")))?;
+    let top_error = parsed.get("error").filter(|v| !v.is_null()).cloned();
     let result = parsed.get("result").cloned().unwrap_or(parsed);
-    if let Some(err_code) = result.get("error").and_then(Value::as_str) {
-        let msg = result
+    let err_val = top_error.or_else(|| result.get("error").filter(|v| !v.is_null()).cloned());
+    if let Some(err) = err_val {
+        let (code, message) = match &err {
+            Value::String(s) => {
+                let msg = result
+                    .get("error_message")
+                    .and_then(Value::as_str)
+                    .unwrap_or(s)
+                    .to_owned();
+                (s.clone(), msg)
+            }
+            Value::Object(obj) => {
+                let code = obj
+                    .get("code")
+                    .map(|c| {
+                        c.as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| c.to_string())
+                    })
+                    .unwrap_or_else(|| "rpcError".to_owned());
+                let msg = obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| err.to_string());
+                (code, msg)
+            }
+            other => {
+                let code = other.to_string();
+                let msg = result
+                    .get("error_message")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| code.clone());
+                (code, msg)
+            }
+        };
+        return Err(RpcClientError::Rpc { code, message });
+    }
+    if result.get("status").and_then(Value::as_str) == Some("error") {
+        let message = result
             .get("error_message")
             .and_then(Value::as_str)
-            .unwrap_or(err_code)
+            .unwrap_or("RPC returned status=error")
             .to_owned();
         return Err(RpcClientError::Rpc {
-            code: err_code.to_owned(),
-            message: msg,
+            code: "error".to_owned(),
+            message,
         });
     }
     Ok(result)
@@ -578,5 +642,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(addrs.len(), 1);
+    }
+
+    #[test]
+    fn parse_rpc_response_rejects_non_2xx_and_jsonrpc_object_errors() {
+        let http_503 = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n\r\n{\"message\":\"overloaded\"}";
+        let err = parse_rpc_response(http_503).unwrap_err();
+        assert!(
+            matches!(err, RpcClientError::Protocol(ref m) if m.contains("503")),
+            "expected Protocol error for HTTP 503, got: {err:?}"
+        );
+
+        let jsonrpc_obj_err = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"error\":{\"code\":-32000,\"message\":\"internal\"}}";
+        let err = parse_rpc_response(jsonrpc_obj_err).unwrap_err();
+        assert!(
+            matches!(err, RpcClientError::Rpc { ref code, ref message } if code == "-32000" && message == "internal"),
+            "expected Rpc error for JSON-RPC 2.0 error object, got: {err:?}"
+        );
+
+        let status_error = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"result\":{\"status\":\"error\",\"error_message\":\"node busy\"}}";
+        let err = parse_rpc_response(status_error).unwrap_err();
+        assert!(
+            matches!(err, RpcClientError::Rpc { ref code, ref message } if code == "error" && message == "node busy"),
+            "expected Rpc error for status=error payload, got: {err:?}"
+        );
+
+        let ok_resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"result\":{\"status\":\"success\",\"ledger_index\":42}}";
+        let val = parse_rpc_response(ok_resp).unwrap();
+        assert_eq!(val["ledger_index"], 42);
     }
 }

@@ -844,7 +844,8 @@ impl TMTransactions {
     /// Decodes `TMTransactions` from protobuf bytes, returning `(batch, decompressed_bytes)`.
     ///
     /// When `allow_zstd` is `false`, any zstd-compressed field 2 is rejected.
-    /// `decompressed_bytes` is the total number of bytes produced by zstd decompression
+    /// Mixing uncompressed field 1 (or unknown outer fields) with zstd field 2 is rejected.
+    /// `extra_decompressed_bytes` is `decompressed.len().saturating_sub(compressed.len())`
     /// (`0` for uncompressed field-1 payloads).
     pub fn decode_proto_with_options(
         bytes: &[u8],
@@ -854,11 +855,20 @@ impl TMTransactions {
 
         let mut reader = ProtoReader::new(bytes);
         let mut transactions = Vec::new();
+        let mut saw_uncompressed_field = false;
         let mut saw_zstd_field = false;
-        let mut decompressed_bytes = 0usize;
+        let mut saw_unknown_field = false;
+        let mut extra_decompressed_bytes = 0usize;
         while let Some((field, wt)) = reader.read_tag()? {
             match field {
                 1 => {
+                    if saw_zstd_field {
+                        return Err(OverlayError::Protobuf(
+                            "cannot mix uncompressed field 1 and zstd field 2 in TMTransactions"
+                                .to_owned(),
+                        ));
+                    }
+                    saw_uncompressed_field = true;
                     check_repeated_cap(transactions.len(), MAX_PROTO_TXS, "transactions")?;
                     let sub = reader.read_bytes(wt)?;
                     transactions.push(TMTransaction::decode_proto(sub)?);
@@ -873,6 +883,12 @@ impl TMTransactions {
                     if saw_zstd_field {
                         return Err(OverlayError::Protobuf(
                             "duplicate zstd TMTransactions field 2".to_owned(),
+                        ));
+                    }
+                    if saw_uncompressed_field || saw_unknown_field {
+                        return Err(OverlayError::Protobuf(
+                            "zstd TMTransactions field 2 cannot be combined with other outer fields"
+                                .to_owned(),
                         ));
                     }
                     saw_zstd_field = true;
@@ -902,7 +918,7 @@ impl TMTransactions {
                             "zstd TMTransactions payload exceeds {MAX_ZSTD_TX_BATCH_BYTES} bytes"
                         )));
                     }
-                    decompressed_bytes = decompressed.len();
+                    extra_decompressed_bytes = decompressed.len().saturating_sub(compressed.len());
                     let mut inner = ProtoReader::new(&decompressed);
                     while let Some((inner_field, inner_wt)) = inner.read_tag()? {
                         match inner_field {
@@ -923,10 +939,19 @@ impl TMTransactions {
                         }
                     }
                 }
-                _ => reader.skip_field(wt)?,
+                _ => {
+                    if saw_zstd_field {
+                        return Err(OverlayError::Protobuf(
+                            "unexpected outer field alongside zstd TMTransactions field 2"
+                                .to_owned(),
+                        ));
+                    }
+                    saw_unknown_field = true;
+                    reader.skip_field(wt)?;
+                }
             }
         }
-        Ok((Self { transactions }, decompressed_bytes))
+        Ok((Self { transactions }, extra_decompressed_bytes))
     }
 }
 
@@ -3165,11 +3190,39 @@ mod repeated_cap_tests {
         assert_eq!(uncompressed_decoded, batch);
         assert_eq!(uncompressed_zstd_bytes, 0);
 
-        // When allowed, decode_proto_with_options reports the decompressed byte length.
-        let (zstd_decoded, zstd_decompressed_bytes) =
+        // When allowed, decode_proto_with_options reports extra decompressed bytes
+        // (`decompressed_len - compressed_len`).
+        let (zstd_decoded, zstd_extra_bytes) =
             TMTransactions::decode_proto_with_options(&payload, true).unwrap();
         assert_eq!(zstd_decoded, batch);
-        assert_eq!(zstd_decompressed_bytes, legacy_encoded.len());
+        let compressed_len = zstd::bulk::compress(&legacy_encoded, 1).unwrap().len();
+        assert_eq!(
+            zstd_extra_bytes,
+            legacy_encoded.len().saturating_sub(compressed_len)
+        );
+
+        // Mixed field-1 + field-2 frames (in either order) and unknown outer fields
+        // alongside field 2 must be rejected so extra-byte charging cannot be bypassed.
+        let compressed_inner = zstd::bulk::compress(&legacy_encoded, 1).unwrap();
+        let mut mixed_1_then_2 = ProtoWriter::new();
+        mixed_1_then_2.write_message(1, |sub| batch.transactions[0].encode_proto(sub));
+        mixed_1_then_2.write_bytes(2, &compressed_inner);
+        assert!(TMTransactions::decode_proto_with_options(&mixed_1_then_2.into_bytes(), true).is_err());
+
+        let mut mixed_2_then_1 = ProtoWriter::new();
+        mixed_2_then_1.write_bytes(2, &compressed_inner);
+        mixed_2_then_1.write_message(1, |sub| batch.transactions[0].encode_proto(sub));
+        assert!(TMTransactions::decode_proto_with_options(&mixed_2_then_1.into_bytes(), true).is_err());
+
+        let mut unknown_then_2 = ProtoWriter::new();
+        unknown_then_2.write_bytes(9, &vec![0xAA; 1024]);
+        unknown_then_2.write_bytes(2, &compressed_inner);
+        assert!(TMTransactions::decode_proto_with_options(&unknown_then_2.into_bytes(), true).is_err());
+
+        let mut field2_then_unknown = ProtoWriter::new();
+        field2_then_unknown.write_bytes(2, &compressed_inner);
+        field2_then_unknown.write_bytes(9, &vec![0xAA; 1024]);
+        assert!(TMTransactions::decode_proto_with_options(&field2_then_unknown.into_bytes(), true).is_err());
 
         // A zstd frame declaring a window > 2 MiB (window_log > 21, e.g. 27 = 128 MiB)
         // must be rejected before allocating a huge decompression window.

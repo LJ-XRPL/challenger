@@ -130,6 +130,12 @@ impl<T: Eq + std::hash::Hash> RotatingSet<T> {
         }
         self.current.insert(key)
     }
+
+    pub(crate) fn remove(&mut self, key: &T) -> bool {
+        let r1 = self.current.remove(key);
+        let r2 = self.previous.remove(key);
+        r1 || r2
+    }
 }
 
 /// Running validator instance owning background tasks until [`RunningValidator::shutdown`] is awaited.
@@ -489,6 +495,8 @@ impl ValidatorNode {
             seen_txs: RotatingSet::new(MAX_SEEN_CACHE),
             rebroadcasted_txs: RotatingSet::new(MAX_SEEN_CACHE),
             deferred_rebroadcast_budget: (0, 0),
+            last_open_view_seq: None,
+            lcl_advance_epoch: 0,
             seen_proposals: RotatingSet::new(MAX_SEEN_CACHE),
             relayed_proposals: RotatingSet::new(MAX_SEEN_CACHE),
             seen_validations: RotatingSet::new(MAX_SEEN_CACHE),
@@ -641,15 +649,19 @@ impl BoundedEventQueue {
     }
 
     fn push_back(&mut self, ev: OverlayEvent) -> bool {
+        self.try_push_back(ev).is_ok()
+    }
+
+    fn try_push_back(&mut self, ev: OverlayEvent) -> Result<(), OverlayEvent> {
         let bytes = estimate_overlay_event_bytes(&ev);
         if self.items.len() >= self.max_items
             || self.queued_bytes.saturating_add(bytes) > self.max_bytes
         {
-            return false;
+            return Err(ev);
         }
         self.queued_bytes = self.queued_bytes.saturating_add(bytes);
         self.items.push_back((ev, bytes));
-        true
+        Ok(())
     }
 
     fn push_front(&mut self, ev: OverlayEvent) {
@@ -731,6 +743,8 @@ pub(crate) struct NodeRuntime {
     pub(crate) seen_txs: RotatingSet<Hash256>,
     rebroadcasted_txs: RotatingSet<Hash256>,
     deferred_rebroadcast_budget: (u32, usize),
+    last_open_view_seq: Option<u32>,
+    lcl_advance_epoch: u32,
     seen_proposals: RotatingSet<Hash256>,
     relayed_proposals: RotatingSet<Hash256>,
     seen_validations: RotatingSet<Hash256>,
@@ -778,8 +792,15 @@ pub(crate) struct DeferredTxEntry {
     pub(crate) raw_tx: Vec<u8>,
     pub(crate) acct: AccountId,
     pub(crate) seq_proxy: SeqProxy,
-    pub(crate) admitted_seq: u32,
+    pub(crate) admitted_epoch: u32,
     pub(crate) rebroadcasted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PromotedTx {
+    tx_id: Hash256,
+    raw_tx: Vec<u8>,
+    is_deferred_rebroadcast: bool,
 }
 /// Max wall-clock time spent replaying `deferred_txs` / `held_txs` / `tx_queue` inside
 /// `sync_open_view_to_engine` so a burst of pending transactions never stalls consensus.
@@ -871,10 +892,33 @@ impl NodeRuntime {
                     .overlay_bulk_dropped_total
                     .fetch_add(1, Ordering::Relaxed);
             }
-        } else if !self.bulk_overlay_queue.push_back(ev) {
+        } else if let Err(dropped) = self.bulk_overlay_queue.try_push_back(ev) {
             self.rpc_metrics
                 .overlay_bulk_dropped_total
                 .fetch_add(1, Ordering::Relaxed);
+            match dropped {
+                OverlayEvent::Message {
+                    message: PeerMessage::Transaction(tx_msg),
+                    ..
+                } => {
+                    let tx_id = tx_msg.transaction_id();
+                    if !self.seen_txs.contains(&tx_id) {
+                        self.overlay.unmark_tx_seen(tx_id.0);
+                    }
+                }
+                OverlayEvent::Message {
+                    message: PeerMessage::Transactions(batch),
+                    ..
+                } => {
+                    for tx_msg in &batch.transactions {
+                        let tx_id = tx_msg.transaction_id();
+                        if !self.seen_txs.contains(&tx_id) {
+                            self.overlay.unmark_tx_seen(tx_id.0);
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1781,6 +1825,16 @@ impl NodeRuntime {
                 self.process_actions_from(actions, Some(peer_id)).await;
             }
             PeerMessage::GetLedger(req) => {
+                const MIN_GET_LEDGER_OUTBOUND_BUDGET: usize = 64 * 1024;
+                if self.overlay.remaining_bulk_write_budget(peer_id)
+                    < MIN_GET_LEDGER_OUTBOUND_BUDGET
+                {
+                    debug!(
+                        ?peer_id,
+                        "skipping TMGetLedger reply because peer outbound bulk write budget is exhausted"
+                    );
+                    return;
+                }
                 match self
                     .sync
                     .prepare_get_ledger_reply(peer_id, &req, &self.ledger_mgr)
@@ -2341,7 +2395,10 @@ impl NodeRuntime {
         acct: AccountId,
         seq_proxy: SeqProxy,
     ) {
-        let admitted_seq = self.ledger_mgr.lcl().0;
+        if self.last_open_view_seq.is_none() {
+            self.last_open_view_seq = Some(self.ledger_mgr.lcl().0);
+        }
+        let admitted_epoch = self.lcl_advance_epoch;
         let rebroadcasted = self.rebroadcasted_txs.contains(&tx_id);
         self.insert_deferred_tx_entry(
             tx_id,
@@ -2349,7 +2406,7 @@ impl NodeRuntime {
                 raw_tx,
                 acct,
                 seq_proxy,
-                admitted_seq,
+                admitted_epoch,
                 rebroadcasted,
             },
         );
@@ -2955,18 +3012,18 @@ impl NodeRuntime {
         self.broadcast_promoted_txs(promoted).await;
     }
 
-    async fn broadcast_promoted_txs(&mut self, promoted: Vec<(Hash256, Vec<u8>)>) {
+    async fn broadcast_promoted_txs(&mut self, promoted: Vec<PromotedTx>) {
         if promoted.is_empty() {
             return;
         }
         let now_s = self.now_s();
-        for (_tx_id, raw_tx) in promoted {
-            let sent = self
+        for item in promoted {
+            let (sent, announced) = self
                 .overlay
-                .relay_transaction(
+                .relay_transaction_with_short_ids(
                     None,
                     TMTransaction {
-                        raw_transaction: raw_tx,
+                        raw_transaction: item.raw_tx,
                         status: TransactionStatus::TsCurrent,
                         receive_timestamp: Some(u64::from(now_s)),
                         deferred: Some(false),
@@ -2974,10 +3031,16 @@ impl NodeRuntime {
                 )
                 .await;
             self.inc_tx("mtTRANSACTION", sent as u64);
+            if item.is_deferred_rebroadcast && (sent > 0 || announced > 0) {
+                self.rebroadcasted_txs.insert(item.tx_id);
+                if let Some(entry) = self.deferred_txs.get_mut(&item.tx_id) {
+                    entry.rebroadcasted = true;
+                }
+            }
         }
     }
 
-    fn sync_open_view_to_engine(&mut self) -> Vec<(Hash256, Vec<u8>)> {
+    fn sync_open_view_to_engine(&mut self) -> Vec<PromotedTx> {
         let mut promoted = Vec::new();
         let prev = self.engine.prev_ledger().clone();
         let prev_hash = prev.hash256();
@@ -2988,6 +3051,15 @@ impl NodeRuntime {
         {
             return promoted;
         }
+        match self.last_open_view_seq {
+            None => self.last_open_view_seq = Some(prev.ledger_seq),
+            Some(last_seq) if prev.ledger_seq > last_seq => {
+                self.lcl_advance_epoch = self.lcl_advance_epoch.saturating_add(1);
+                self.last_open_view_seq = Some(prev.ledger_seq);
+            }
+            Some(_) => {}
+        }
+        let current_epoch = self.lcl_advance_epoch;
         if let Ok(view) = self.ledger_mgr.new_open_view() {
             self.open_view = view;
             self.open_started = Instant::now();
@@ -3009,10 +3081,17 @@ impl NodeRuntime {
             let mut pending = std::mem::take(&mut self.deferred_txs);
             self.deferred_slots.clear();
             // Prune expired deferred entries up front (before deserialization, sorting, and the
-            // replay-budget loop) based on actual ledger-sequence advancement so replay-budget
-            // exhaustion can never keep stale transactions wedging `deferred_txs` or `open_view`.
-            pending.retain(|_, entry| {
-                prev.ledger_seq.saturating_sub(entry.admitted_seq) < DEFERRED_TX_TTL_LEDGERS
+            // replay-budget loop) based on distinct observed LCL advances so catch-up jumps
+            // never drop fresh transactions and expired IDs are unblocked in seen_txs/overlay.
+            pending.retain(|tx_id, entry| {
+                let keep =
+                    current_epoch.saturating_sub(entry.admitted_epoch) < DEFERRED_TX_TTL_LEDGERS;
+                if !keep {
+                    self.seen_txs.remove(tx_id);
+                    self.rebroadcasted_txs.remove(tx_id);
+                    self.overlay.unmark_tx_seen(tx_id.0);
+                }
+                keep
             });
             let mut remaining_pending = pending.len();
             let held = std::mem::take(&mut self.held_txs);
@@ -3025,7 +3104,7 @@ impl NodeRuntime {
                 seq_proxy: SeqProxy,
                 tx_obj: xrpl_codec::STObject,
                 held_ttl: Option<u8>,
-                admitted_seq: u32,
+                admitted_epoch: u32,
                 rebroadcasted: bool,
             }
 
@@ -3041,7 +3120,7 @@ impl NodeRuntime {
                         seq_proxy: entry.seq_proxy,
                         tx_obj,
                         held_ttl: None,
-                        admitted_seq: entry.admitted_seq,
+                        admitted_epoch: entry.admitted_epoch,
                         rebroadcasted: entry.rebroadcasted,
                     });
                 }
@@ -3058,7 +3137,7 @@ impl NodeRuntime {
                         seq_proxy,
                         tx_obj,
                         held_ttl: Some(ttl),
-                        admitted_seq: prev.ledger_seq,
+                        admitted_epoch: current_epoch,
                         rebroadcasted: false,
                     });
                 }
@@ -3088,7 +3167,7 @@ impl NodeRuntime {
                                     raw_tx: cand.raw_tx,
                                     acct: cand.acct,
                                     seq_proxy: cand.seq_proxy,
-                                    admitted_seq: cand.admitted_seq,
+                                    admitted_epoch: cand.admitted_epoch,
                                     rebroadcasted: cand.rebroadcasted,
                                 },
                             );
@@ -3108,7 +3187,7 @@ impl NodeRuntime {
                                         raw_tx: rest.raw_tx,
                                         acct: rest.acct,
                                         seq_proxy: rest.seq_proxy,
-                                        admitted_seq: rest.admitted_seq,
+                                        admitted_epoch: rest.admitted_epoch,
                                         rebroadcasted: rest.rebroadcasted,
                                     },
                                 );
@@ -3145,20 +3224,26 @@ impl NodeRuntime {
                     if res.applied {
                         let newly_seen = self.seen_txs.insert(cand.tx_id);
                         let _ = self.engine.submit_open_tx(cand.raw_tx.clone());
-                        let mut rebroadcasted =
+                        let rebroadcasted =
                             cand.rebroadcasted || self.rebroadcasted_txs.contains(&cand.tx_id);
-                        let age = prev.ledger_seq.saturating_sub(cand.admitted_seq);
+                        let age = current_epoch.saturating_sub(cand.admitted_epoch);
                         if cand.held_ttl.is_some() && newly_seen && !rebroadcasted {
-                            promoted.push((cand.tx_id, cand.raw_tx.clone()));
+                            promoted.push(PromotedTx {
+                                tx_id: cand.tx_id,
+                                raw_tx: cand.raw_tx.clone(),
+                                is_deferred_rebroadcast: false,
+                            });
                         } else if cand.held_ttl.is_none()
                             && !rebroadcasted
                             && age >= DEFERRED_TX_REBROADCAST_AGE
                             && self.deferred_rebroadcast_budget.1
                                 < MAX_DEFERRED_REBROADCAST_PER_LEDGER
                         {
-                            promoted.push((cand.tx_id, cand.raw_tx.clone()));
-                            self.rebroadcasted_txs.insert(cand.tx_id);
-                            rebroadcasted = true;
+                            promoted.push(PromotedTx {
+                                tx_id: cand.tx_id,
+                                raw_tx: cand.raw_tx.clone(),
+                                is_deferred_rebroadcast: true,
+                            });
                             self.deferred_rebroadcast_budget.1 += 1;
                         }
                         self.insert_deferred_tx_entry(
@@ -3167,7 +3252,7 @@ impl NodeRuntime {
                                 raw_tx: cand.raw_tx,
                                 acct: cand.acct,
                                 seq_proxy: cand.seq_proxy,
-                                admitted_seq: cand.admitted_seq,
+                                admitted_epoch: cand.admitted_epoch,
                                 rebroadcasted,
                             },
                         );
@@ -3209,7 +3294,11 @@ impl NodeRuntime {
                     let newly_seen = self.seen_txs.insert(id);
                     let _ = self.engine.submit_open_tx(item.raw.clone());
                     if newly_seen && !self.rebroadcasted_txs.contains(&id) {
-                        promoted.push((id, item.raw.clone()));
+                        promoted.push(PromotedTx {
+                            tx_id: id,
+                            raw_tx: item.raw.clone(),
+                            is_deferred_rebroadcast: false,
+                        });
                     }
                     let (acct, seq_proxy) = tx_account_seq(&tx);
                     self.insert_deferred_tx(id, item.raw, acct, seq_proxy);
@@ -4237,6 +4326,8 @@ mod tests {
             seen_txs: RotatingSet::new(MAX_SEEN_CACHE),
             rebroadcasted_txs: RotatingSet::new(MAX_SEEN_CACHE),
             deferred_rebroadcast_budget: (0, 0),
+            last_open_view_seq: None,
+            lcl_advance_epoch: 0,
             seen_proposals: RotatingSet::new(MAX_SEEN_CACHE),
             relayed_proposals: RotatingSet::new(MAX_SEEN_CACHE),
             seen_validations: RotatingSet::new(MAX_SEEN_CACHE),
@@ -4275,7 +4366,14 @@ mod tests {
         rt.insert_deferred_tx(id1, raw1, acct1, seq1);
         rt.held_txs.insert(id3, (raw3.clone(), 6));
         let promoted = rt.sync_open_view_to_engine();
-        assert_eq!(promoted, vec![(id3, raw3)]);
+        assert_eq!(
+            promoted,
+            vec![PromotedTx {
+                tx_id: id3,
+                raw_tx: raw3,
+                is_deferred_rebroadcast: false,
+            }]
+        );
 
         assert!(rt.deferred_txs.contains_key(&id1));
         assert!(rt.deferred_txs.contains_key(&id2));
@@ -4401,8 +4499,19 @@ mod tests {
 
             let promoted = rt.sync_open_view_to_engine();
             if close_idx == DEFERRED_TX_REBROADCAST_AGE {
-                assert_eq!(promoted, vec![(id1, raw1.clone())]);
-                assert!(rt.deferred_txs[&id1].rebroadcasted);
+                assert_eq!(
+                    promoted,
+                    vec![PromotedTx {
+                        tx_id: id1,
+                        raw_tx: raw1.clone(),
+                        is_deferred_rebroadcast: true,
+                    }]
+                );
+                // Rebroadcast is not committed until broadcast_promoted_txs delivers to a peer;
+                // simulate successful delivery commit here to verify single-shot suppression.
+                assert!(!rt.deferred_txs[&id1].rebroadcasted);
+                rt.rebroadcasted_txs.insert(id1);
+                rt.deferred_txs.get_mut(&id1).unwrap().rebroadcasted = true;
                 assert_eq!(rt.open_view.tx_count(), 1);
             } else if close_idx < DEFERRED_TX_TTL_LEDGERS {
                 assert!(promoted.is_empty());
@@ -4442,7 +4551,14 @@ mod tests {
         rt.held_txs.insert(id_future, (raw_future.clone(), 6));
 
         let promoted = rt.sync_open_view_to_engine();
-        assert_eq!(promoted, vec![(id2, raw2)]);
+        assert_eq!(
+            promoted,
+            vec![PromotedTx {
+                tx_id: id2,
+                raw_tx: raw2,
+                is_deferred_rebroadcast: false,
+            }]
+        );
         assert!(rt.deferred_txs.contains_key(&id1));
         assert!(rt.deferred_txs.contains_key(&id2));
         assert!(rt.seen_txs.contains(&id2));
@@ -5888,5 +6004,377 @@ mod tests {
         );
 
         rt.overlay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bulk_queue_drop_unmarks_tx_dedup_so_peer_b_can_redeliver() {
+        let mut rt = build_test_runtime(false).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+
+        let (pk_a, sk_a) = Seed::from_passphrase("dedup-unmark-peer-a")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (pk_b, sk_b) = Seed::from_passphrase("dedup-unmark-peer-b")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let mut cfg_a = OverlayConfig::new(pk_a, sk_a, "127.0.0.1:0".parse().unwrap());
+        cfg_a.shared_cookie = Some(Hash256(sha512_half(b"XRPL-PLAIN-TCP")));
+        let mut cfg_b = OverlayConfig::new(pk_b, sk_b, "127.0.0.1:0".parse().unwrap());
+        cfg_b.shared_cookie = Some(Hash256(sha512_half(b"XRPL-PLAIN-TCP")));
+        let (peer_a, mut rx_a) = OverlayManager::start(cfg_a).await.unwrap();
+        let (peer_b, mut rx_b) = OverlayManager::start(cfg_b).await.unwrap();
+
+        let a_to_node = peer_a.connect(rt.overlay.local_addr()).await.unwrap();
+        let b_to_node = peer_b.connect(rt.overlay.local_addr()).await.unwrap();
+        // Wait for both peers to connect on both sides.
+        let _ = tokio::time::timeout(Duration::from_secs(3), rx_a.recv()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), rx_b.recv()).await;
+        let mut connected = 0usize;
+        while connected < 2 {
+            let ev = tokio::time::timeout(Duration::from_secs(3), rt.overlay_rx.recv())
+                .await
+                .expect("timeout waiting for peer connect")
+                .expect("overlay closed");
+            if matches!(ev, OverlayEvent::PeerConnected(_)) {
+                connected += 1;
+            }
+        }
+
+        // Fill bulk_overlay_queue to capacity with benign bulk events.
+        let filler_pk = pk_a;
+        for _ in 0..MAX_BULK_OVERLAY_QUEUE {
+            let filler = OverlayEvent::Message {
+                peer_id: PeerId(999),
+                public_key: filler_pk,
+                message: PeerMessage::Endpoints(xrpl_overlay::messages::TMEndpoints {
+                    version: 2,
+                    endpoints_v2: Vec::new(),
+                }),
+            };
+            assert!(rt.bulk_overlay_queue.push_back(filler));
+        }
+        assert_eq!(rt.bulk_overlay_queue.len(), MAX_BULK_OVERLAY_QUEUE);
+
+        // Peer A sends valid tx T; overlay marks T in TxDedupFilter and delivers to overlay_rx.
+        let dst = Seed::from_passphrase("dst-bulk-unmark")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id();
+        let (tx_id, raw_tx) = make_signed_payment("masterpassphrase", dst, 20_000_000, 1);
+        let tm_tx = TMTransaction {
+            raw_transaction: raw_tx.clone(),
+            status: TransactionStatus::TsNew,
+            receive_timestamp: None,
+            deferred: None,
+        };
+        peer_a
+            .send_to(a_to_node, &PeerMessage::Transaction(tm_tx.clone()))
+            .await
+            .unwrap();
+
+        let ev_from_a = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), rt.overlay_rx.recv())
+                .await
+                .expect("timeout waiting for tx from peer A")
+                .expect("overlay closed");
+            if matches!(
+                ev,
+                OverlayEvent::Message {
+                    message: PeerMessage::Transaction(_),
+                    ..
+                }
+            ) {
+                break ev;
+            }
+        };
+
+        // classify_overlay_event drops ev_from_a because bulk_overlay_queue is full,
+        // and must unmark tx_id in the overlay TxDedupFilter.
+        let drops_before = rt
+            .rpc_metrics
+            .overlay_bulk_dropped_total
+            .load(Ordering::Relaxed);
+        rt.classify_overlay_event(ev_from_a);
+        assert_eq!(
+            rt.rpc_metrics
+                .overlay_bulk_dropped_total
+                .load(Ordering::Relaxed),
+            drops_before + 1
+        );
+
+        // Drain bulk_overlay_queue, then have peer B relay the same tx T.
+        while rt.bulk_overlay_queue.pop_front().is_some() {}
+        peer_b
+            .send_to(b_to_node, &PeerMessage::Transaction(tm_tx))
+            .await
+            .unwrap();
+
+        let ev_from_b = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), rt.overlay_rx.recv())
+                .await
+                .expect("tx from peer B must not be suppressed by TxDedupFilter")
+                .expect("overlay closed");
+            if matches!(
+                ev,
+                OverlayEvent::Message {
+                    message: PeerMessage::Transaction(_),
+                    ..
+                }
+            ) {
+                break ev;
+            }
+        };
+
+        rt.classify_overlay_event(ev_from_b);
+        let queued = rt
+            .bulk_overlay_queue
+            .pop_front()
+            .expect("tx from peer B must be admitted to bulk_overlay_queue");
+        rt.handle_overlay_event(queued).await;
+        assert!(
+            rt.deferred_txs.contains_key(&tx_id),
+            "tx from peer B must reach handle_inbound_transaction and be deferred"
+        );
+
+        peer_a.shutdown().await;
+        peer_b.shutdown().await;
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn deferred_rebroadcast_retries_after_zero_peer_outage_then_fires_once() {
+        let mut rt = build_test_runtime(false).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+
+        let dst = Seed::from_passphrase("dst-deferred-retry")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id();
+        let (id1, raw1) = make_signed_payment("masterpassphrase", dst, 20_000_000, 1);
+        let (acct1, seq1) = tx_account_seq(&deserialize(&raw1).unwrap());
+        rt.insert_deferred_tx(id1, raw1.clone(), acct1, seq1);
+
+        let mut now_s = rt.now_s();
+        // Advance 2 ledgers with ZERO connected peers and run full sync + broadcast path.
+        for close_idx in 1..=DEFERRED_TX_REBROADCAST_AGE {
+            let prev = rt.engine.prev_ledger().clone();
+            let req = CloseLedgerRequest {
+                parent_header: prev.clone(),
+                tx_set: TxSet::new(),
+                ordered_txs: Vec::new(),
+                close_time: prev.close_time.saturating_add(10),
+                close_time_agreed: true,
+                close_time_resolution: 10,
+                consensus_fail: false,
+            };
+            let closed = rt.ledger_mgr.close_ledger_with_outcome(&req).unwrap().header;
+            rt.engine.start_round(
+                now_s,
+                u64::from(close_idx) * 1_000,
+                closed.hash256(),
+                closed,
+                &[],
+                true,
+            );
+            now_s += 10;
+            let promoted = rt.sync_open_view_to_engine();
+            if close_idx == DEFERRED_TX_REBROADCAST_AGE {
+                assert_eq!(promoted.len(), 1);
+                assert!(promoted[0].is_deferred_rebroadcast);
+            }
+            rt.broadcast_promoted_txs(promoted).await;
+        }
+        // With 0 peers, rebroadcast must NOT be consumed.
+        assert!(!rt.deferred_txs[&id1].rebroadcasted);
+        assert!(!rt.rebroadcasted_txs.contains(&id1));
+
+        // Connect an eligible peer on the next ledger.
+        let (pk_p, sk_p) = Seed::from_passphrase("rebroadcast-peer")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let mut cfg_p = OverlayConfig::new(pk_p, sk_p, "127.0.0.1:0".parse().unwrap());
+        cfg_p.shared_cookie = Some(Hash256(sha512_half(b"XRPL-PLAIN-TCP")));
+        cfg_p.txrr2_enabled = false;
+        let (peer, mut peer_rx) = OverlayManager::start(cfg_p).await.unwrap();
+        let _ = peer.connect(rt.overlay.local_addr()).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(3), peer_rx.recv())
+            .await
+            .expect("peer connected");
+        // Wait for node overlay to register the peer.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while rt.overlay.peer_count().await == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(rt.overlay.peer_count().await, 1);
+
+        // Close ledger 3: rebroadcast should succeed once and commit completion state.
+        let prev = rt.engine.prev_ledger().clone();
+        let req = CloseLedgerRequest {
+            parent_header: prev.clone(),
+            tx_set: TxSet::new(),
+            ordered_txs: Vec::new(),
+            close_time: prev.close_time.saturating_add(10),
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+        let closed = rt.ledger_mgr.close_ledger_with_outcome(&req).unwrap().header;
+        rt.engine.start_round(now_s, 3_000, closed.hash256(), closed, &[], true);
+        now_s += 10;
+        let promoted = rt.sync_open_view_to_engine();
+        assert_eq!(promoted.len(), 1);
+        rt.broadcast_promoted_txs(promoted).await;
+        assert!(rt.deferred_txs[&id1].rebroadcasted);
+        assert!(rt.rebroadcasted_txs.contains(&id1));
+
+        // Confirm the peer received the rebroadcasted transaction.
+        let received = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), peer_rx.recv())
+                .await
+                .expect("peer should receive deferred rebroadcast")
+                .expect("peer overlay closed");
+            match ev {
+                OverlayEvent::Message {
+                    message: PeerMessage::Transaction(tx),
+                    ..
+                } if tx.transaction_id() == id1 => break true,
+                OverlayEvent::Message {
+                    message: PeerMessage::Transactions(batch),
+                    ..
+                } if batch.transactions.iter().any(|tx| tx.transaction_id() == id1) => break true,
+                _ => {}
+            }
+        };
+        assert!(received);
+
+        // Close ledger 4: no further rebroadcasts must be emitted.
+        let prev = rt.engine.prev_ledger().clone();
+        let req = CloseLedgerRequest {
+            parent_header: prev.clone(),
+            tx_set: TxSet::new(),
+            ordered_txs: Vec::new(),
+            close_time: prev.close_time.saturating_add(10),
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+        let closed = rt.ledger_mgr.close_ledger_with_outcome(&req).unwrap().header;
+        rt.engine.start_round(now_s, 4_000, closed.hash256(), closed, &[], true);
+        let promoted = rt.sync_open_view_to_engine();
+        assert!(
+            promoted.is_empty(),
+            "committed deferred rebroadcast must not fire again"
+        );
+
+        peer.shutdown().await;
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn deferred_tx_survives_lcl_jump_and_unblocks_seen_txs_on_expiry() {
+        let mut rt = build_test_runtime(false).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+
+        let dst = Seed::from_passphrase("dst-lcl-jump-ttl")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id();
+        let (id1, raw1) = make_signed_payment("masterpassphrase", dst, 20_000_000, 1);
+
+        // Admit tx through handle_inbound_transaction at LCL N.
+        rt.handle_inbound_transaction(
+            None,
+            TMTransaction {
+                raw_transaction: raw1.clone(),
+                status: TransactionStatus::TsNew,
+                receive_timestamp: None,
+                deferred: None,
+            },
+        )
+        .await;
+        assert!(rt.deferred_txs.contains_key(&id1));
+        assert!(rt.seen_txs.contains(&id1));
+
+        // Jump directly by 8 ledgers (N -> N+8) without intermediate sync_open_view_to_engine calls.
+        let mut parent = rt.engine.prev_ledger().clone();
+        let mut now_s = rt.now_s();
+        for _ in 0..DEFERRED_TX_TTL_LEDGERS {
+            let req = CloseLedgerRequest {
+                parent_header: parent.clone(),
+                tx_set: TxSet::new(),
+                ordered_txs: Vec::new(),
+                close_time: parent.close_time.saturating_add(10),
+                close_time_agreed: true,
+                close_time_resolution: 10,
+                consensus_fail: false,
+            };
+            parent = rt.ledger_mgr.close_ledger_with_outcome(&req).unwrap().header;
+            now_s += 10;
+        }
+        rt.engine
+            .start_round(now_s, 1_000, parent.hash256(), parent.clone(), &[], true);
+        let _ = rt.sync_open_view_to_engine();
+        assert!(
+            rt.deferred_txs.contains_key(&id1),
+            "fresh deferred tx must survive a single LCL catch-up jump of >= 8 ledgers"
+        );
+        assert_eq!(rt.open_view.tx_count(), 1);
+
+        // Advance 7 more distinct LCL closes (total 8 observed LCL advances) so tx expires.
+        for step in 1..DEFERRED_TX_TTL_LEDGERS {
+            let req = CloseLedgerRequest {
+                parent_header: parent.clone(),
+                tx_set: TxSet::new(),
+                ordered_txs: Vec::new(),
+                close_time: parent.close_time.saturating_add(10),
+                close_time_agreed: true,
+                close_time_resolution: 10,
+                consensus_fail: false,
+            };
+            parent = rt.ledger_mgr.close_ledger_with_outcome(&req).unwrap().header;
+            now_s += 10;
+            rt.engine.start_round(
+                now_s,
+                u64::from(step + 1) * 1_000,
+                parent.hash256(),
+                parent.clone(),
+                &[],
+                true,
+            );
+            let _ = rt.sync_open_view_to_engine();
+        }
+        assert!(
+            !rt.deferred_txs.contains_key(&id1),
+            "tx must expire after 8 distinct LCL advances"
+        );
+        assert!(
+            !rt.seen_txs.contains(&id1),
+            "expired tx must be removed from seen_txs"
+        );
+
+        // Re-relaying the expired tx via handle_inbound_transaction must re-admit it.
+        rt.handle_inbound_transaction(
+            None,
+            TMTransaction {
+                raw_transaction: raw1,
+                status: TransactionStatus::TsNew,
+                receive_timestamp: None,
+                deferred: None,
+            },
+        )
+        .await;
+        assert!(
+            rt.deferred_txs.contains_key(&id1),
+            "re-relayed tx after TTL expiry must be re-admitted"
+        );
+        assert!(rt.seen_txs.contains(&id1));
+
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
     }
 }

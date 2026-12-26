@@ -45,6 +45,8 @@ let _selectedRecipient = null; // { handle, address, pub_key_hex, timestamp, sig
 let _pendingConfirm = null; // frozen { handle, address, amountDrops, feeDrops, memo, funded }
 let _lookupSeq = 0;
 let _sendInFlight = false;
+let _pendingAccountRefresh = false;
+let _refreshInFlight = false;
 let _directoryCache = [];
 let _dirTimer = null;
 let _lastAcctState = null; // { funded, balanceDrops, sequence, ownerCount, ledgerIndex }
@@ -392,6 +394,7 @@ async function refreshMyAccountState() {
   const subEl = $("pay-balance-sub");
   const spendEl = $("pay-spendable-line");
   if (!_wallet || !balEl) return null;
+  _refreshInFlight = true;
   try {
     const res = await activeClient().request({
       command: "account_info",
@@ -413,6 +416,7 @@ async function refreshMyAccountState() {
         spendEl.textContent = `Available: ${formatDrops(spendable)} XRP · Reserve: ${formatDrops(reserveDrops)} XRP`;
       }
       _lastAcctState = { funded: true, balanceDrops: drops, sequence: seq, ownerCount, ledgerIndex: lgr };
+      _pendingAccountRefresh = false;
       return _lastAcctState;
     }
     balEl.textContent = "0 XRP";
@@ -424,6 +428,7 @@ async function refreshMyAccountState() {
       spendEl.textContent = "Send ≥ 1 XRP to your r-Address (Receive tab) to activate";
     }
     _lastAcctState = { funded: false, balanceDrops: 0n, sequence: 0, ledgerIndex: 0 };
+    _pendingAccountRefresh = false;
     return _lastAcctState;
   } catch (err) {
     if (subEl) {
@@ -431,6 +436,8 @@ async function refreshMyAccountState() {
       subEl.style.color = "var(--mute)";
     }
     return null;
+  } finally {
+    _refreshInFlight = false;
   }
 }
 
@@ -930,7 +937,8 @@ async function handleSendPayment() {
       setProgressStep(0);
       setStatus("pay-send-status", `Ledger result: ${txResult} (0 XRP delivered)`, "err");
     }
-    refreshMyAccountState();
+    _pendingAccountRefresh = true;
+    await refreshMyAccountState();
   } catch (err) {
     setProgressStep(0);
     setStatus("pay-send-status", err.message || String(err), "err");
@@ -1326,6 +1334,23 @@ export function initChallengerPay({ client, getClient, apiBase, pushFeed, onSwit
   return {
     setClient(nextClient) {
       _client = nextClient || null;
+      if (!_pendingAccountRefresh || !_client || !_wallet) return;
+      const targetClient = _client;
+      const trigger = () => {
+        if (!_pendingAccountRefresh || _refreshInFlight || activeClient() !== targetClient) return;
+        refreshMyAccountState();
+      };
+      if (typeof targetClient.on === "function") {
+        targetClient.on("header", ({ res }) => {
+          if (res?.quorum_validated) trigger();
+        });
+        targetClient.on("validation", ({ res }) => {
+          if (res?.quorum_met) trigger();
+        });
+      }
+      if (targetClient.headers?.size > 0) {
+        trigger();
+      }
     },
     isSendInFlight() {
       return _sendInFlight;

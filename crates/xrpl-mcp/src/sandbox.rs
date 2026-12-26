@@ -1011,6 +1011,8 @@ impl SandboxManager {
         let flags = ApplyFlags::PREVERIFIED_SIG;
         let signer_acct = sandbox_signer_account_id();
         let signer_pk_hex = hex::encode_upper(SANDBOX_SIGNER_PUBKEY);
+        let mut staged_view = sb.view.clone();
+        let mut staged_tx_count = sb.tx_count;
         let mut results = Vec::with_capacity(txs.len());
 
         for (idx, raw_tx) in txs.iter().enumerate() {
@@ -1018,7 +1020,7 @@ impl SandboxManager {
             let cur_validated_seq = sb.tip.seq.saturating_add(sb.closed_ledgers);
             let mut normalized = normalize_tx_json_with_network(
                 raw_tx,
-                &sb.view,
+                &staged_view,
                 default_fee,
                 cur_validated_seq,
                 sb.tip.network_id,
@@ -1039,8 +1041,7 @@ impl SandboxManager {
                 if let Some(acct_str) = normalized.get("Account").and_then(Value::as_str) {
                     if let Ok(acct_id) = AccountId::from_base58(acct_str) {
                         let key = Keylet::account(&acct_id);
-                        if let Some(mut sle) = sb
-                            .view
+                        if let Some(mut sle) = staged_view
                             .read(&key)
                             .map_err(|e| format!("tx[{idx}] account read error: {e}"))?
                         {
@@ -1048,7 +1049,7 @@ impl SandboxManager {
                                 sf::REGULAR_KEY,
                                 xrpl_codec::STValue::Account(Some(signer_acct)),
                             );
-                            let _ = sb.view.raw_insert(key.key, &sle);
+                            let _ = staged_view.raw_insert(key.key, &sle);
                         }
                     }
                 }
@@ -1062,14 +1063,14 @@ impl SandboxManager {
             let tx_obj = STObject::from_json(&normalized)
                 .map_err(|e| format!("tx[{idx}] parse failed: {e}"))?;
             let outcome = engine
-                .apply(&mut sb.view, &tx_obj, flags)
+                .apply(&mut staged_view, &tx_obj, flags)
                 .map_err(|e| format!("tx[{idx}] engine error: {e}"))?;
             if let Some(err) = sb.backing.sticky_error() {
                 return Err(format!(
                     "tx[{idx}] aborted due to upstream RPC failure: {err}"
                 ));
             }
-            sb.tx_count += 1;
+            staged_tx_count += 1;
             results.push(json!({
                 "index": idx,
                 "engine_result": outcome.ter.to_string(),
@@ -1082,10 +1083,13 @@ impl SandboxManager {
 
         if advance_ledger {
             sb.closed_ledgers += 1;
-            let hdr = sb.view.header_mut();
+            let hdr = staged_view.header_mut();
             hdr.ledger_seq = hdr.ledger_seq.saturating_add(1);
             hdr.close_time = hdr.close_time.saturating_add(4);
         }
+
+        sb.view = staged_view;
+        sb.tx_count = staged_tx_count;
 
         let diffs = summarize_account_diffs(&sb.backing, &sb.view);
         Ok(json!({
@@ -1307,5 +1311,70 @@ mod tests {
         let mut expected = Vec::from(HashPrefix::TxSign.as_bytes());
         expected.extend_from_slice(&serialize_for_signing(&tx_obj).unwrap());
         assert_eq!(payload, hex::encode_upper(&expected));
+    }
+
+    #[test]
+    fn sandbox_exec_rolls_back_earlier_txs_when_later_tx_fails() {
+        let mgr = SandboxManager::new();
+        let alice = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let bob = "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe";
+        let created = mgr
+            .create(
+                None,
+                LiveTip::default(),
+                &[(Some(alice.to_owned()), 1_000), (Some(bob.to_owned()), 100)],
+                false,
+            )
+            .unwrap();
+        let id = created["sandbox_id"].as_str().unwrap().to_owned();
+
+        let before_alice = mgr.inspect(&id, alice).unwrap();
+        let before_bob = mgr.inspect(&id, bob).unwrap();
+
+        let err = mgr
+            .exec(
+                &id,
+                &[
+                    json!({
+                        "TransactionType": "Payment",
+                        "Account": alice,
+                        "Destination": bob,
+                        "Amount": "50000000"
+                    }),
+                    json!({
+                        "TransactionType": "NotARealTxType",
+                        "Account": alice,
+                        "Fee": "12"
+                    }),
+                ],
+                true,
+            )
+            .unwrap_err();
+        assert!(err.contains("tx[1] parse failed"), "unexpected error: {err}");
+
+        let after_alice = mgr.inspect(&id, alice).unwrap();
+        let after_bob = mgr.inspect(&id, bob).unwrap();
+        assert_eq!(after_alice["sandbox_state"], before_alice["sandbox_state"]);
+        assert_eq!(after_bob["sandbox_state"], before_bob["sandbox_state"]);
+        assert_eq!(
+            after_alice["current_ledger_seq"],
+            before_alice["current_ledger_seq"]
+        );
+
+        // Retrying just the valid payment succeeds once with total_txs_executed == 1.
+        let ok = mgr
+            .exec(
+                &id,
+                &[json!({
+                    "TransactionType": "Payment",
+                    "Account": alice,
+                    "Destination": bob,
+                    "Amount": "50000000"
+                })],
+                false,
+            )
+            .unwrap();
+        assert_eq!(ok["total_txs_executed"], 1);
+        assert_eq!(ok["results"][0]["success"], true);
     }
 }

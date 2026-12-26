@@ -3188,4 +3188,72 @@ mod tests {
             TER::TesSuccess
         );
     }
+
+    #[test]
+    fn fix_cleanup3_2_0_skips_proposed_transaction_preserving_ter_precedence() {
+        let oversized = STAmount::Xrp {
+            drops: K_MAX_NATIVE_N + 1,
+            negative: false,
+        };
+        let acct = AccountId([0x61; 20]);
+        let dst = AccountId([0x62; 20]);
+
+        let mut rules = Rules::mainnet_defaults();
+        rules.enable(feature_ids::COSIGN);
+        rules.enable(feature_ids::FIX_CLEANUP3_2_0);
+
+        let make_proposed_pmt = |amount: STAmount, fee: STAmount| {
+            let mut inner = STObject::new();
+            inner
+                .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+                .unwrap();
+            inner.set_account(sf::ACCOUNT, acct).unwrap();
+            inner.set_account(sf::DESTINATION, dst).unwrap();
+            inner.set_u32(sf::SEQUENCE, 1).unwrap();
+            inner.set_amount(sf::AMOUNT, amount).unwrap();
+            inner.set_amount(sf::FEE, fee).unwrap();
+            inner.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+            inner
+        };
+
+        let make_proposal_create = |expiration: u32, proposed: STObject| {
+            let mut tx = STObject::new();
+            tx.set_u16(
+                sf::TRANSACTION_TYPE,
+                TransactionType::TransactionProposalCreate.as_u16(),
+            )
+            .unwrap();
+            tx.set_account(sf::ACCOUNT, acct).unwrap();
+            tx.set_u32(sf::SEQUENCE, 1).unwrap();
+            tx.set_amount(sf::FEE, STAmount::xrp(10).unwrap()).unwrap();
+            tx.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+            tx.set_u32(sf::EXPIRATION, expiration).unwrap();
+            tx.set_object(sf::PROPOSED_TRANSACTION, proposed).unwrap();
+            tx
+        };
+
+        // 1. Proposed Payment with Fee > K_MAX_NATIVE_N returns TemBadFee (not TemBadAmount).
+        let bad_inner_fee =
+            make_proposal_create(1_000, make_proposed_pmt(STAmount::xrp(100).unwrap(), oversized));
+        assert_eq!(
+            crate::preflight_tx(&rules, &bad_inner_fee, ApplyFlags::PREVERIFIED_SIG, None, None),
+            TER::TemBadFee
+        );
+
+        // 2. Valid inner Fee with oversized inner Amount returns TemBadAmount.
+        let bad_inner_amt =
+            make_proposal_create(1_000, make_proposed_pmt(oversized, STAmount::xrp(10).unwrap()));
+        assert_eq!(
+            crate::preflight_tx(&rules, &bad_inner_amt, ApplyFlags::PREVERIFIED_SIG, None, None),
+            TER::TemBadAmount
+        );
+
+        // 3. Outer Expiration == 0 takes precedence over oversized inner Amount (TemBadExpiration).
+        let bad_outer_exp =
+            make_proposal_create(0, make_proposed_pmt(oversized, STAmount::xrp(10).unwrap()));
+        assert_eq!(
+            crate::preflight_tx(&rules, &bad_outer_exp, ApplyFlags::PREVERIFIED_SIG, None, None),
+            TER::TemBadExpiration
+        );
+    }
 }

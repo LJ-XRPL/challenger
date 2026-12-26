@@ -122,9 +122,10 @@ fn data_share_dir() -> Option<PathBuf> {
         })
 }
 
-fn write_secret_file(path: &Path, content: &str) {
+fn write_secret_file(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -134,21 +135,24 @@ fn write_secret_file(path: &Path, content: &str) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        if let Ok(mut file) = std::fs::OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .mode(0o600)
             .open(path)
-        {
-            let _ = file.write_all(content.as_bytes());
-        }
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("failed to chmod 0600 {}: {e}", path.display()))?;
     }
     #[cfg(not(unix))]
     {
-        let _ = std::fs::write(path, content);
+        std::fs::write(path, content)
+            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
     }
+    Ok(())
 }
 
 pub fn load_or_create_auth_token_at(path: &Path) -> Result<String, String> {
@@ -167,7 +171,7 @@ pub fn load_or_create_auth_token_at(path: &Path) -> Result<String, String> {
     openssl::rand::rand_bytes(&mut raw)
         .map_err(|e| format!("CSPRNG failure generating light-client auth_token: {e}"))?;
     let token = hex::encode(raw);
-    write_secret_file(path, &token);
+    write_secret_file(path, &token)?;
     Ok(token)
 }
 
@@ -251,19 +255,31 @@ pub(crate) fn sanitize_terminal_text(s: &str, max_chars: usize) -> String {
 pub fn load_or_create_identity(override_callsign: Option<&str>) -> Result<NodeIdentity, String> {
     let path = identity_path();
     let share_dir = data_share_dir();
-    let shared_node_id_path = share_dir.as_ref().map(|d| d.join("node_id"));
+    load_or_create_identity_at(path.as_deref(), share_dir.as_deref(), override_callsign)
+}
+
+fn load_or_create_identity_at(
+    path: Option<&Path>,
+    share_dir: Option<&Path>,
+    override_callsign: Option<&str>,
+) -> Result<NodeIdentity, String> {
+    let shared_node_id_path = share_dir.map(|d| d.join("node_id"));
 
     let mut ident = match path
-        .as_ref()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str::<NodeIdentity>(&s).ok())
-        .filter(|id| id.node_id.len() >= 16 && id.node_id.chars().all(|c| c.is_ascii_hexdigit()))
+        .filter(|id| {
+            (16..=64).contains(&id.node_id.len())
+                && id.node_id.chars().all(|c| c.is_ascii_hexdigit())
+        })
         .or_else(|| {
             let nid = shared_node_id_path
                 .as_ref()
                 .and_then(|p| std::fs::read_to_string(p).ok())
                 .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| s.len() >= 16 && s.chars().all(|c| c.is_ascii_hexdigit()))?;
+                .filter(|s| {
+                    (16..=64).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit())
+                })?;
             let callsign = generate_callsign(&nid);
             Some(NodeIdentity {
                 node_id: nid,
@@ -304,7 +320,7 @@ pub fn load_or_create_identity(override_callsign: Option<&str>) -> Result<NodeId
 
     ident.auth_token = match share_dir {
         Some(dir) => {
-            write_secret_file(&dir.join("node_id"), &ident.node_id);
+            write_secret_file(&dir.join("node_id"), &ident.node_id)?;
             load_or_create_auth_token_at(&dir.join("auth_token"))?
         }
         None => {
@@ -324,6 +340,62 @@ pub fn load_or_create_identity(override_callsign: Option<&str>) -> Result<NodeId
         }
     }
     Ok(ident)
+}
+
+fn parse_and_validate_pair_identity(v: &Value) -> Result<NodeIdentity, String> {
+    let node_id = v
+        .get("node_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let auth_token = v
+        .get("auth_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !(16..=64).contains(&node_id.len())
+        || !node_id.chars().all(|c| c.is_ascii_hexdigit())
+        || auth_token.len() != 64
+        || !auth_token.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err("invalid identity payload returned by pairing endpoint".to_owned());
+    }
+    let callsign = v
+        .get("callsign")
+        .and_then(Value::as_str)
+        .map(|s| sanitize_terminal_text(s, 28))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| generate_callsign(&node_id));
+
+    Ok(NodeIdentity {
+        node_id,
+        callsign,
+        auth_token,
+    })
+}
+
+fn save_paired_identity_to(
+    ident: &NodeIdentity,
+    share_dir: Option<&Path>,
+    ident_path: Option<&Path>,
+) -> Result<(), String> {
+    if let Some(dir) = share_dir {
+        write_secret_file(&dir.join("node_id"), &ident.node_id)?;
+        write_secret_file(&dir.join("auth_token"), &ident.auth_token)?;
+    }
+    if let Some(p) = ident_path {
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+        }
+        let json_str = serde_json::to_string_pretty(ident)
+            .map_err(|e| format!("failed to serialize identity: {e}"))?;
+        std::fs::write(p, json_str)
+            .map_err(|e| format!("failed to write {}: {e}", p.display()))?;
+    }
+    Ok(())
 }
 
 pub async fn claim_pair_code_and_save(raw_code: &str) -> Result<NodeIdentity, String> {
@@ -346,50 +418,8 @@ pub async fn claim_pair_code_and_save(raw_code: &str) -> Result<NodeIdentity, St
             .unwrap_or_else(|| "pair claim failed".to_owned());
         return Err(msg);
     }
-    let node_id = v
-        .get("node_id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let auth_token = v
-        .get("auth_token")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if node_id.len() < 8
-        || !node_id.chars().all(|c| c.is_ascii_hexdigit())
-        || auth_token.len() < 32
-        || !auth_token.chars().all(|c| c.is_ascii_hexdigit())
-    {
-        return Err("invalid identity payload returned by pairing endpoint".to_owned());
-    }
-    let callsign = v
-        .get("callsign")
-        .and_then(Value::as_str)
-        .map(|s| sanitize_terminal_text(s, 28))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| generate_callsign(&node_id));
-
-    let ident = NodeIdentity {
-        node_id: node_id.clone(),
-        callsign,
-        auth_token: auth_token.clone(),
-    };
-
-    if let Some(dir) = data_share_dir() {
-        write_secret_file(&dir.join("node_id"), &node_id);
-        write_secret_file(&dir.join("auth_token"), &auth_token);
-    }
-    if let Some(p) = identity_path() {
-        if let Some(parent) = p.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json_str) = serde_json::to_string_pretty(&ident) {
-            let _ = std::fs::write(p, json_str);
-        }
-    }
+    let ident = parse_and_validate_pair_identity(&v)?;
+    save_paired_identity_to(&ident, data_share_dir().as_deref(), identity_path().as_deref())?;
     Ok(ident)
 }
 
@@ -2397,5 +2427,69 @@ mod tests {
         assert!(!frame.contains("\x1b[2J"));
         assert!(!frame.contains('\x07'));
         assert!(!frame.contains('\u{9b}'));
+    }
+
+    #[test]
+    fn pair_identity_validation_rejects_bad_lengths_and_round_trips() {
+        let valid_token = "a".repeat(64);
+        let valid_node_id = "0123456789abcdef";
+
+        // Reject 12-hex node_id and >64-hex node_id
+        assert!(parse_and_validate_pair_identity(&json!({
+            "node_id": "0123456789ab",
+            "auth_token": valid_token,
+        }))
+        .is_err());
+        assert!(parse_and_validate_pair_identity(&json!({
+            "node_id": "a".repeat(65),
+            "auth_token": valid_token,
+        }))
+        .is_err());
+
+        // Reject 32-hex and 128-hex auth_token
+        assert!(parse_and_validate_pair_identity(&json!({
+            "node_id": valid_node_id,
+            "auth_token": "b".repeat(32),
+        }))
+        .is_err());
+        assert!(parse_and_validate_pair_identity(&json!({
+            "node_id": valid_node_id,
+            "auth_token": "b".repeat(128),
+        }))
+        .is_err());
+
+        // Valid paired credentials round-trip identically through load_or_create_identity_at
+        // and load_or_create_auth_token_at.
+        let paired = parse_and_validate_pair_identity(&json!({
+            "node_id": valid_node_id.to_ascii_uppercase(),
+            "auth_token": valid_token.to_ascii_uppercase(),
+            "callsign": "Quorum-Falcon-01",
+        }))
+        .expect("valid pair payload");
+        assert_eq!(paired.node_id, valid_node_id);
+        assert_eq!(paired.auth_token, valid_token);
+
+        let mut rand_bytes = [0u8; 8];
+        openssl::rand::rand_bytes(&mut rand_bytes).unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "challenger-pair-test-{}-{}",
+            std::process::id(),
+            hex::encode(rand_bytes)
+        ));
+        let share_dir = tmp.join("share");
+        let ident_path = tmp.join("identity.json");
+        save_paired_identity_to(&paired, Some(&share_dir), Some(&ident_path)).unwrap();
+
+        let loaded = load_or_create_identity_at(Some(&ident_path), Some(&share_dir), None).unwrap();
+        let loaded_tok = load_or_create_auth_token_at(&share_dir.join("auth_token")).unwrap();
+        assert_eq!(loaded.node_id, paired.node_id);
+        assert_eq!(loaded.callsign, paired.callsign);
+        assert_eq!(loaded.auth_token, paired.auth_token);
+        assert_eq!(loaded_tok, paired.auth_token);
+
+        // write_secret_file propagates write errors (e.g., target path is a directory).
+        assert!(write_secret_file(&share_dir, "x").is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

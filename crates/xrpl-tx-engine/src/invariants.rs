@@ -2796,7 +2796,11 @@ fn has_invalid_amount_obj_inner(obj: &STObject, depth: usize, skip_tx_fields: bo
         return true;
     }
     obj.iter().any(|(f, v)| {
-        if skip_tx_fields && (*f == sf::RAW_TRANSACTIONS || (depth == 0 && *f == sf::FEE)) {
+        if skip_tx_fields
+            && (*f == sf::RAW_TRANSACTIONS
+                || *f == sf::PROPOSED_TRANSACTION
+                || (depth == 0 && *f == sf::FEE))
+        {
             return false;
         }
         has_invalid_stvalue(v, depth, skip_tx_fields)

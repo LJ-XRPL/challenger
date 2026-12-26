@@ -568,6 +568,18 @@ fn check_proof_response_bounds(resp: &TMProofPathResponse) -> bool {
     total_bytes <= MAX_PROOF_BYTES
 }
 
+/// Matches `xrpl_light_core`'s `REPLAY_FLOOR_WINDOW` (256 ledgers behind `latest_quorum_seq`).
+const PROOF_REPLAY_FLOOR_WINDOW: u32 = 256;
+
+pub(crate) fn is_ledger_seq_below_replay_floor(ev: &LightVerifier, seq: u32) -> bool {
+    let Some((_, latest_seq)) = ev.latest_quorum_tip() else {
+        return false;
+    };
+    seq > 0
+        && latest_seq > PROOF_REPLAY_FLOOR_WINDOW
+        && seq.saturating_add(PROOF_REPLAY_FLOOR_WINDOW) < latest_seq
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProofCacheVerdict {
     /// Cryptographically verified against a quorum-validated ledger header.
@@ -576,6 +588,8 @@ enum ProofCacheVerdict {
     Corrupt,
     /// Quorum-validated ledger whose `LiBase` header is still in flight (`LightError::NotReady`).
     HeaderInFlight,
+    /// Quorum-validated ledger is below the local anti-replay floor (not peer corruption).
+    StaleBelowReplayFloor,
     /// Ledger is not in `edge_verifier`'s quorum-validated set (e.g. historical query).
     NotQuorumTracked,
 }
@@ -585,6 +599,17 @@ async fn verify_proof_for_cache(state: &AppState, resp: &TMProofPathResponse) ->
     let lh = resp.ledger_hash.as_bytes();
     if !ev.is_quorum_validated(lh) {
         return ProofCacheVerdict::NotQuorumTracked;
+    }
+    let resolved_seq = if let Some(raw) = resp.ledger_header.as_deref() {
+        match xrpl_light_core::decode_header_bytes(raw) {
+            Ok(h) if h.hash == *lh => Some(h.ledger_seq),
+            _ => None,
+        }
+    } else {
+        ev.header_by_hash(lh).map(|h| h.ledger_seq)
+    };
+    if resolved_seq.is_some_and(|seq| is_ledger_seq_below_replay_floor(&ev, seq)) {
+        return ProofCacheVerdict::StaleBelowReplayFloor;
     }
     let res = match resp.map_type {
         TMLedgerMapType::LmAccountState => ev
@@ -614,8 +639,16 @@ async fn verify_proof_for_cache(state: &AppState, resp: &TMProofPathResponse) ->
 
 pub(super) async fn run_overlay_loop(
     state: Arc<AppState>,
-    mut event_rx: xrpl_overlay::OverlayEventReceiver,
+    event_rx: xrpl_overlay::OverlayEventReceiver,
 ) {
+    let _ = run_overlay_loop_inner(state, event_rx, None).await;
+}
+
+async fn run_overlay_loop_inner(
+    state: Arc<AppState>,
+    mut event_rx: xrpl_overlay::OverlayEventReceiver,
+    mut stop_rx: Option<oneshot::Receiver<()>>,
+) -> HashMap<PeerId, (Instant, usize)> {
     let mut seen_validations: VecDeque<Hash256> = VecDeque::with_capacity(DEDUP_CAPACITY);
     let mut seen_validation_set: HashSet<Hash256> = HashSet::with_capacity(DEDUP_CAPACITY);
     let mut seen_proposals: VecDeque<Hash256> = VecDeque::with_capacity(DEDUP_CAPACITY);
@@ -632,14 +665,32 @@ pub(super) async fn run_overlay_loop(
     let mut unvalidated_header_frames: HashMap<Hash256, (u32, Arc<Vec<u8>>)> = HashMap::new();
     let mut unvalidated_header_order: VecDeque<Hash256> = VecDeque::new();
     let mut header_peer_cursor: usize = 0;
+    let mut active_peers: HashSet<PeerId> = HashSet::new();
     let mut endpoints_budget: HashMap<PeerId, (Instant, usize)> = HashMap::new();
     let mut status_header_per_peer: HashMap<PeerId, (Instant, usize)> = HashMap::new();
     let mut status_header_global: (Instant, usize) = (Instant::now(), 0);
     let mut local_hub_peers: HashSet<PeerId> = HashSet::new();
 
-    while let Some(event) = event_rx.recv().await {
+    loop {
+        let event = match &mut stop_rx {
+            Some(stop) => {
+                tokio::select! {
+                    biased;
+                    ev = event_rx.recv() => match ev {
+                        Some(ev) => ev,
+                        None => break,
+                    },
+                    _ = stop => break,
+                }
+            }
+            None => match event_rx.recv().await {
+                Some(ev) => ev,
+                None => break,
+            },
+        };
         match event {
             OverlayEvent::PeerConnected(info) => {
+                active_peers.insert(info.id);
                 if is_local_peer_ip(info.addr.ip()) {
                     local_hub_peers.insert(info.id);
                 }
@@ -654,6 +705,7 @@ pub(super) async fn run_overlay_loop(
             OverlayEvent::PeerDisconnected {
                 peer_id, reason, ..
             } => {
+                active_peers.remove(&peer_id);
                 endpoints_budget.remove(&peer_id);
                 status_header_per_peer.remove(&peer_id);
                 local_hub_peers.remove(&peer_id);
@@ -896,6 +948,9 @@ pub(super) async fn run_overlay_loop(
                     }
                 }
                 PeerMessage::Endpoints(eps) => {
+                    if !active_peers.contains(&peer_id) {
+                        continue;
+                    }
                     const MAX_ENDPOINTS_PER_PEER_PER_MIN: usize = 16;
                     let now = Instant::now();
                     let entry = endpoints_budget.entry(peer_id).or_insert((now, 0));
@@ -1038,6 +1093,7 @@ pub(super) async fn run_overlay_loop(
             },
         }
     }
+    endpoints_budget
 }
 
 /// Removes a disconnected peer from all in-flight proof cookies and immediately completes
@@ -1242,6 +1298,30 @@ async fn handle_proof_ledger_data_with_verdict(
     match cache_verdict {
         ProofCacheVerdict::Corrupt => {
             penalize_bad_proof_peer(state, cookie, peer_id, sent_at);
+        }
+        ProofCacheVerdict::StaleBelowReplayFloor => {
+            // Local anti-replay floor rejection is not peer corruption: do not penalize the
+            // peer, do not cache, and fail waiting clients immediately.
+            state
+                .cookie_to_proof
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&cookie);
+            let stale_resp = TMProofPathResponse {
+                key: proof_key.1,
+                ledger_hash: proof_key.0,
+                map_type: proof_key.2,
+                ledger_header: None,
+                path: Vec::new(),
+                error: Some(xrpl_overlay::messages::TMReplyError::ReNoLedger),
+            };
+            if let Some(waiters) =
+                take_pending_waiters_if_generation(state, &proof_key, expected_gen)
+            {
+                for tx in waiters {
+                    let _ = tx.send(stale_resp.clone());
+                }
+            }
         }
         ProofCacheVerdict::HeaderInFlight => {
             // Do not reward `useful=true` RTT or abort pending honest peers during a
@@ -2970,5 +3050,447 @@ mod tests {
         for ov in peer_overlays {
             ov.shutdown().await;
         }
+    }
+
+    fn make_single_validator_verifier(
+    ) -> (LightVerifier, NodePrivateKey, xrpl_crypto::NodePublicKey) {
+        use xrpl_codec::{serialize, serialize_for_signing, sf, STObject, STValue};
+        use xrpl_crypto::{HashPrefix, KeyType, NodePrivateKey, SecretKey};
+
+        let mk_kp = || {
+            let sk = NodePrivateKey::from_secret_key(SecretKey::random());
+            let pk = sk.derive_public_key(KeyType::Ed25519).unwrap();
+            (sk, pk)
+        };
+        let (pub_m_sk, pub_m_pk) = mk_kp();
+        let (pub_e_sk, pub_e_pk) = mk_kp();
+        let (val_sk, val_pk) = mk_kp();
+
+        let mut man = STObject::new();
+        man.insert(sf::SEQUENCE, STValue::UInt32(1)).unwrap();
+        man.insert(sf::PUBLIC_KEY, STValue::Vl(pub_m_pk.as_bytes().to_vec()))
+            .unwrap();
+        man.insert(
+            sf::SIGNING_PUB_KEY,
+            STValue::Vl(pub_e_pk.as_bytes().to_vec()),
+        )
+        .unwrap();
+        let man_payload = serialize_for_signing(&man).unwrap();
+        let msig = pub_m_sk
+            .sign_prefixed(KeyType::Ed25519, HashPrefix::Manifest, &[&man_payload])
+            .unwrap();
+        let esig = pub_e_sk
+            .sign_prefixed(KeyType::Ed25519, HashPrefix::Manifest, &[&man_payload])
+            .unwrap();
+        man.insert(sf::MASTER_SIGNATURE, STValue::Vl(msig.0))
+            .unwrap();
+        man.insert(sf::SIGNATURE, STValue::Vl(esig.0)).unwrap();
+        let manifest_b64 = openssl::base64::encode_block(&serialize(&man).unwrap());
+        let blob_json = serde_json::json!({
+            "sequence": 1,
+            "effective": 100,
+            "expiration": 1000,
+            "validators": [{
+                "validation_public_key": hex::encode_upper(val_pk.as_bytes())
+            }],
+        })
+        .to_string();
+        let blob_sig = hex::encode(
+            pub_e_sk
+                .sign(KeyType::Ed25519, blob_json.as_bytes())
+                .unwrap()
+                .0,
+        );
+        let unl_json = serde_json::json!({
+            "version": 1,
+            "manifest": manifest_b64,
+            "blob": openssl::base64::encode_block(blob_json.as_bytes()),
+            "signature": blob_sig,
+        })
+        .to_string();
+
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m_pk.as_bytes())).unwrap();
+        verifier.ingest_unl(&unl_json, 200).unwrap();
+        (verifier, val_sk, val_pk)
+    }
+
+    fn sign_test_validation(
+        val_sk: &NodePrivateKey,
+        val_pk: &xrpl_crypto::NodePublicKey,
+        ledger_seq: u32,
+        ledger_hash: Hash256,
+    ) -> Vec<u8> {
+        use xrpl_codec::{serialize, sf, STObject, STValue};
+
+        let mut val_obj = STObject::new();
+        val_obj
+            .insert(sf::FLAGS, STValue::UInt32(xrpl_codec::VF_FULL_VALIDATION))
+            .unwrap();
+        val_obj
+            .insert(sf::LEDGER_SEQUENCE, STValue::UInt32(ledger_seq))
+            .unwrap();
+        val_obj.insert(sf::SIGNING_TIME, STValue::UInt32(200)).unwrap();
+        val_obj
+            .insert(sf::LEDGER_HASH, STValue::Hash256(ledger_hash))
+            .unwrap();
+        xrpl_codec::sign::sign_validation(
+            &mut val_obj,
+            val_pk.as_public_key(),
+            val_sk.as_secret_key(),
+        )
+        .unwrap();
+        serialize(&val_obj).unwrap()
+    }
+
+    #[tokio::test]
+    async fn replay_floor_rejection_does_not_penalize_peer_and_rejects_request_locally() {
+        use xrpl_overlay::messages::TMLedgerNode;
+
+        let (state, _rx) = make_test_relay_state(vec![], 4).await;
+        let (mut verifier, val_sk, val_pk) = make_single_validator_verifier();
+
+        // Build a valid single-leaf state SHAMap for ledger N.
+        let key = Hash256([0xA5u8; 32]);
+        let mut leaf = vec![0x11u8; 40];
+        leaf.extend_from_slice(key.as_bytes());
+        let state_root = xrpl_crypto::sha512_half_prefixed(
+            xrpl_crypto::HashPrefix::LeafNode,
+            &[&leaf],
+        );
+        let mut leaf_wire = leaf.clone();
+        leaf_wire.push(1u8); // wire type 1 = account state leaf
+
+        let seq_n = 95_000_000u32;
+        let mut hdr_n = LedgerHeader {
+            ledger_seq: seq_n,
+            drops: 100_000_000_000,
+            parent_hash: [0x01; 32],
+            tx_hash: [0x02; 32],
+            account_hash: state_root,
+            parent_close_time: 190,
+            close_time: 200,
+            close_time_resolution: 10,
+            close_flags: 0,
+            hash: [0u8; 32],
+            validated: true,
+            accepted: true,
+        };
+        let raw_hdr_n = hdr_n.encode_raw(false);
+        hdr_n.hash = xrpl_light_core::decode_header_bytes(&raw_hdr_n)
+            .unwrap()
+            .hash;
+        let lh_n = Hash256(hdr_n.hash);
+
+        let val_n = sign_test_validation(&val_sk, &val_pk, seq_n, lh_n);
+        assert!(verifier.verify_validation_bytes_at(&val_n, 200).unwrap().quorum_met);
+        assert!(verifier.verify_ledger_header_bytes(&raw_hdr_n).unwrap().quorum_validated);
+
+        // Advance latest_quorum_seq to N + 300 with only 1 intervening quorum hash so N remains
+        // retained in `quorum_ledgers` (cap 256) while falling below the replay floor (N + 300 - 256).
+        let lh_tip = Hash256([0xEEu8; 32]);
+        let val_tip = sign_test_validation(&val_sk, &val_pk, seq_n + 300, lh_tip);
+        assert!(verifier.verify_validation_bytes_at(&val_tip, 200).unwrap().quorum_met);
+        assert!(verifier.is_quorum_validated(lh_n.as_bytes()));
+        assert!(is_ledger_seq_below_replay_floor(&verifier, seq_n));
+
+        *state.edge_verifier.write().await = verifier;
+
+        // (a) Deliver a valid proof for stale ledger N through handle_proof_ledger_data.
+        // The peer must NOT be penalized (bad_replies stays 0).
+        let peer_id = PeerId(42);
+        state
+            .peer_model
+            .lock()
+            .unwrap()
+            .observe_connect_rtt(peer_id, 25);
+        let proof_key: ProofKey = (lh_n, key, TMLedgerMapType::LmAccountState);
+        let cookie = 4242u32;
+        let (tx, mut rx) = oneshot::channel();
+        state
+            .pending_proofs
+            .lock()
+            .unwrap()
+            .insert(proof_key, (1, vec![tx]));
+        state.cookie_to_proof.lock().unwrap().insert(
+            cookie,
+            CookieProofEntry {
+                proof_key,
+                generation: 1,
+                queried_peers: HashMap::from([(peer_id, Instant::now())]),
+                timed_out_peers: HashSet::new(),
+                fallback_pending: false,
+                last_error_resp: None,
+                unverified_resp: None,
+            },
+        );
+
+        let root_nid = xrpl_shamap::SHAMapNodeID::root().to_bytes().to_vec();
+        handle_proof_ledger_data(
+            &state,
+            peer_id,
+            xrpl_overlay::messages::TMLedgerData {
+                ledger_hash: lh_n,
+                ledger_seq: seq_n,
+                info_type: TMLedgerInfoType::LiAsNode,
+                nodes: vec![TMLedgerNode {
+                    nodedata: leaf_wire,
+                    nodeid: Some(root_nid),
+                    id: None,
+                    depth: None,
+                }],
+                request_cookie: Some(cookie),
+                error: None,
+            },
+        )
+        .await;
+
+        let delivered = rx.try_recv().expect("waiter should complete immediately");
+        assert!(delivered.error.is_some());
+        let (_obs, _replies, bad_replies) = state
+            .peer_model
+            .lock()
+            .unwrap()
+            .peer_stats_snapshot(peer_id)
+            .expect("peer should exist in model");
+        assert_eq!(
+            bad_replies, 0,
+            "replay-floor rejection must not penalize honest peer as corrupt"
+        );
+
+        // (b) Connect a loopback peer and confirm handle_proof_request rejects N locally without
+        // sending any TMGetLedger upstream.
+        let p_sk = NodePrivateKey::from_secret_key(SecretKey::random());
+        let p_pk = p_sk.derive_public_key(KeyType::Secp256k1).unwrap();
+        let mut p_cfg = OverlayConfig::new(p_pk, p_sk, "127.0.0.1:0".parse().unwrap());
+        p_cfg.transport_mode = TransportMode::Tls;
+        let (peer_ov, mut peer_rx) = OverlayManager::start(p_cfg).await.unwrap();
+        state
+            .overlay
+            .connect_with_mode(peer_ov.local_addr(), TransportMode::Tls)
+            .await
+            .unwrap();
+
+        let res = crate::requests::handle_proof_request(
+            &state,
+            "203.0.113.10".parse().unwrap(),
+            "stale-req".to_owned(),
+            hex::encode(lh_n.as_bytes()),
+            hex::encode(key.as_bytes()),
+            "state".to_owned(),
+        )
+        .await;
+        match res {
+            ServerMsg::ProofRes { error: Some(e), .. } => {
+                assert!(
+                    e.contains("anti-replay floor"),
+                    "expected anti-replay floor rejection, got: {e}"
+                );
+            }
+            other => panic!("expected anti-replay floor error, got {other:?}"),
+        }
+
+        // Confirm no TMGetLedger reached the connected peer.
+        let mut got_get_ledger = false;
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(80), peer_rx.recv()).await
+        {
+            if matches!(
+                ev,
+                OverlayEvent::Message {
+                    message: PeerMessage::GetLedger(_),
+                    ..
+                }
+            ) {
+                got_get_ledger = true;
+            }
+        }
+        assert!(
+            !got_get_ledger,
+            "stale ledger below replay floor must not trigger upstream TMGetLedger"
+        );
+
+        state.overlay.shutdown().await;
+        peer_ov.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn empty_tx_root_ledger_returns_local_exclusion_without_querying_or_scoring_peers() {
+        let (state, _rx) = make_test_relay_state(vec![], 4).await;
+        let (mut verifier, val_sk, val_pk) = make_single_validator_verifier();
+
+        let seq = 95_000_100u32;
+        let mut hdr = LedgerHeader {
+            ledger_seq: seq,
+            drops: 100_000_000_000,
+            parent_hash: [0x11; 32],
+            tx_hash: [0u8; 32], // empty transaction tree
+            account_hash: [0x22; 32],
+            parent_close_time: 190,
+            close_time: 200,
+            close_time_resolution: 10,
+            close_flags: 0,
+            hash: [0u8; 32],
+            validated: true,
+            accepted: true,
+        };
+        let raw_hdr = hdr.encode_raw(false);
+        hdr.hash = xrpl_light_core::decode_header_bytes(&raw_hdr).unwrap().hash;
+        let lh = Hash256(hdr.hash);
+
+        let val_bytes = sign_test_validation(&val_sk, &val_pk, seq, lh);
+        assert!(verifier.verify_validation_bytes_at(&val_bytes, 200).unwrap().quorum_met);
+        assert!(verifier.verify_ledger_header_bytes(&raw_hdr).unwrap().quorum_validated);
+        *state.edge_verifier.write().await = verifier;
+
+        let p_sk = NodePrivateKey::from_secret_key(SecretKey::random());
+        let p_pk = p_sk.derive_public_key(KeyType::Secp256k1).unwrap();
+        let mut p_cfg = OverlayConfig::new(p_pk, p_sk, "127.0.0.1:0".parse().unwrap());
+        p_cfg.transport_mode = TransportMode::Tls;
+        let (peer_ov, mut peer_rx) = OverlayManager::start(p_cfg).await.unwrap();
+        let peer_id = state
+            .overlay
+            .connect_with_mode(peer_ov.local_addr(), TransportMode::Tls)
+            .await
+            .unwrap();
+        state
+            .peer_model
+            .lock()
+            .unwrap()
+            .observe_connect_rtt(peer_id, 30);
+        let stats_before = state
+            .peer_model
+            .lock()
+            .unwrap()
+            .peer_stats_snapshot(peer_id);
+
+        for i in 0u8..6 {
+            let key = Hash256([i.wrapping_add(1); 32]);
+            let res = crate::requests::handle_proof_request(
+                &state,
+                "203.0.113.11".parse().unwrap(),
+                format!("empty-tx-{i}"),
+                hex::encode(lh.as_bytes()),
+                hex::encode(key.as_bytes()),
+                "tx".to_owned(),
+            )
+            .await;
+            match res {
+                ServerMsg::ProofRes {
+                    error: None,
+                    ledger_header_hex: Some(hdr_hex),
+                    path_hex,
+                    ..
+                } => {
+                    assert!(path_hex.is_empty(), "empty tx root exclusion proof must have empty path");
+                    let hdr_bytes = hex::decode(hdr_hex).unwrap();
+                    let ev = state.edge_verifier.read().await;
+                    let verified = ev
+                        .verify_tx_proof_bytes(lh.as_bytes(), Some(&hdr_bytes), key.as_bytes(), &[])
+                        .expect("empty-path exclusion proof must verify against zero tx_hash");
+                    assert!(verified.tx.is_none());
+                }
+                other => panic!("expected successful empty-path ProofRes, got {other:?}"),
+            }
+        }
+
+        // Confirm no TMGetLedger was sent to the peer and peer_model stats are untouched.
+        let mut got_get_ledger = false;
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(80), peer_rx.recv()).await
+        {
+            if matches!(
+                ev,
+                OverlayEvent::Message {
+                    message: PeerMessage::GetLedger(_),
+                    ..
+                }
+            ) {
+                got_get_ledger = true;
+            }
+        }
+        assert!(
+            !got_get_ledger,
+            "zero-root tx proof requests must be answered locally without sending TMGetLedger"
+        );
+        let stats_after = state
+            .peer_model
+            .lock()
+            .unwrap()
+            .peer_stats_snapshot(peer_id);
+        assert_eq!(
+            stats_after, stats_before,
+            "peer model statistics must remain unchanged for local empty-root exclusion proofs"
+        );
+
+        state.overlay.shutdown().await;
+        peer_ov.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn queued_endpoints_after_peer_disconnect_does_not_recreate_budget_entry() {
+        use xrpl_overlay::messages::{TMEndpointV2, TMEndpoints};
+
+        let (state, event_rx) = make_test_relay_state(vec![], 4).await;
+
+        let p_sk = NodePrivateKey::from_secret_key(SecretKey::random());
+        let p_pk = p_sk.derive_public_key(KeyType::Secp256k1).unwrap();
+        let mut p_cfg = OverlayConfig::new(p_pk, p_sk, "127.0.0.1:0".parse().unwrap());
+        p_cfg.transport_mode = TransportMode::Tls;
+        let (peer_ov, mut peer_rx) = OverlayManager::start(p_cfg).await.unwrap();
+
+        let _relay_peer_id = state
+            .overlay
+            .connect_with_mode(peer_ov.local_addr(), TransportMode::Tls)
+            .await
+            .unwrap();
+
+        // Wait for the remote side to see the inbound relay connection so it can send Endpoints.
+        let remote_id = loop {
+            match tokio::time::timeout(Duration::from_secs(2), peer_rx.recv())
+                .await
+                .expect("timed out waiting for peer connect")
+                .expect("peer_rx closed")
+            {
+                OverlayEvent::PeerConnected(info) => break info.id,
+                _ => continue,
+            }
+        };
+
+        // Queue a bulk Endpoints message and immediately disconnect BEFORE polling `event_rx`
+        // so `PeerDisconnected` (lifecycle lane) is delivered ahead of `Endpoints` (bulk lane).
+        peer_ov
+            .send_to(
+                remote_id,
+                &PeerMessage::Endpoints(TMEndpoints {
+                    version: 2,
+                    endpoints_v2: vec![TMEndpointV2 {
+                        endpoint: "203.0.113.42:51235".to_owned(),
+                        hops: 0,
+                    }],
+                }),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = peer_ov.disconnect(remote_id).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Drain all already-queued events (PeerConnected, PeerDisconnected on lifecycle lane,
+        // and Endpoints on bulk lane) and stop immediately once the receiver is idle.
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let _ = stop_tx.send(());
+        let endpoints_budget =
+            run_overlay_loop_inner(Arc::clone(&state), event_rx, Some(stop_rx)).await;
+        assert!(
+            endpoints_budget.is_empty(),
+            "disconnected peer must not leave a recreated entry in endpoints_budget: {endpoints_budget:?}"
+        );
+        assert!(
+            state.discovered_peers.lock().await.is_empty(),
+            "queued Endpoints from disconnected peer must be ignored"
+        );
+
+        state.overlay.shutdown().await;
+        peer_ov.shutdown().await;
     }
 }

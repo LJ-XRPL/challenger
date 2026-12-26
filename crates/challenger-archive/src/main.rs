@@ -453,15 +453,21 @@ fn collect_affected_accounts_from_meta(meta: &STObject, out: &mut BTreeSet<[u8; 
 
 /// Collects accounts affected by a transaction: `tx.Account` plus
 /// `TxMeta::getAffectedAccounts` (`AffectedNodes` `NewFields`/`FinalFields`).
-fn collect_tx_affected_accounts(tx_bytes: &[u8], meta_bytes: &[u8], out: &mut BTreeSet<[u8; 20]>) {
-    if let Ok(obj) = decode_stobject(tx_bytes) {
-        if let Some(acct) = obj.get_account(&xrpl_codec::sf::ACCOUNT) {
-            out.insert(*acct.as_bytes());
-        }
+/// Fails closed if either transaction or metadata bytes cannot be decoded.
+fn collect_tx_affected_accounts(
+    tx_bytes: &[u8],
+    meta_bytes: &[u8],
+    out: &mut BTreeSet<[u8; 20]>,
+) -> Result<(), String> {
+    let tx_obj =
+        decode_stobject(tx_bytes).map_err(|e| format!("failed to decode tx STObject: {e}"))?;
+    if let Some(acct) = tx_obj.get_account(&xrpl_codec::sf::ACCOUNT) {
+        out.insert(*acct.as_bytes());
     }
-    if let Ok(obj) = decode_stobject(meta_bytes) {
-        collect_affected_accounts_from_meta(&obj, out);
-    }
+    let meta_obj =
+        decode_stobject(meta_bytes).map_err(|e| format!("failed to decode meta STObject: {e}"))?;
+    collect_affected_accounts_from_meta(&meta_obj, out);
+    Ok(())
 }
 
 fn ledger_json_to_binary(
@@ -471,8 +477,9 @@ fn ledger_json_to_binary(
 ) -> Result<Vec<u8>, String> {
     let bl = ledger_json_to_struct(val, seq)?;
     let mut seen: BTreeSet<[u8; 20]> = BTreeSet::new();
-    for (tx_bytes, meta_bytes) in &bl.txs {
-        collect_tx_affected_accounts(tx_bytes, meta_bytes, &mut seen);
+    for (tx_idx, (tx_bytes, meta_bytes)) in bl.txs.iter().enumerate() {
+        collect_tx_affected_accounts(tx_bytes, meta_bytes, &mut seen)
+            .map_err(|e| format!("ledger {seq} tx[{tx_idx}]: {e}"))?;
     }
     for acct in seen {
         roar_idx.entry(acct).or_default().insert(seq);
@@ -938,8 +945,9 @@ async fn main() -> Result<(), String> {
                 )?;
                 prev_verified = Some((hdr.seq, hdr.ledger_hash));
                 let mut seen: BTreeSet<[u8; 20]> = BTreeSet::new();
-                for (tx_bytes, meta_bytes) in &bl.txs {
-                    collect_tx_affected_accounts(tx_bytes, meta_bytes, &mut seen);
+                for (tx_idx, (tx_bytes, meta_bytes)) in bl.txs.iter().enumerate() {
+                    collect_tx_affected_accounts(tx_bytes, meta_bytes, &mut seen)
+                        .map_err(|e| format!("ledger {seq} tx[{tx_idx}]: {e}"))?;
                 }
                 for acct in seen {
                     roar_idx.entry(acct).or_default().insert(*seq);
@@ -1333,21 +1341,22 @@ async fn run_xrpla_bootstrap(
                                 verify_binary_header_chain(&bucket)?;
                                 let per_ledger: Vec<(PackEntry, u64, BTreeSet<[u8; 20]>, Vec<([u8; 8], u32)>, u32)> = bucket
                                     .par_iter()
-                                    .map(|bl| {
+                                    .map(|bl| -> Result<_, String> {
                                         let mut seen: BTreeSet<[u8; 20]> = BTreeSet::new();
                                         let mut fps: Vec<([u8; 8], u32)> = Vec::with_capacity(bl.txs.len());
-                                        for (tx_b, meta_b) in &bl.txs {
+                                        for (tx_idx, (tx_b, meta_b)) in bl.txs.iter().enumerate() {
                                             let txh = sha512_half_prefixed(b"TXN\0", tx_b);
                                             let mut p8 = [0u8; 8];
                                             p8.copy_from_slice(&txh[..8]);
                                             fps.push((p8, bl.seq));
-                                            collect_tx_affected_accounts(tx_b, meta_b, &mut seen);
+                                            collect_tx_affected_accounts(tx_b, meta_b, &mut seen)
+                                                .map_err(|e| format!("ledger {} tx[{tx_idx}]: {e}", bl.seq))?;
                                         }
                                         let encoded = encode_binary_ledger(bl);
                                         let len = encoded.len() as u64;
-                                        (PackEntry { seq: bl.seq, json_bytes: encoded }, len, seen, fps, bl.seq)
+                                        Ok((PackEntry { seq: bl.seq, json_bytes: encoded }, len, seen, fps, bl.seq))
                                     })
-                                    .collect();
+                                    .collect::<Result<Vec<_>, String>>()?;
                                 let mut entries = Vec::with_capacity(per_ledger.len());
                                 let mut roar_idx: BTreeMap<[u8; 20], RoaringBitmap> = BTreeMap::new();
                                 let mut all_fps: Vec<([u8; 8], u32)> = Vec::new();
@@ -1623,14 +1632,78 @@ impl TailPackStore for ObjectStore {
 }
 
 async fn persist_cursor_atomic(cursor_path: &std::path::Path, next_seq: u32) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+
     let tmp_path = cursor_path.with_extension(format!("txt.tmp.{}", std::process::id()));
-    tokio::fs::write(&tmp_path, format!("{next_seq}\n"))
+    let write_res: Result<(), String> = async {
+        let mut f = tokio::fs::File::create(&tmp_path)
+            .await
+            .map_err(|e| format!("create temp cursor {}: {e}", tmp_path.display()))?;
+        f.write_all(format!("{next_seq}\n").as_bytes())
+            .await
+            .map_err(|e| format!("write temp cursor {}: {e}", tmp_path.display()))?;
+        f.sync_all()
+            .await
+            .map_err(|e| format!("sync temp cursor {}: {e}", tmp_path.display()))?;
+        Ok(())
+    }
+    .await;
+    if let Err(e) = write_res {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(e);
+    }
+    if let Err(e) = tokio::fs::rename(&tmp_path, cursor_path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(format!("rename cursor {}: {e}", cursor_path.display()));
+    }
+    let parent = cursor_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let dir = tokio::fs::File::open(parent)
         .await
-        .map_err(|e| format!("write temp cursor {}: {e}", tmp_path.display()))?;
-    tokio::fs::rename(&tmp_path, cursor_path)
+        .map_err(|e| format!("open cursor dir {}: {e}", parent.display()))?;
+    dir.sync_all()
         .await
-        .map_err(|e| format!("rename cursor {}: {e}", cursor_path.display()))?;
+        .map_err(|e| format!("sync cursor dir {}: {e}", parent.display()))?;
     Ok(())
+}
+
+/// Loads the live-tail cursor sequence from `cursor_path`.
+///
+/// Only `ErrorKind::NotFound` is treated as a first run (`Ok(None)`). Any other I/O error
+/// or empty/non-numeric/zero content returns an error so the tailer never silently skips
+/// history by restarting at the tip.
+async fn load_live_tail_cursor(cursor_path: &std::path::Path) -> Result<Option<u32>, String> {
+    match tokio::fs::read_to_string(cursor_path).await {
+        Ok(txt) => {
+            let trimmed = txt.trim();
+            if trimmed.is_empty() {
+                return Err(format!(
+                    "corrupt live-tail cursor {}: file is empty",
+                    cursor_path.display()
+                ));
+            }
+            let seq = trimmed.parse::<u32>().map_err(|e| {
+                format!(
+                    "corrupt live-tail cursor {} ({trimmed:?}): {e}",
+                    cursor_path.display()
+                )
+            })?;
+            if seq == 0 {
+                return Err(format!(
+                    "corrupt live-tail cursor {}: sequence must be > 0",
+                    cursor_path.display()
+                ));
+            }
+            Ok(Some(seq))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!(
+            "failed to read live-tail cursor {}: {e}",
+            cursor_path.display()
+        )),
+    }
 }
 
 /// Checks whether a pack and ALL of its companion index shards already exist in the store
@@ -1755,14 +1828,16 @@ async fn complete_live_tail_ledger<S: TailPackStore>(
                 let mut seen: BTreeSet<[u8; 20]> = BTreeSet::new();
                 let mut seen_nfts: BTreeSet<[u8; 32]> = BTreeSet::new();
                 let scan_nfts = emit_nft && bl.seq >= XLS20_ACTIVATION_LEDGER;
-                for (tx_b, meta_b) in &bl.txs {
+                for (tx_idx, (tx_b, meta_b)) in bl.txs.iter().enumerate() {
                     let txh = sha512_half_prefixed(b"TXN\0", tx_b);
                     let mut p8 = [0u8; 8];
                     p8.copy_from_slice(&txh[..8]);
                     all_fps.push((p8, bl.seq));
-                    collect_tx_affected_accounts(tx_b, meta_b, &mut seen);
+                    collect_tx_affected_accounts(tx_b, meta_b, &mut seen)
+                        .map_err(|e| format!("ledger {} tx[{tx_idx}]: {e}", bl.seq))?;
                     if scan_nfts {
-                        collect_tx_affected_nfts(tx_b, meta_b, &mut seen_nfts);
+                        collect_tx_affected_nfts(tx_b, meta_b, &mut seen_nfts)
+                            .map_err(|e| format!("ledger {} tx[{tx_idx}]: {e}", bl.seq))?;
                     }
                 }
                 for acct in seen {
@@ -1945,24 +2020,22 @@ async fn run_live_tail(
 
     let codec = Arc::new(codec);
 
-    let mut next_seq: u32 = if let Ok(txt) = tokio::fs::read_to_string(&cursor_path).await {
-        txt.trim().parse::<u32>().unwrap_or(0)
-    } else {
-        0
-    };
-    if next_seq == 0 {
-        if cfg.from_seq > 0 {
-            next_seq = cfg.from_seq;
-        } else {
-            let tip = loop {
-                if let Some(s) = fetch_ledger_closed_seq(http, &cfg.rpcs).await {
-                    break s;
-                }
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            };
-            next_seq = (tip / cfg.pack_size) * cfg.pack_size;
+    let mut next_seq: u32 = match load_live_tail_cursor(&cursor_path).await? {
+        Some(seq) => seq,
+        None => {
+            if cfg.from_seq > 0 {
+                cfg.from_seq
+            } else {
+                let tip = loop {
+                    if let Some(s) = fetch_ledger_closed_seq(http, &cfg.rpcs).await {
+                        break s;
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                };
+                (tip / cfg.pack_size) * cfg.pack_size
+            }
         }
-    }
+    };
 
     info!(
         next_seq,
@@ -2117,7 +2190,7 @@ mod tests {
         let meta_bytes = serialize(&meta).unwrap();
 
         let mut seen = BTreeSet::new();
-        collect_tx_affected_accounts(&tx_bytes, &meta_bytes, &mut seen);
+        collect_tx_affected_accounts(&tx_bytes, &meta_bytes, &mut seen).unwrap();
 
         assert!(seen.contains(holder.as_bytes()));
         assert!(
@@ -2205,7 +2278,7 @@ mod tests {
         let meta_bytes = serialize(&meta).unwrap();
 
         let mut seen = BTreeSet::new();
-        collect_tx_affected_accounts(&tx_bytes, &meta_bytes, &mut seen);
+        collect_tx_affected_accounts(&tx_bytes, &meta_bytes, &mut seen).unwrap();
 
         assert!(seen.contains(sender.as_bytes()));
         assert!(
@@ -2808,5 +2881,171 @@ mod tests {
                 "pack with .cpack + .roar.zst + .txfp.zst must be treated as complete on resume"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn live_tail_cursor_loader_distinguishes_missing_from_corrupt_or_unreadable() {
+        let root = std::env::temp_dir().join(format!(
+            "chal-cursor-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+
+        // 1. Missing file -> Ok(None) (first run).
+        let missing = root.join("missing_cursor.txt");
+        assert_eq!(load_live_tail_cursor(&missing).await.unwrap(), None);
+
+        // 2. Empty file -> Err.
+        let empty = root.join("empty_cursor.txt");
+        tokio::fs::write(&empty, b"   \n").await.unwrap();
+        let err_empty = load_live_tail_cursor(&empty).await.unwrap_err();
+        assert!(
+            err_empty.contains("empty"),
+            "expected empty cursor error, got: {err_empty}"
+        );
+
+        // 3. Non-numeric file -> Err.
+        let non_num = root.join("non_numeric_cursor.txt");
+        tokio::fs::write(&non_num, b"corrupt-seq\n").await.unwrap();
+        let err_num = load_live_tail_cursor(&non_num).await.unwrap_err();
+        assert!(
+            err_num.contains("corrupt live-tail cursor"),
+            "expected parse error, got: {err_num}"
+        );
+
+        // 4. Zero sequence -> Err.
+        let zero = root.join("zero_cursor.txt");
+        tokio::fs::write(&zero, b"0\n").await.unwrap();
+        let err_zero = load_live_tail_cursor(&zero).await.unwrap_err();
+        assert!(
+            err_zero.contains("must be > 0"),
+            "expected zero-seq error, got: {err_zero}"
+        );
+
+        // 5. Unreadable path (directory at cursor path -> EISDIR, works even as root) -> Err.
+        let unreadable = root.join("unreadable_cursor.txt");
+        tokio::fs::create_dir_all(&unreadable).await.unwrap();
+        let err_unreadable = load_live_tail_cursor(&unreadable).await.unwrap_err();
+        assert!(
+            err_unreadable.contains("failed to read live-tail cursor"),
+            "expected read error, got: {err_unreadable}"
+        );
+
+        // 6. Valid persisted cursor round-trips through persist_cursor_atomic -> load_live_tail_cursor.
+        let valid = root.join("cursor.txt");
+        persist_cursor_atomic(&valid, 95_123_456).await.unwrap();
+        assert_eq!(
+            load_live_tail_cursor(&valid).await.unwrap(),
+            Some(95_123_456)
+        );
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn undecodable_tx_metadata_aborts_pack_and_uploads_nothing() {
+        let base: u32 = 80_000_000;
+        let pack_size: u32 = 2;
+        let tmp_root = std::env::temp_dir().join(format!(
+            "chal-undecodable-meta-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let staging_dir = tmp_root.join("staging");
+        let cursor_path = tmp_root.join("cursor.txt");
+        tokio::fs::create_dir_all(&staging_dir).await.unwrap();
+        persist_cursor_atomic(&cursor_path, base + 1).await.unwrap();
+
+        // Build a valid tx blob and a metadata blob containing an unknown field code
+        // (type code 15 / extended field 250) so decode_stobject fails while SHAMap hashing succeeds.
+        let mut tx = STObject::new();
+        tx.insert(sf::TRANSACTION_TYPE, STValue::UInt16(0)).unwrap();
+        tx.insert(sf::ACCOUNT, STValue::Account(Some(acct(0x11))))
+            .unwrap();
+        let tx_bytes = serialize(&tx).unwrap();
+        let bad_meta_bytes: Vec<u8> = vec![0xF0, 0xFA, 0x01, 0x02];
+        assert!(
+            decode_stobject(&bad_meta_bytes).is_err(),
+            "test fixture metadata must fail decode_stobject"
+        );
+
+        let mut seen_accts = BTreeSet::new();
+        assert!(
+            collect_tx_affected_accounts(&tx_bytes, &bad_meta_bytes, &mut seen_accts).is_err(),
+            "collect_tx_affected_accounts must fail on undecodable metadata"
+        );
+        let mut seen_nfts = BTreeSet::new();
+        assert!(
+            collect_tx_affected_nfts(&tx_bytes, &bad_meta_bytes, &mut seen_nfts).is_err(),
+            "collect_tx_affected_nfts must fail on undecodable metadata"
+        );
+
+        // Stage a hash-consistent 2-ledger pack where ledger `base` contains the undecodable tx meta.
+        let txs_0 = vec![(tx_bytes, bad_meta_bytes)];
+        let tx_root_0 = challenger_archive::export::compute_tx_tree_root(&txs_0).unwrap();
+        let hdr_0 = build_valid_header_bytes(base, [0x11; 32], tx_root_0);
+        let hash_0 = sha512_half_prefixed(b"LWR\0", &hdr_0);
+        let bl_0 = BinaryLedger {
+            seq: base,
+            header: hdr_0,
+            txs: txs_0,
+        };
+        // Verify ledger passes cryptographic verification despite undecodable metadata.
+        challenger_archive::export::verify_binary_ledger(&bl_0, base, None).unwrap();
+
+        let empty_tx_root = challenger_archive::export::compute_tx_tree_root(&[]).unwrap();
+        let hdr_1 = build_valid_header_bytes(base + 1, hash_0, empty_tx_root);
+        let bl_1 = BinaryLedger {
+            seq: base + 1,
+            header: hdr_1,
+            txs: Vec::new(),
+        };
+
+        tokio::fs::write(
+            staging_dir.join(format!("{base:09}.bin")),
+            encode_binary_ledger(&bl_0),
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            staging_dir.join(format!("{:09}.bin", base + 1)),
+            encode_binary_ledger(&bl_1),
+        )
+        .await
+        .unwrap();
+
+        let store = MockTailStore::new(None);
+        let codec = Arc::new(PackCodec::ZstdDict(1, Vec::new()));
+        let err = complete_live_tail_ledger(
+            &store,
+            &staging_dir,
+            &cursor_path,
+            None,
+            &codec,
+            pack_size,
+            1,
+            false,
+            base + 1,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            err.contains(&format!("ledger {base} tx[0]")) && err.contains("meta STObject"),
+            "expected ledger seq + tx index decode error, got: {err}"
+        );
+        assert!(
+            store.objects.lock().unwrap().is_empty(),
+            "no pack or index object may be uploaded when tx/meta decode fails"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&tmp_root).await;
     }
 }

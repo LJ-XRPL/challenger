@@ -82,6 +82,13 @@ impl PeerDecisionModel {
         self.peers.remove(&peer);
     }
 
+    #[cfg(test)]
+    pub(crate) fn peer_stats_snapshot(&self, peer: PeerId) -> Option<(u32, u32, u32)> {
+        self.peers
+            .get(&peer)
+            .map(|st| (st.obs, st.replies, st.bad_replies))
+    }
+
     /// Seeds a peer's initial RTT estimate from its TCP+TLS connect handshake time
     /// so regional relays immediately know which peers are local vs cross-ocean.
     pub(crate) fn observe_connect_rtt(&mut self, peer: PeerId, connect_ms: u64) {

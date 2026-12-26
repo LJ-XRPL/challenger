@@ -285,9 +285,10 @@ impl AgentPolicy {
         // 6. Destination validation, denylist, and optional allowlist.
         let requires_destination = matches!(
             tx_type,
-            Some("Payment" | "PaymentChannelCreate" | "EscrowCreate")
+            Some("Payment" | "PaymentChannelCreate" | "EscrowCreate" | "CheckCreate")
         );
-        let non_value_untargeted_tx = matches!(tx_type, Some("OfferCancel" | "EscrowCancel"));
+        let non_value_untargeted_tx =
+            matches!(tx_type, Some("OfferCancel" | "EscrowCancel" | "CheckCancel"));
         let untargeted_value_tx =
             tx_type.is_some() && !requires_destination && !non_value_untargeted_tx;
         if !self.allowed_destinations.is_empty()
@@ -679,20 +680,40 @@ fn extract_effective_xrp_drops(
             }
             Ok(drops)
         }
-        "EscrowFinish" | "EscrowCancel" | "OfferCancel" => {
+        "CheckCreate" => {
+            let send_max = obj
+                .get("SendMax")
+                .ok_or_else(|| "missing required numeric `SendMax` for CheckCreate".to_owned())?;
+            parse_strict_drops(send_max, "SendMax")
+        }
+        "CheckCash" => {
+            let mut drops = 0u64;
+            let mut has_amount = false;
+            if let Some(amt_val) = obj.get("Amount") {
+                drops = drops.max(parse_strict_drops(amt_val, "Amount")?);
+                has_amount = true;
+            }
+            if let Some(dm_val) = obj.get("DeliverMin") {
+                drops = drops.max(parse_strict_drops(dm_val, "DeliverMin")?);
+                has_amount = true;
+            }
+            if !has_amount {
+                return Err(
+                    "missing required numeric `Amount` or `DeliverMin` for CheckCash".to_owned(),
+                );
+            }
+            Ok(drops)
+        }
+        "EscrowFinish" | "EscrowCancel" | "OfferCancel" | "CheckCancel" => {
             if let Some(amt_val) = obj.get("Amount") {
                 parse_strict_drops(amt_val, "Amount")
             } else {
                 Ok(0)
             }
         }
-        _ => {
-            if let Some(amt_val) = obj.get("Amount") {
-                parse_strict_drops(amt_val, "Amount")
-            } else {
-                Ok(0)
-            }
-        }
+        _ => Err(format!(
+            "TransactionType `{tx_type}` has no XRP value extractor in AgentPolicy; cannot enforce max_xrp_per_tx_drops"
+        )),
     }
 }
 
@@ -1966,5 +1987,66 @@ mod tests {
             "unexpected reasons: {:?}",
             v_escrow_opt.reasons
         );
+    }
+
+    #[test]
+    fn spend_cap_enforces_check_create_send_max_and_rejects_unmodeled_tx_types() {
+        // CheckCreate with SendMax exceeding max_xrp_per_tx_drops must be rejected.
+        let check_policy = AgentPolicy {
+            allowed_tx_types: vec!["CheckCreate".to_owned()],
+            max_xrp_per_tx_drops: 1_000_000,
+            ..AgentPolicy::default()
+        };
+        let oversized_check = json!({
+            "TransactionType": "CheckCreate",
+            "Account": ALICE,
+            "Destination": BOB,
+            "SendMax": "1000000000000",
+            "Fee": "12"
+        });
+        let v_over = check_policy.evaluate(&oversized_check, Some(&ok_sim()));
+        assert!(!v_over.allowed, "oversized CheckCreate must be rejected");
+        assert_eq!(v_over.effective_xrp_drops, 1_000_000_000_000);
+        assert!(v_over
+            .reasons
+            .iter()
+            .any(|r| r.contains("max_xrp_per_tx_drops")));
+
+        // CheckCreate within cap is allowed.
+        let small_check = json!({
+            "TransactionType": "CheckCreate",
+            "Account": ALICE,
+            "Destination": BOB,
+            "SendMax": "500000",
+            "Fee": "12"
+        });
+        let v_ok = check_policy.evaluate(&small_check, Some(&ok_sim()));
+        assert!(v_ok.allowed, "unexpected reasons: {:?}", v_ok.reasons);
+        assert_eq!(v_ok.effective_xrp_drops, 500_000);
+
+        // Opted-in transaction types without a value extractor (AccountDelete, Batch, AMMDeposit)
+        // must fail closed rather than reporting effective_xrp_drops == 0.
+        for tx_type in ["AccountDelete", "Batch", "AMMDeposit"] {
+            let policy = AgentPolicy {
+                allowed_tx_types: vec![tx_type.to_owned()],
+                max_xrp_per_tx_drops: 1_000_000,
+                ..AgentPolicy::default()
+            };
+            let tx = json!({
+                "TransactionType": tx_type,
+                "Account": ALICE,
+                "Destination": BOB,
+                "Fee": "12"
+            });
+            let v = policy.evaluate(&tx, Some(&ok_sim()));
+            assert!(!v.allowed, "{tx_type} without value extractor must fail closed");
+            assert!(
+                v.reasons
+                    .iter()
+                    .any(|r| r.contains("no XRP value extractor")),
+                "unexpected reasons for {tx_type}: {:?}",
+                v.reasons
+            );
+        }
     }
 }

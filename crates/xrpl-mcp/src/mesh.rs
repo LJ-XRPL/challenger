@@ -1465,6 +1465,9 @@ pub async fn tool_submit_preflight(rpc: Option<&RpcClient>, args: &Value) -> Res
                         .get("Balance")
                         .and_then(Value::as_str)
                         .and_then(|s| s.parse::<u64>().ok());
+                } else {
+                    acct_transport_error =
+                        Some("account_info response missing `account_data`".to_owned());
                 }
             }
             Err(RpcClientError::Rpc { code, message }) => {
@@ -1528,21 +1531,19 @@ pub async fn tool_submit_preflight(rpc: Option<&RpcClient>, args: &Value) -> Res
             checks,
         ));
     }
-    if rpc_checked {
-        if let Some(err_msg) = acct_transport_error {
-            return Ok(preflight_result(
-                false,
-                "terRETRY",
-                -99,
-                &format!("account_info RPC check failed while node was reachable: {err_msg}"),
-                Some(tx_hash),
-                tx_type,
-                Some(account_str),
-                Some(fee_drops),
-                sequence,
-                checks,
-            ));
-        }
+    if let Some(err_msg) = acct_transport_error {
+        return Ok(preflight_result(
+            false,
+            "terRETRY",
+            -99,
+            &format!("account_info RPC check failed: {err_msg}"),
+            Some(tx_hash),
+            tx_type,
+            Some(account_str),
+            Some(fee_drops),
+            sequence,
+            checks,
+        ));
     }
 
     // 1. Fee >= required_fee_drops (for multi-sig: (1 + signers.len()) * open_ledger_fee).
@@ -2550,6 +2551,99 @@ mod tests {
                 .unwrap();
         assert_eq!(res_ticket["valid"], true, "{res_ticket}");
         assert_eq!(res_ticket["engine_result"], "tesSUCCESS");
+    }
+
+    #[tokio::test]
+    async fn submit_preflight_fails_closed_on_http_503_and_missing_account_data() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use xrpl_codec::sign::sign_transaction;
+
+        let seed = Seed::from_passphrase("preflight-503-owner");
+        let sk = seed.derive_secret_key(KeyType::Ed25519).unwrap();
+        let pk = sk.derive_public_key(KeyType::Ed25519).unwrap();
+        let owner = pk.account_id();
+        let dest = Seed::from_passphrase("preflight-503-dest")
+            .derive_secret_key(KeyType::Ed25519)
+            .unwrap()
+            .derive_public_key(KeyType::Ed25519)
+            .unwrap()
+            .account_id();
+
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, owner).unwrap();
+        tx.set_account(sf::DESTINATION, dest).unwrap();
+        tx.set_amount(sf::AMOUNT, STAmount::xrp(1_000_000).unwrap())
+            .unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(12).unwrap()).unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        sign_transaction(&mut tx, &pk, &sk).unwrap();
+        let blob = hex::encode_upper(serialize(&tx).unwrap());
+
+        // Case 1: mock HTTP 503 server returning JSON error body.
+        let listener_503 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_503 = listener_503.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener_503.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = r#"{"message":"overloaded"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let rpc_503 = RpcClient::new(&format!("http://{addr_503}")).unwrap();
+        let res_503 = tool_submit_preflight(Some(&rpc_503), &json!({ "tx_blob": blob }))
+            .await
+            .unwrap();
+        assert_eq!(res_503["valid"], false, "{res_503}");
+        assert_eq!(res_503["engine_result"], "terRETRY");
+
+        // Case 2: HTTP 200 account_info response missing account_data must also fail closed.
+        let listener_empty = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_empty = listener_empty.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener_empty.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("\"fee\"") {
+                        r#"{"result":{"status":"success","drops":{"open_ledger_fee":"12"}}}"#
+                    } else if req.contains("\"ledger_closed\"") {
+                        r#"{"result":{"status":"success","ledger_index":1000}}"#
+                    } else {
+                        r#"{"result":{"status":"success"}}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let rpc_empty = RpcClient::new(&format!("http://{addr_empty}")).unwrap();
+        let res_empty = tool_submit_preflight(Some(&rpc_empty), &json!({ "tx_blob": blob }))
+            .await
+            .unwrap();
+        assert_eq!(res_empty["valid"], false, "{res_empty}");
+        assert_eq!(res_empty["engine_result"], "terRETRY");
     }
 
     #[test]

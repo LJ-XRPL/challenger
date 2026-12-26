@@ -1534,12 +1534,102 @@ pub(crate) fn is_priority_outbound(msg: &PeerMessage) -> bool {
     )
 }
 
+/// Default per-peer outbound bulk write queue byte budget (16 MiB).
+pub const DEFAULT_WRITE_QUEUE_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Default global outbound bulk write queue byte budget across all peers (128 MiB).
+pub const DEFAULT_GLOBAL_WRITE_QUEUE_MAX_BYTES: usize = 128 * 1024 * 1024;
+
+/// Outbound bulk frame carrying RAII per-peer and global byte-budget permits
+/// that are automatically released when the frame is written or dropped.
+#[derive(Debug)]
+pub(crate) struct OutboundBulkFrame {
+    pub(crate) bytes: Bytes,
+    _peer_permit: Option<OwnedSemaphorePermit>,
+    _global_permit: Option<OwnedSemaphorePermit>,
+}
+
+impl std::ops::Deref for OutboundBulkFrame {
+    type Target = Bytes;
+
+    fn deref(&self) -> &Self::Target {
+        &self.bytes
+    }
+}
+
+impl AsRef<[u8]> for OutboundBulkFrame {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes.as_ref()
+    }
+}
+
+/// Byte-budgeted sender for a peer's outbound bulk write queue.
+#[derive(Debug, Clone)]
+pub(crate) struct BulkWriteSender {
+    tx: mpsc::Sender<OutboundBulkFrame>,
+    peer_byte_sem: Arc<Semaphore>,
+    global_byte_sem: Arc<Semaphore>,
+}
+
+impl BulkWriteSender {
+    pub(crate) fn new(
+        tx: mpsc::Sender<OutboundBulkFrame>,
+        peer_byte_sem: Arc<Semaphore>,
+        global_byte_sem: Arc<Semaphore>,
+    ) -> Self {
+        Self {
+            tx,
+            peer_byte_sem,
+            global_byte_sem,
+        }
+    }
+
+    pub(crate) fn try_send(&self, bytes: Bytes) -> Result<(), OverlayError> {
+        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        let peer_permit = self
+            .peer_byte_sem
+            .clone()
+            .try_acquire_many_owned(len)
+            .map_err(|_| OverlayError::WriteQueueFull)?;
+        let global_permit = self
+            .global_byte_sem
+            .clone()
+            .try_acquire_many_owned(len)
+            .map_err(|_| OverlayError::WriteQueueFull)?;
+        let frame = OutboundBulkFrame {
+            bytes,
+            _peer_permit: Some(peer_permit),
+            _global_permit: Some(global_permit),
+        };
+        self.tx.try_send(frame).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => OverlayError::WriteQueueFull,
+            mpsc::error::TrySendError::Closed(_) => OverlayError::ChannelClosed,
+        })
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.tx.capacity()
+    }
+
+    pub(crate) fn max_capacity(&self) -> usize {
+        self.tx.max_capacity()
+    }
+
+    pub(crate) fn remaining_byte_budget(&self) -> usize {
+        if self.tx.capacity() == 0 {
+            return 0;
+        }
+        self.peer_byte_sem
+            .available_permits()
+            .min(self.global_byte_sem.available_permits())
+    }
+}
+
 /// Internal handle to an active peer session.
 #[derive(Debug, Clone)]
 pub(crate) struct PeerHandle {
     info: Arc<RwLock<PeerInfo>>,
     priority_write_tx: mpsc::Sender<Bytes>,
-    bulk_write_tx: mpsc::Sender<Bytes>,
+    bulk_write_tx: BulkWriteSender,
     tx_batch_tx: mpsc::Sender<TMTransaction>,
     txrr2: Option<Arc<Txrr2PeerState>>,
     shutdown_tx: watch::Sender<bool>,
@@ -1580,15 +1670,18 @@ impl PeerHandle {
         priority: bool,
         frame: Bytes,
     ) -> Result<(), OverlayError> {
-        let tx = if priority {
-            &self.priority_write_tx
+        if priority {
+            self.priority_write_tx.try_send(frame).map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => OverlayError::WriteQueueFull,
+                mpsc::error::TrySendError::Closed(_) => OverlayError::ChannelClosed,
+            })
         } else {
-            &self.bulk_write_tx
-        };
-        tx.try_send(frame).map_err(|e| match e {
-            mpsc::error::TrySendError::Full(_) => OverlayError::WriteQueueFull,
-            mpsc::error::TrySendError::Closed(_) => OverlayError::ChannelClosed,
-        })
+            self.bulk_write_tx.try_send(frame)
+        }
+    }
+
+    pub(crate) fn remaining_bulk_write_budget(&self) -> usize {
+        self.bulk_write_tx.remaining_byte_budget()
     }
 
     pub(crate) fn try_send_tx(&self, tx: TMTransaction) -> Result<(), OverlayError> {
@@ -1596,14 +1689,6 @@ impl PeerHandle {
             mpsc::error::TrySendError::Full(_) => OverlayError::WriteQueueFull,
             mpsc::error::TrySendError::Closed(_) => OverlayError::ChannelClosed,
         })
-    }
-
-    pub(crate) fn write_sender(&self, priority: bool) -> mpsc::Sender<Bytes> {
-        if priority {
-            self.priority_write_tx.clone()
-        } else {
-            self.bulk_write_tx.clone()
-        }
     }
 
     pub(crate) fn close(&self) {
@@ -1722,6 +1807,12 @@ impl RotatingTxMap {
             .unwrap_or_default()
     }
 
+    fn remove(&mut self, hash: &[u8; 32]) -> bool {
+        let r1 = self.current.remove(hash).is_some();
+        let r2 = self.previous.remove(hash).is_some();
+        r1 || r2
+    }
+
     fn len(&self) -> usize {
         self.current.len() + self.previous.len()
     }
@@ -1787,6 +1878,16 @@ impl TxDedupFilter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(tx_hash, Some(peer_id));
+    }
+
+    /// Removes `tx_hash` from the filter so a subsequent relay of the same transaction
+    /// is not suppressed (e.g., when a downstream consumer queue sheds the event).
+    pub fn unmark_seen(&self, tx_hash: &[u8; 32]) {
+        let shard_idx = (tx_hash[0] as usize) & (TX_DEDUP_SHARDS - 1);
+        self.shards[shard_idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(tx_hash);
     }
 
     /// Increments the inbound duplicate drop counter (used for intra-batch duplicates
@@ -2067,6 +2168,8 @@ pub(crate) struct PeerSessionArgs<S> {
     pub(crate) ping_interval: Duration,
     pub(crate) ping_timeout: Duration,
     pub(crate) write_queue_capacity: usize,
+    pub(crate) write_queue_max_bytes: usize,
+    pub(crate) global_bulk_write_sem: Arc<Semaphore>,
     pub(crate) tx_batch_linger: Duration,
     pub(crate) event_tx: OverlayEventSender,
     pub(crate) table: Arc<RwLock<PeerTable>>,
@@ -2119,7 +2222,13 @@ where
     let priority_cap = bulk_cap;
     let tx_batch_cap = bulk_cap.max(64);
     let (priority_write_tx, priority_write_rx) = mpsc::channel::<Bytes>(priority_cap);
-    let (bulk_write_tx, bulk_write_rx) = mpsc::channel::<Bytes>(bulk_cap);
+    let (bulk_write_raw_tx, bulk_write_rx) = mpsc::channel::<OutboundBulkFrame>(bulk_cap);
+    let peer_bulk_write_sem = Arc::new(Semaphore::new(args.write_queue_max_bytes.max(1)));
+    let bulk_write_tx = BulkWriteSender::new(
+        bulk_write_raw_tx,
+        peer_bulk_write_sem,
+        args.global_bulk_write_sem,
+    );
     let (tx_batch_tx, tx_batch_rx) = mpsc::channel::<TMTransaction>(tx_batch_cap);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (ready_tx, ready_rx) = oneshot::channel();
@@ -2199,8 +2308,8 @@ async fn run_peer_session<S>(
     info: Arc<RwLock<PeerInfo>>,
     write_tx: mpsc::Sender<Bytes>,
     mut priority_write_rx: mpsc::Receiver<Bytes>,
-    bulk_write_tx: mpsc::Sender<Bytes>,
-    mut bulk_write_rx: mpsc::Receiver<Bytes>,
+    bulk_write_tx: BulkWriteSender,
+    mut bulk_write_rx: mpsc::Receiver<OutboundBulkFrame>,
     mut tx_batch_rx: mpsc::Receiver<TMTransaction>,
     txrr2_state: Option<Arc<Txrr2PeerState>>,
     mut short_id_rx: Option<mpsc::Receiver<u64>>,
@@ -2331,27 +2440,30 @@ async fn run_peer_session<S>(
 
         async fn write_bulk_coalesced<W: AsyncWrite + Unpin>(
             writer: &mut W,
-            first_frame: Bytes,
+            first_frame: OutboundBulkFrame,
             priority_write_rx: &mut mpsc::Receiver<Bytes>,
-            bulk_write_rx: &mut mpsc::Receiver<Bytes>,
+            bulk_write_rx: &mut mpsc::Receiver<OutboundBulkFrame>,
             timeout: Duration,
         ) -> Result<(), &'static str> {
             let write_res = tokio::time::timeout(timeout, async {
-                writer.write_all(&first_frame).await?;
+                let mut bytes = first_frame.bytes.len();
+                writer.write_all(&first_frame.bytes).await?;
+                drop(first_frame);
                 let mut frames = 1usize;
-                let mut bytes = first_frame.len();
                 // Always drain any newly-arrived priority frames ahead of additional bulk frames.
                 while frames < MAX_COALESCED_FRAMES && bytes < MAX_COALESCED_BYTES {
-                    let next = match priority_write_rx.try_recv() {
-                        Ok(f) => f,
-                        Err(_) => match bulk_write_rx.try_recv() {
-                            Ok(f) => f,
-                            Err(_) => break,
-                        },
-                    };
-                    bytes = bytes.saturating_add(next.len());
-                    frames += 1;
-                    writer.write_all(&next).await?;
+                    if let Ok(next) = priority_write_rx.try_recv() {
+                        bytes = bytes.saturating_add(next.len());
+                        frames += 1;
+                        writer.write_all(&next).await?;
+                    } else if let Ok(next) = bulk_write_rx.try_recv() {
+                        bytes = bytes.saturating_add(next.bytes.len());
+                        frames += 1;
+                        writer.write_all(&next.bytes).await?;
+                        drop(next);
+                    } else {
+                        break;
+                    }
                 }
                 writer.flush().await
             })
@@ -3488,7 +3600,7 @@ async fn process_buffered_frames(
     control_limiter: &mut PeerControlLimiter,
     info: &Arc<RwLock<PeerInfo>>,
     write_tx: &mpsc::Sender<Bytes>,
-    bulk_write_tx: &mpsc::Sender<Bytes>,
+    bulk_write_tx: &BulkWriteSender,
     event_tx: &OverlayEventSender,
     table: &Arc<RwLock<PeerTable>>,
     pings_sent: &AtomicU64,
@@ -3538,7 +3650,7 @@ async fn process_buffered_frames_with_dedup(
     control_limiter: &mut PeerControlLimiter,
     info: &Arc<RwLock<PeerInfo>>,
     write_tx: &mpsc::Sender<Bytes>,
-    bulk_write_tx: &mpsc::Sender<Bytes>,
+    bulk_write_tx: &BulkWriteSender,
     event_tx: &OverlayEventSender,
     table: &Arc<RwLock<PeerTable>>,
     pings_sent: &AtomicU64,
@@ -3618,17 +3730,16 @@ async fn process_buffered_frames_with_dedup(
         }
 
         let mut msg = if msg_type == MessageType::MtTransactions {
-            let (batch, decompressed_bytes) =
+            let (batch, extra_decompressed_bytes) =
                 match TMTransactions::decode_proto_with_options(&payload, peer_supports_txzstd) {
                     Ok(res) => res,
                     Err(e) => return Err(format!("decode error for {}: {e}", msg_type.name())),
                 };
-            let extra_decompressed_bytes = decompressed_bytes.saturating_sub(payload.len());
             if !control_limiter.charge_transactions_extra_bytes(extra_decompressed_bytes) {
                 tracing::trace!(
                     %peer_id,
                     wire_bytes = payload.len(),
-                    decompressed_bytes,
+                    extra_decompressed_bytes,
                     "rate-limiting excess decompressed TMTransactions bytes at peer edge"
                 );
                 continue;
@@ -4104,6 +4215,18 @@ mod tests {
     };
     use xrpl_crypto::{KeyType, Seed};
 
+    fn test_bulk_channel(cap: usize) -> (BulkWriteSender, mpsc::Receiver<OutboundBulkFrame>) {
+        let (tx, rx) = mpsc::channel(cap);
+        (
+            BulkWriteSender::new(
+                tx,
+                Arc::new(Semaphore::new(DEFAULT_WRITE_QUEUE_MAX_BYTES)),
+                Arc::new(Semaphore::new(DEFAULT_GLOBAL_WRITE_QUEUE_MAX_BYTES)),
+            ),
+            rx,
+        )
+    }
+
     fn test_pubkey() -> NodePublicKey {
         Seed::from_passphrase("overlay-priority-test")
             .derive_node_keypair(KeyType::Secp256k1)
@@ -4492,6 +4615,7 @@ mod tests {
         let gossip_stats = GossipStats::default();
         let mut limiter = PeerControlLimiter::default();
         let mut oversized = false;
+        let (btx, _brx) = test_bulk_channel(8);
         process_buffered_frames(
             peer_id,
             peer_pk,
@@ -4501,7 +4625,7 @@ mod tests {
             &mut limiter,
             &info,
             &write_tx,
-            &write_tx,
+            &btx,
             &event_tx,
             &table,
             &pings_sent,
@@ -4620,6 +4744,7 @@ mod tests {
         let gossip_stats = GossipStats::default();
         let mut limiter1 = PeerControlLimiter::default();
         let mut oversized1 = false;
+        let (btx1, _brx1) = test_bulk_channel(8);
         process_buffered_frames(
             PeerId(1),
             pk1,
@@ -4629,7 +4754,7 @@ mod tests {
             &mut limiter1,
             &info1,
             &wtx1,
-            &wtx1,
+            &btx1,
             &event_tx,
             &table,
             &pings_sent,
@@ -4711,6 +4836,7 @@ mod tests {
 
         let mut limiter2 = PeerControlLimiter::default();
         let mut oversized2 = false;
+        let (btx2, _brx2) = test_bulk_channel(8);
         process_buffered_frames(
             PeerId(2),
             pk2,
@@ -4720,7 +4846,7 @@ mod tests {
             &mut limiter2,
             &info2,
             &wtx2,
-            &wtx2,
+            &btx2,
             &event_tx,
             &table,
             &pings_sent,
@@ -5169,7 +5295,7 @@ mod tests {
 
         let (event_tx, _event_rx) = OverlayEventSender::channel(64, 64);
         let (write_tx, _write_rx) = mpsc::channel(16);
-        let (bulk_write_tx, _bulk_write_rx) = mpsc::channel(16);
+        let (bulk_write_tx, _bulk_write_rx) = test_bulk_channel(16);
         let (_s_tx, mut shutdown_rx) = watch::channel(false);
         let (_m_tx, mut mgr_shutdown_rx) = watch::channel(false);
         let info = Arc::new(RwLock::new(PeerInfo {
@@ -5240,7 +5366,7 @@ mod tests {
 
         let (event_tx, _event_rx) = OverlayEventSender::channel(64, 64);
         let (write_tx, _write_rx) = mpsc::channel(16);
-        let (bulk_write_tx, mut bulk_write_rx) = mpsc::channel(32);
+        let (bulk_write_tx, mut bulk_write_rx) = test_bulk_channel(32);
         let (_s_tx, mut shutdown_rx) = watch::channel(false);
         let (_m_tx, mut mgr_shutdown_rx) = watch::channel(false);
         let info = Arc::new(RwLock::new(PeerInfo {
@@ -5490,7 +5616,7 @@ mod tests {
         }));
         let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
         let (write_tx, _write_rx) = mpsc::channel::<Bytes>(16);
-        let (bulk_write_tx, _bulk_write_rx) = mpsc::channel::<Bytes>(16);
+        let (bulk_write_tx, _bulk_write_rx) = test_bulk_channel(16);
         let (_peer_sd_tx, mut peer_sd_rx) = watch::channel(false);
         let pings_sent = AtomicU64::new(0);
         let gossip_stats = GossipStats::default();
@@ -5680,6 +5806,7 @@ mod tests {
         .encode_frame(&mut buf1)
         .unwrap();
 
+        let (btx1, _brx1) = test_bulk_channel(8);
         process_buffered_frames(
             PeerId(1),
             pk1,
@@ -5689,7 +5816,7 @@ mod tests {
             &mut limiter1,
             &info1,
             &wtx1,
-            &wtx1,
+            &btx1,
             &event_tx,
             &table,
             &pings_sent,
@@ -5740,6 +5867,7 @@ mod tests {
             .encode_frame(&mut buf2)
             .unwrap();
         }
+        let (btx2, _brx2) = test_bulk_channel(8);
         process_buffered_frames(
             PeerId(2),
             pk2,
@@ -5749,7 +5877,7 @@ mod tests {
             &mut limiter2,
             &info2,
             &wtx2,
-            &wtx2,
+            &btx2,
             &event_tx,
             &table,
             &pings_sent,
@@ -5789,6 +5917,7 @@ mod tests {
         })
         .encode_frame(&mut buf2)
         .unwrap();
+        let (btx2, _brx2) = test_bulk_channel(8);
         process_buffered_frames(
             PeerId(2),
             pk2,
@@ -5798,7 +5927,7 @@ mod tests {
             &mut limiter2,
             &info2,
             &wtx2,
-            &wtx2,
+            &btx2,
             &event_tx,
             &table,
             &pings_sent,
@@ -5845,6 +5974,7 @@ mod tests {
         })
         .encode_frame(&mut buf1)
         .unwrap();
+        let (btx1, _brx1) = test_bulk_channel(8);
         process_buffered_frames(
             PeerId(1),
             pk1,
@@ -5854,7 +5984,7 @@ mod tests {
             &mut limiter1,
             &info1,
             &wtx1,
-            &wtx1,
+            &btx1,
             &event_tx,
             &table,
             &pings_sent,
@@ -5929,7 +6059,7 @@ mod tests {
         let (event_tx, mut event_rx) = OverlayEventSender::channel(512, 512);
         let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
         let (write_tx, _write_rx) = mpsc::channel::<Bytes>(16);
-        let (bulk_write_tx, _bulk_write_rx) = mpsc::channel::<Bytes>(16);
+        let (bulk_write_tx, _bulk_write_rx) = test_bulk_channel(16);
         let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
         let pings_sent = AtomicU64::new(0);
         let gossip_stats = GossipStats::default();
@@ -6382,7 +6512,7 @@ mod tests {
         let (event_tx, mut event_rx) = OverlayEventSender::channel(512, 512);
         let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
         let (write_tx, _write_rx) = mpsc::channel::<Bytes>(16);
-        let (bulk_write_tx, _bulk_write_rx) = mpsc::channel::<Bytes>(16);
+        let (bulk_write_tx, _bulk_write_rx) = test_bulk_channel(16);
         let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
         let (_peer_sd_tx, mut peer_sd_rx) = watch::channel(false);
         let pings_sent = AtomicU64::new(0);
@@ -6583,7 +6713,7 @@ mod tests {
         }));
         let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
         let (write_tx, _write_rx) = mpsc::channel::<Bytes>(16);
-        let (bulk_write_tx, _bulk_write_rx) = mpsc::channel::<Bytes>(16);
+        let (bulk_write_tx, _bulk_write_rx) = test_bulk_channel(16);
         let (event_tx, mut event_rx) = OverlayEventSender::channel(64, 64);
         let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
         let (_peer_sd_tx, mut peer_sd_rx) = watch::channel(false);
@@ -6950,7 +7080,7 @@ mod tests {
         let (event_tx, mut event_rx) = OverlayEventSender::channel(64, 64);
         let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
         let (write_tx, _write_rx) = mpsc::channel::<Bytes>(16);
-        let (bulk_write_tx, _bulk_write_rx) = mpsc::channel::<Bytes>(16);
+        let (bulk_write_tx, _bulk_write_rx) = test_bulk_channel(16);
         let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
         let (_peer_sd_tx, mut peer_sd_rx) = watch::channel(false);
         let pings_sent = AtomicU64::new(0);
@@ -7032,7 +7162,7 @@ mod tests {
         let (event_tx, mut event_rx) = OverlayEventSender::channel(256, 256);
         let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
         let (write_tx, _write_rx) = mpsc::channel::<Bytes>(16);
-        let (bulk_write_tx, _bulk_write_rx) = mpsc::channel::<Bytes>(16);
+        let (bulk_write_tx, _bulk_write_rx) = test_bulk_channel(16);
         let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
         let (_peer_sd_tx, mut peer_sd_rx) = watch::channel(false);
         let pings_sent = AtomicU64::new(0);
@@ -7204,7 +7334,7 @@ mod tests {
         let (peer_sd_tx, _peer_sd_rx) = watch::channel(false);
         let info = test_peer_info(peer_id, pk);
         let (pw_tx, _pw_rx) = mpsc::channel::<Bytes>(1);
-        let (bw_tx, _bw_rx) = mpsc::channel::<Bytes>(1);
+        let (bw_tx, _bw_rx) = test_bulk_channel(1);
         let (tb_tx, _tb_rx) = mpsc::channel::<TMTransaction>(1);
         let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
         {
@@ -7293,7 +7423,7 @@ mod tests {
         let (event_tx, mut event_rx) = OverlayEventSender::channel(64, 4096);
         let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
         let (write_tx, _write_rx) = mpsc::channel::<Bytes>(16);
-        let (bulk_write_tx, _bulk_write_rx) = mpsc::channel::<Bytes>(16);
+        let (bulk_write_tx, _bulk_write_rx) = test_bulk_channel(16);
         let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
         let (_peer_sd_tx, mut peer_sd_rx) = watch::channel(false);
         let pings_sent = AtomicU64::new(0);
@@ -7408,7 +7538,7 @@ mod tests {
         let (event_tx, _event_rx) = OverlayEventSender::channel(16, 16);
         let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
         let (write_tx, _write_rx) = mpsc::channel::<Bytes>(16);
-        let (bulk_write_tx, mut bulk_write_rx) = mpsc::channel::<Bytes>(16);
+        let (bulk_write_tx, mut bulk_write_rx) = test_bulk_channel(16);
         let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
         let (_peer_sd_tx, mut peer_sd_rx) = watch::channel(false);
         let pings_sent = AtomicU64::new(0);
@@ -7532,7 +7662,7 @@ mod tests {
         let (event_tx, _event_rx) = OverlayEventSender::channel(32, 32);
         let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
         let (write_tx, _write_rx) = mpsc::channel::<Bytes>(16);
-        let (bulk_write_tx, _bulk_write_rx) = mpsc::channel::<Bytes>(16);
+        let (bulk_write_tx, _bulk_write_rx) = test_bulk_channel(16);
         let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
         let (_peer_sd_tx, mut peer_sd_rx) = watch::channel(false);
         let pings_sent = AtomicU64::new(0);
@@ -7623,7 +7753,7 @@ mod tests {
         let (event_tx, _event_rx) = OverlayEventSender::channel(16, 16);
         let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
         let (write_tx, _write_rx) = mpsc::channel::<Bytes>(16);
-        let (bulk_write_tx, _bulk_write_rx) = mpsc::channel::<Bytes>(16);
+        let (bulk_write_tx, _bulk_write_rx) = test_bulk_channel(16);
         let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
         let (_peer_sd_tx, mut peer_sd_rx) = watch::channel(false);
         let pings_sent = AtomicU64::new(0);
@@ -7749,7 +7879,7 @@ mod tests {
         let info = test_peer_info(peer_id, pk);
         let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
         let (write_tx, _write_rx) = mpsc::channel(16);
-        let (bulk_write_tx, _bulk_write_rx) = mpsc::channel(16);
+        let (bulk_write_tx, _bulk_write_rx) = test_bulk_channel(16);
         let (event_tx, mut event_rx) = OverlayEventSender::channel(64, 64);
         let pings_sent = AtomicU64::new(0);
         let gossip_stats = GossipStats::default();

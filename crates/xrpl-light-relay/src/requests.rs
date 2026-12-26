@@ -125,19 +125,49 @@ pub(super) async fn handle_proof_request(
     };
 
     // Reject ledger hashes the relay has not seen quorum-validated (prevents upstream DoS
-    // with random/unvalidated ledger hashes).
-    if !state
-        .edge_verifier
-        .read()
-        .await
-        .is_quorum_validated(&lh_arr)
-    {
-        return make_err("ledger_hash has not been quorum-validated by this relay".to_owned());
-    }
+    // with random/unvalidated ledger hashes), reject ledgers below the local anti-replay
+    // floor before querying peers, and short-circuit zero-root ledgers with a local empty
+    // exclusion proof so honest peers are never penalized for empty-ledger responses.
+    let empty_root_header_raw: Option<Vec<u8>> = {
+        let ev = state.edge_verifier.read().await;
+        if !ev.is_quorum_validated(&lh_arr) {
+            return make_err("ledger_hash has not been quorum-validated by this relay".to_owned());
+        }
+        if let Some(hdr) = ev.header_by_hash(&lh_arr) {
+            if peers::is_ledger_seq_below_replay_floor(&ev, hdr.ledger_seq) {
+                return make_err("ledger_hash is below the relay anti-replay floor".to_owned());
+            }
+            let root_is_zero = match map_type {
+                TMLedgerMapType::LmAccountState => hdr.account_hash == [0u8; 32],
+                TMLedgerMapType::LmTransaction => hdr.tx_hash == [0u8; 32],
+            };
+            root_is_zero.then(|| hdr.encode_raw(false))
+        } else {
+            None
+        }
+    };
 
     let ledger_hash = Hash256(lh_arr);
     let key = Hash256(key_arr);
     let proof_key = (ledger_hash, key, map_type);
+
+    if let Some(ledger_header) = empty_root_header_raw {
+        state.proofs_served.fetch_add(1, Ordering::Relaxed);
+        return format_proof_res(
+            id,
+            ledger_hash_hex,
+            key_hex,
+            map_type_str,
+            TMProofPathResponse {
+                key,
+                ledger_hash,
+                map_type,
+                ledger_header: Some(ledger_header),
+                path: Vec::new(),
+                error: None,
+            },
+        );
+    }
 
     // Track hot external state keys for proactive next-ledger pre-warming
     if map_type == TMLedgerMapType::LmAccountState && !id.starts_with("prewarm-") {

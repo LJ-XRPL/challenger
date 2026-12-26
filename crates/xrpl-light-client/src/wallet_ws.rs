@@ -1088,6 +1088,121 @@ fn peer_proof_failure_to_value(err: PeerProofFailure) -> Value {
     }
 }
 
+async fn collect_owner_directory_keys<F, Fut>(
+    root_key: Hash256,
+    limit: usize,
+    mut fetch_page: F,
+) -> Result<(Vec<[u8; 32]>, bool), Value>
+where
+    F: FnMut([u8; 32]) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Value>, Value>>,
+{
+    let mut page_num: u64 = 0;
+    let mut item_keys: Vec<[u8; 32]> = Vec::new();
+    let mut seen_pages: HashSet<u64> = HashSet::new();
+    let mut truncated = false;
+
+    for page_idx in 0..MAX_DIR_PAGES {
+        if !seen_pages.insert(page_num) {
+            break;
+        }
+        let page_key: [u8; 32] = *Keylet::page(root_key, page_num).key.as_bytes();
+        let Some(node) = fetch_page(page_key).await? else {
+            break;
+        };
+
+        let next_page = node
+            .get("IndexNext")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| u64::from_str_radix(s, 16).ok()))
+            })
+            .unwrap_or(0);
+
+        if let Some(indexes) = node.get("Indexes").and_then(Value::as_array) {
+            for idx in indexes {
+                if item_keys.len() >= limit {
+                    truncated = true;
+                    break;
+                }
+                if let Some(hex_str) = idx.as_str() {
+                    if let Ok(raw) = hex::decode(hex_str) {
+                        if let Ok(arr) = <[u8; 32]>::try_from(raw) {
+                            item_keys.push(arr);
+                        }
+                    }
+                }
+            }
+        }
+        if item_keys.len() >= limit {
+            if next_page != 0 && !seen_pages.contains(&next_page) {
+                truncated = true;
+            }
+            break;
+        }
+        if next_page == 0 {
+            break;
+        }
+        if page_idx + 1 == MAX_DIR_PAGES {
+            truncated = true;
+        }
+        page_num = next_page;
+    }
+
+    Ok((item_keys, truncated))
+}
+
+fn filter_account_objects(
+    all_objects: Vec<Value>,
+    type_filter: Option<&str>,
+    limit: usize,
+    mut truncated: bool,
+) -> (Vec<Value>, bool) {
+    let mut filtered = Vec::new();
+    for obj in all_objects {
+        let et = obj
+            .get("LedgerEntryType")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if matches_object_type_filter(et, type_filter) {
+            if filtered.len() >= limit {
+                truncated = true;
+                break;
+            }
+            filtered.push(obj);
+        }
+    }
+    (filtered, truncated)
+}
+
+fn filter_account_lines(
+    all_objects: &[Value],
+    account_trimmed: &str,
+    peer_filter: Option<&str>,
+    limit: usize,
+    mut truncated: bool,
+) -> (Vec<Value>, bool) {
+    let mut lines = Vec::new();
+    for obj in all_objects {
+        if obj.get("LedgerEntryType").and_then(Value::as_str) != Some("RippleState") {
+            continue;
+        }
+        if let Some(line) = ripple_state_to_account_line(obj, account_trimmed) {
+            if let Some(peer) = peer_filter {
+                if line.get("account").and_then(Value::as_str) != Some(peer) {
+                    continue;
+                }
+            }
+            if lines.len() >= limit {
+                truncated = true;
+                break;
+            }
+            lines.push(line);
+        }
+    }
+    (lines, truncated)
+}
+
 /// Walks an account's SHAMap-verified `OwnerDirectory` pages and returns every referenced
 /// ledger object (each individually verified against the quorum-validated `account_hash`).
 ///
@@ -1162,79 +1277,41 @@ async fn fetch_verified_owner_objects(
         }
     };
 
-    let root_key = Keylet::owner_dir(&account_id).key;
-    let mut page_num: u64 = 0;
-    let mut item_keys: Vec<[u8; 32]> = Vec::new();
-    let mut seen_pages: HashSet<u64> = HashSet::new();
-    let mut truncated = false;
+    let root_key = Hash256(Keylet::owner_dir(&account_id).key.0);
+    let (item_keys, truncated) = collect_owner_directory_keys(root_key, limit, |page_key| {
+        let st = Arc::clone(state);
+        async move {
+            let proof = fetch_verified_proof_from_peers(
+                &st,
+                target_hash,
+                page_key,
+                TMLedgerMapType::LmAccountState,
+                |v, resp| {
+                    v.verify_state_proof_bytes(
+                        &target_hash,
+                        resp.ledger_header.as_deref(),
+                        &page_key,
+                        &resp.path,
+                    )
+                },
+            )
+            .await
+            .map_err(peer_proof_failure_to_value)?;
 
-    for page_idx in 0..MAX_DIR_PAGES {
-        if !seen_pages.insert(page_num) {
-            break;
+            let Some(entry) = proof.entry else {
+                return Ok(None);
+            };
+            let node = stobject_to_json(&entry).map_err(|e| {
+                json!({
+                    "status": "error",
+                    "error": "verificationFailed",
+                    "error_message": format!("failed to decode verified DirectoryNode: {e}"),
+                })
+            })?;
+            Ok(Some(node))
         }
-        let page_key: [u8; 32] = *Keylet::page(Hash256(root_key.0), page_num).key.as_bytes();
-        let proof = fetch_verified_proof_from_peers(
-            state,
-            target_hash,
-            page_key,
-            TMLedgerMapType::LmAccountState,
-            |v, resp| {
-                v.verify_state_proof_bytes(
-                    &target_hash,
-                    resp.ledger_header.as_deref(),
-                    &page_key,
-                    &resp.path,
-                )
-            },
-        )
-        .await
-        .map_err(peer_proof_failure_to_value)?;
-
-        let Some(entry) = proof.entry else {
-            break;
-        };
-        let node = stobject_to_json(&entry).map_err(|e| {
-            json!({
-                "status": "error",
-                "error": "verificationFailed",
-                "error_message": format!("failed to decode verified DirectoryNode: {e}"),
-            })
-        })?;
-
-        if let Some(indexes) = node.get("Indexes").and_then(Value::as_array) {
-            for idx in indexes {
-                if item_keys.len() >= limit {
-                    truncated = true;
-                    break;
-                }
-                if let Some(hex_str) = idx.as_str() {
-                    if let Ok(raw) = hex::decode(hex_str) {
-                        if let Ok(arr) = <[u8; 32]>::try_from(raw) {
-                            item_keys.push(arr);
-                        }
-                    }
-                }
-            }
-        }
-        if item_keys.len() >= limit {
-            break;
-        }
-
-        let next_page = node
-            .get("IndexNext")
-            .and_then(|v| {
-                v.as_u64()
-                    .or_else(|| v.as_str().and_then(|s| u64::from_str_radix(s, 16).ok()))
-            })
-            .unwrap_or(0);
-        if next_page == 0 {
-            break;
-        }
-        if page_idx + 1 == MAX_DIR_PAGES {
-            truncated = true;
-        }
-        page_num = next_page;
-    }
+    })
+    .await?;
 
     // Fetch and SHAMap-verify referenced objects in bounded batches using JoinSet
     // (automatically aborts all child tasks if the caller disconnects).
@@ -1349,22 +1426,19 @@ pub(crate) async fn handle_account_objects_value(state: &Arc<ClientState>, param
         .unwrap_or(MAX_ACCOUNT_OBJECTS_LIMIT);
     let type_filter = param.get("type").and_then(Value::as_str);
 
-    let (ledger_seq, ledger_hash, account_hash, all_objects, truncated) =
-        match fetch_verified_owner_objects(state, account, param, limit).await {
+    let fetch_limit = if type_filter.is_some() {
+        MAX_ACCOUNT_OBJECTS_LIMIT
+    } else {
+        limit
+    };
+    let (ledger_seq, ledger_hash, account_hash, all_objects, source_truncated) =
+        match fetch_verified_owner_objects(state, account, param, fetch_limit).await {
             Ok(res) => res,
             Err(err_val) => return err_val,
         };
 
-    let filtered: Vec<Value> = all_objects
-        .into_iter()
-        .filter(|obj| {
-            let et = obj
-                .get("LedgerEntryType")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            matches_object_type_filter(et, type_filter)
-        })
-        .collect();
+    let (filtered, truncated) =
+        filter_account_objects(all_objects, type_filter, limit, source_truncated);
 
     let mut out = json!({
         "status": "success",
@@ -1402,26 +1476,21 @@ pub(crate) async fn handle_account_lines_value(state: &Arc<ClientState>, param: 
         .map(|n| (n as usize).clamp(1, MAX_ACCOUNT_OBJECTS_LIMIT))
         .unwrap_or(MAX_ACCOUNT_OBJECTS_LIMIT);
 
-    let (ledger_seq, ledger_hash, account_hash, all_objects, truncated) =
-        match fetch_verified_owner_objects(state, account_trimmed, param, limit).await {
+    let (ledger_seq, ledger_hash, account_hash, all_objects, source_truncated) =
+        match fetch_verified_owner_objects(state, account_trimmed, param, MAX_ACCOUNT_OBJECTS_LIMIT)
+            .await
+        {
             Ok(res) => res,
             Err(err_val) => return err_val,
         };
 
-    let mut lines: Vec<Value> = Vec::new();
-    for obj in &all_objects {
-        if obj.get("LedgerEntryType").and_then(Value::as_str) != Some("RippleState") {
-            continue;
-        }
-        if let Some(line) = ripple_state_to_account_line(obj, account_trimmed) {
-            if let Some(peer) = peer_filter {
-                if line.get("account").and_then(Value::as_str) != Some(peer) {
-                    continue;
-                }
-            }
-            lines.push(line);
-        }
-    }
+    let (lines, truncated) = filter_account_lines(
+        &all_objects,
+        account_trimmed,
+        peer_filter,
+        limit,
+        source_truncated,
+    );
 
     let mut out = json!({
         "status": "success",
@@ -1803,5 +1872,98 @@ mod tests {
         assert_eq!(resp["levels"]["open_ledger_level"], "256");
         assert_eq!(resp["levels"]["median_level"], "256");
         assert_eq!(resp["challenger_proof"]["verified_locally"], true);
+    }
+
+    #[tokio::test]
+    async fn owner_directory_truncation_and_post_filter_limits() {
+        let root_key = Hash256([0x11; 32]);
+        let page0_key = *Keylet::page(root_key, 0).key.as_bytes();
+        let page1_key = *Keylet::page(root_key, 1).key.as_bytes();
+
+        let offer_keys: Vec<[u8; 32]> = (0..32u8).map(|i| [i + 1; 32]).collect();
+        let trustline_key = [0xAA; 32];
+
+        let page0_node = json!({
+            "LedgerEntryType": "DirectoryNode",
+            "Indexes": offer_keys.iter().map(|k| hex::encode(k).to_uppercase()).collect::<Vec<_>>(),
+            "IndexNext": "1",
+        });
+        let page1_node = json!({
+            "LedgerEntryType": "DirectoryNode",
+            "Indexes": [hex::encode(trustline_key).to_uppercase()],
+            "IndexNext": "0",
+        });
+
+        let fetch_two_pages = |key: [u8; 32]| {
+            let p0 = page0_node.clone();
+            let p1 = page1_node.clone();
+            async move {
+                if key == page0_key {
+                    Ok(Some(p0))
+                } else if key == page1_key {
+                    Ok(Some(p1))
+                } else {
+                    Ok(None)
+                }
+            }
+        };
+
+        // 1. Exact page-boundary limit (32) with IndexNext != 0 must report truncated = true.
+        let (keys_32, trunc_32) =
+            collect_owner_directory_keys(root_key, 32, fetch_two_pages)
+                .await
+                .unwrap();
+        assert_eq!(keys_32.len(), 32);
+        assert!(trunc_32, "page-boundary limit with IndexNext=1 must set truncated=true");
+
+        // 2. Single-page directory with 32 entries and IndexNext == 0 is NOT truncated at limit 32.
+        let page0_only = json!({
+            "LedgerEntryType": "DirectoryNode",
+            "Indexes": offer_keys.iter().map(|k| hex::encode(k).to_uppercase()).collect::<Vec<_>>(),
+            "IndexNext": "0",
+        });
+        let (keys_exact, trunc_exact) =
+            collect_owner_directory_keys(root_key, 32, |key| {
+                let p0 = page0_only.clone();
+                async move { Ok((key == page0_key).then_some(p0)) }
+            })
+            .await
+            .unwrap();
+        assert_eq!(keys_exact.len(), 32);
+        assert!(!trunc_exact);
+
+        // 3. Filtered account_lines & type-filtered account_objects scan past page 0 (up to
+        // MAX_ACCOUNT_OBJECTS_LIMIT) and return the page-1 RippleState even when caller limit is 32.
+        let (all_keys, all_trunc) =
+            collect_owner_directory_keys(root_key, MAX_ACCOUNT_OBJECTS_LIMIT, fetch_two_pages)
+                .await
+                .unwrap();
+        assert_eq!(all_keys.len(), 33);
+        assert!(!all_trunc);
+
+        let low = "rLowAccount11111111111111111111111";
+        let high = "rHighAccount2222222222222222222222";
+        let mut all_objects: Vec<Value> = (0..32)
+            .map(|i| json!({ "LedgerEntryType": "Offer", "Sequence": i }))
+            .collect();
+        all_objects.push(json!({
+            "LedgerEntryType": "RippleState",
+            "Flags": 0,
+            "Balance": { "currency": "USD", "issuer": "rrrrrrrrrrrrrrrrrrrrBZbvji", "value": "10" },
+            "LowLimit": { "currency": "USD", "issuer": low, "value": "100" },
+            "HighLimit": { "currency": "USD", "issuer": high, "value": "0" },
+        }));
+
+        let (lines, lines_trunc) = filter_account_lines(&all_objects, low, None, 32, all_trunc);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["account"], high);
+        assert_eq!(lines[0]["balance"], "10");
+        assert!(!lines_trunc);
+
+        let (state_objs, state_trunc) =
+            filter_account_objects(all_objects, Some("state"), 32, all_trunc);
+        assert_eq!(state_objs.len(), 1);
+        assert_eq!(state_objs[0]["LedgerEntryType"], "RippleState");
+        assert!(!state_trunc);
     }
 }

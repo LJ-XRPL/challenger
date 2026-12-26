@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::info;
 use xrpl_codec::{
@@ -366,6 +366,50 @@ async fn load_pack_for_base(store: &ObjectStore, base: u32) -> Result<Vec<u8>, S
     ))
 }
 
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn finalize_export_output(
+    mut writer: Box<dyn Write>,
+    export_result: Result<(), String>,
+    tmp_path: Option<PathBuf>,
+    out_path: Option<&Path>,
+) -> Result<(), String> {
+    let mut guard = TempFileGuard(tmp_path.clone());
+    let res = export_result.and_then(|()| {
+        writer
+            .flush()
+            .map_err(|e| format!("flush output failed: {e}"))
+    });
+    drop(writer);
+    res?;
+
+    if let (Some(tmp), Some(final_path)) = (tmp_path, out_path) {
+        std::fs::rename(&tmp, final_path).map_err(|e| {
+            format!(
+                "rename {} -> {} failed: {e}",
+                tmp.display(),
+                final_path.display()
+            )
+        })?;
+        guard.disarm();
+    }
+    Ok(())
+}
+
 /// Runs the `export-jsonl` CLI subcommand across `[start_seq..=end_seq]`.
 ///
 /// Streams NDJSON/JSONL either to `out_path` (written atomically via temp file + rename
@@ -458,29 +502,7 @@ pub async fn run_export_jsonl(
         }
     });
 
-    if let Err(e) = export_result {
-        drop(writer);
-        if let Some(tmp) = &tmp_path {
-            let _ = std::fs::remove_file(tmp);
-        }
-        return Err(e);
-    }
-
-    writer
-        .flush()
-        .map_err(|e| format!("flush output failed: {e}"))?;
-    drop(writer);
-
-    if let (Some(tmp), Some(final_path)) = (tmp_path, &out_path) {
-        std::fs::rename(&tmp, final_path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!(
-                "rename {} -> {} failed: {e}",
-                tmp.display(),
-                final_path.display()
-            )
-        })?;
-    }
+    finalize_export_output(writer, export_result, tmp_path, out_path.as_deref())?;
 
     info!(
         start = start_seq,
@@ -887,5 +909,69 @@ mod tests {
         // Duplicate key at depth 64 still errors cleanly if called directly.
         let err = compute_shamap_subtree(&[(k1, h1), (k1, h2)], 0).unwrap_err();
         assert!(err.contains("duplicate transaction hash"));
+    }
+
+    #[test]
+    fn finalize_export_output_removes_temp_file_on_flush_error_and_preserves_destination() {
+        struct FailOnFlushWriter {
+            inner: File,
+        }
+
+        impl Write for FailOnFlushWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.inner.write(buf)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "simulated disk full on flush",
+                ))
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "chal-export-flush-err-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let dest_path = root.join("existing.jsonl");
+        std::fs::write(&dest_path, b"{\"existing\":true}\n").unwrap();
+
+        let tmp_path = dest_path.with_extension("jsonl.tmp.test");
+        let mut writer: Box<dyn Write> = Box::new(FailOnFlushWriter {
+            inner: File::create(&tmp_path).unwrap(),
+        });
+        writer.write_all(b"{\"new\":true}\n").unwrap();
+        assert!(tmp_path.exists());
+
+        let err = finalize_export_output(
+            writer,
+            Ok(()),
+            Some(tmp_path.clone()),
+            Some(dest_path.as_path()),
+        )
+        .unwrap_err();
+
+        assert!(
+            err.contains("flush output failed") && err.contains("simulated disk full on flush"),
+            "unexpected flush error: {err}"
+        );
+        assert!(
+            !tmp_path.exists(),
+            "temporary export file must be removed on flush error"
+        );
+        assert_eq!(
+            std::fs::read(&dest_path).unwrap(),
+            b"{\"existing\":true}\n",
+            "pre-existing destination must be preserved unchanged on flush error"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

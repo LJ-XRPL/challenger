@@ -10,7 +10,7 @@ use std::time::Duration;
 use bytes::BytesMut;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch, Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use xrpl_crypto::{Hash256, KeyType, NodePrivateKey, NodePublicKey};
 
@@ -74,6 +74,10 @@ pub struct OverlayConfig {
     pub ping_timeout: Duration,
     /// Per-peer outbound frame queue capacity (default `256`).
     pub write_queue_capacity: usize,
+    /// Maximum total queued outbound bulk bytes per peer (default `16 MiB`).
+    pub write_queue_max_bytes: usize,
+    /// Maximum total queued outbound bulk bytes across all peers (default `128 MiB`).
+    pub global_write_queue_max_bytes: usize,
     /// Per-lane capacity of the two-lane [`OverlayEventReceiver`] returned by
     /// [`OverlayManager::start`] (default `1024` for priority and `1024` for bulk).
     pub event_channel_capacity: usize,
@@ -150,6 +154,8 @@ impl OverlayConfig {
             ping_interval: Duration::from_secs(60),
             ping_timeout: Duration::from_secs(60),
             write_queue_capacity: 256,
+            write_queue_max_bytes: crate::peer::DEFAULT_WRITE_QUEUE_MAX_BYTES,
+            global_write_queue_max_bytes: crate::peer::DEFAULT_GLOBAL_WRITE_QUEUE_MAX_BYTES,
             event_channel_capacity: 1024,
             closed_ledger: None,
             previous_ledger: None,
@@ -214,6 +220,7 @@ struct OverlayInner {
     pings_sent: Arc<AtomicU64>,
     gossip_stats: Arc<GossipStats>,
     inbound_sem: Arc<Semaphore>,
+    global_bulk_write_sem: Arc<Semaphore>,
     pending_inbound_by_ip: PendingIpCounts,
     event_tx: OverlayEventSender,
     shutdown_tx: watch::Sender<bool>,
@@ -259,6 +266,9 @@ impl OverlayManager {
         )));
 
         let max_pending_inbound = config.max_peers.clamp(8, 64);
+        let global_bulk_write_sem = Arc::new(Semaphore::new(
+            config.global_write_queue_max_bytes.max(1),
+        ));
         let tx_dedup = (config.tx_dedup_capacity > 0)
             .then(|| Arc::new(TxDedupFilter::new(config.tx_dedup_capacity)));
         let inner = Arc::new(OverlayInner {
@@ -269,6 +279,7 @@ impl OverlayManager {
             pings_sent: Arc::new(AtomicU64::new(0)),
             gossip_stats: Arc::new(GossipStats::default()),
             inbound_sem: Arc::new(Semaphore::new(max_pending_inbound)),
+            global_bulk_write_sem,
             pending_inbound_by_ip: Arc::new(StdMutex::new(HashMap::new())),
             event_tx,
             shutdown_tx,
@@ -432,7 +443,7 @@ impl OverlayHandle {
             msg,
             PeerMessage::HaveShortTxs(_) | PeerMessage::GetShortTxs(_)
         );
-        let tx = {
+        let handle = {
             let tbl = self.inner.table.read().expect("peer table lock poisoned");
             let handle = tbl
                 .by_id
@@ -443,17 +454,32 @@ impl OverlayHandle {
                     "peer did not negotiate txrr2=1".to_owned(),
                 ));
             }
-            handle.write_sender(priority)
+            handle.clone()
         };
 
-        tx.try_send(bytes).map_err(|e| match e {
-            mpsc::error::TrySendError::Full(_) => OverlayError::WriteQueueFull,
-            mpsc::error::TrySendError::Closed(_) => OverlayError::ChannelClosed,
-        })?;
+        handle.try_send_bytes_for(priority, bytes)?;
         if matches!(msg, PeerMessage::Ping(_)) {
             self.inner.pings_sent.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    /// Returns the remaining outbound bulk byte budget (minimum of per-peer and global
+    /// available byte permits, or `0` if the peer is unknown or its frame queue is full).
+    pub fn remaining_bulk_write_budget(&self, peer_id: PeerId) -> usize {
+        let tbl = self.inner.table.read().expect("peer table lock poisoned");
+        tbl.by_id
+            .get(&peer_id)
+            .map_or(0, PeerHandle::remaining_bulk_write_budget)
+    }
+
+    /// Removes `tx_hash` from the wire-level transaction deduplication filter so a
+    /// subsequent relay from another peer is not suppressed (e.g., if the consumer
+    /// shed the transaction from its own queue before processing it).
+    pub fn unmark_tx_seen(&self, tx_hash: [u8; 32]) {
+        if let Some(dedup) = &self.inner.tx_dedup {
+            dedup.unmark_seen(&tx_hash);
+        }
     }
 
     /// Broadcasts `msg` to all active peers, returning the number of peers queued.
@@ -563,6 +589,17 @@ impl OverlayHandle {
     /// Always excludes `exclude` and any peer already recorded in the wire dedup filter as
     /// holding this transaction. Returns the number of peers eager-pushed.
     pub async fn relay_transaction(&self, exclude: Option<PeerId>, tx: TMTransaction) -> usize {
+        self.relay_transaction_with_short_ids(exclude, tx).await.0
+    }
+
+    /// Like [`Self::relay_transaction`], returning `(eager_pushed, short_id_announced)`
+    /// counts so callers can distinguish whether any peer accepted either a full
+    /// transaction or a compact `txrr2` short-ID announcement.
+    pub async fn relay_transaction_with_short_ids(
+        &self,
+        exclude: Option<PeerId>,
+        tx: TMTransaction,
+    ) -> (usize, usize) {
         let tx_hash = tx.transaction_id();
         let tx_id = tx_hash.0;
         let known_peers = if let Some(dedup) = &self.inner.tx_dedup {
@@ -598,6 +635,7 @@ impl OverlayHandle {
         let fanout = self.inner.config.tx_relay_fanout;
         let rot_seed = u64::from_le_bytes(tx_id[..8].try_into().unwrap_or([0; 8])) as usize;
         let mut sent = 0usize;
+        let mut announced = 0usize;
 
         // 1. Legacy non-txrr2 peers: standard eager push up to tx_relay_fanout.
         if fanout > 0 && legacy_peers.len() > fanout {
@@ -640,12 +678,14 @@ impl OverlayHandle {
                     }
                 }
                 for (_, _, handle) in &txrr2_peers[eager_split..] {
-                    let _ = handle.enqueue_short_tx(tx_hash);
+                    if handle.enqueue_short_tx(tx_hash) {
+                        announced += 1;
+                    }
                 }
             }
         }
 
-        sent
+        (sent, announced)
     }
 
     /// Broadcasts a [`TMProposeSet`] to all active peers.
@@ -1352,6 +1392,8 @@ async fn register_authenticated_peer(
                 ping_interval: inner.config.ping_interval,
                 ping_timeout: inner.config.ping_timeout,
                 write_queue_capacity: inner.config.write_queue_capacity,
+                write_queue_max_bytes: inner.config.write_queue_max_bytes,
+                global_bulk_write_sem: Arc::clone(&inner.global_bulk_write_sem),
                 tx_batch_linger: inner.config.tx_batch_linger,
                 event_tx: inner.event_tx.clone(),
                 table: Arc::clone(&inner.table),
@@ -1535,6 +1577,94 @@ mod tests {
         );
 
         srv_task.abort();
+        node_a.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bulk_write_queue_enforces_byte_budget_and_releases_on_disconnect() {
+        let (pk_a, sk_a) = Seed::from_passphrase("bulk-budget-a")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (pk_b, sk_b) = Seed::from_passphrase("bulk-budget-b")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+
+        let byte_budget = 8 * 1024 * 1024;
+        let mut cfg_a = OverlayConfig::new(pk_a, sk_a, "127.0.0.1:0".parse().unwrap());
+        cfg_a.write_queue_capacity = 256;
+        cfg_a.write_queue_max_bytes = byte_budget;
+        cfg_a.global_write_queue_max_bytes = byte_budget;
+        let (node_a, _rx_a) = OverlayManager::start(cfg_a).await.unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let (drop_srv_tx, drop_srv_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv_task = tokio::spawn(async move {
+            let (mut s, remote) = listener.accept().await.unwrap();
+            let local = s.local_addr().unwrap();
+            let hs = HandshakeConfig::new(pk_b, sk_b);
+            let _ = crate::handshake::perform_inbound_handshake(&mut s, local, remote, &hs)
+                .await
+                .unwrap();
+            let _ = drop_srv_rx.await;
+            drop(s);
+        });
+
+        let peer_id = node_a.connect(peer_addr).await.unwrap();
+        let frame_4mib = PeerMessage::LedgerData(crate::messages::TMLedgerData {
+            ledger_hash: Hash256([0x11; 32]),
+            ledger_seq: 1,
+            info_type: crate::messages::TMLedgerInfoType::LiAsNode,
+            nodes: vec![crate::messages::TMLedgerNode {
+                nodedata: vec![0xCDu8; 4 * 1024 * 1024],
+                nodeid: Some(vec![0u8; 33]),
+                id: None,
+                depth: None,
+            }],
+            request_cookie: None,
+            error: None,
+        });
+
+        let mut sent_ok = 0usize;
+        let mut saw_full = false;
+        for _ in 0..32 {
+            match node_a.send_to(peer_id, &frame_4mib).await {
+                Ok(()) => sent_ok += 1,
+                Err(OverlayError::WriteQueueFull) => {
+                    saw_full = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected send_to error: {e}"),
+            }
+        }
+        assert!(
+            saw_full,
+            "expected WriteQueueFull once byte budget exhausted"
+        );
+        assert!(
+            sent_ok < 16,
+            "expected WriteQueueFull well before 256-frame slot limit, sent {sent_ok} 4 MiB frames"
+        );
+        assert!(
+            node_a.remaining_bulk_write_budget(peer_id) < 4 * 1024 * 1024,
+            "remaining bulk write budget should be below one 4 MiB frame"
+        );
+
+        // Disconnect peer and verify global byte-budget permits are fully released.
+        let _ = drop_srv_tx.send(());
+        let _ = node_a.disconnect(peer_id).await;
+        let _ = srv_task.await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while node_a.inner.global_bulk_write_sem.available_permits() < byte_budget
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            node_a.inner.global_bulk_write_sem.available_permits(),
+            byte_budget,
+            "all global bulk write byte permits must be released after peer disconnect"
+        );
         node_a.shutdown().await;
     }
 
@@ -2794,6 +2924,8 @@ mod tests {
                 ping_interval: handle.inner.config.ping_interval,
                 ping_timeout: handle.inner.config.ping_timeout,
                 write_queue_capacity: handle.inner.config.write_queue_capacity,
+                write_queue_max_bytes: handle.inner.config.write_queue_max_bytes,
+                global_bulk_write_sem: Arc::clone(&handle.inner.global_bulk_write_sem),
                 tx_batch_linger: handle.inner.config.tx_batch_linger,
                 event_tx: handle.inner.event_tx.clone(),
                 table: Arc::clone(&handle.inner.table),

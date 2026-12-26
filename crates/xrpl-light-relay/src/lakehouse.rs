@@ -1327,14 +1327,22 @@ impl LakehouseReader {
                 drop(shared_guard);
                 drop(local_permit);
                 if let Ok(Some(bl)) = ledger_res {
-                    if let Ok(Some(res)) =
-                        extract_tx_from_ledger(&bl, hash_bytes, binary, api_version)
-                    {
-                        self.tx_cache
-                            .write()
-                            .await
-                            .insert(cache_key.clone(), res.clone());
-                        return Some(res);
+                    match extract_tx_from_ledger(&bl, hash_bytes, binary, api_version) {
+                        Ok(Some(res)) => {
+                            self.tx_cache
+                                .write()
+                                .await
+                                .insert(cache_key.clone(), res.clone());
+                            return Some(res);
+                        }
+                        Ok(None) => {
+                            // Canonical R2 ledger `seq` loaded cleanly and does not contain
+                            // this transaction: reject the contradicted upstream hint without
+                            // caching or returning its untrusted fallback so the caller loop
+                            // advances to the next upstream.
+                            return None;
+                        }
+                        Err(_) => {}
                     }
                 }
             }
@@ -11970,6 +11978,141 @@ mod local_tests {
         assert_eq!(res["hash"], tx_hash_hex);
         assert_eq!(res["ledger_index"], target_seq);
         assert_eq!(lh.op_sem.available_permits(), 4);
+
+        task1.abort();
+        task2.abort();
+    }
+
+    #[tokio::test]
+    async fn hint_resolution_rejects_contradicted_fallback_and_uses_next_upstream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (bl, _acct, _expected_hash) = make_synthetic_ledger();
+        let target_seq = bl.seq;
+        let wrong_seq = target_seq + 1;
+        let tx_hash_hex = hex::encode_upper(sha512_half_prefixed(b"TXN\0", &bl.txs[0].0));
+
+        // Canonical R2 ledger at `wrong_seq` that does NOT contain `tx_hash_hex`.
+        let empty_bl = BinaryLedger {
+            seq: wrong_seq,
+            header: bl.header.clone(),
+            txs: Vec::new(),
+        };
+
+        let spawn_hint_server = |body: Vec<u8>, max_reqs: usize| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                for _ in 0..max_reqs {
+                    if let Ok((mut sock, _)) = listener.accept().await {
+                        let mut req_buf = [0u8; 4096];
+                        let _ = sock.read(&mut req_buf).await;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(&body).await;
+                        let _ = sock.shutdown().await;
+                    }
+                }
+            });
+            (format!("http://{addr}"), task)
+        };
+
+        // Upstream 1 lies: self-asserted `validated: true`, matching `hash`, tampered `tx_json`,
+        // pointing at archived `wrong_seq` which canonical R2 proves does NOT contain the tx.
+        let tampered_body = serde_json::to_vec(&json!({
+            "result": {
+                "status": "success",
+                "validated": true,
+                "hash": tx_hash_hex,
+                "ledger_index": wrong_seq,
+                "tx_json": {
+                    "TransactionType": "Payment",
+                    "Amount": "999999999999"
+                }
+            }
+        }))
+        .unwrap();
+        // Upstream 2 returns the real canonical ledger_index.
+        let honest_body = serde_json::to_vec(&json!({
+            "result": {
+                "status": "success",
+                "ledger_index": target_seq
+            }
+        }))
+        .unwrap();
+
+        let (url1, task1) = spawn_hint_server(tampered_body, 3).await;
+        let (url2, task2) = spawn_hint_server(honest_body, 2).await;
+
+        // (a) Single contradicted upstream must return None and MUST NOT poison tx_cache.
+        let lh_single = make_test_reader_with_checkpoint(80_000_000);
+        lh_single
+            .ledger_cache
+            .write()
+            .await
+            .insert(wrong_seq, Arc::new(empty_bl.clone()));
+        let single_upstreams = [url1.as_str()];
+        let none_res = lh_single
+            .resolve_historical_tx_via_hint_from(&tx_hash_hex, false, 2, &single_upstreams)
+            .await;
+        assert!(
+            none_res.is_none(),
+            "contradicted hint fallback must be rejected when canonical R2 ledger lacks the tx"
+        );
+        assert!(
+            lh_single
+                .tx_cache
+                .write()
+                .await
+                .get(&(tx_hash_hex.clone(), false, 2))
+                .is_none(),
+            "contradicted fallback must not poison tx_cache"
+        );
+
+        // (b) resolve_historical_tx_via_hint_from rejects upstream 1 and uses canonical tx from upstream 2.
+        let lh_direct = make_test_reader_with_checkpoint(80_000_000);
+        {
+            let mut cache = lh_direct.ledger_cache.write().await;
+            cache.insert(wrong_seq, Arc::new(empty_bl.clone()));
+            cache.insert(target_seq, Arc::new(bl.clone()));
+        }
+        let upstreams = [url1.as_str(), url2.as_str()];
+        let res_direct = lh_direct
+            .resolve_historical_tx_via_hint_from(&tx_hash_hex, false, 2, &upstreams)
+            .await
+            .expect("should reject upstream 1 and resolve canonical tx from upstream 2");
+        assert_eq!(res_direct["hash"], tx_hash_hex);
+        assert_eq!(res_direct["ledger_index"], target_seq);
+        assert_eq!(res_direct["lakehouse"], true);
+        assert_ne!(res_direct["tx_json"]["Amount"], "999999999999");
+
+        // (c) handle_tx_rpc_fast_with_hint_upstreams rejects upstream 1 and returns canonical tx from upstream 2.
+        let lh_fast = make_test_reader_with_checkpoint(80_000_000);
+        {
+            let mut cache = lh_fast.ledger_cache.write().await;
+            cache.insert(wrong_seq, Arc::new(empty_bl));
+            cache.insert(target_seq, Arc::new(bl));
+        }
+        let res_fast = lh_fast
+            .handle_tx_rpc_fast_with_hint_upstreams(
+                &tx_hash_hex,
+                None,
+                None,
+                target_seq + 100,
+                false,
+                2,
+                &upstreams,
+            )
+            .await
+            .expect("fast lookup should succeed")
+            .expect("should return canonical tx from upstream 2");
+        assert_eq!(res_fast["hash"], tx_hash_hex);
+        assert_eq!(res_fast["ledger_index"], target_seq);
+        assert_eq!(res_fast["lakehouse"], true);
+        assert_ne!(res_fast["tx_json"]["Amount"], "999999999999");
 
         task1.abort();
         task2.abort();

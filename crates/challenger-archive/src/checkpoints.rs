@@ -853,6 +853,8 @@ fn encode_chalstate(
     Ok(out)
 }
 
+const LSF_SELL_NFTOKEN: u32 = 0x0000_0001;
+
 #[inline]
 fn dir_page_keylet(root: [u8; 32], page: u64) -> [u8; 32] {
     if page == 0 {
@@ -881,81 +883,325 @@ fn owner_dir_page_keylet(acct: &[u8; 20], page: u64) -> [u8; 32] {
     dir_page_keylet(root, page)
 }
 
+#[inline]
+fn nft_offer_dir_keylet(nft_id: &[u8; 32], is_sell: bool) -> [u8; 32] {
+    let mut rbuf = [0u8; 34];
+    rbuf[0] = 0x00;
+    rbuf[1] = if is_sell { b'i' } else { b'h' };
+    rbuf[2..34].copy_from_slice(nft_id);
+    let rh = Sha512::digest(rbuf);
+    let mut root = [0u8; 32];
+    root.copy_from_slice(&rh[..32]);
+    root
+}
+
+#[inline]
+fn signer_list_keylet(acct: &[u8; 20], signer_list_id: u32) -> [u8; 32] {
+    let mut buf = [0u8; 26];
+    buf[0] = 0x00;
+    buf[1] = b'S';
+    buf[2..22].copy_from_slice(acct);
+    buf[22..26].copy_from_slice(&signer_list_id.to_be_bytes());
+    let h = Sha512::digest(buf);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&h[..32]);
+    out
+}
+
 /// Reconstructs `DirectoryNode.Indexes` (which XRPL omits from tx metadata via `sMD_Never`)
-/// directly from the SLEs' `OwnerNode` / `LowNode` / `HighNode` / `DestinationNode` and
-/// `Offer.BookDirectory`/`BookNode` fields, preserving existing `Indexes` on directory types
-/// not covered by the scanner.
+/// directly from SLE ownership and directory node fields per `LedgerEntryType`, treating omitted
+/// node fields as page `0` (XRPL's `soeDEFAULT` omission in `NewFields`), while preserving
+/// existing `Indexes` on directory types not covered by the scanner.
 pub fn populate_directory_indexes(state: &mut HashMap<[u8; 32], Vec<u8>>) -> usize {
     enum DirScan {
         Member([u8; 32], [u8; 32]),
+        OrphanSignerList([u8; 32], u64, u32),
     }
 
-    let scanned: Vec<DirScan> = state
+    let state_ref: &HashMap<[u8; 32], Vec<u8>> = state;
+    let scanned: Vec<DirScan> = state_ref
         .par_iter()
         .flat_map_iter(|(k, v)| {
             let mut out = Vec::new();
             let Ok(obj) = decode_stobject(v) else {
                 return out;
             };
-            if obj.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::DirectoryNode as u16) {
+            let Some(letype) = obj
+                .get_u16(&sf::LEDGER_ENTRY_TYPE)
+                .and_then(LedgerEntryType::from_u16)
+            else {
                 return out;
-            }
-            // RippleState trust lines belong to both LowLimit.issuer (LowNode) and HighLimit.issuer (HighNode)
-            if let Some(STValue::Amount(STAmount::Iou { issuer, .. })) = obj.get(&sf::LOW_LIMIT) {
-                let page = match obj.get(&sf::LOW_NODE) {
-                    Some(STValue::UInt64(n)) => *n,
-                    _ => 0,
-                };
-                out.push(DirScan::Member(
-                    owner_dir_page_keylet(issuer.as_bytes(), page),
-                    *k,
-                ));
-            }
-            if let Some(STValue::Amount(STAmount::Iou { issuer, .. })) = obj.get(&sf::HIGH_LIMIT) {
-                let page = match obj.get(&sf::HIGH_NODE) {
-                    Some(STValue::UInt64(n)) => *n,
-                    _ => 0,
-                };
-                out.push(DirScan::Member(
-                    owner_dir_page_keylet(issuer.as_bytes(), page),
-                    *k,
-                ));
-            }
-            // All other owned SLEs (Offer, Escrow, PayChannel, Check, SignerList, Ticket, NFTokenOffer, etc.)
-            if let Some(STValue::UInt64(page)) = obj.get(&sf::OWNER_NODE) {
-                if let Some(STValue::Account(Some(acct))) = obj.get(&sf::ACCOUNT) {
-                    out.push(DirScan::Member(
-                        owner_dir_page_keylet(acct.as_bytes(), *page),
-                        *k,
-                    ));
+            };
+
+            let push_owner = |out: &mut Vec<DirScan>, acct: &[u8; 20], page: u64| {
+                out.push(DirScan::Member(owner_dir_page_keylet(acct, page), *k));
+            };
+
+            match letype {
+                LedgerEntryType::RippleState => {
+                    if let Some(STValue::Amount(STAmount::Iou { issuer, .. })) =
+                        obj.get(&sf::LOW_LIMIT)
+                    {
+                        let page = obj.get_u64(&sf::LOW_NODE).unwrap_or(0);
+                        push_owner(&mut out, issuer.as_bytes(), page);
+                    }
+                    if let Some(STValue::Amount(STAmount::Iou { issuer, .. })) =
+                        obj.get(&sf::HIGH_LIMIT)
+                    {
+                        let page = obj.get_u64(&sf::HIGH_NODE).unwrap_or(0);
+                        push_owner(&mut out, issuer.as_bytes(), page);
+                    }
                 }
-            }
-            if let Some(STValue::UInt64(page)) = obj.get(&sf::DESTINATION_NODE) {
-                if let Some(STValue::Account(Some(dest))) = obj.get(&sf::DESTINATION) {
-                    out.push(DirScan::Member(
-                        owner_dir_page_keylet(dest.as_bytes(), *page),
-                        *k,
-                    ));
+                LedgerEntryType::Offer => {
+                    if let Some(acct) = obj.get_account(&sf::ACCOUNT) {
+                        let page = obj.get_u64(&sf::OWNER_NODE).unwrap_or(0);
+                        push_owner(&mut out, acct.as_bytes(), page);
+                    }
+                    if let Some(STValue::Hash256(book_dir)) = obj.get(&sf::BOOK_DIRECTORY) {
+                        let page = obj.get_u64(&sf::BOOK_NODE).unwrap_or(0);
+                        out.push(DirScan::Member(
+                            dir_page_keylet(*book_dir.as_bytes(), page),
+                            *k,
+                        ));
+                    }
+                    if let Some(STValue::Array(additional_books)) = obj.get(&sf::ADDITIONAL_BOOKS) {
+                        for (_, book_obj) in &additional_books.0 {
+                            if let Some(STValue::Hash256(book_dir)) =
+                                book_obj.get(&sf::BOOK_DIRECTORY)
+                            {
+                                let page = book_obj.get_u64(&sf::BOOK_NODE).unwrap_or(0);
+                                out.push(DirScan::Member(
+                                    dir_page_keylet(*book_dir.as_bytes(), page),
+                                    *k,
+                                ));
+                            }
+                        }
+                    }
                 }
-            }
-            // Offer SLEs also belong to a BookDirectory page via BookDirectory (root) + BookNode (page, default 0)
-            if let Some(STValue::Hash256(book_dir)) = obj.get(&sf::BOOK_DIRECTORY) {
-                let page = match obj.get(&sf::BOOK_NODE) {
-                    Some(STValue::UInt64(n)) => *n,
-                    _ => 0,
-                };
-                out.push(DirScan::Member(
-                    dir_page_keylet(*book_dir.as_bytes(), page),
-                    *k,
-                ));
+                LedgerEntryType::Escrow => {
+                    let acct = obj.get_account(&sf::ACCOUNT);
+                    let dest = obj.get_account(&sf::DESTINATION);
+                    if let Some(a) = acct {
+                        let page = obj.get_u64(&sf::OWNER_NODE).unwrap_or(0);
+                        push_owner(&mut out, a.as_bytes(), page);
+                    }
+                    if let Some(d) = dest {
+                        if Some(d) != acct || obj.get_u64(&sf::DESTINATION_NODE).is_some() {
+                            let page = obj.get_u64(&sf::DESTINATION_NODE).unwrap_or(0);
+                            push_owner(&mut out, d.as_bytes(), page);
+                        }
+                    }
+                    if let Some(STValue::Amount(STAmount::Iou { issuer, .. })) =
+                        obj.get(&sf::AMOUNT)
+                    {
+                        if (Some(*issuer) != acct && Some(*issuer) != dest)
+                            || obj.get_u64(&sf::ISSUER_NODE).is_some()
+                        {
+                            let page = obj.get_u64(&sf::ISSUER_NODE).unwrap_or(0);
+                            push_owner(&mut out, issuer.as_bytes(), page);
+                        }
+                    }
+                }
+                LedgerEntryType::PayChannel => {
+                    if let Some(acct) = obj.get_account(&sf::ACCOUNT) {
+                        let page = obj.get_u64(&sf::OWNER_NODE).unwrap_or(0);
+                        push_owner(&mut out, acct.as_bytes(), page);
+                    }
+                    if let Some(dest) = obj.get_account(&sf::DESTINATION) {
+                        let page = obj.get_u64(&sf::DESTINATION_NODE).unwrap_or(0);
+                        push_owner(&mut out, dest.as_bytes(), page);
+                    }
+                }
+                LedgerEntryType::Check => {
+                    let acct = obj.get_account(&sf::ACCOUNT);
+                    let dest = obj.get_account(&sf::DESTINATION);
+                    if let Some(a) = acct {
+                        let page = obj.get_u64(&sf::OWNER_NODE).unwrap_or(0);
+                        push_owner(&mut out, a.as_bytes(), page);
+                    }
+                    if let Some(d) = dest {
+                        if Some(d) != acct || obj.get_u64(&sf::DESTINATION_NODE).is_some() {
+                            let page = obj.get_u64(&sf::DESTINATION_NODE).unwrap_or(0);
+                            push_owner(&mut out, d.as_bytes(), page);
+                        }
+                    }
+                }
+                LedgerEntryType::NFTokenOffer => {
+                    if let Some(owner) = obj.get_account(&sf::OWNER) {
+                        let page = obj.get_u64(&sf::OWNER_NODE).unwrap_or(0);
+                        push_owner(&mut out, owner.as_bytes(), page);
+                    }
+                    if let Some(STValue::Hash256(nft_id)) = obj.get(&sf::NFTOKEN_ID) {
+                        let is_sell =
+                            (obj.get_u32(&sf::FLAGS).unwrap_or(0) & LSF_SELL_NFTOKEN) != 0;
+                        let root = nft_offer_dir_keylet(nft_id.as_bytes(), is_sell);
+                        let page = obj.get_u64(&sf::NFTOKEN_OFFER_NODE).unwrap_or(0);
+                        out.push(DirScan::Member(dir_page_keylet(root, page), *k));
+                    }
+                }
+                LedgerEntryType::Oracle
+                | LedgerEntryType::PermissionedDomain
+                | LedgerEntryType::Vault => {
+                    if let Some(owner) = obj.get_account(&sf::OWNER) {
+                        let page = obj.get_u64(&sf::OWNER_NODE).unwrap_or(0);
+                        push_owner(&mut out, owner.as_bytes(), page);
+                    }
+                }
+                LedgerEntryType::MPTokenIssuance => {
+                    if let Some(issuer) = obj.get_account(&sf::ISSUER) {
+                        let page = obj.get_u64(&sf::OWNER_NODE).unwrap_or(0);
+                        push_owner(&mut out, issuer.as_bytes(), page);
+                    }
+                }
+                LedgerEntryType::MPToken
+                | LedgerEntryType::DID
+                | LedgerEntryType::Ticket
+                | LedgerEntryType::DepositPreauth
+                | LedgerEntryType::Amm
+                | LedgerEntryType::TransactionProposal
+                | LedgerEntryType::Bridge
+                | LedgerEntryType::XChainOwnedClaimId
+                | LedgerEntryType::XChainOwnedCreateAccountClaimId => {
+                    if let Some(acct) = obj.get_account(&sf::ACCOUNT) {
+                        let page = obj.get_u64(&sf::OWNER_NODE).unwrap_or(0);
+                        push_owner(&mut out, acct.as_bytes(), page);
+                    }
+                }
+                LedgerEntryType::Delegate => {
+                    if let Some(acct) = obj.get_account(&sf::ACCOUNT) {
+                        let page = obj.get_u64(&sf::OWNER_NODE).unwrap_or(0);
+                        push_owner(&mut out, acct.as_bytes(), page);
+                    }
+                    if let Some(auth) = obj.get_account(&sf::AUTHORIZE) {
+                        let page = obj.get_u64(&sf::DESTINATION_NODE).unwrap_or(0);
+                        push_owner(&mut out, auth.as_bytes(), page);
+                    }
+                }
+                LedgerEntryType::Credential => {
+                    let issuer = obj.get_account(&sf::ISSUER);
+                    let subject = obj.get_account(&sf::SUBJECT);
+                    if let Some(iss) = issuer {
+                        let page = obj.get_u64(&sf::ISSUER_NODE).unwrap_or(0);
+                        push_owner(&mut out, iss.as_bytes(), page);
+                    }
+                    if let Some(subj) = subject {
+                        if Some(subj) != issuer || obj.get_u64(&sf::SUBJECT_NODE).is_some() {
+                            let page = obj.get_u64(&sf::SUBJECT_NODE).unwrap_or(0);
+                            push_owner(&mut out, subj.as_bytes(), page);
+                        }
+                    }
+                }
+                LedgerEntryType::SignerList => {
+                    let page = obj.get_u64(&sf::OWNER_NODE).unwrap_or(0);
+                    if let Some(owner) = obj.get_account(&sf::OWNER) {
+                        push_owner(&mut out, owner.as_bytes(), page);
+                    } else {
+                        let sl_id = obj.get_u32(&sf::SIGNER_LIST_ID).unwrap_or(0);
+                        out.push(DirScan::OrphanSignerList(*k, page, sl_id));
+                    }
+                }
+                LedgerEntryType::Sponsorship => {
+                    if let Some(sponsor) = obj
+                        .get_account(&sf::OWNER)
+                        .or_else(|| obj.get_account(&sf::SPONSOR))
+                    {
+                        let page = obj.get_u64(&sf::OWNER_NODE).unwrap_or(0);
+                        push_owner(&mut out, sponsor.as_bytes(), page);
+                    }
+                    if let Some(sponsee) = obj
+                        .get_account(&sf::SPONSEE)
+                        .or_else(|| obj.get_account(&sf::ACCOUNT))
+                    {
+                        let page = obj.get_u64(&sf::SPONSEE_NODE).unwrap_or(0);
+                        push_owner(&mut out, sponsee.as_bytes(), page);
+                    }
+                }
+                LedgerEntryType::LoanBroker => {
+                    if let Some(owner) = obj.get_account(&sf::OWNER) {
+                        let page = obj.get_u64(&sf::OWNER_NODE).unwrap_or(0);
+                        push_owner(&mut out, owner.as_bytes(), page);
+                    }
+                    if let Some(STValue::Hash256(vault_id)) = obj.get(&sf::VAULT_ID) {
+                        if let Some(vault_raw) = state_ref.get(vault_id.as_bytes()) {
+                            if let Ok(vault_obj) = decode_stobject(vault_raw) {
+                                if let Some(vault_pseudo) = vault_obj.get_account(&sf::ACCOUNT) {
+                                    let page = obj.get_u64(&sf::VAULT_NODE).unwrap_or(0);
+                                    push_owner(&mut out, vault_pseudo.as_bytes(), page);
+                                }
+                            }
+                        }
+                    }
+                }
+                LedgerEntryType::Loan => {
+                    if let Some(borrower) = obj.get_account(&sf::BORROWER) {
+                        let page = obj.get_u64(&sf::OWNER_NODE).unwrap_or(0);
+                        push_owner(&mut out, borrower.as_bytes(), page);
+                    }
+                    if let Some(STValue::Hash256(broker_id)) = obj.get(&sf::LOAN_BROKER_ID) {
+                        if let Some(broker_raw) = state_ref.get(broker_id.as_bytes()) {
+                            if let Ok(broker_obj) = decode_stobject(broker_raw) {
+                                if let Some(broker_pseudo) = broker_obj.get_account(&sf::ACCOUNT) {
+                                    let page = obj.get_u64(&sf::LOAN_BROKER_NODE).unwrap_or(0);
+                                    push_owner(&mut out, broker_pseudo.as_bytes(), page);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
             out
         })
         .collect();
 
     let mut dir_map: HashMap<[u8; 32], Vec<[u8; 32]>> = HashMap::new();
-    for DirScan::Member(dk, item_k) in scanned {
-        dir_map.entry(dk).or_default().push(item_k);
+    let mut orphan_signer_lists: HashMap<[u8; 32], u64> = HashMap::new();
+    let mut orphan_sl_ids: Vec<u32> = Vec::new();
+    for item in scanned {
+        match item {
+            DirScan::Member(dk, item_k) => {
+                dir_map.entry(dk).or_default().push(item_k);
+            }
+            DirScan::OrphanSignerList(sl_k, page, sl_id) => {
+                orphan_signer_lists.insert(sl_k, page);
+                if !orphan_sl_ids.contains(&sl_id) {
+                    orphan_sl_ids.push(sl_id);
+                }
+            }
+        }
+    }
+
+    if !orphan_signer_lists.is_empty() {
+        let resolved: Vec<([u8; 32], [u8; 32])> = state_ref
+            .par_iter()
+            .flat_map_iter(|(_, v)| {
+                let mut found = Vec::new();
+                let Ok(obj) = decode_stobject(v) else {
+                    return found;
+                };
+                let acct = match obj.get_u16(&sf::LEDGER_ENTRY_TYPE) {
+                    Some(t) if t == LedgerEntryType::AccountRoot as u16 => {
+                        obj.get_account(&sf::ACCOUNT)
+                    }
+                    Some(t) if t == LedgerEntryType::DirectoryNode as u16 => {
+                        obj.get_account(&sf::OWNER)
+                    }
+                    _ => None,
+                };
+                if let Some(acct) = acct {
+                    for &sl_id in &orphan_sl_ids {
+                        let sl_k = signer_list_keylet(acct.as_bytes(), sl_id);
+                        if let Some(&page) = orphan_signer_lists.get(&sl_k) {
+                            found.push((owner_dir_page_keylet(acct.as_bytes(), page), sl_k));
+                        }
+                    }
+                }
+                found
+            })
+            .collect();
+        for (dk, sl_k) in resolved {
+            dir_map.entry(dk).or_default().push(sl_k);
+        }
     }
 
     let updates: Vec<([u8; 32], Vec<u8>)> = dir_map
@@ -1383,5 +1629,179 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn populate_directory_indexes_covers_default_nodes_and_non_account_owners() {
+        use xrpl_crypto::AccountId;
+
+        let owner = AccountId([0x11; 20]);
+        let dest = AccountId([0x22; 20]);
+        let nft_id = Hash256::from_bytes([0xAA; 32]);
+
+        let owner_dir_key = owner_dir_page_keylet(owner.as_bytes(), 0);
+        let dest_dir_key = owner_dir_page_keylet(dest.as_bytes(), 0);
+        let nft_sell_dir_key = nft_offer_dir_keylet(nft_id.as_bytes(), true);
+
+        let mut state: HashMap<[u8; 32], Vec<u8>> = HashMap::new();
+
+        // Root owner DirectoryNode for `owner`
+        let mut owner_dir = STObject::new();
+        owner_dir
+            .insert(
+                sf::LEDGER_ENTRY_TYPE,
+                STValue::UInt16(LedgerEntryType::DirectoryNode as u16),
+            )
+            .unwrap();
+        owner_dir
+            .insert(sf::OWNER, STValue::Account(Some(owner)))
+            .unwrap();
+        state.insert(owner_dir_key, encode_stobject(&owner_dir).unwrap());
+
+        // Root owner DirectoryNode for `dest`
+        let mut dest_dir = STObject::new();
+        dest_dir
+            .insert(
+                sf::LEDGER_ENTRY_TYPE,
+                STValue::UInt16(LedgerEntryType::DirectoryNode as u16),
+            )
+            .unwrap();
+        dest_dir
+            .insert(sf::OWNER, STValue::Account(Some(dest)))
+            .unwrap();
+        state.insert(dest_dir_key, encode_stobject(&dest_dir).unwrap());
+
+        // NFToken sell offers DirectoryNode
+        let mut nft_sell_dir = STObject::new();
+        nft_sell_dir
+            .insert(
+                sf::LEDGER_ENTRY_TYPE,
+                STValue::UInt16(LedgerEntryType::DirectoryNode as u16),
+            )
+            .unwrap();
+        state.insert(nft_sell_dir_key, encode_stobject(&nft_sell_dir).unwrap());
+
+        // 1. Offer lacking OwnerNode (default 0 omitted by NewFields)
+        let offer_key = [0x01; 32];
+        let mut offer = STObject::new();
+        offer
+            .insert(
+                sf::LEDGER_ENTRY_TYPE,
+                STValue::UInt16(LedgerEntryType::Offer as u16),
+            )
+            .unwrap();
+        offer
+            .insert(sf::ACCOUNT, STValue::Account(Some(owner)))
+            .unwrap();
+        state.insert(offer_key, encode_stobject(&offer).unwrap());
+
+        // 2. NFTokenOffer with Owner + OwnerNode=0 + sell flag + omitted NFTokenOfferNode
+        let nft_offer_key = [0x02; 32];
+        let mut nft_offer = STObject::new();
+        nft_offer
+            .insert(
+                sf::LEDGER_ENTRY_TYPE,
+                STValue::UInt16(LedgerEntryType::NFTokenOffer as u16),
+            )
+            .unwrap();
+        nft_offer
+            .insert(sf::OWNER, STValue::Account(Some(owner)))
+            .unwrap();
+        nft_offer.insert(sf::OWNER_NODE, STValue::UInt64(0)).unwrap();
+        nft_offer
+            .insert(sf::NFTOKEN_ID, STValue::Hash256(nft_id))
+            .unwrap();
+        nft_offer
+            .insert(sf::FLAGS, STValue::UInt32(LSF_SELL_NFTOKEN))
+            .unwrap();
+        state.insert(nft_offer_key, encode_stobject(&nft_offer).unwrap());
+
+        // 3. Oracle with Owner and omitted OwnerNode
+        let oracle_key = [0x03; 32];
+        let mut oracle = STObject::new();
+        oracle
+            .insert(
+                sf::LEDGER_ENTRY_TYPE,
+                STValue::UInt16(LedgerEntryType::Oracle as u16),
+            )
+            .unwrap();
+        oracle
+            .insert(sf::OWNER, STValue::Account(Some(owner)))
+            .unwrap();
+        state.insert(oracle_key, encode_stobject(&oracle).unwrap());
+
+        // 4. MPTokenIssuance with Issuer and omitted OwnerNode
+        let mpt_iss_key = [0x04; 32];
+        let mut mpt_iss = STObject::new();
+        mpt_iss
+            .insert(
+                sf::LEDGER_ENTRY_TYPE,
+                STValue::UInt16(LedgerEntryType::MPTokenIssuance as u16),
+            )
+            .unwrap();
+        mpt_iss
+            .insert(sf::ISSUER, STValue::Account(Some(owner)))
+            .unwrap();
+        state.insert(mpt_iss_key, encode_stobject(&mpt_iss).unwrap());
+
+        // 5. Escrow with Account + Destination and omitted OwnerNode / DestinationNode
+        let escrow_key = [0x05; 32];
+        let mut escrow = STObject::new();
+        escrow
+            .insert(
+                sf::LEDGER_ENTRY_TYPE,
+                STValue::UInt16(LedgerEntryType::Escrow as u16),
+            )
+            .unwrap();
+        escrow
+            .insert(sf::ACCOUNT, STValue::Account(Some(owner)))
+            .unwrap();
+        escrow
+            .insert(sf::DESTINATION, STValue::Account(Some(dest)))
+            .unwrap();
+        state.insert(escrow_key, encode_stobject(&escrow).unwrap());
+
+        // 6. Legacy SignerList without Owner field and omitted OwnerNode
+        let sl_key = signer_list_keylet(owner.as_bytes(), 0);
+        let mut sl = STObject::new();
+        sl.insert(
+            sf::LEDGER_ENTRY_TYPE,
+            STValue::UInt16(LedgerEntryType::SignerList as u16),
+        )
+        .unwrap();
+        state.insert(sl_key, encode_stobject(&sl).unwrap());
+
+        let updated = populate_directory_indexes(&mut state);
+        assert_eq!(updated, 3);
+
+        let get_indexes = |dk: &[u8; 32]| -> Vec<[u8; 32]> {
+            let obj = decode_stobject(state.get(dk).unwrap()).unwrap();
+            match obj.get(&sf::INDEXES) {
+                Some(STValue::Vector256(v)) => v.iter().map(|h| *h.as_bytes()).collect(),
+                other => panic!("expected Vector256 Indexes, got {other:?}"),
+            }
+        };
+
+        let owner_indexes = get_indexes(&owner_dir_key);
+        for expected in [
+            offer_key,
+            nft_offer_key,
+            oracle_key,
+            mpt_iss_key,
+            escrow_key,
+            sl_key,
+        ] {
+            assert!(
+                owner_indexes.contains(&expected),
+                "owner directory missing keylet {expected:02x?}"
+            );
+        }
+        assert_eq!(owner_indexes.len(), 6);
+
+        let dest_indexes = get_indexes(&dest_dir_key);
+        assert_eq!(dest_indexes, vec![escrow_key]);
+
+        let nft_sell_indexes = get_indexes(&nft_sell_dir_key);
+        assert_eq!(nft_sell_indexes, vec![nft_offer_key]);
     }
 }

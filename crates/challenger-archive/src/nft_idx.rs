@@ -138,20 +138,18 @@ pub fn extract_affected_nfts_from_tx_meta(
 }
 
 /// Decodes serialized XRPL `tx_bytes` and `meta_bytes` and appends all affected 32-byte
-/// `NFTokenID`s into `out`.
-pub fn collect_tx_affected_nfts(tx_bytes: &[u8], meta_bytes: &[u8], out: &mut BTreeSet<[u8; 32]>) {
-    let tx_obj = decode_stobject(tx_bytes).ok();
-    let meta_obj = decode_stobject(meta_bytes).ok();
-    match (tx_obj, meta_obj) {
-        (Some(tx), meta) => {
-            out.extend(extract_affected_nfts_from_tx_meta(&tx, meta.as_ref()));
-        }
-        (None, Some(meta)) => {
-            let empty_tx = STObject::new();
-            out.extend(extract_affected_nfts_from_tx_meta(&empty_tx, Some(&meta)));
-        }
-        (None, None) => {}
-    }
+/// `NFTokenID`s into `out`. Fails closed if either blob cannot be decoded.
+pub fn collect_tx_affected_nfts(
+    tx_bytes: &[u8],
+    meta_bytes: &[u8],
+    out: &mut BTreeSet<[u8; 32]>,
+) -> Result<(), String> {
+    let tx_obj =
+        decode_stobject(tx_bytes).map_err(|e| format!("failed to decode tx STObject: {e}"))?;
+    let meta_obj =
+        decode_stobject(meta_bytes).map_err(|e| format!("failed to decode meta STObject: {e}"))?;
+    out.extend(extract_affected_nfts_from_tx_meta(&tx_obj, Some(&meta_obj)));
+    Ok(())
 }
 
 fn read_bounded_slot<R: Read>(
@@ -260,8 +258,9 @@ pub fn extract_nft_index_from_pack(
                 return Ok((bl.seq, BTreeSet::new()));
             }
             let mut seen = BTreeSet::new();
-            for (tx_b, meta_b) in &bl.txs {
-                collect_tx_affected_nfts(tx_b, meta_b, &mut seen);
+            for (tx_idx, (tx_b, meta_b)) in bl.txs.iter().enumerate() {
+                collect_tx_affected_nfts(tx_b, meta_b, &mut seen)
+                    .map_err(|e| format!("ledger {} tx[{tx_idx}]: {e}", bl.seq))?;
             }
             Ok((bl.seq, seen))
         })

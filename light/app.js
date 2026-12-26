@@ -4,7 +4,7 @@ import {
   normalizeRelay,
   parseRelayList,
 } from "./challenger-light.js";
-import { initChallengerPay } from "./pay.js?v=82";
+import { initChallengerPay } from "./pay.js?v=83";
 
 let payController = null;
 let pendingRelayReconnect = null;
