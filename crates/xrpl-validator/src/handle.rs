@@ -356,11 +356,42 @@ pub(crate) enum NodeCommand {
     },
 }
 
+/// Lock-free byte-budgeted JSON payload for proposed (unvalidated) transaction WebSocket broadcasts.
+#[derive(Debug)]
+pub(crate) struct TrackedProposedTxJson {
+    text: String,
+    accounted_bytes: usize,
+    end_pos: u64,
+    retained_bytes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl TrackedProposedTxJson {
+    #[must_use]
+    pub(crate) const fn end_pos(&self) -> u64 {
+        self.end_pos
+    }
+}
+
+impl std::ops::Deref for TrackedProposedTxJson {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.text
+    }
+}
+
+impl Drop for TrackedProposedTxJson {
+    fn drop(&mut self) {
+        self.retained_bytes
+            .fetch_sub(self.accounted_bytes, Ordering::AcqRel);
+    }
+}
+
 /// Pre-formatted proposed (unvalidated) transaction WebSocket item with pre-extracted
 /// accounts so `accounts_proposed` filtering runs in O(k) without substring scanning.
 #[derive(Debug, Clone)]
 pub(crate) struct ProposedTxEvent {
-    pub json: Arc<String>,
+    pub json: Arc<TrackedProposedTxJson>,
     pub accounts: Arc<[xrpl_crypto::AccountId]>,
 }
 
@@ -412,10 +443,17 @@ pub(crate) enum ValidatedTxStreamItem {
     Gap,
 }
 
+const MAINNET_PROPOSED_TX_BROADCAST_MAX_BYTES: usize = 16 * 1024 * 1024;
+const SUBSECOND_PROPOSED_TX_BROADCAST_MAX_BYTES: usize = 32 * 1024 * 1024;
+
 /// Broadcast channels backing `rippled`-compatible WebSocket subscriptions.
 #[derive(Debug, Clone)]
 pub(crate) struct WsBroadcastChannels {
     pub proposed_tx_tx: tokio::sync::broadcast::Sender<ProposedTxEvent>,
+    pub proposed_tx_retained_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    pub proposed_tx_max_bytes: usize,
+    pub proposed_tx_published_bytes: Arc<std::sync::atomic::AtomicU64>,
+    pub proposed_tx_evict_before: watch::Sender<u64>,
     pub validation_tx: tokio::sync::broadcast::Sender<Arc<String>>,
     pub validated_tx_tx: tokio::sync::broadcast::Sender<ValidatedTxStreamItem>,
     pub validated_tx_retained_bytes: Arc<std::sync::atomic::AtomicUsize>,
@@ -434,7 +472,11 @@ impl WsBroadcastChannels {
     }
 
     pub(crate) fn new_for_mode(is_subsecond: bool) -> Self {
-        let proposed_cap = if is_subsecond { 16_384 } else { 2048 };
+        let (proposed_cap, proposed_tx_max_bytes) = if is_subsecond {
+            (16_384, SUBSECOND_PROPOSED_TX_BROADCAST_MAX_BYTES)
+        } else {
+            (2048, MAINNET_PROPOSED_TX_BROADCAST_MAX_BYTES)
+        };
         let (validated_cap, validated_tx_max_bytes) = if is_subsecond {
             (
                 SUBSECOND_VALIDATED_TX_BROADCAST_CAP,
@@ -447,6 +489,7 @@ impl WsBroadcastChannels {
             )
         };
         let (proposed_tx_tx, _) = tokio::sync::broadcast::channel::<ProposedTxEvent>(proposed_cap);
+        let (proposed_tx_evict_before, _) = watch::channel::<u64>(0);
         let (validation_tx, _) = tokio::sync::broadcast::channel::<Arc<String>>(512);
         let (validated_tx_tx, _) =
             tokio::sync::broadcast::channel::<ValidatedTxStreamItem>(validated_cap);
@@ -456,6 +499,10 @@ impl WsBroadcastChannels {
         let (manifest_tx, _) = tokio::sync::broadcast::channel::<Arc<String>>(128);
         Self {
             proposed_tx_tx,
+            proposed_tx_retained_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            proposed_tx_max_bytes,
+            proposed_tx_published_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            proposed_tx_evict_before,
             validation_tx,
             validated_tx_tx,
             validated_tx_retained_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -477,6 +524,86 @@ impl WsBroadcastChannels {
             self.validated_tx_published_bytes.load(Ordering::Acquire),
             self.validated_tx_evict_before.subscribe(),
         )
+    }
+
+    /// Returns the current cumulative proposed-tx published byte cursor and a watch receiver
+    /// that advances when retained bytes cross half the budget so stalled proposed-tx subscribers
+    /// are evicted before they can pin the shared ring and throttle healthy subscribers.
+    #[must_use]
+    pub(crate) fn subscribe_proposed_tx_evict(&self) -> (u64, watch::Receiver<u64>) {
+        (
+            self.proposed_tx_published_bytes.load(Ordering::Acquire),
+            self.proposed_tx_evict_before.subscribe(),
+        )
+    }
+
+    /// Publishes a proposed (unvalidated) transaction event if doing so stays within
+    /// `proposed_tx_max_bytes`. Drops silently on overload (proposed streams are best-effort)
+    /// and advances the proactive eviction watermark whenever retained bytes exceed half the cap.
+    pub(crate) fn send_proposed_tx_budgeted(
+        &self,
+        mut text: String,
+        accounts: Arc<[xrpl_crypto::AccountId]>,
+    ) -> bool {
+        if self.proposed_tx_tx.receiver_count() == 0 {
+            return false;
+        }
+        text.shrink_to_fit();
+        let accounted_bytes = text.capacity().saturating_add(
+            accounts
+                .len()
+                .saturating_mul(std::mem::size_of::<xrpl_crypto::AccountId>()),
+        );
+        let mut cur = self.proposed_tx_retained_bytes.load(Ordering::Acquire);
+        let queued_bytes = loop {
+            let next = cur.saturating_add(accounted_bytes);
+            if next > self.proposed_tx_max_bytes {
+                let pub_pos = self.proposed_tx_published_bytes.load(Ordering::Acquire);
+                let _ = self.proposed_tx_evict_before.send_if_modified(|min| {
+                    let target = pub_pos.saturating_sub((self.proposed_tx_max_bytes / 2) as u64);
+                    if target > *min {
+                        *min = target;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                return false;
+            }
+            match self.proposed_tx_retained_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break next,
+                Err(actual) => cur = actual,
+            }
+        };
+        let end_pos = self
+            .proposed_tx_published_bytes
+            .fetch_add(accounted_bytes as u64, Ordering::AcqRel)
+            .saturating_add(accounted_bytes as u64);
+        let json = Arc::new(TrackedProposedTxJson {
+            text,
+            accounted_bytes,
+            end_pos,
+            retained_bytes: Arc::clone(&self.proposed_tx_retained_bytes),
+        });
+        let _ = self.proposed_tx_tx.send(ProposedTxEvent { json, accounts });
+        let half_budget = self.proposed_tx_max_bytes / 2;
+        if queued_bytes > half_budget {
+            let target = end_pos.saturating_sub(half_budget as u64);
+            let _ = self.proposed_tx_evict_before.send_if_modified(|min| {
+                if target > *min {
+                    *min = target;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        true
     }
 
     /// Publishes a validated transaction event if doing so stays within `validated_tx_max_bytes`.
@@ -1503,6 +1630,12 @@ impl ValidatorHandle {
         self.ws_streams.proposed_tx_tx.subscribe()
     }
 
+    /// Subscribes to proactive eviction notifications for lagging proposed-transaction subscribers.
+    #[must_use]
+    pub(crate) fn subscribe_proposed_tx_evict(&self) -> (u64, tokio::sync::watch::Receiver<u64>) {
+        self.ws_streams.subscribe_proposed_tx_evict()
+    }
+
     /// Subscribes to verified `validationReceived` events (`validations` stream).
     #[must_use]
     pub(crate) fn subscribe_validations(&self) -> tokio::sync::broadcast::Receiver<Arc<String>> {
@@ -2274,5 +2407,40 @@ fn account_tx_in_recent_window(params: &Value, min_recent: u32, validated_seq: u
             None => true,
             Some(end) => end >= validated_seq || end.saturating_sub(1023) >= min_recent,
         },
+    }
+}
+
+#[cfg(test)]
+mod proposed_budget_tests {
+    use super::*;
+
+    #[test]
+    fn proposed_tx_broadcast_enforces_byte_budget_and_reclaims_on_drop() {
+        let mut channels = WsBroadcastChannels::new_for_mode(true);
+        channels.proposed_tx_max_bytes = 256;
+        let (stalled_pos, evict_rx) = channels.subscribe_proposed_tx_evict();
+        let mut rx = channels.proposed_tx_tx.subscribe();
+
+        let accts: Arc<[xrpl_crypto::AccountId]> = Arc::from([xrpl_crypto::AccountId::ZERO]);
+        assert!(channels.send_proposed_tx_budgeted("x".repeat(160), Arc::clone(&accts)));
+        assert!(
+            !channels.send_proposed_tx_budgeted("y".repeat(160), Arc::clone(&accts)),
+            "exceeding proposed_tx_max_bytes must shed best-effort proposed tx"
+        );
+        assert!(
+            *evict_rx.borrow() > stalled_pos,
+            "crossing half the proposed-tx budget must advance eviction watermark past stalled reader"
+        );
+        assert!(channels.proposed_tx_retained_bytes.load(Ordering::Acquire) <= 256);
+
+        let ev = rx.try_recv().unwrap();
+        assert!(ev.json.end_pos() > stalled_pos);
+        drop(ev);
+        drop(rx);
+        drop(channels.proposed_tx_tx);
+        assert_eq!(
+            channels.proposed_tx_retained_bytes.load(Ordering::Acquire),
+            0
+        );
     }
 }

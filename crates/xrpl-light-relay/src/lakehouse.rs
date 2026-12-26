@@ -1434,24 +1434,8 @@ impl LakehouseReader {
         let seq = result
             .get("ledger_index")
             .and_then(|n| n.as_u64())
-            .and_then(|n| u32::try_from(n).ok());
-        // Only accept an external hint fallback when it is explicitly validated
-        // and matches the requested transaction hash.
-        let hash_ok = result
-            .get("hash")
-            .and_then(|h| h.as_str())
-            .is_some_and(|h| h.eq_ignore_ascii_case(tx_hash_upper));
-        let fallback = if result.get("validated").and_then(|b| b.as_bool()) == Some(true) && hash_ok
-        {
-            Some(result.clone())
-        } else {
-            None
-        };
-        if seq.is_some() || fallback.is_some() {
-            Some((seq, fallback))
-        } else {
-            None
-        }
+            .and_then(|n| u32::try_from(n).ok())?;
+        Some((Some(seq), None))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1462,50 +1446,43 @@ impl LakehouseReader {
         binary: bool,
         api_version: u32,
         hinted_seq: Option<u32>,
-        fallback: Option<Value>,
+        _fallback: Option<Value>,
         shared_op: Option<&std::sync::Mutex<SharedTxOpPermit>>,
     ) -> Result<Option<Value>, &'static str> {
-        if let Some(seq) = hinted_seq {
-            let mut shared_guard = None;
-            let mut local_permit = None;
-            if let Some(state) = shared_op {
-                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                if st.permit.is_some() {
-                    st.hint_in_lakehouse = true;
-                    shared_guard = Some(HintLakehouseGuard { state });
-                }
-            }
-            if shared_guard.is_none() {
-                local_permit = self.op_sem.try_acquire().ok();
-            }
-            if shared_guard.is_none() && local_permit.is_none() {
-                return Err("lakehouse concurrency limit");
-            }
-            let ledger_res = self.get_ledger(seq).await;
-            drop(shared_guard);
-            drop(local_permit);
-            if let Ok(Some(bl)) = ledger_res {
-                match extract_tx_from_ledger(&bl, hash_bytes, binary, api_version) {
-                    Ok(Some(res)) => {
-                        self.tx_cache
-                            .write()
-                            .await
-                            .insert(cache_key.clone(), res.clone());
-                        return Ok(Some(res));
-                    }
-                    Ok(None) => {
-                        // Canonical R2 ledger `seq` loaded cleanly and does not contain
-                        // this transaction: reject the contradicted upstream hint without
-                        // caching or returning its untrusted fallback so the caller loop
-                        // advances to the next upstream.
-                        return Ok(None);
-                    }
-                    Err(_) => {}
-                }
+        let Some(seq) = hinted_seq else {
+            // Never return an unverified third-party response without a canonical R2 ledger check.
+            return Ok(None);
+        };
+        let mut shared_guard = None;
+        let mut local_permit = None;
+        if let Some(state) = shared_op {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.permit.is_some() {
+                st.hint_in_lakehouse = true;
+                shared_guard = Some(HintLakehouseGuard { state });
             }
         }
-        // Never insert an unverified third-party fallback into `tx_cache`.
-        Ok(fallback)
+        if shared_guard.is_none() {
+            local_permit = self.op_sem.try_acquire().ok();
+        }
+        if shared_guard.is_none() && local_permit.is_none() {
+            return Err("lakehouse concurrency limit");
+        }
+        let ledger_res = self.get_ledger(seq).await;
+        drop(shared_guard);
+        drop(local_permit);
+        if let Ok(Some(bl)) = ledger_res {
+            if let Ok(Some(res)) = extract_tx_from_ledger(&bl, hash_bytes, binary, api_version) {
+                self.tx_cache
+                    .write()
+                    .await
+                    .insert(cache_key.clone(), res.clone());
+                return Ok(Some(res));
+            }
+        }
+        // Reject unverified third-party fallbacks when the hinted ledger is missing,
+        // unarchived, or does not contain the transaction in canonical R2 storage.
+        Ok(None)
     }
 
     async fn resolve_historical_tx_via_hint_from(
@@ -12396,6 +12373,57 @@ mod local_tests {
             lh.tx_cache.write().await.get(&cache_key).is_none(),
             "unverified fallback must not be cached in tx_cache"
         );
+    }
+
+    #[tokio::test]
+    async fn finish_tx_hint_resolution_rejects_unverified_fallback_on_missing_or_unarchived_seq() {
+        let lh = make_test_reader_with_checkpoint(80_000_000);
+        let hash_bytes = [0x55u8; 32];
+        let hash_hex = hex::encode_upper(hash_bytes);
+        let cache_key = (hash_hex.clone(), false, 2u32);
+        let spoofed = json!({
+            "status": "success",
+            "validated": true,
+            "hash": hash_hex,
+            "tx_json": { "TransactionType": "Payment", "Amount": "999999999" },
+        });
+
+        // 1) Omitted ledger_index must return Ok(None), never the unverified fallback.
+        let res_none = lh
+            .finish_tx_hint_resolution(
+                &cache_key,
+                &hash_bytes,
+                false,
+                2,
+                None,
+                Some(spoofed.clone()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            res_none.is_none(),
+            "missing ledger_index must not return unverified fallback"
+        );
+
+        // 2) Unarchived / missing ledger_index must also return Ok(None).
+        let res_missing = lh
+            .finish_tx_hint_resolution(
+                &cache_key,
+                &hash_bytes,
+                false,
+                2,
+                Some(80_000_999),
+                Some(spoofed),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            res_missing.is_none(),
+            "unarchived ledger_index must not return unverified fallback"
+        );
+        assert!(lh.tx_cache.write().await.get(&cache_key).is_none());
     }
 
     #[tokio::test]

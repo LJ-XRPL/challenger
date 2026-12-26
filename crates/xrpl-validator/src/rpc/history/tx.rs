@@ -365,13 +365,15 @@ pub(super) fn account_tx_from_store_with_bounds_and_gate(
             Some(true) => None,
             None => Some(HashSet::new()),
         };
+        // Gate both cached and uncached full-ledger scans so concurrent public requests
+        // cannot fan out unbounded full-ledger deserializations on warm RecentTxCache hits.
+        if scan_permit.is_none() {
+            scan_permit = Some(gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?);
+        }
         // Build the index while filtering, and publish only after a complete scan.
         if let Some(entry) = cache.get_ledger(&ledger_hash) {
             visit(&entry.header, &entry.tx_map, accounts.as_mut())?;
         } else {
-            if scan_permit.is_none() {
-                scan_permit = Some(gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?);
-            }
             let (header, tx_map) = load_tx_map_if_available(store, &ledger_hash.0)?
                 .ok_or_else(|| RpcError::lgr_not_found("validated ledger is not available"))?;
             visit(&header, &tx_map, accounts.as_mut())?;
@@ -585,18 +587,18 @@ pub(crate) fn nft_history_from_store(
             Some(true) => false,
             None => true,
         };
+        if scan_permit.is_none() {
+            scan_permit = Some(
+                cache
+                    .scan_gate()
+                    .try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?,
+            );
+        }
         let cached = cache.get_ledger(&ledger_hash);
         let loaded;
         let (header, tx_map) = if let Some(entry) = &cached {
             (&entry.header, &entry.tx_map)
         } else {
-            if scan_permit.is_none() {
-                scan_permit = Some(
-                    cache
-                        .scan_gate()
-                        .try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?,
-                );
-            }
             let Some(data) = load_tx_map_if_available(store, &ledger_hash.0)? else {
                 return Err(RpcError::lgr_not_found("Ledger not found."));
             };
@@ -793,14 +795,13 @@ pub(super) fn book_changes_from_store_with_gate(
     validated: bool,
     gate: &TxStoreScanGate,
 ) -> Result<Option<Value>, RpcError> {
+    let _scan_permit = gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?;
     let cached = cache.get_ledger(&ledger_hash);
     let loaded;
     let inserted;
-    let _scan_permit;
     let (header, tx_map) = if let Some(entry) = &cached {
         (&entry.header, &entry.tx_map)
     } else {
-        _scan_permit = gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?;
         let Some((hdr, map)) = load_tx_map_if_available(store, &ledger_hash.0)? else {
             return Ok(None);
         };
@@ -821,8 +822,21 @@ pub(super) fn book_changes_from_store_with_gate(
         }
     };
 
-    // Decode metadata and sort by TransactionIndex so `open` and `close` match rippled order.
-    let mut metas: Vec<(u32, STObject)> = Vec::new();
+    // Extract only compact Offer deltas per transaction (dropping full metadata DOMs immediately)
+    // and sort by TransactionIndex so `open` and `close` match rippled order.
+    let offer_type = LedgerEntryType::Offer.as_u16();
+    let rate_issue = xrpl_codec::Issue::Iou {
+        currency: xrpl_codec::Currency::from_iso("USD").unwrap_or(xrpl_codec::Currency::XRP),
+        issuer: AccountId::ZERO,
+    };
+    struct BookChangeDelta {
+        key_a: String,
+        key_b: String,
+        vol_a: STAmount,
+        vol_b: STAmount,
+        rate: STAmount,
+    }
+    let mut tx_deltas: Vec<(u32, Vec<BookChangeDelta>)> = Vec::new();
     for (_tx_key, payload) in tx_map.iter() {
         let mut cursor = payload;
         let Ok(_tx_bytes) = read_vl(&mut cursor) else {
@@ -837,32 +851,10 @@ pub(super) fn book_changes_from_store_with_gate(
         if meta.get_u8(&sf::TRANSACTION_RESULT) != Some(0) {
             continue;
         }
-        let idx = meta.get_u32(&sf::TRANSACTION_INDEX).unwrap_or(0);
-        metas.push((idx, meta));
-    }
-    metas.sort_by_key(|(idx, _)| *idx);
-
-    struct BookChangeAcc {
-        vol_a: STAmount,
-        vol_b: STAmount,
-        open: STAmount,
-        close: STAmount,
-        high: STAmount,
-        low: STAmount,
-    }
-
-    let offer_type = LedgerEntryType::Offer.as_u16();
-    let rate_issue = xrpl_codec::Issue::Iou {
-        currency: xrpl_codec::Currency::from_iso("USD").unwrap_or(xrpl_codec::Currency::XRP),
-        issuer: AccountId::ZERO,
-    };
-    let mut books: std::collections::BTreeMap<(String, String), BookChangeAcc> =
-        std::collections::BTreeMap::new();
-
-    for (_, meta) in &metas {
         let Some(nodes) = meta.get_array(&sf::AFFECTED_NODES) else {
             continue;
         };
+        let mut deltas = Vec::new();
         for (kind, node) in nodes.iter() {
             if *kind != sf::MODIFIED_NODE && *kind != sf::DELETED_NODE {
                 continue;
@@ -920,6 +912,42 @@ pub(super) fn book_changes_from_store_with_gate(
             if rate.is_zero() || rate.is_negative() {
                 continue;
             }
+            deltas.push(BookChangeDelta {
+                key_a,
+                key_b,
+                vol_a,
+                vol_b,
+                rate,
+            });
+        }
+        if !deltas.is_empty() {
+            let idx = meta.get_u32(&sf::TRANSACTION_INDEX).unwrap_or(0);
+            tx_deltas.push((idx, deltas));
+        }
+    }
+    tx_deltas.sort_by_key(|(idx, _)| *idx);
+
+    struct BookChangeAcc {
+        vol_a: STAmount,
+        vol_b: STAmount,
+        open: STAmount,
+        close: STAmount,
+        high: STAmount,
+        low: STAmount,
+    }
+
+    let mut books: std::collections::BTreeMap<(String, String), BookChangeAcc> =
+        std::collections::BTreeMap::new();
+
+    for (_, deltas) in tx_deltas {
+        for BookChangeDelta {
+            key_a,
+            key_b,
+            vol_a,
+            vol_b,
+            rate,
+        } in deltas
+        {
             match books.entry((key_a, key_b)) {
                 std::collections::btree_map::Entry::Vacant(v) => {
                     v.insert(BookChangeAcc {
@@ -2233,10 +2261,10 @@ pub(super) fn tx_lookup_from_store_with_gate(
             if let Some(&(_, ledger_hash)) =
                 recent_validated.iter().find(|&&(seq, _)| seq == ledger_seq)
             {
+                let _scan_permit = gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?;
                 let cached = if let Some(entry) = cache.get_ledger(&ledger_hash) {
                     Some(entry)
                 } else {
-                    let _scan_permit = gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS)?;
                     load_tx_map_if_available(store, &ledger_hash.0)?.map(|(header, tx_map)| {
                         match cache.insert_if_recent_validated(ledger_hash, header, tx_map) {
                             Ok(entry) => entry,
@@ -3173,5 +3201,36 @@ mod recent_tx_cache_budget_tests {
         assert!(!guard.tx_indexed_ledgers.contains(&oversized_hash));
         assert!(!guard.indexed_ledgers.contains(&oversized_hash));
         assert!(!guard.nft_indexed_ledgers.contains(&oversized_hash));
+    }
+
+    #[test]
+    fn book_changes_gates_warm_recent_tx_cache_hits() {
+        let store = xrpl_nodestore::MemoryNodeStore::new();
+        let cache = RecentTxCache::default();
+        let gate = TxStoreScanGate::new();
+        let hash = Hash256([0x44u8; 32]);
+        let header = LedgerHeader {
+            ledger_seq: 100,
+            hash: hash.0,
+            validated: true,
+            ..LedgerHeader::default()
+        };
+        assert!(cache
+            .insert_if_recent_validated(hash, header, SHAMap::new(SHAMapKind::TransactionWithMeta),)
+            .is_ok());
+
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_UNINDEXED_TX_SCANS {
+            held.push(gate.try_acquire(MAX_CONCURRENT_UNINDEXED_TX_SCANS).unwrap());
+        }
+
+        let err = book_changes_from_store_with_gate(&store, &cache, hash, true, &gate)
+            .expect_err("saturated scan gate must reject warm-cache book_changes with tooBusy");
+        assert_eq!(err.error, "tooBusy");
+
+        held.pop();
+        let ok = book_changes_from_store_with_gate(&store, &cache, hash, true, &gate)
+            .expect("releasing one permit must allow warm-cache book_changes");
+        assert!(ok.is_some());
     }
 }

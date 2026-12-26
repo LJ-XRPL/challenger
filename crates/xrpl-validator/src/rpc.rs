@@ -1753,6 +1753,8 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
     let mut tip_rx = handle.subscribe_validated_tip();
     let mut proposed_rx: Option<tokio::sync::broadcast::Receiver<crate::handle::ProposedTxEvent>> =
         None;
+    let mut proposed_tx_evict_rx: Option<tokio::sync::watch::Receiver<u64>> = None;
+    let mut proposed_tx_consumed_pos: u64 = 0;
     let mut validation_rx: Option<tokio::sync::broadcast::Receiver<Arc<String>>> = None;
     let mut validated_tx_rx: Option<
         tokio::sync::broadcast::Receiver<crate::handle::ValidatedTxStreamItem>,
@@ -1787,6 +1789,18 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                     None => std::future::pending().await,
                 }
             }, if validated_tx_evict_rx.is_some() => {
+                let _ = evicted;
+                break;
+            }
+            evicted = async {
+                match proposed_tx_evict_rx.as_mut() {
+                    Some(rx) => rx
+                        .wait_for(|&min| proposed_tx_consumed_pos < min)
+                        .await
+                        .map(|_| ()),
+                    None => std::future::pending().await,
+                }
+            }, if proposed_tx_evict_rx.is_some() => {
                 let _ = evicted;
                 break;
             }
@@ -1830,15 +1844,29 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                         };
                         let resp = match parsed_res {
                             Ok(parsed) => {
-                                dispatch_ws_rpc_value(
-                                    parsed,
-                                    handle,
-                                    is_admin,
-                                    &mut subs,
-                                    &mut active_path_find,
-                                    &mut path_find_gen,
-                                )
-                                .await
+                                tokio::select! {
+                                    biased;
+                                    evicted = async {
+                                        match validated_tx_evict_rx.as_mut() {
+                                            Some(rx) => rx
+                                                .wait_for(|&min| validated_tx_consumed_pos < min)
+                                                .await
+                                                .map(|_| ()),
+                                            None => std::future::pending().await,
+                                        }
+                                    }, if validated_tx_evict_rx.is_some() => {
+                                        let _ = evicted;
+                                        break;
+                                    }
+                                    resp = dispatch_ws_rpc_value(
+                                        parsed,
+                                        handle,
+                                        is_admin,
+                                        &mut subs,
+                                        &mut active_path_find,
+                                        &mut path_find_gen,
+                                    ) => resp,
+                                }
                             }
                             Err(err_resp) => err_resp,
                         };
@@ -1846,8 +1874,13 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                             subs.transactions_proposed || !subs.accounts_proposed.is_empty();
                         if need_proposed && proposed_rx.is_none() {
                             proposed_rx = Some(handle.subscribe_proposed_txs());
+                            let (init_pos, evict_rx) = handle.subscribe_proposed_tx_evict();
+                            proposed_tx_consumed_pos = init_pos;
+                            proposed_tx_evict_rx = Some(evict_rx);
                         } else if !need_proposed && proposed_rx.is_some() {
                             proposed_rx = None;
+                            proposed_tx_evict_rx = None;
+                            proposed_tx_consumed_pos = 0;
                         }
                         if subs.validations && validation_rx.is_none() {
                             validation_rx = Some(handle.subscribe_validations());
@@ -2013,6 +2046,7 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
             }, if proposed_rx.is_some() => {
                 match tx_ev {
                     Ok(ev) => {
+                        proposed_tx_consumed_pos = ev.json.end_pos();
                         if (subs.transactions_proposed
                             || ws_accounts_match(&ev.accounts, &subs.accounts_proposed))
                             && write_ws_frame_or_evict(

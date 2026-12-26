@@ -37,8 +37,8 @@ use crate::decider_plugin::DeciderPlugin;
 use crate::error::ValidatorError;
 pub use crate::handle::ValidatorHandle;
 use crate::handle::{
-    build_published_tip, CachedTelemetry, ProposedTxEvent, PublishedTip, QueuedCommand,
-    ValidatedTxStreamItem, WsBroadcastChannels,
+    build_published_tip, CachedTelemetry, PublishedTip, QueuedCommand, ValidatedTxStreamItem,
+    WsBroadcastChannels,
 };
 use crate::ledger_store::{
     ExecutedLedgerClose, LedgerManager, PersistedLedger, PreparedLedgerStore, StoreJobKind,
@@ -92,6 +92,67 @@ pub(crate) fn apply_subsecond_overlay_tuning(overlay_cfg: &mut OverlayConfig) {
 /// Hard per-account cap on `ter`-retry transactions held in `held_txs` so a single account
 /// cannot flood `held_txs` with future-sequence transactions and starve open-ledger replay.
 pub(crate) const MAX_HELD_TXS_PER_ACCOUNT: usize = 32;
+
+/// Work item delivered to the off-loop WebSocket proposed-transaction broadcaster.
+pub(crate) struct WsProposedTxWorkItem {
+    tx_id: Hash256,
+    tx_obj: xrpl_codec::STObject,
+    acct: AccountId,
+    engine_result: String,
+}
+
+fn format_and_send_proposed_tx(
+    ws_streams: &WsBroadcastChannels,
+    tx_id: Hash256,
+    tx_obj: &xrpl_codec::STObject,
+    acct: AccountId,
+    engine_result: &str,
+) {
+    if ws_streams.proposed_tx_tx.receiver_count() == 0 {
+        return;
+    }
+    if let Ok(mut tx_val) = xrpl_codec::stobject_to_json(tx_obj) {
+        let mut accts = Vec::with_capacity(2);
+        accts.push(acct);
+        if let Some(dest) = tx_obj.get_account(&xrpl_codec::sf::DESTINATION) {
+            if dest != acct {
+                accts.push(dest);
+            }
+        }
+        if let Some(obj) = tx_val.as_object_mut() {
+            obj.insert(
+                "hash".to_owned(),
+                serde_json::Value::String(hex::encode_upper(tx_id.0)),
+            );
+        }
+        let ev = serde_json::json!({
+            "type": "transaction",
+            "validated": false,
+            "engine_result": engine_result,
+            "transaction": tx_val,
+        });
+        if let Ok(text) = serde_json::to_string(&ev) {
+            let _ = ws_streams.send_proposed_tx_budgeted(text, accts.into());
+        }
+    }
+}
+
+/// Runs the off-loop WebSocket proposed-transaction formatter so consensus admission
+/// never performs synchronous JSON serialization on the consensus event loop.
+async fn run_ws_proposed_tx_worker(
+    mut rx: mpsc::Receiver<WsProposedTxWorkItem>,
+    ws_streams: WsBroadcastChannels,
+) {
+    while let Some(item) = rx.recv().await {
+        format_and_send_proposed_tx(
+            &ws_streams,
+            item.tx_id,
+            &item.tx_obj,
+            item.acct,
+            &item.engine_result,
+        );
+    }
+}
 
 /// Work item delivered to the off-loop WebSocket validated-transaction broadcaster.
 pub(crate) enum WsTxWorkItem {
@@ -479,6 +540,12 @@ impl ValidatorNode {
             ws_streams.clone(),
             Arc::clone(&ws_tx_pending_gap),
         ));
+        let (ws_proposed_tx_work_tx, ws_proposed_tx_work_rx) =
+            mpsc::channel::<WsProposedTxWorkItem>(if is_subsecond { 1_024 } else { 256 });
+        tokio::spawn(run_ws_proposed_tx_worker(
+            ws_proposed_tx_work_rx,
+            ws_streams.clone(),
+        ));
         let (validated_tip_tx, validated_tip_rx) = watch::channel(build_published_tip(&ledger_mgr));
         let rpc_metrics = Arc::new(RpcRuntimeMetrics::default());
         let recent_tx_cache = Arc::new(crate::rpc::history::RecentTxCache::default());
@@ -710,6 +777,7 @@ impl ValidatorNode {
             telemetry_tx,
             ws_streams,
             ws_tx_work_tx: Some(ws_tx_work_tx),
+            ws_proposed_tx_work_tx: Some(ws_proposed_tx_work_tx),
             ws_tx_pending_gap,
             ws_tx_gen: AtomicU64::new(0),
             last_ws_streamed_validated_seq: initial_validated_seq,
@@ -976,6 +1044,7 @@ pub(crate) struct NodeRuntime {
     telemetry_tx: watch::Sender<Option<Arc<CachedTelemetry>>>,
     ws_streams: WsBroadcastChannels,
     ws_tx_work_tx: Option<mpsc::Sender<WsTxWorkItem>>,
+    ws_proposed_tx_work_tx: Option<mpsc::Sender<WsProposedTxWorkItem>>,
     ws_tx_pending_gap: Arc<AtomicU64>,
     ws_tx_gen: AtomicU64,
     last_ws_streamed_validated_seq: u32,
@@ -3223,33 +3292,18 @@ impl NodeRuntime {
         if self.ws_streams.proposed_tx_tx.receiver_count() == 0 {
             return;
         }
-        if let Ok(mut tx_val) = xrpl_codec::stobject_to_json(tx_obj) {
-            let mut accts = Vec::with_capacity(2);
-            accts.push(acct);
-            if let Some(dest) = tx_obj.get_account(&xrpl_codec::sf::DESTINATION) {
-                if dest != acct {
-                    accts.push(dest);
-                }
-            }
-            if let Some(obj) = tx_val.as_object_mut() {
-                obj.insert(
-                    "hash".to_owned(),
-                    serde_json::Value::String(hex::encode_upper(tx_id.0)),
-                );
-            }
-            let ev = serde_json::json!({
-                "type": "transaction",
-                "validated": false,
-                "engine_result": engine_result,
-                "transaction": tx_val,
-            });
-            if let Ok(text) = serde_json::to_string(&ev) {
-                let _ = self.ws_streams.proposed_tx_tx.send(ProposedTxEvent {
-                    json: Arc::new(text),
-                    accounts: accts.into(),
+        if let Some(work_tx) = &self.ws_proposed_tx_work_tx {
+            if let Ok(permit) = work_tx.try_reserve() {
+                permit.send(WsProposedTxWorkItem {
+                    tx_id,
+                    tx_obj: tx_obj.clone(),
+                    acct,
+                    engine_result: engine_result.to_owned(),
                 });
             }
+            return;
         }
+        format_and_send_proposed_tx(&self.ws_streams, tx_id, tx_obj, acct, engine_result);
     }
 
     pub(crate) fn has_deferred_slot(&self, acct: AccountId, seq_proxy: SeqProxy) -> bool {
@@ -5734,6 +5788,7 @@ mod tests {
             telemetry_tx,
             ws_streams,
             ws_tx_work_tx: None,
+            ws_proposed_tx_work_tx: None,
             ws_tx_pending_gap: Arc::new(AtomicU64::new(0)),
             ws_tx_gen: AtomicU64::new(0),
             last_ws_streamed_validated_seq: 0,
