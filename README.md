@@ -89,7 +89,7 @@ curl -s http://127.0.0.1:5005/ -d '{"method":"server_info","params":[{}]}'
 target/release/challenger tui --rpc http://127.0.0.1:5005
 ```
 
-> **Keep RPC on loopback.** The HTTP listener has no password. Generated configs restrict access to loopback. The admin IP/CIDR allowlist gates `submit`, `submit_multisigned`, `feature`, and `consensus_info`. An empty list denies all. Read the [security guide](docs/OPERATING.md#security) before exposing the listener.
+> **Keep RPC on loopback.** The HTTP listener has no password. Generated configs restrict access to loopback. The admin IP/CIDR allowlist gates `submit`, `submit_batch`, `submit_multisigned`, `sign`, `sign_for`, `wallet_propose`, `channel_authorize`, `feature`, `consensus_info`, `/api/telemetry`, `/api/events`, and `/metrics`. An empty list denies all. Read the [security guide](docs/OPERATING.md#security) before exposing the listener.
 
 **Fleet telemetry is opt-in.** Running `./scripts/one-click-validator.sh --mainnet --telemetry` sends anonymous performance reports every 60 seconds to the [Fleet timing sheet](https://challenger.lukejudges.com/fleet). Reports include OS, architecture, core count, Git SHA, close/apply/persist times, RSS, disk usage, tip lag, and the top stall handler. They exclude keys and RPC queries. Fleet does not store IP addresses.
 
@@ -268,7 +268,7 @@ flowchart LR
   TX --> SHA["xrpl-shamap<br/>(state &amp; tx Merkle roots)"]
   SHA --> BON["xrpl-bonneville<br/>(append-only flat state + RAM index)"]
   SHA --> NS["xrpl-nodestore<br/>(nodes.log + CRC-32 tx tree)"]
-  BON --> RPC["JSON-RPC / WS / TUI<br/>(34 methods · 109k req/s)"]
+  BON --> RPC["JSON-RPC / WS / TUI<br/>(RPC + WS streams · 109k req/s)"]
 ```
 
 1. **Connect and sync.** The overlay upgrades HTTP to XRPL/2.2 or XRPL/2.3. On TLS connections, peers sign a cookie derived from both TLS Finished messages. The validator fetches ledgers and transaction sets by hash and backfills missing ancestors. It can learn up to 32 addresses per v2 `mtENDPOINTS` message. It has no full peerfinder or outbound endpoint advertisement.
@@ -280,18 +280,18 @@ flowchart LR
 
 **Queue and fees.** The configurable transaction queue escalates fees and holds up to 1,024 retryable transactions for up to six attempts. Agreed sets replay without fee scaling. The fee snapshots in the status report use `reference_level=256` and `median_level=128000`. The validator does not yet use the engine’s `LoadFeeTrack` for server-load scaling.
 
-**RPC and monitoring.** HTTP `POST /` and RFC 6455 WebSocket upgrades on `/ws` or `/` share the RPC listener. Subscribe to the `ledger` stream for `ledgerClosed` events. The separate `[port_ws_admin_local]` listener, streaming `path_find`, and server-side `sign` are unavailable.
+**RPC and monitoring.** HTTP `POST /` and RFC 6455 WebSocket upgrades on `/ws` or `/` share the RPC listener, and plaintext `[port_ws_admin_local]` / `[port_ws_public]` (`ws`/`ws2`) sections bind a dedicated WebSocket listener with an independent `admin` allowlist. WebSocket `subscribe`/`unsubscribe` supports `ledger`, `validations`, `transactions`, `accounts`, `transactions_proposed`, `accounts_proposed`, `consensus`, `server`, `manifests`, and `books`, plus streaming `path_find`. Admin-only `sign`, `sign_for`, and `wallet_propose` are gated by the port `admin` allowlist.
 
 <details>
-<summary>All 34 validator RPC methods and HTTP endpoints</summary>
+<summary>Validator RPC methods and HTTP endpoints</summary>
 
 | Group | Methods |
 |---|---|
-| Node | `ping`, `server_info`, `server_state`, `consensus_info`, `fee`, `feature` |
+| Node | `ping`, `server_info`, `server_state`, `server_definitions`, `manifest`, `consensus_info`, `fee`, `feature` |
 | Ledgers and transactions | `ledger`, `ledger_closed`, `ledger_current`, `ledger_data` (closed ledgers only), `ledger_entry`, `tx`, `transaction_entry` |
 | Accounts | `account_info`, `account_tx`, `account_objects`, `account_lines`, `account_offers`, `account_channels`, `account_currencies`, `account_nfts` |
-| Markets and payments | `book_offers`, one-shot `ripple_path_find`, `amm_info`, `vault_info`, `oracle_get`, `gateway_balances`, `deposit_authorized`, `noripple_check`, `nft_buy_offers`, `nft_sell_offers` |
-| Execution | XLS-69 `simulate`, `submit`, `submit_multisigned` |
+| Markets and payments | `book_offers`, `book_changes`, `ripple_path_find`, streaming WS `path_find`, `amm_info`, `vault_info`, `oracle_get`, `gateway_balances`, `deposit_authorized`, `noripple_check`, `nft_buy_offers`, `nft_sell_offers` |
+| Execution & Admin | XLS-69 `simulate`, `submit`, `submit_batch`, `submit_multisigned`, admin-gated `sign`, `sign_for`, `wallet_propose` |
 
 Use `GET /dashboard` for the interactive UI, `/api/telemetry` for a snapshot, `/api/events` for live SSE, and `/metrics` for Prometheus. WebSocket clients can use `subscribe` and `unsubscribe`.
 

@@ -75,7 +75,7 @@ Also: `xrpl-validator --init [DIR] [OPTIONS]`, `xrpl-validator --init=<DIR> [OPT
 | `-d`, `--dir <path>`, `--dir=<path>` | `./xrpl-validator-data` | Output directory, relative to cwd if not absolute. |
 | `--rpc-port <port>`, `--rpc-port=<port>` | `5005` | Base HTTP port. Must be `1..=65535`. Node `i` uses `base+i`. |
 | `--peer-port <port>`, `--peer-port=<port>` | `51235` | Base overlay port. Same range rules. |
-| `--rpc-ip <ip>`, `--rpc-ip=<ip>` | `0.0.0.0` | Written as `ip` under `[port_rpc_admin_local]`. |
+| `--rpc-ip <ip>`, `--rpc-ip=<ip>` | `127.0.0.1` | Written as `ip` under `[port_rpc_admin_local]`. |
 | `--peer-ip <ip>`, `--peer-ip=<ip>` | `127.0.0.1` | Written as `ip` under `[port_peer]`. |
 | `--peer-tls [MODE]`, `--peer-tls=<MODE>` | `tls` | Bare flag means `tls`. |
 | `--cluster [N]`, `--cluster=<N>` | `1`. Bare `--cluster` means `5`. | Integer `>= 1`. |
@@ -123,8 +123,8 @@ List of port-section names, one per line. Each name must exist as its own sectio
 |---|---|---|---|
 | `port` | yes | | TCP port, integer `1..=65535`. `0` is an error. |
 | `ip` | no | `127.0.0.1` | Bind address. Must parse as an IP address, not a hostname. |
-| `protocol` | no | empty | Comma-separated tokens. Recognized: `http`, `https`, `peer`, `peer_tls`, `tls`, `ws`, `ws2`. Comparison is case-insensitive. |
-| `admin` | no | empty | Comma-separated strings, stored and **not enforced**. |
+| `protocol` | no | empty | Comma-separated tokens. Recognized: `http`, `https`, `peer`, `peer_tls`, `tls`, `ssl`, `ws`, `ws2`, `wss`, `wss2`. Comparison is case-insensitive. |
+| `admin` | no | empty | Comma-separated IP/CIDR allowlist enforced on HTTP RPC and dedicated WebSocket ports (gates admin methods including `sign`, `sign_for`, `wallet_propose`, `consensus_info`, `feature`, and `/metrics`). |
 | `tls` | no | | On a peer port: `plain`, `tls`, `auto`, or a boolean alias. |
 | `ssl` | no | | On a peer port: boolean. `1` / `true` / `yes` / `on` means TLS; the false spellings mean plain. |
 
@@ -132,9 +132,9 @@ Any other key in a port section is ignored.
 
 Role assignment, first match wins for that section, and a later section overwrites an earlier one of the same role:
 
-1. Peer, if `protocol` contains `peer` or `peer_tls`, or the section is named `port_peer` and has neither HTTP nor WebSocket tokens. `peer_tls`, or `peer` together with `tls`, sets transport to `tls` unless `tls` / `ssl` already set a mode.
-2. Else HTTP, if `protocol` contains `http` or `https`, or the name contains `rpc` and does not contain a WebSocket token. `https` does not enable TLS. The server is plain HTTP.
-3. Else WebSocket, if `protocol` contains `ws` or `ws2`, or the name contains `ws`. The address is stored in `ws_addr` and **no WebSocket server is started**.
+1. Peer, if `protocol` contains `peer` or `peer_tls`, or the section is named `port_peer` and has neither HTTP nor WebSocket tokens (`http`, `https`, `ws`, `ws2`, `wss`, `wss2`). `peer_tls`, or `peer` together with `tls`, sets transport to `tls` unless `tls` / `ssl` already set a mode.
+2. Else HTTP, if `protocol` contains `http` or `https`, or the name contains `rpc` and has no WebSocket tokens (`ws`, `ws2`, `wss`, `wss2`). Plaintext `http` binds `rpc_addr` with `rpc_admin` (serving JSON-RPC, WebSocket upgrades on `/` and `/ws`, dashboard, and `/metrics`). Sections requesting TLS (`https`, `wss`, `wss2`, `ssl`, `tls`, or `tls = tls` / `tls = auto`) are skipped with a startup warning rather than bound in plaintext.
+3. Else WebSocket, if `protocol` contains `ws`, `ws2`, `wss`, or `wss2` (or the name contains `ws`). Plaintext `ws`/`ws2` ports bind a dedicated listener on `ws_addr` with an independent `ws_admin` allowlist when distinct from `rpc_addr` (running the same RPC/WS server stack with `ws_admin` enforcement). Sections requesting TLS (`wss`, `wss2`, `ssl`, `tls`, or `tls = tls` / `tls = auto`) are skipped with a startup warning rather than bound in plaintext.
 
 If no peer port is selected, the overlay binds `127.0.0.1:0` (kernel-chosen port). If no HTTP port is selected, the HTTP server is not started.
 
@@ -282,9 +282,9 @@ One JSON value per line. Invalid JSON is a startup error. **Parsed and stored. N
 | Item | What happens |
 |---|---|
 | `--load`, `--net`, `--fg` | Accepted, never read after parse. |
-| `admin` on a port | Stored, never checked. HTTP has no authentication. |
-| `protocol = https` | Selects the HTTP role. Traffic is still cleartext. |
-| WebSocket ports (`ws`, `ws2`, names containing `ws`) | Address stored. No listener. |
+| `admin` on a port | Enforced as an IP/CIDR allowlist on HTTP RPC and dedicated WebSocket listeners. |
+| `protocol = https` / TLS on HTTP or WS ports | Skipped with a warning rather than bound in plaintext. |
+| WebSocket ports (`ws`, `ws2`, names containing `ws`) | Plaintext `ws`/`ws2` ports bind a dedicated listener on `ws_addr` with `ws_admin` enforcement. TLS (`wss`/`wss2`/`ssl`/`tls=tls`) is skipped with a warning. |
 | `[node_db] type` other than the label | Ignored. Always `FileNodeStore`. |
 | `online_delete`, `advisory_delete`, `fast_load` | Parsed, not applied. |
 | `[ssl_verify]` | Parsed, not applied. |
@@ -393,6 +393,6 @@ n.................................
 # 96 lines: <64 hex> <name>
 ```
 
-`admin`, `online_delete`, `advisory_delete`, and `[ssl_verify]` are in that file and are not enforced. `ip = 0.0.0.0` on the RPC port is the important one: see [OPERATING.md](OPERATING.md#security).
+`admin` is enforced on the HTTP RPC and dedicated WebSocket listeners (empty means no admin access). `advisory_delete` and `[ssl_verify]` are parsed and not enforced. `ip = 0.0.0.0` on the RPC port is the important one: see [OPERATING.md](OPERATING.md#security).
 
 A cluster node adds `[ips_fixed]` lines of the form `127.0.0.1 51236` and lists every cluster public key under `[validators]`. RPC and peer ports increase by the node index.

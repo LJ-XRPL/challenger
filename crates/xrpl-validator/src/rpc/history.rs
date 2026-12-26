@@ -3020,10 +3020,10 @@ pub(crate) mod tx;
 mod tests;
 
 pub(crate) use sign::decode_xrpl_base58_seed;
-pub(crate) use sign::sign_rpc;
 #[cfg(test)]
 #[allow(unused_imports)]
 use sign::{ripple_path_find, ripple_path_find_from_snapshot, ED25519_SEED_PREFIX};
+pub(crate) use sign::{sign_for_rpc, sign_rpc, wallet_propose_rpc};
 #[cfg(test)]
 #[allow(unused_imports)]
 use tx::{

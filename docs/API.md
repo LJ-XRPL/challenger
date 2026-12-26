@@ -2,13 +2,13 @@
 
 What the `xrpl-validator` HTTP listener actually serves. The listener is started only when a config (or the no-file default) has an HTTP port. See [CONFIGURATION.md](CONFIGURATION.md) for how that port is chosen, and [OPERATING.md](OPERATING.md) for how to start a node.
 
-Scope: Challenger JSON-RPC (18 methods), RFC 6455 WebSocket RPC (`/ws`), telemetry SSE (`/api/events`), and Prometheus metrics (`/metrics`). See [STATUS.md](STATUS.md) for current Devnet/Mainnet verification scope.
+Scope: Challenger JSON-RPC, RFC 6455 WebSocket RPC (`/ws`, `/` with `Upgrade: websocket`, and dedicated plaintext `[port_ws_*]` listeners), telemetry SSE (`/api/events`), and Prometheus metrics (`/metrics`). See [STATUS.md](STATUS.md) for the current method and verification matrix.
 
-There is no authentication on any route. See [OPERATING.md](OPERATING.md#security).
+Admin methods (`sign`, `sign_for`, `wallet_propose`, `consensus_info`, `feature`, `channel_authorize`, `/metrics`, etc.) are gated by the port's `admin` IP/CIDR allowlist (empty = no admin access). See [OPERATING.md](OPERATING.md#security).
 
 ## Transport
 
-Plain HTTP/1.1 over TCP. One request per connection (`Connection: close`). No HTTP/2, no `Transfer-Encoding: chunked`, no TLS on this port. `protocol = https` in the config does not change that.
+Plain HTTP/1.1 over TCP (with RFC 6455 WebSocket upgrades). No HTTP/2, no `Transfer-Encoding: chunked`, no TLS termination on HTTP/WS ports (sections requesting `https`, `wss`, `wss2`, `ssl`, `tls`, or `tls = tls/auto` are skipped with a startup warning rather than bound in plaintext; terminate TLS at a reverse proxy).
 
 The request line is split on whitespace. The path used for routing is the request-target with the query string removed. Query parameters are ignored. `GET /api/telemetry?verbose=1` is the same as `GET /api/telemetry`.
 
@@ -79,18 +79,18 @@ Error:
 | `error` | `error_code` | When |
 |---|---|---|
 | `badSyntax` | 1 | Invalid JSON, body is not an object, `method` is not a string, non-GET/POST, node shut down while handling the call, or a ledger/account object failed to decode. |
-| `noPermission` | 6 | Defined, never returned. Admin lists are not checked. |
+| `noPermission` | 6 | Caller IP is not in the port's `admin` allowlist for an admin-gated RPC method. |
 | `actNotFound` | 19 | `account_info`: account is well-formed and not in the selected ledger. |
 | `lgrNotFound` | 21 | `ledger_hash` or ledger sequence is not in memory, or the ledger store returns an error while resolving it. |
 | `invalidParams` | 31 | Bad `params` shape, missing or bad `tx_blob`, bad `feature` / `vetoed`, both `ledger_hash` and `ledger_index`. |
-| `unknownCmd` | 32 | `method` is not one of the six commands below. |
+| `unknownCmd` | 32 | `method` is not in the validator's RPC dispatch table. |
 | `actMalformed` | 35 | `account_info` missing `account`, empty `account`, or account string that is not Base58. |
 | `badFeature` | 40 | `feature` name or id is not in the amendment table. |
 | `commandMissing` | 47 | No `method` field, or `method` is `""`. |
 | `lgrIdxMalformed` | 58 | `ledger_index` type is wrong, value is negative, out of `u32` range, `0`, or not a known shortcut. |
 | `invalidTransaction` | (omitted) | `tx_blob` decoded as hex but is not a transaction, or the engine returned an execution error. |
 
-Implemented methods, and only these, are: `server_info`, `consensus_info`, `ledger`, `account_info`, `submit`, `feature`.
+Core JSON-RPC methods documented in detail below include `server_info`, `consensus_info`, `ledger`, `account_info`, `submit`, and `feature`; see [STATUS.md](STATUS.md) for the full list of implemented RPC and WebSocket methods.
 
 Boolean parameters must be JSON `true` or `false`. The string `"true"` and the number `1` are treated as false.
 
@@ -342,7 +342,7 @@ The genesis address is the account derived from the passphrase `masterpassphrase
 
 ## `submit`
 
-The server does not sign. There is no `sign`, `submit_multisigned`, or secret field.
+`submit` accepts a pre-signed `tx_blob` (use admin-gated `sign` / `sign_for` for local dev signing, or `submit_multisigned` for multi-signed transactions).
 
 | Parameter | Type | Default | Meaning |
 |---|---|---|---|
@@ -442,36 +442,9 @@ A single-feature call does not wrap the object in `features`. It puts the object
 
 ## Methods that are not implemented
 
-The dispatch is a closed list of eight methods: the six above, plus `ledger_data` and `account_tx`. `ledger_data` reads a closed ledger (`src/history_rpc.rs`) and refuses an open one. `account_tx` reads a range of at most 256 ledgers from the local store. Anything else returns HTTP 200 and `unknownCmd` (32). Confirmed absent:
+See [STATUS.md](STATUS.md) for the current list of implemented JSON-RPC and WebSocket methods (including `tx`, `account_*`, `book_offers`, `book_changes`, `manifest`, `server_state`, `server_definitions`, `fee`, `ping`, `ripple_path_find`, streaming WebSocket `path_find`, `simulate`, `subscribe`/`unsubscribe`, and admin-gated `sign`, `sign_for`, and `wallet_propose`). Unknown methods return HTTP 200 and `unknownCmd` (32).
 
-| Expected rippled method | Result |
-|---|---|
-| `tx` | `unknownCmd` |
-| `account_lines` | `unknownCmd` |
-| `account_objects` | `unknownCmd` |
-| `account_channels` | `unknownCmd` |
-| `account_currencies` | `unknownCmd` |
-| `account_offers` | `unknownCmd` |
-| `book_offers` | `unknownCmd` |
-| `subscribe` | `unknownCmd` |
-| `unsubscribe` | `unknownCmd` |
-| `fee` | `unknownCmd` |
-| `server_state` | `unknownCmd` |
-| `ping` | `unknownCmd` |
-| `ledger_closed` | `unknownCmd` |
-| `ledger_entry` | `unknownCmd` |
-| `sign` | `unknownCmd` |
-| `submit_multisigned` | `unknownCmd` |
-| `tx_history` | `unknownCmd` |
-| `path_find`, `ripple_path_find` | `unknownCmd` |
-| `noripple_check` | `unknownCmd` |
-| `gateway_balances` | `unknownCmd` |
-| `manifest` | `unknownCmd` |
-| `peers` | `unknownCmd` |
-
-There is no WebSocket server. A `[port_ws_admin_local]` section is parsed into an address and never bound. `subscribe` has nowhere to attach. Use `GET /api/telemetry` on a timer, or the dashboard, which already polls that route.
-
-`server_state` as an RPC method is absent. `server_info` returns a `server_state` field. Peer and ledger detail that rippled puts on `server_state` is on `GET /api/telemetry` instead.
+WebSocket upgrades (`GET /ws` or `GET /` with `Upgrade: websocket`) are served on the HTTP RPC port and on the dedicated plaintext `[port_ws_admin_local]` / `[port_ws_public]` listener (`ws` / `ws2`) when configured with a distinct address. `subscribe` and `unsubscribe` support `ledger`, `validations`, `transactions`, `accounts`, `transactions_proposed`, `accounts_proposed`, `consensus`, `server`, `manifests`, and `books`.
 
 ## `GET /` and `GET /dashboard`
 

@@ -343,14 +343,23 @@ pub(crate) enum NodeCommand {
     },
 }
 
+/// Pre-formatted proposed (unvalidated) transaction WebSocket item with pre-extracted
+/// accounts so `accounts_proposed` filtering runs in O(k) without substring scanning.
+#[derive(Debug, Clone)]
+pub(crate) struct ProposedTxEvent {
+    pub json: Arc<String>,
+    pub accounts: Arc<[xrpl_crypto::AccountId]>,
+}
+
 /// Pre-formatted validated transaction WebSocket item with pre-extracted affected accounts
-/// (or a `Gap` sentinel when a validated ledger could not be queued for streaming, signaling
-/// subscribers to disconnect and resync rather than silently missing validated transactions).
+/// and touched orderbook pairs (or a `Gap` sentinel when a validated ledger could not be
+/// queued for streaming, signaling subscribers to disconnect and resync).
 #[derive(Debug, Clone)]
 pub(crate) enum ValidatedTxStreamItem {
     Event {
         json: Arc<String>,
         accounts: Arc<[xrpl_crypto::AccountId]>,
+        books: Arc<[(xrpl_codec::Issue, xrpl_codec::Issue)]>,
     },
     Gap,
 }
@@ -358,23 +367,29 @@ pub(crate) enum ValidatedTxStreamItem {
 /// Broadcast channels backing `rippled`-compatible WebSocket subscriptions.
 #[derive(Debug, Clone)]
 pub(crate) struct WsBroadcastChannels {
-    pub proposed_tx_tx: tokio::sync::broadcast::Sender<Arc<String>>,
+    pub proposed_tx_tx: tokio::sync::broadcast::Sender<ProposedTxEvent>,
     pub validation_tx: tokio::sync::broadcast::Sender<Arc<String>>,
     pub validated_tx_tx: tokio::sync::broadcast::Sender<ValidatedTxStreamItem>,
     pub consensus_phase_tx: tokio::sync::broadcast::Sender<Arc<String>>,
+    pub server_status_tx: tokio::sync::broadcast::Sender<Arc<String>>,
+    pub manifest_tx: tokio::sync::broadcast::Sender<Arc<String>>,
 }
 
 impl WsBroadcastChannels {
     pub(crate) fn new() -> Self {
-        let (proposed_tx_tx, _) = tokio::sync::broadcast::channel::<Arc<String>>(2048);
+        let (proposed_tx_tx, _) = tokio::sync::broadcast::channel::<ProposedTxEvent>(2048);
         let (validation_tx, _) = tokio::sync::broadcast::channel::<Arc<String>>(512);
         let (validated_tx_tx, _) = tokio::sync::broadcast::channel::<ValidatedTxStreamItem>(4096);
         let (consensus_phase_tx, _) = tokio::sync::broadcast::channel::<Arc<String>>(128);
+        let (server_status_tx, _) = tokio::sync::broadcast::channel::<Arc<String>>(64);
+        let (manifest_tx, _) = tokio::sync::broadcast::channel::<Arc<String>>(128);
         Self {
             proposed_tx_tx,
             validation_tx,
             validated_tx_tx,
             consensus_phase_tx,
+            server_status_tx,
+            manifest_tx,
         }
     }
 }
@@ -587,6 +602,8 @@ impl ValidatorHandle {
                 | "feature"
                 | "consensus_info"
                 | "sign"
+                | "sign_for"
+                | "wallet_propose"
                 | "channel_authorize"
         );
         let sem = if is_write {
@@ -972,6 +989,31 @@ impl ValidatorHandle {
             .map_err(|_| RpcError::bad_syntax("RPC sign worker panicked"))?;
         }
 
+        if method == "sign_for" {
+            if self.cmd_tx.is_closed() {
+                return Err(RpcError::bad_syntax("validator node has shut down"));
+            }
+            let network_id = self.validated_tip_rx.borrow().network_id;
+            let params_owned = params;
+            return tokio::task::spawn_blocking(move || {
+                history_rpc::sign_for_rpc(&params_owned, network_id)
+            })
+            .await
+            .map_err(|_| RpcError::bad_syntax("RPC sign_for worker panicked"))?;
+        }
+
+        if method == "wallet_propose" {
+            if self.cmd_tx.is_closed() {
+                return Err(RpcError::bad_syntax("validator node has shut down"));
+            }
+            let params_owned = params;
+            return tokio::task::spawn_blocking(move || {
+                history_rpc::wallet_propose_rpc(&params_owned)
+            })
+            .await
+            .map_err(|_| RpcError::bad_syntax("RPC wallet_propose worker panicked"))?;
+        }
+
         // Lock-free Bonneville snapshot read path for read-only methods targeting the
         // published validated tip (zero Mutex<FlatState>, zero consensus event loop hop).
         // Pure-RAM RecordCache hits run inline with zero `spawn_blocking` thread hop;
@@ -1276,9 +1318,11 @@ impl ValidatorHandle {
         self.telemetry_rx.clone()
     }
 
-    /// Subscribes to live admitted P2P mempool transactions (`transactions_proposed`).
+    /// Subscribes to live admitted P2P mempool transactions (`transactions_proposed` / `accounts_proposed`).
     #[must_use]
-    pub(crate) fn subscribe_proposed_txs(&self) -> tokio::sync::broadcast::Receiver<Arc<String>> {
+    pub(crate) fn subscribe_proposed_txs(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<ProposedTxEvent> {
         self.ws_streams.proposed_tx_tx.subscribe()
     }
 
@@ -1288,7 +1332,7 @@ impl ValidatorHandle {
         self.ws_streams.validation_tx.subscribe()
     }
 
-    /// Subscribes to validated `transaction` events (`transactions` / `accounts` streams).
+    /// Subscribes to validated `transaction` events (`transactions` / `accounts` / `books` streams).
     #[must_use]
     pub(crate) fn subscribe_validated_txs(
         &self,
@@ -1302,6 +1346,18 @@ impl ValidatorHandle {
         &self,
     ) -> tokio::sync::broadcast::Receiver<Arc<String>> {
         self.ws_streams.consensus_phase_tx.subscribe()
+    }
+
+    /// Subscribes to `serverStatus` transitions (`server` stream).
+    #[must_use]
+    pub(crate) fn subscribe_server_status(&self) -> tokio::sync::broadcast::Receiver<Arc<String>> {
+        self.ws_streams.server_status_tx.subscribe()
+    }
+
+    /// Subscribes to verified `manifestReceived` events (`manifests` stream).
+    #[must_use]
+    pub(crate) fn subscribe_manifests(&self) -> tokio::sync::broadcast::Receiver<Arc<String>> {
+        self.ws_streams.manifest_tx.subscribe()
     }
 
     #[cfg(test)]

@@ -233,6 +233,8 @@ fn requires_admin(method: &str, params: &Value) -> bool {
             | "submit_batch"
             | "submit_multisigned"
             | "sign"
+            | "sign_for"
+            | "wallet_propose"
             | "feature"
             | "consensus_info"
             | "channel_authorize"
@@ -1749,12 +1751,15 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
     };
     let mut ws_buf = WsReadBuf::new(initial_buf, max_ws_frame_bytes);
     let mut tip_rx = handle.subscribe_validated_tip();
-    let mut proposed_rx: Option<tokio::sync::broadcast::Receiver<Arc<String>>> = None;
+    let mut proposed_rx: Option<tokio::sync::broadcast::Receiver<crate::handle::ProposedTxEvent>> =
+        None;
     let mut validation_rx: Option<tokio::sync::broadcast::Receiver<Arc<String>>> = None;
     let mut validated_tx_rx: Option<
         tokio::sync::broadcast::Receiver<crate::handle::ValidatedTxStreamItem>,
     > = None;
     let mut consensus_rx: Option<tokio::sync::broadcast::Receiver<Arc<String>>> = None;
+    let mut server_rx: Option<tokio::sync::broadcast::Receiver<Arc<String>>> = None;
+    let mut manifest_rx: Option<tokio::sync::broadcast::Receiver<Arc<String>>> = None;
     let mut subs = WsSubscriptions::default();
     let mut active_path_find: Option<Value> = None;
     let mut path_find_gen: u64 = 0;
@@ -1823,9 +1828,11 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                             }
                             Err(err_resp) => err_resp,
                         };
-                        if subs.transactions_proposed && proposed_rx.is_none() {
+                        let need_proposed =
+                            subs.transactions_proposed || !subs.accounts_proposed.is_empty();
+                        if need_proposed && proposed_rx.is_none() {
                             proposed_rx = Some(handle.subscribe_proposed_txs());
-                        } else if !subs.transactions_proposed && proposed_rx.is_some() {
+                        } else if !need_proposed && proposed_rx.is_some() {
                             proposed_rx = None;
                         }
                         if subs.validations && validation_rx.is_none() {
@@ -1833,7 +1840,9 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                         } else if !subs.validations && validation_rx.is_some() {
                             validation_rx = None;
                         }
-                        let need_validated_txs = subs.transactions || !subs.accounts.is_empty();
+                        let need_validated_txs = subs.transactions
+                            || !subs.accounts.is_empty()
+                            || !subs.books.is_empty();
                         if need_validated_txs && validated_tx_rx.is_none() {
                             validated_tx_rx = Some(handle.subscribe_validated_txs());
                         } else if !need_validated_txs && validated_tx_rx.is_some() {
@@ -1843,6 +1852,16 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                             consensus_rx = Some(handle.subscribe_consensus_phase());
                         } else if !subs.consensus && consensus_rx.is_some() {
                             consensus_rx = None;
+                        }
+                        if subs.server && server_rx.is_none() {
+                            server_rx = Some(handle.subscribe_server_status());
+                        } else if !subs.server && server_rx.is_some() {
+                            server_rx = None;
+                        }
+                        if subs.manifests && manifest_rx.is_none() {
+                            manifest_rx = Some(handle.subscribe_manifests());
+                        } else if !subs.manifests && manifest_rx.is_some() {
+                            manifest_rx = None;
                         }
                         if path_find_gen != prev_pf_gen {
                             while pf_rx.try_recv().is_ok() {}
@@ -1932,8 +1951,11 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                 }
             }, if proposed_rx.is_some() => {
                 match tx_ev {
-                    Ok(json_text) => {
-                        if write_ws_frame(stream, 0x01, json_text.as_bytes()).await.is_err() {
+                    Ok(ev) => {
+                        if (subs.transactions_proposed
+                            || ws_accounts_match(&ev.accounts, &subs.accounts_proposed))
+                            && write_ws_frame(stream, 0x01, ev.json.as_bytes()).await.is_err()
+                        {
                             break;
                         }
                     }
@@ -1964,8 +1986,14 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                 }
             }, if validated_tx_rx.is_some() => {
                 match vtx_ev {
-                    Ok(crate::handle::ValidatedTxStreamItem::Event { json, accounts }) => {
-                        if (subs.transactions || ws_accounts_match(&accounts, &subs.accounts))
+                    Ok(crate::handle::ValidatedTxStreamItem::Event {
+                        json,
+                        accounts,
+                        books,
+                    }) => {
+                        if (subs.transactions
+                            || ws_accounts_match(&accounts, &subs.accounts)
+                            || ws_books_match(&books, &subs.books))
                             && write_ws_frame(stream, 0x01, json.as_bytes()).await.is_err()
                         {
                             break;
@@ -1997,11 +2025,44 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
+            srv_ev = async {
+                match server_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if server_rx.is_some() => {
+                match srv_ev {
+                    Ok(json_text) => {
+                        if write_ws_frame(stream, 0x01, json_text.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            man_ev = async {
+                match manifest_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if manifest_rx.is_some() => {
+                match man_ev {
+                    Ok(json_text) => {
+                        if write_ws_frame(stream, 0x01, json_text.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
         }
     }
 }
 
 const MAX_WS_SUBSCRIBED_ACCOUNTS: usize = 64;
+const MAX_WS_SUBSCRIBED_BOOKS: usize = 16;
 
 #[derive(Debug, Default)]
 struct WsSubscriptions {
@@ -2010,7 +2071,11 @@ struct WsSubscriptions {
     transactions: bool,
     validations: bool,
     consensus: bool,
+    server: bool,
+    manifests: bool,
     accounts: std::collections::HashSet<xrpl_crypto::AccountId>,
+    accounts_proposed: std::collections::HashSet<xrpl_crypto::AccountId>,
+    books: std::collections::HashSet<(xrpl_codec::Issue, xrpl_codec::Issue)>,
 }
 
 fn ws_accounts_match(
@@ -2021,6 +2086,173 @@ fn ws_accounts_match(
         return false;
     }
     event_accounts.iter().any(|acct| subscribed.contains(acct))
+}
+
+fn ws_books_match(
+    event_books: &[(xrpl_codec::Issue, xrpl_codec::Issue)],
+    subscribed: &std::collections::HashSet<(xrpl_codec::Issue, xrpl_codec::Issue)>,
+) -> bool {
+    if subscribed.is_empty() {
+        return false;
+    }
+    event_books.iter().any(|pair| subscribed.contains(pair))
+}
+
+fn parse_ws_book_issue(v: &Value) -> Result<xrpl_codec::Issue, &'static str> {
+    let obj = v.as_object().ok_or("book issue must be an object")?;
+    let cur_str = obj
+        .get("currency")
+        .and_then(Value::as_str)
+        .ok_or("book issue missing currency")?;
+    if cur_str == "XRP" {
+        if obj.get("issuer").is_some() {
+            return Err("XRP issue must not specify issuer");
+        }
+        return Ok(xrpl_codec::Issue::Xrp);
+    }
+    let currency = if cur_str.len() == 40 {
+        xrpl_codec::Currency::from_hex(cur_str).map_err(|_| "invalid hex book currency")?
+    } else {
+        xrpl_codec::Currency::from_iso(cur_str).map_err(|_| "invalid book currency")?
+    };
+    let issuer_str = obj
+        .get("issuer")
+        .and_then(Value::as_str)
+        .ok_or("non-XRP book issue missing issuer")?;
+    let issuer =
+        xrpl_crypto::AccountId::from_base58(issuer_str).map_err(|_| "malformed book issuer")?;
+    xrpl_codec::Issue::iou(currency, issuer).map_err(|_| "invalid book issue")
+}
+
+fn parse_ws_accounts_list(
+    obj: &serde_json::Map<String, Value>,
+    field: &str,
+    id: &Option<Value>,
+) -> Result<Option<std::collections::HashSet<xrpl_crypto::AccountId>>, Value> {
+    let Some(accts_val) = obj.get(field) else {
+        return Ok(None);
+    };
+    let Some(accts) = accts_val.as_array() else {
+        let mut err = json!({
+            "status": "error",
+            "type": "response",
+            "error": "invalidParams",
+            "error_message": format!("{field} must be an array."),
+        });
+        if let Some(id_val) = id {
+            err["id"] = id_val.clone();
+        }
+        return Err(err);
+    };
+    let mut parsed = std::collections::HashSet::with_capacity(accts.len());
+    for a in accts {
+        let Some(acct_id) = a
+            .as_str()
+            .and_then(|s| xrpl_crypto::AccountId::from_base58(s).ok())
+        else {
+            let mut err = json!({
+                "status": "error",
+                "type": "response",
+                "error": "actMalformed",
+                "error_message": "Account malformed.",
+            });
+            if let Some(id_val) = id {
+                err["id"] = id_val.clone();
+            }
+            return Err(err);
+        };
+        parsed.insert(acct_id);
+    }
+    Ok(Some(parsed))
+}
+
+fn parse_ws_books_list(
+    obj: &serde_json::Map<String, Value>,
+    id: &Option<Value>,
+) -> Result<Option<std::collections::HashSet<(xrpl_codec::Issue, xrpl_codec::Issue)>>, Value> {
+    let Some(books_val) = obj.get("books") else {
+        return Ok(None);
+    };
+    let Some(books) = books_val.as_array() else {
+        let mut err = json!({
+            "status": "error",
+            "type": "response",
+            "error": "invalidParams",
+            "error_message": "books must be an array.",
+        });
+        if let Some(id_val) = id {
+            err["id"] = id_val.clone();
+        }
+        return Err(err);
+    };
+    let mut parsed = std::collections::HashSet::with_capacity(books.len());
+    for b in books {
+        let Some(bobj) = b.as_object() else {
+            let mut err = json!({
+                "status": "error",
+                "type": "response",
+                "error": "invalidParams",
+                "error_message": "book entry must be an object.",
+            });
+            if let Some(id_val) = id {
+                err["id"] = id_val.clone();
+            }
+            return Err(err);
+        };
+        let gets_v = bobj.get("taker_gets").ok_or_else(|| {
+            let mut err = json!({
+                "status": "error",
+                "type": "response",
+                "error": "invalidParams",
+                "error_message": "book entry missing taker_gets.",
+            });
+            if let Some(id_val) = id {
+                err["id"] = id_val.clone();
+            }
+            err
+        })?;
+        let pays_v = bobj.get("taker_pays").ok_or_else(|| {
+            let mut err = json!({
+                "status": "error",
+                "type": "response",
+                "error": "invalidParams",
+                "error_message": "book entry missing taker_pays.",
+            });
+            if let Some(id_val) = id {
+                err["id"] = id_val.clone();
+            }
+            err
+        })?;
+        let gets = parse_ws_book_issue(gets_v).map_err(|msg| {
+            let mut err = json!({
+                "status": "error",
+                "type": "response",
+                "error": "invalidParams",
+                "error_message": msg,
+            });
+            if let Some(id_val) = id {
+                err["id"] = id_val.clone();
+            }
+            err
+        })?;
+        let pays = parse_ws_book_issue(pays_v).map_err(|msg| {
+            let mut err = json!({
+                "status": "error",
+                "type": "response",
+                "error": "invalidParams",
+                "error_message": msg,
+            });
+            if let Some(id_val) = id {
+                err["id"] = id_val.clone();
+            }
+            err
+        })?;
+        parsed.insert((gets, pays));
+        if bobj.get("both").and_then(Value::as_bool) == Some(true) {
+            parsed.insert((pays, gets));
+        }
+    }
+    Ok(Some(parsed))
 }
 
 fn build_ledger_subscribe_result(tip: &crate::handle::PublishedTip) -> Value {
@@ -2172,51 +2404,20 @@ async fn dispatch_ws_rpc_value(
     };
 
     if cmd == "subscribe" {
-        if let Some(accts_val) = obj.get("accounts") {
-            let Some(accts) = accts_val.as_array() else {
-                let mut err = json!({
-                    "status": "error",
-                    "type": "response",
-                    "error": "invalidParams",
-                    "error_message": "accounts must be an array.",
-                });
-                if let Some(id_val) = id {
-                    err["id"] = id_val;
-                }
-                return err;
-            };
-            let mut new_accts = std::collections::HashSet::with_capacity(accts.len());
-            for a in accts {
-                let Some(s) = a.as_str() else {
-                    let mut err = json!({
-                        "status": "error",
-                        "type": "response",
-                        "error": "actMalformed",
-                        "error_message": "Account malformed.",
-                    });
-                    if let Some(id_val) = id {
-                        err["id"] = id_val;
-                    }
-                    return err;
-                };
-                let Ok(acct_id) = xrpl_crypto::AccountId::from_base58(s) else {
-                    let mut err = json!({
-                        "status": "error",
-                        "type": "response",
-                        "error": "actMalformed",
-                        "error_message": "Account malformed.",
-                    });
-                    if let Some(id_val) = id {
-                        err["id"] = id_val;
-                    }
-                    return err;
-                };
-                new_accts.insert(acct_id);
-            }
-            let projected = new_accts
-                .iter()
-                .filter(|a| !subs.accounts.contains(*a))
-                .count();
+        let new_accts = match parse_ws_accounts_list(obj, "accounts", &id) {
+            Ok(v) => v,
+            Err(err) => return err,
+        };
+        let new_accts_prop = match parse_ws_accounts_list(obj, "accounts_proposed", &id) {
+            Ok(v) => v,
+            Err(err) => return err,
+        };
+        let new_books = match parse_ws_books_list(obj, &id) {
+            Ok(v) => v,
+            Err(err) => return err,
+        };
+        if let Some(ref accts) = new_accts {
+            let projected = accts.iter().filter(|a| !subs.accounts.contains(*a)).count();
             if subs.accounts.len().saturating_add(projected) > MAX_WS_SUBSCRIBED_ACCOUNTS {
                 let mut err = json!({
                     "status": "error",
@@ -2229,7 +2430,49 @@ async fn dispatch_ws_rpc_value(
                 }
                 return err;
             }
-            subs.accounts.extend(new_accts);
+        }
+        if let Some(ref accts) = new_accts_prop {
+            let projected = accts
+                .iter()
+                .filter(|a| !subs.accounts_proposed.contains(*a))
+                .count();
+            if subs.accounts_proposed.len().saturating_add(projected) > MAX_WS_SUBSCRIBED_ACCOUNTS {
+                let mut err = json!({
+                    "status": "error",
+                    "type": "response",
+                    "error": "invalidParams",
+                    "error_message": format!("Too many subscribed accounts_proposed (max {MAX_WS_SUBSCRIBED_ACCOUNTS})."),
+                });
+                if let Some(id_val) = id {
+                    err["id"] = id_val;
+                }
+                return err;
+            }
+        }
+        if let Some(ref books) = new_books {
+            let projected = books.iter().filter(|b| !subs.books.contains(*b)).count();
+            if subs.books.len().saturating_add(projected) > MAX_WS_SUBSCRIBED_BOOKS {
+                let mut err = json!({
+                    "status": "error",
+                    "type": "response",
+                    "error": "invalidParams",
+                    "error_message": format!("Too many subscribed books (max {MAX_WS_SUBSCRIBED_BOOKS})."),
+                });
+                if let Some(id_val) = id {
+                    err["id"] = id_val;
+                }
+                return err;
+            }
+        }
+        // All validation passed; mutate subscriptions atomically.
+        if let Some(accts) = new_accts {
+            subs.accounts.extend(accts);
+        }
+        if let Some(accts) = new_accts_prop {
+            subs.accounts_proposed.extend(accts);
+        }
+        if let Some(books) = new_books {
+            subs.books.extend(books);
         }
         let mut requested_ledger = false;
         if let Some(streams) = obj.get("streams").and_then(Value::as_array) {
@@ -2243,6 +2486,8 @@ async fn dispatch_ws_rpc_value(
                     "transactions" => subs.transactions = true,
                     "validations" => subs.validations = true,
                     "consensus" => subs.consensus = true,
+                    "server" => subs.server = true,
+                    "manifests" => subs.manifests = true,
                     _ => {}
                 }
             }
@@ -2264,41 +2509,18 @@ async fn dispatch_ws_rpc_value(
         return resp;
     }
     if cmd == "unsubscribe" {
-        // Validate accounts before mutating any stream or account subscription state.
-        let mut rem_accts = Vec::new();
-        if let Some(accts_val) = obj.get("accounts") {
-            let Some(accts) = accts_val.as_array() else {
-                let mut err = json!({
-                    "status": "error",
-                    "type": "response",
-                    "error": "invalidParams",
-                    "error_message": "accounts must be an array.",
-                });
-                if let Some(id_val) = id {
-                    err["id"] = id_val;
-                }
-                return err;
-            };
-            rem_accts.reserve(accts.len());
-            for a in accts {
-                let Some(acct_id) = a
-                    .as_str()
-                    .and_then(|s| xrpl_crypto::AccountId::from_base58(s).ok())
-                else {
-                    let mut err = json!({
-                        "status": "error",
-                        "type": "response",
-                        "error": "actMalformed",
-                        "error_message": "Account malformed.",
-                    });
-                    if let Some(id_val) = id {
-                        err["id"] = id_val;
-                    }
-                    return err;
-                };
-                rem_accts.push(acct_id);
-            }
-        }
+        let rem_accts = match parse_ws_accounts_list(obj, "accounts", &id) {
+            Ok(v) => v,
+            Err(err) => return err,
+        };
+        let rem_accts_prop = match parse_ws_accounts_list(obj, "accounts_proposed", &id) {
+            Ok(v) => v,
+            Err(err) => return err,
+        };
+        let rem_books = match parse_ws_books_list(obj, &id) {
+            Ok(v) => v,
+            Err(err) => return err,
+        };
         if let Some(streams) = obj.get("streams").and_then(Value::as_array) {
             for s in streams.iter().filter_map(Value::as_str) {
                 match s {
@@ -2307,12 +2529,26 @@ async fn dispatch_ws_rpc_value(
                     "transactions" => subs.transactions = false,
                     "validations" => subs.validations = false,
                     "consensus" => subs.consensus = false,
+                    "server" => subs.server = false,
+                    "manifests" => subs.manifests = false,
                     _ => {}
                 }
             }
         }
-        for acct_id in rem_accts {
-            subs.accounts.remove(&acct_id);
+        if let Some(accts) = rem_accts {
+            for acct_id in accts {
+                subs.accounts.remove(&acct_id);
+            }
+        }
+        if let Some(accts) = rem_accts_prop {
+            for acct_id in accts {
+                subs.accounts_proposed.remove(&acct_id);
+            }
+        }
+        if let Some(books) = rem_books {
+            for book in books {
+                subs.books.remove(&book);
+            }
         }
         let mut resp = json!({
             "status": "success",
@@ -4433,6 +4669,96 @@ Sec-WebSocket-Version: 13\r\n\r\n";
         assert_eq!(bad_unsub_resp["error"], "invalidParams");
         assert!(subs.ledger, "failed unsubscribe must not mutate streams");
         assert!(subs.accounts.contains(&genesis_acct));
+
+        // Secondary WS streams: server, manifests, accounts_proposed, and books (with `both: true`).
+        let secondary_sub = serde_json::to_vec(&json!({
+            "id": 11,
+            "command": "subscribe",
+            "streams": ["server", "manifests"],
+            "accounts_proposed": [genesis_acct.to_base58()],
+            "books": [{
+                "taker_gets": {"currency": "XRP"},
+                "taker_pays": {"currency": "USD", "issuer": genesis_acct.to_base58()},
+                "both": true
+            }]
+        }))
+        .unwrap();
+        let sec_resp = process_ws_rpc_frame(
+            &secondary_sub,
+            &running.handle(),
+            false,
+            &mut subs,
+            &mut pf,
+            &mut pf_gen,
+        )
+        .await;
+        assert_eq!(sec_resp["status"], "success");
+        assert!(subs.server && subs.manifests);
+        assert!(subs.accounts_proposed.contains(&genesis_acct));
+        assert_eq!(subs.books.len(), 2);
+
+        // Admin-only dev RPCs (wallet_propose & sign_for) must be rejected for non-admin clients.
+        let wp_pub = process_json_rpc_request(
+            br#"{"method":"wallet_propose","params":[{}]}"#,
+            &running.handle(),
+            false,
+        )
+        .await;
+        assert_eq!(wp_pub["result"]["error"], "noPermission");
+        let sf_pub = process_json_rpc_request(
+            br#"{"method":"sign_for","params":[{}]}"#,
+            &running.handle(),
+            false,
+        )
+        .await;
+        assert_eq!(sf_pub["result"]["error"], "noPermission");
+
+        // Admin wallet_propose (ed25519) + sign_for produce verifiable multi-signed tx_blob.
+        let wp_admin = process_json_rpc_request(
+            br#"{"method":"wallet_propose","params":[{"key_type":"ed25519"}]}"#,
+            &running.handle(),
+            true,
+        )
+        .await;
+        assert_eq!(wp_admin["result"]["status"], "success");
+        assert_eq!(wp_admin["result"]["key_type"], "ed25519");
+        let signer_acct = wp_admin["result"]["account_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let signer_seed = wp_admin["result"]["master_seed"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(signer_seed.starts_with("sEd"));
+
+        let sign_for_body = serde_json::to_vec(&json!({
+            "method": "sign_for",
+            "params": [{
+                "account": signer_acct,
+                "seed": signer_seed,
+                "tx_json": {
+                    "TransactionType": "AccountSet",
+                    "Account": genesis_acct.to_base58(),
+                    "Fee": "24",
+                    "Sequence": 1,
+                    "SigningPubKey": ""
+                }
+            }]
+        }))
+        .unwrap();
+        let sf_admin = process_json_rpc_request(&sign_for_body, &running.handle(), true).await;
+        assert_eq!(sf_admin["result"]["status"], "success");
+        assert!(sf_admin["result"]["tx_blob"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+        assert_eq!(
+            sf_admin["result"]["tx_json"]["Signers"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
 
         // Admin RPC is NOT blocked by the public body/token cap.
         let admin_wide_req = format!(

@@ -653,8 +653,12 @@ pub struct ValidatorConfig {
     pub rpc_admin: Vec<String>,
     /// P2P overlay TCP listen address (`[port_peer]`).
     pub peer_addr: SocketAddr,
-    /// Optional WebSocket admin listen address (`[port_ws_admin_local]`).
+    /// Optional WebSocket listen address (`[port_ws_admin_local]` / `[port_ws_public]`).
     pub ws_addr: Option<SocketAddr>,
+    /// Allowed admin IP/CIDR strings for the dedicated WebSocket listener (empty = read-only).
+    pub ws_admin: Vec<String>,
+    /// Non-peer HTTP/WS port sections skipped because TLS was requested (logged on node startup).
+    pub skipped_tls_ports: Vec<String>,
     /// All parsed `[port_*]` definitions.
     pub ports: Vec<PortConfig>,
     /// `[node_db]` configuration.
@@ -772,6 +776,8 @@ impl ValidatorConfig {
             rpc_admin: vec![Ipv4Addr::LOCALHOST.to_string()],
             peer_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 51235),
             ws_addr: None,
+            ws_admin: Vec::new(),
+            skipped_tls_ports: Vec::new(),
             ports: Vec::new(),
             node_db: NodeDbConfig::default(),
             database_path: db,
@@ -824,6 +830,8 @@ impl ValidatorConfig {
         let mut rpc_admin = Vec::new();
         let mut peer_addr: Option<SocketAddr> = None;
         let mut ws_addr: Option<SocketAddr> = None;
+        let mut ws_admin: Vec<String> = Vec::new();
+        let mut skipped_tls_ports: Vec<String> = Vec::new();
         let mut peer_transport = TransportMode::Tls;
         let mut ports = Vec::new();
         let mut parsed_port_sections = BTreeSet::new();
@@ -843,7 +851,9 @@ impl ValidatorConfig {
                     &mut rpc_admin,
                     &mut peer_addr,
                     &mut ws_addr,
+                    &mut ws_admin,
                     &mut peer_transport,
+                    &mut skipped_tls_ports,
                 );
                 ports.push(port_cfg);
                 parsed_port_sections.insert(sec_name.clone());
@@ -864,7 +874,9 @@ impl ValidatorConfig {
                         &mut rpc_admin,
                         &mut peer_addr,
                         &mut ws_addr,
+                        &mut ws_admin,
                         &mut peer_transport,
+                        &mut skipped_tls_ports,
                     );
                     ports.push(port_cfg);
                 }
@@ -1088,6 +1100,8 @@ impl ValidatorConfig {
             rpc_admin,
             peer_addr,
             ws_addr,
+            ws_admin,
+            skipped_tls_ports,
             ports,
             node_db,
             database_path,
@@ -1162,12 +1176,18 @@ fn assign_port_role(
     rpc_admin: &mut Vec<String>,
     peer_addr: &mut Option<SocketAddr>,
     ws_addr: &mut Option<SocketAddr>,
+    ws_admin: &mut Vec<String>,
     peer_transport: &mut TransportMode,
+    skipped_tls_ports: &mut Vec<String>,
 ) {
-    let has_http = port_cfg
+    let has_http_plain = port_cfg
         .protocols
         .iter()
-        .any(|p| p.eq_ignore_ascii_case("http") || p.eq_ignore_ascii_case("https"));
+        .any(|p| p.eq_ignore_ascii_case("http"));
+    let has_http_tls = port_cfg
+        .protocols
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case("https"));
     let has_peer = port_cfg
         .protocols
         .iter()
@@ -1176,15 +1196,54 @@ fn assign_port_role(
         .protocols
         .iter()
         .any(|p| p.eq_ignore_ascii_case("ws") || p.eq_ignore_ascii_case("ws2"));
+    let has_ws_tls_proto = port_cfg
+        .protocols
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case("wss") || p.eq_ignore_ascii_case("wss2"));
+    let has_tls_or_ssl_proto = port_cfg
+        .protocols
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case("ssl") || p.eq_ignore_ascii_case("tls"));
 
-    if has_peer || (port_cfg.name == "port_peer" && !has_http && !has_ws) {
+    let non_peer_tls = has_http_tls
+        || has_ws_tls_proto
+        || has_tls_or_ssl_proto
+        || matches!(port_cfg.tls, Some(TransportMode::Tls | TransportMode::Auto));
+
+    if has_peer
+        || (port_cfg.name == "port_peer"
+            && !has_http_plain
+            && !has_http_tls
+            && !has_ws
+            && !has_ws_tls_proto)
+    {
         *peer_addr = Some(port_cfg.socket_addr());
         *peer_transport = port_cfg.tls.unwrap_or(TransportMode::Tls);
-    } else if has_http || (port_cfg.name.contains("rpc") && !has_ws) {
-        *rpc_addr = Some(port_cfg.socket_addr());
-        rpc_admin.clone_from(&port_cfg.admin);
-    } else if has_ws || port_cfg.name.contains("ws") {
-        *ws_addr = Some(port_cfg.socket_addr());
+    } else if has_http_plain
+        || has_http_tls
+        || (port_cfg.name.contains("rpc") && !has_ws && !has_ws_tls_proto)
+    {
+        if non_peer_tls {
+            skipped_tls_ports.push(format!(
+                "RPC section `{}` ({})",
+                port_cfg.name,
+                port_cfg.socket_addr()
+            ));
+        } else {
+            *rpc_addr = Some(port_cfg.socket_addr());
+            rpc_admin.clone_from(&port_cfg.admin);
+        }
+    } else if has_ws || has_ws_tls_proto || port_cfg.name.contains("ws") {
+        if non_peer_tls {
+            skipped_tls_ports.push(format!(
+                "WebSocket section `{}` ({})",
+                port_cfg.name,
+                port_cfg.socket_addr()
+            ));
+        } else {
+            *ws_addr = Some(port_cfg.socket_addr());
+            ws_admin.clone_from(&port_cfg.admin);
+        }
     }
 }
 
@@ -2419,5 +2478,134 @@ retained_versions = 1024
                 "expected retained_versions={bad} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn ws_port_parsing_respects_admin_and_skips_tls_plaintext_binding() {
+        let plain_ws_ini = "\
+[server]
+port_peer
+port_ws_admin_local
+
+[port_peer]
+port = 51235
+ip = 127.0.0.1
+protocol = peer
+
+[port_ws_admin_local]
+port = 6006
+ip = 127.0.0.1
+admin = 127.0.0.1
+protocol = ws
+";
+        let cfg = ValidatorConfig::from_ini_str(plain_ws_ini, Path::new(".")).unwrap();
+        assert_eq!(cfg.ws_addr, Some("127.0.0.1:6006".parse().unwrap()));
+        assert_eq!(cfg.ws_admin, vec!["127.0.0.1".to_string()]);
+
+        let wss_ini = "\
+[server]
+port_peer
+port_ws_public
+
+[port_peer]
+port = 51235
+ip = 127.0.0.1
+protocol = peer
+
+[port_ws_public]
+port = 6007
+ip = 0.0.0.0
+protocol = wss
+";
+        let cfg = ValidatorConfig::from_ini_str(wss_ini, Path::new(".")).unwrap();
+        assert_eq!(cfg.ws_addr, None);
+        assert!(cfg.ws_admin.is_empty());
+
+        let ws_tls_flag_ini = "\
+[server]
+port_peer
+port_ws_public
+
+[port_peer]
+port = 51235
+ip = 127.0.0.1
+protocol = peer
+
+[port_ws_public]
+port = 6008
+ip = 0.0.0.0
+protocol = ws
+tls = tls
+";
+        let cfg = ValidatorConfig::from_ini_str(ws_tls_flag_ini, Path::new(".")).unwrap();
+        assert_eq!(cfg.ws_addr, None);
+
+        let rpc_wss_ini = "\
+[server]
+port_peer
+port_rpc_ws
+
+[port_peer]
+port = 51235
+ip = 127.0.0.1
+protocol = peer
+
+[port_rpc_ws]
+port = 6009
+ip = 0.0.0.0
+protocol = wss
+";
+        let cfg = ValidatorConfig::from_ini_str(rpc_wss_ini, Path::new(".")).unwrap();
+        assert_eq!(cfg.ws_addr, None);
+        assert_eq!(cfg.rpc_addr, None);
+
+        // Mixed HTTP+WSS, HTTP+TLS, HTTP+tls=tls/auto, and HTTPS must not bind plaintext listeners.
+        for bad_rpc in [
+            "protocol = http, wss\n",
+            "protocol = http, tls\n",
+            "protocol = http\ntls = tls\n",
+            "protocol = http\ntls = auto\n",
+            "protocol = https\n",
+        ] {
+            let ini = format!(
+                "[server]\nport_peer\nport_rpc_public\n[port_peer]\nport = 51235\nip = 127.0.0.1\nprotocol = peer\n[port_rpc_public]\nport = 5005\nip = 0.0.0.0\n{bad_rpc}"
+            );
+            let cfg = ValidatorConfig::from_ini_str(&ini, Path::new(".")).unwrap();
+            assert_eq!(
+                cfg.rpc_addr, None,
+                "must not bind plaintext rpc for {bad_rpc}"
+            );
+            assert_eq!(
+                cfg.ws_addr, None,
+                "must not bind plaintext ws for {bad_rpc}"
+            );
+            assert_eq!(cfg.skipped_tls_ports.len(), 1);
+        }
+
+        // WS with `tls` token or `tls = auto` must also skip plaintext binding.
+        for bad_ws in ["protocol = ws, tls\n", "protocol = ws\ntls = auto\n"] {
+            let ini = format!(
+                "[server]\nport_peer\nport_ws_public\n[port_peer]\nport = 51235\nip = 127.0.0.1\nprotocol = peer\n[port_ws_public]\nport = 6010\nip = 0.0.0.0\n{bad_ws}"
+            );
+            let cfg = ValidatorConfig::from_ini_str(&ini, Path::new(".")).unwrap();
+            assert_eq!(cfg.ws_addr, None, "must not bind plaintext ws for {bad_ws}");
+            assert_eq!(cfg.skipped_tls_ports.len(), 1);
+        }
+
+        // [port_peer] with tls = tls and no explicit protocol must still bind as peer_addr (TLS).
+        let peer_no_proto_tls = "\
+[server]
+port_peer
+
+[port_peer]
+port = 51235
+ip = 0.0.0.0
+tls = tls
+";
+        let cfg = ValidatorConfig::from_ini_str(peer_no_proto_tls, Path::new(".")).unwrap();
+        assert_eq!(cfg.peer_addr, "0.0.0.0:51235".parse().unwrap());
+        assert_eq!(cfg.peer_transport, TransportMode::Tls);
+        assert_eq!(cfg.rpc_addr, None);
+        assert_eq!(cfg.ws_addr, None);
     }
 }

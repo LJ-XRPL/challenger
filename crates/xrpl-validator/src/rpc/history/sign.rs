@@ -24,6 +24,7 @@ pub(crate) fn decode_xrpl_base58_seed(
     let mut active_len = 0usize;
     for &ch in &bytes[leading_zeros..] {
         let Some(pos) = alpha.iter().position(|&a| a == ch) else {
+            wipe_bytes(&mut tail_buf);
             return Err(RpcError::invalid_params("badSeed: invalid base58 seed"));
         };
         let mut carry = pos as u32;
@@ -45,19 +46,25 @@ pub(crate) fn decode_xrpl_base58_seed(
     let mut raw = Vec::with_capacity(leading_zeros + tail.len());
     raw.resize(leading_zeros, 0u8);
     raw.extend_from_slice(tail);
+    wipe_bytes(&mut tail_buf);
 
-    if raw.len() == 23 && raw[..3] == ED25519_SEED_PREFIX {
+    let res = if raw.len() == 23 && raw[..3] == ED25519_SEED_PREFIX {
         let h1 = xrpl_crypto::sha256(&raw[..19]);
         let h2 = xrpl_crypto::sha256(&h1);
         if raw[19..23] == h2[..4] {
             let mut entropy = [0u8; 16];
             entropy.copy_from_slice(&raw[3..19]);
             let seed = xrpl_crypto::Seed::from_bytes(entropy);
-            entropy.fill(0);
-            return Ok((seed, true));
+            wipe_bytes(&mut entropy);
+            Ok((seed, true))
+        } else {
+            Err(RpcError::invalid_params("badSeed: invalid base58 seed"))
         }
-    }
-    Err(RpcError::invalid_params("badSeed: invalid base58 seed"))
+    } else {
+        Err(RpcError::invalid_params("badSeed: invalid base58 seed"))
+    };
+    wipe_bytes(&mut raw);
+    res
 }
 
 /// Admin-gated offline/autofill transaction signing (`sign` RPC, matching `rippled`).
@@ -92,80 +99,7 @@ pub fn sign_rpc(
         }
     }
 
-    let explicit_key_type = match params.get("key_type").and_then(Value::as_str) {
-        None => None,
-        Some("secp256k1") => Some(xrpl_crypto::KeyType::Secp256k1),
-        Some("ed25519") => Some(xrpl_crypto::KeyType::Ed25519),
-        Some(other) => {
-            return Err(RpcError::invalid_params(format!(
-                "Unsupported `key_type`: {other}"
-            )));
-        }
-    };
-
-    let provided_count = ["seed_hex", "seed", "passphrase", "secret"]
-        .iter()
-        .filter(|k| params.get(**k).is_some())
-        .count();
-    if provided_count > 1 {
-        return Err(RpcError::invalid_params(
-            "Specify only one of `seed`, `seed_hex`, `passphrase`, or `secret`",
-        ));
-    }
-
-    let (seed, is_ed25519_seed) = if let Some(v) = params.get("seed_hex") {
-        let hex_str = v
-            .as_str()
-            .ok_or_else(|| RpcError::invalid_params("`seed_hex` must be a string"))?;
-        let bytes = hex::decode(hex_str.trim())
-            .map_err(|_| RpcError::invalid_params("Invalid `seed_hex`"))?;
-        let arr: [u8; 16] = bytes
-            .try_into()
-            .map_err(|_| RpcError::invalid_params("`seed_hex` must be 16 bytes (32 hex chars)"))?;
-        (xrpl_crypto::Seed::from_bytes(arr), false)
-    } else if let Some(v) = params.get("seed") {
-        let s = v
-            .as_str()
-            .ok_or_else(|| RpcError::invalid_params("`seed` must be a string"))?
-            .trim();
-        decode_xrpl_base58_seed(s)?
-    } else if let Some(v) = params.get("passphrase") {
-        let s = v
-            .as_str()
-            .ok_or_else(|| RpcError::invalid_params("`passphrase` must be a string"))?;
-        if s.is_empty() {
-            return Err(RpcError::invalid_params("badSeed: empty passphrase"));
-        }
-        (xrpl_crypto::Seed::from_passphrase(s), false)
-    } else if let Some(v) = params.get("secret") {
-        let s = v
-            .as_str()
-            .ok_or_else(|| RpcError::invalid_params("`secret` must be a string"))?
-            .trim();
-        if s.is_empty() {
-            return Err(RpcError::invalid_params("badSeed: empty secret"));
-        }
-        if s.starts_with('s') {
-            decode_xrpl_base58_seed(s)?
-        } else {
-            (xrpl_crypto::Seed::from_passphrase(s), false)
-        }
-    } else {
-        return Err(RpcError::invalid_params(
-            "Missing `secret`, `seed`, `passphrase`, or `seed_hex`",
-        ));
-    };
-
-    let key_type = if is_ed25519_seed {
-        if explicit_key_type == Some(xrpl_crypto::KeyType::Secp256k1) {
-            return Err(RpcError::invalid_params(
-                "badSeed: Ed25519 seed (`sEd...`) cannot be used with `key_type: secp256k1`",
-            ));
-        }
-        xrpl_crypto::KeyType::Ed25519
-    } else {
-        explicit_key_type.unwrap_or(xrpl_crypto::KeyType::Secp256k1)
-    };
+    let (seed, key_type) = resolve_seed_and_key_type(params, false)?;
 
     let (pk, sk) = seed
         .derive_account_keypair(key_type)
@@ -565,4 +499,334 @@ pub fn ripple_path_find_from_snapshot(
 ) -> Result<Value, RpcError> {
     let reader = SnapshotView(header, snap, validated);
     unwrap_no_miss(ripple_path_find_impl(&reader, params))
+}
+
+fn wipe_bytes(buf: &mut [u8]) {
+    buf.fill(0);
+    std::hint::black_box(buf);
+}
+
+fn resolve_seed_and_key_type(
+    params: &Value,
+    allow_random: bool,
+) -> Result<(xrpl_crypto::Seed, xrpl_crypto::KeyType), RpcError> {
+    let explicit_key_type = match params.get("key_type").and_then(Value::as_str) {
+        None => None,
+        Some("secp256k1") => Some(xrpl_crypto::KeyType::Secp256k1),
+        Some("ed25519") => Some(xrpl_crypto::KeyType::Ed25519),
+        Some(other) => {
+            return Err(RpcError::invalid_params(format!(
+                "Unsupported `key_type`: {other}"
+            )));
+        }
+    };
+
+    let provided_count = ["seed_hex", "seed", "passphrase", "secret"]
+        .iter()
+        .filter(|k| params.get(**k).is_some())
+        .count();
+    if provided_count > 1 {
+        return Err(RpcError::invalid_params(
+            "Specify only one of `seed`, `seed_hex`, `passphrase`, or `secret`",
+        ));
+    }
+
+    let (seed, is_ed25519_seed) = if let Some(v) = params.get("seed_hex") {
+        let hex_str = v
+            .as_str()
+            .ok_or_else(|| RpcError::invalid_params("`seed_hex` must be a string"))?;
+        let mut bytes = hex::decode(hex_str.trim())
+            .map_err(|_| RpcError::invalid_params("Invalid `seed_hex`"))?;
+        let arr_res: Result<[u8; 16], _> = bytes.as_slice().try_into();
+        wipe_bytes(&mut bytes);
+        let mut arr = arr_res
+            .map_err(|_| RpcError::invalid_params("`seed_hex` must be 16 bytes (32 hex chars)"))?;
+        let seed = xrpl_crypto::Seed::from_bytes(arr);
+        wipe_bytes(&mut arr);
+        (seed, false)
+    } else if let Some(v) = params.get("seed") {
+        let s = v
+            .as_str()
+            .ok_or_else(|| RpcError::invalid_params("`seed` must be a string"))?
+            .trim();
+        decode_xrpl_base58_seed(s)?
+    } else if let Some(v) = params.get("passphrase") {
+        let s = v
+            .as_str()
+            .ok_or_else(|| RpcError::invalid_params("`passphrase` must be a string"))?;
+        if s.is_empty() {
+            return Err(RpcError::invalid_params("badSeed: empty passphrase"));
+        }
+        (xrpl_crypto::Seed::from_passphrase(s), false)
+    } else if let Some(v) = params.get("secret") {
+        let s = v
+            .as_str()
+            .ok_or_else(|| RpcError::invalid_params("`secret` must be a string"))?
+            .trim();
+        if s.is_empty() {
+            return Err(RpcError::invalid_params("badSeed: empty secret"));
+        }
+        if s.starts_with('s') {
+            decode_xrpl_base58_seed(s)?
+        } else {
+            (xrpl_crypto::Seed::from_passphrase(s), false)
+        }
+    } else if allow_random {
+        (xrpl_crypto::Seed::random(), false)
+    } else {
+        return Err(RpcError::invalid_params(
+            "Missing `secret`, `seed`, `passphrase`, or `seed_hex`",
+        ));
+    };
+
+    let key_type = if is_ed25519_seed {
+        if explicit_key_type == Some(xrpl_crypto::KeyType::Secp256k1) {
+            return Err(RpcError::invalid_params(
+                "badSeed: Ed25519 seed (`sEd...`) cannot be used with `key_type: secp256k1`",
+            ));
+        }
+        xrpl_crypto::KeyType::Ed25519
+    } else {
+        explicit_key_type.unwrap_or(xrpl_crypto::KeyType::Secp256k1)
+    };
+    Ok((seed, key_type))
+}
+
+fn encode_ed25519_base58_seed(entropy: &[u8; 16]) -> String {
+    let mut payload = [0u8; 23];
+    payload[..3].copy_from_slice(&ED25519_SEED_PREFIX);
+    payload[3..19].copy_from_slice(entropy);
+    let h1 = xrpl_crypto::sha256(&payload[..19]);
+    let h2 = xrpl_crypto::sha256(&h1);
+    payload[19..23].copy_from_slice(&h2[..4]);
+
+    let alpha = xrpl_crypto::XRPL_ALPHABET;
+    let leading_zeros = payload.iter().take_while(|&&b| b == 0).count();
+    let mut digits = vec![0u8; payload.len() * 138 / 100 + 1];
+    let mut len = 0usize;
+    for &b in &payload[leading_zeros..] {
+        let mut carry = u32::from(b);
+        let mut i = 0usize;
+        while i < len || carry != 0 {
+            let idx = digits.len() - 1 - i;
+            carry += 256 * u32::from(digits[idx]);
+            digits[idx] = (carry % 58) as u8;
+            carry /= 58;
+            i += 1;
+        }
+        len = i;
+    }
+    wipe_bytes(&mut payload);
+    let start = digits.len() - len;
+    let mut out = String::with_capacity(leading_zeros + len);
+    for _ in 0..leading_zeros {
+        out.push(alpha[0] as char);
+    }
+    for &d in &digits[start..] {
+        out.push(alpha[d as usize] as char);
+    }
+    wipe_bytes(&mut digits);
+    out
+}
+
+/// Admin-gated keypair generator (`wallet_propose` RPC, matching `rippled`).
+pub fn wallet_propose_rpc(params: &Value) -> Result<Value, RpcError> {
+    let (seed, key_type) = resolve_seed_and_key_type(params, true)?;
+    let (pk, _sk) = seed
+        .derive_account_keypair(key_type)
+        .map_err(|e| RpcError::invalid_params(format!("Key derivation failed: {e}")))?;
+    let account_id = pk.account_id().to_base58();
+    let pk_bytes = pk.as_bytes();
+    let public_key_hex = hex::encode_upper(pk_bytes);
+    let public_key = xrpl_crypto::AccountPublicKey::from_slice(pk_bytes)
+        .map_or_else(|_| public_key_hex.clone(), |apk| apk.to_base58());
+    let master_seed_hex = hex::encode_upper(seed.as_bytes());
+    let master_seed = match key_type {
+        xrpl_crypto::KeyType::Ed25519 => encode_ed25519_base58_seed(seed.as_bytes()),
+        xrpl_crypto::KeyType::Secp256k1 => seed.to_base58().to_string(),
+    };
+    let key_type_str = match key_type {
+        xrpl_crypto::KeyType::Ed25519 => "ed25519",
+        xrpl_crypto::KeyType::Secp256k1 => "secp256k1",
+    };
+    Ok(json!({
+        "status": "success",
+        "account_id": account_id,
+        "key_type": key_type_str,
+        "master_seed": master_seed,
+        "master_seed_hex": master_seed_hex,
+        "public_key": public_key,
+        "public_key_hex": public_key_hex,
+    }))
+}
+
+/// Admin-gated offline multi-signing (`sign_for` RPC, matching `rippled`).
+pub fn sign_for_rpc(params: &Value, network_id: Option<u32>) -> Result<Value, RpcError> {
+    let account_str = params
+        .get("account")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::invalid_params("Missing `account` string"))?;
+    let signing_account = xrpl_crypto::AccountId::from_base58(account_str)
+        .map_err(|_| RpcError::invalid_params("Malformed `account` address"))?;
+
+    let mut tx_json = params
+        .get("tx_json")
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| RpcError::invalid_params("Missing `tx_json` object"))?;
+
+    let (seed, key_type) = resolve_seed_and_key_type(params, false)?;
+    let (pk, sk) = seed
+        .derive_account_keypair(key_type)
+        .map_err(|e| RpcError::invalid_params(format!("Key derivation failed: {e}")))?;
+
+    // XRPL multi-signing requires an empty `SigningPubKey`.
+    match tx_json.get("SigningPubKey").and_then(Value::as_str) {
+        None => {
+            tx_json.insert("SigningPubKey".to_owned(), json!(""));
+        }
+        Some("") => {}
+        Some(_) => {
+            return Err(RpcError::invalid_params(
+                "Multi-signing requires empty `SigningPubKey`",
+            ));
+        }
+    }
+    if tx_json.contains_key("TxnSignature") {
+        return Err(RpcError::invalid_params(
+            "Multi-signing transaction must not contain `TxnSignature`",
+        ));
+    }
+    if let Some(fee_val) = tx_json.get("Fee") {
+        let fee_drops: u64 = match fee_val {
+            Value::String(s) => s
+                .parse::<u64>()
+                .map_err(|_| RpcError::invalid_params("Invalid `Fee` drops string"))?,
+            Value::Number(n) => {
+                let d = n
+                    .as_u64()
+                    .ok_or_else(|| RpcError::invalid_params("Invalid `Fee` drops integer"))?;
+                tx_json.insert("Fee".to_owned(), json!(d.to_string()));
+                d
+            }
+            _ => return Err(RpcError::invalid_params("Invalid `Fee` in `tx_json`")),
+        };
+        let max_fee_drops: u64 = if let Some(v) = params.get("max_fee_drops") {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                .ok_or_else(|| RpcError::invalid_params("Invalid `max_fee_drops`"))?
+        } else if let Some(mult) = params.get("fee_mult_max").and_then(Value::as_u64) {
+            let div = params
+                .get("fee_div_max")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .max(1);
+            12u64.saturating_mul(mult) / div
+        } else {
+            DEFAULT_SIGN_MAX_FEE_DROPS
+        };
+        if fee_drops > max_fee_drops {
+            return Err(RpcError::invalid_params(format!(
+                "Fee {fee_drops} drops exceeds safety cap of {max_fee_drops} drops (pass `max_fee_drops` to override)"
+            )));
+        }
+    }
+    if let Some(nid) = network_id.filter(|&n| n > 1024) {
+        tx_json
+            .entry("NetworkID".to_owned())
+            .or_insert_with(|| json!(nid));
+    }
+
+    // Strip response-only `hash` field so chained `sign_for` calls work directly on prior output.
+    tx_json.remove("hash");
+
+    let existing_signers = match tx_json.remove("Signers") {
+        None => Vec::new(),
+        Some(Value::Array(arr)) => arr,
+        Some(_) => {
+            return Err(RpcError::invalid_params("`Signers` must be an array"));
+        }
+    };
+
+    let tx_obj = xrpl_codec::stobject_from_json(&Value::Object(tx_json.clone()))
+        .map_err(|e| RpcError::invalid_params(format!("Invalid `tx_json`: {e}")))?;
+    let Some(tx_account) = tx_obj.get_account(&sf::ACCOUNT) else {
+        return Err(RpcError::invalid_params("Missing `Account` in `tx_json`"));
+    };
+    if tx_account == signing_account {
+        return Err(RpcError::invalid_params(
+            "Multi-signing `account` must not equal `tx_json.Account`",
+        ));
+    }
+    let sig = xrpl_codec::multisign_transaction(
+        &tx_obj,
+        &signing_account,
+        pk.as_public_key(),
+        sk.as_secret_key(),
+    )
+    .map_err(|e| RpcError::invalid_params(format!("Multi-signing failed: {e}")))?;
+
+    let new_signer = json!({
+        "Signer": {
+            "Account": signing_account.to_base58(),
+            "SigningPubKey": hex::encode_upper(pk.as_bytes()),
+            "TxnSignature": hex::encode_upper(sig.as_bytes()),
+        }
+    });
+
+    // Merge with any existing Signers (replacing duplicate Account), sorted ascending by raw AccountId bytes.
+    let mut signer_map: std::collections::BTreeMap<[u8; 20], Value> =
+        std::collections::BTreeMap::new();
+    for entry in existing_signers {
+        let Some(signer_obj) = entry.get("Signer").and_then(Value::as_object) else {
+            return Err(RpcError::invalid_params(
+                "Malformed existing Signer entry (missing Signer object)",
+            ));
+        };
+        let Some(acct_s) = signer_obj.get("Account").and_then(Value::as_str) else {
+            return Err(RpcError::invalid_params(
+                "Malformed existing Signer entry (missing Signer.Account)",
+            ));
+        };
+        if !signer_obj
+            .get("SigningPubKey")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+            || !signer_obj
+                .get("TxnSignature")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+        {
+            return Err(RpcError::invalid_params(
+                "Malformed existing Signer entry (missing SigningPubKey or TxnSignature)",
+            ));
+        }
+        let acct_id = xrpl_crypto::AccountId::from_base58(acct_s)
+            .map_err(|_| RpcError::invalid_params("Malformed existing Signer `Account`"))?;
+        signer_map.insert(*acct_id.as_bytes(), entry);
+    }
+    signer_map.insert(*signing_account.as_bytes(), new_signer);
+    if signer_map.len() > 32 {
+        return Err(RpcError::invalid_params(
+            "Multi-signing supports at most 32 signers",
+        ));
+    }
+    tx_json.insert(
+        "Signers".to_owned(),
+        Value::Array(signer_map.into_values().collect()),
+    );
+
+    let signed_obj = xrpl_codec::stobject_from_json(&Value::Object(tx_json.clone()))
+        .map_err(|e| RpcError::invalid_params(format!("Invalid signed `tx_json`: {e}")))?;
+    let raw = xrpl_codec::serialize(&signed_obj)
+        .map_err(|e| RpcError::invalid_params(format!("Serialization failed: {e}")))?;
+    let tx_id = xrpl_codec::transaction_id(&signed_obj)
+        .map_err(|e| RpcError::invalid_params(format!("Hash calculation failed: {e}")))?;
+    tx_json.insert("hash".to_owned(), json!(hex::encode_upper(tx_id.0)));
+
+    Ok(json!({
+        "status": "success",
+        "tx_blob": hex::encode_upper(raw),
+        "tx_json": Value::Object(tx_json),
+    }))
 }

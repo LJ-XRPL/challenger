@@ -37,8 +37,8 @@ use crate::decider_plugin::DeciderPlugin;
 use crate::error::ValidatorError;
 pub use crate::handle::ValidatorHandle;
 use crate::handle::{
-    build_published_tip, CachedTelemetry, PublishedTip, QueuedCommand, ValidatedTxStreamItem,
-    WsBroadcastChannels,
+    build_published_tip, CachedTelemetry, ProposedTxEvent, PublishedTip, QueuedCommand,
+    ValidatedTxStreamItem, WsBroadcastChannels,
 };
 use crate::ledger_store::{
     ExecutedLedgerClose, LedgerManager, PersistedLedger, PreparedLedgerStore, StoreJobKind,
@@ -198,6 +198,7 @@ pub struct RunningValidator {
     node_task: JoinHandle<Result<(), ValidatorError>>,
     connector_task: Option<JoinHandle<()>>,
     rpc_task: Option<JoinHandle<()>>,
+    ws_task: Option<JoinHandle<()>>,
 }
 
 impl RunningValidator {
@@ -207,9 +208,12 @@ impl RunningValidator {
         self.handle.clone()
     }
 
-    /// Gracefully stops the RPC server, peer connector, overlay, and `NodeStore`.
+    /// Gracefully stops the RPC server, WS server, peer connector, overlay, and `NodeStore`.
     pub async fn shutdown(self) -> Result<(), ValidatorError> {
         self.handle.trigger_shutdown();
+        if let Some(t) = self.ws_task {
+            let _ = t.await;
+        }
         if let Some(t) = self.rpc_task {
             let _ = t.await;
         }
@@ -426,6 +430,23 @@ impl ValidatorNode {
             None
         };
 
+        for skipped in &cfg.skipped_tls_ports {
+            warn!(
+                port = %skipped,
+                "skipping plaintext listener for TLS-configured port section (terminate TLS at a reverse proxy or use plain http/ws)"
+            );
+        }
+
+        let ws_task = if let Some(ws_bind) = cfg.ws_addr.filter(|&a| cfg.rpc_addr != Some(a)) {
+            let (bound_ws, task) =
+                spawn_rpc_server(ws_bind, &cfg.ws_admin, handle.clone(), shutdown_rx.clone())
+                    .await?;
+            info!(ws_addr = %bound_ws, "dedicated WebSocket listener started");
+            Some(task)
+        } else {
+            None
+        };
+
         let (discovery_tx, discovery_rx) = mpsc::channel(128);
         let connector_task = if !cfg.standalone {
             let mut targets = cfg.ips_fixed.clone();
@@ -608,6 +629,7 @@ impl ValidatorNode {
             ws_tx_work_tx: Some(ws_tx_work_tx),
             last_ws_streamed_validated_seq: initial_validated_seq,
             last_broadcast_phase_str: "open",
+            last_broadcast_server_state: "",
             validated_tip_tx,
             rpc_metrics,
             last_telemetry_publish: Instant::now()
@@ -655,6 +677,7 @@ impl ValidatorNode {
             node_task,
             connector_task,
             rpc_task,
+            ws_task,
         })
     }
 }
@@ -819,7 +842,7 @@ impl BoundedEventQueue {
 
 pub(crate) struct NodeRuntime {
     pub(crate) cfg: ValidatorConfig,
-    validator_list: ValidatorList,
+    pub(crate) validator_list: ValidatorList,
     static_unl: Vec<NodePublicKey>,
     discovery_tx: mpsc::Sender<SocketAddr>,
     pub(crate) bootstrap: Option<Hash256>,
@@ -866,6 +889,7 @@ pub(crate) struct NodeRuntime {
     ws_tx_work_tx: Option<mpsc::Sender<(Hash256, u32, Arc<xrpl_shamap::SHAMap>)>>,
     last_ws_streamed_validated_seq: u32,
     last_broadcast_phase_str: &'static str,
+    last_broadcast_server_state: &'static str,
     validated_tip_tx: watch::Sender<Arc<PublishedTip>>,
     rpc_metrics: Arc<RpcRuntimeMetrics>,
     last_telemetry_publish: Instant,
@@ -1026,6 +1050,92 @@ pub(crate) fn format_validation_received_json(
     serde_json::Value::Object(map).to_string()
 }
 
+/// Extracts touched directional `(TakerGets, TakerPays)` currency pairs from a transaction
+/// and its `AffectedNodes` Offer entries so `books` WebSocket subscribers filter in O(k)
+/// without JSON scanning. Reverse-direction matching is handled by `both: true` on subscribe.
+fn extract_tx_books(
+    tx_obj: &xrpl_codec::STObject,
+    meta_obj: &xrpl_codec::STObject,
+) -> Arc<[(xrpl_codec::Issue, xrpl_codec::Issue)]> {
+    let mut pairs: Vec<(xrpl_codec::Issue, xrpl_codec::Issue)> = Vec::new();
+    let mut push_pair = |gets: xrpl_codec::STAmount, pays: xrpl_codec::STAmount| {
+        let g = gets.issue();
+        let p = pays.issue();
+        if !pairs.contains(&(g, p)) {
+            pairs.push((g, p));
+        }
+    };
+    if let (Some(g), Some(p)) = (
+        tx_obj.get_amount(&xrpl_codec::sf::TAKER_GETS),
+        tx_obj.get_amount(&xrpl_codec::sf::TAKER_PAYS),
+    ) {
+        push_pair(g, p);
+    }
+    if let Some(nodes) = meta_obj.get_array(&xrpl_codec::sf::AFFECTED_NODES) {
+        for (entry_field, node) in nodes.iter() {
+            if *entry_field != xrpl_codec::sf::CREATED_NODE
+                && *entry_field != xrpl_codec::sf::MODIFIED_NODE
+                && *entry_field != xrpl_codec::sf::DELETED_NODE
+            {
+                continue;
+            }
+            if node.get_u16(&xrpl_codec::sf::LEDGER_ENTRY_TYPE)
+                != Some(xrpl_codec::LedgerEntryType::Offer as u16)
+            {
+                continue;
+            }
+            for fields_sf in [&xrpl_codec::sf::NEW_FIELDS, &xrpl_codec::sf::FINAL_FIELDS] {
+                if let Some(f) = node.get_object(fields_sf) {
+                    if let (Some(g), Some(p)) = (
+                        f.get_amount(&xrpl_codec::sf::TAKER_GETS),
+                        f.get_amount(&xrpl_codec::sf::TAKER_PAYS),
+                    ) {
+                        push_pair(g, p);
+                    }
+                }
+            }
+        }
+    }
+    pairs.into()
+}
+
+/// Formats a verified raw manifest into a `rippled`-compatible `manifestReceived` WS event.
+fn format_manifest_received_json(raw: &[u8]) -> Option<String> {
+    let obj = xrpl_codec::deserialize(raw).ok()?;
+    let mk = obj
+        .get_vl(&xrpl_codec::sf::PUBLIC_KEY)
+        .and_then(|b| NodePublicKey::from_slice(b).ok())?;
+    let seq = obj.get_u32(&xrpl_codec::sf::SEQUENCE)?;
+    let mut map = serde_json::Map::new();
+    map.insert("type".to_owned(), serde_json::json!("manifestReceived"));
+    map.insert("master_key".to_owned(), serde_json::json!(mk.to_base58()));
+    map.insert("seq".to_owned(), serde_json::json!(seq));
+    if let Some(ek) = obj
+        .get_vl(&xrpl_codec::sf::SIGNING_PUB_KEY)
+        .and_then(|b| NodePublicKey::from_slice(b).ok())
+    {
+        map.insert("signing_key".to_owned(), serde_json::json!(ek.to_base58()));
+    }
+    if let Some(dom) = obj.get_vl(&xrpl_codec::sf::DOMAIN) {
+        if let Ok(s) = std::str::from_utf8(dom) {
+            map.insert("domain".to_owned(), serde_json::json!(s));
+        }
+    }
+    if let Some(msig) = obj.get_vl(&xrpl_codec::sf::MASTER_SIGNATURE) {
+        map.insert(
+            "master_signature".to_owned(),
+            serde_json::json!(hex::encode_upper(msig)),
+        );
+    }
+    if let Some(sig) = obj.get_vl(&xrpl_codec::sf::SIGNATURE) {
+        map.insert(
+            "signature".to_owned(),
+            serde_json::json!(hex::encode_upper(sig)),
+        );
+    }
+    Some(serde_json::Value::Object(map).to_string())
+}
+
 /// Off-loop worker helper: decodes, sorts by `TransactionIndex`, extracts affected accounts,
 /// and broadcasts every validated transaction in a ledger to WebSocket subscribers.
 fn publish_validated_txs_blocking(
@@ -1074,6 +1184,7 @@ fn publish_validated_txs_blocking(
             acct_set.insert(dest);
         }
         let accounts: Arc<[AccountId]> = acct_set.into_iter().collect::<Vec<_>>().into();
+        let books = extract_tx_books(&tx_obj, &meta_obj);
         let Ok(mut tx_val) = xrpl_codec::stobject_to_json(&tx_obj) else {
             continue;
         };
@@ -1107,6 +1218,7 @@ fn publish_validated_txs_blocking(
             let _ = out.send(ValidatedTxStreamItem::Event {
                 json: Arc::new(text),
                 accounts,
+                books,
             });
         }
     }
@@ -1686,6 +1798,23 @@ impl NodeRuntime {
 
     async fn on_tick(&mut self) {
         self.flush_store_queue();
+        if self.ws_streams.server_status_tx.receiver_count() > 0 {
+            let peer_count = self.overlay.peer_count().await;
+            let val_seq = self.ledger_mgr.validated().0;
+            let server_status = self.server_state_str(peer_count, val_seq);
+            if server_status != self.last_broadcast_server_state {
+                self.last_broadcast_server_state = server_status;
+                let ev = serde_json::json!({
+                    "type": "serverStatus",
+                    "load_base": 256u32,
+                    "load_factor": 256u32,
+                    "server_status": server_status,
+                });
+                if let Ok(text) = serde_json::to_string(&ev) {
+                    let _ = self.ws_streams.server_status_tx.send(Arc::new(text));
+                }
+            }
+        }
         if self.last_telemetry_publish.elapsed()
             >= Duration::from_millis(TELEMETRY_PUBLISH_INTERVAL_MS)
         {
@@ -2182,9 +2311,17 @@ impl NodeRuntime {
             PeerMessage::Manifests(manifests) => {
                 let mut changed = false;
                 for manifest in manifests.list.into_iter().take(32) {
-                    changed |= self
+                    if self
                         .validator_list
-                        .ingest_peer_manifest(&manifest.stobject, &self.static_unl);
+                        .ingest_peer_manifest(&manifest.stobject, &self.static_unl)
+                    {
+                        changed = true;
+                        if self.ws_streams.manifest_tx.receiver_count() > 0 {
+                            if let Some(text) = format_manifest_received_json(&manifest.stobject) {
+                                let _ = self.ws_streams.manifest_tx.send(Arc::new(text));
+                            }
+                        }
+                    }
                 }
                 if changed {
                     self.refresh_validator_list();
@@ -2926,6 +3063,13 @@ impl NodeRuntime {
             .cache_tx_leaf(tx_id, &tx_msg.raw_transaction);
         if self.ws_streams.proposed_tx_tx.receiver_count() > 0 {
             if let Ok(mut tx_val) = xrpl_codec::stobject_to_json(&tx_obj) {
+                let mut accts = Vec::with_capacity(2);
+                accts.push(acct);
+                if let Some(dest) = tx_obj.get_account(&xrpl_codec::sf::DESTINATION) {
+                    if dest != acct {
+                        accts.push(dest);
+                    }
+                }
                 if let Some(obj) = tx_val.as_object_mut() {
                     obj.insert(
                         "hash".to_owned(),
@@ -2939,7 +3083,10 @@ impl NodeRuntime {
                     "transaction": tx_val,
                 });
                 if let Ok(text) = serde_json::to_string(&ev) {
-                    let _ = self.ws_streams.proposed_tx_tx.send(Arc::new(text));
+                    let _ = self.ws_streams.proposed_tx_tx.send(ProposedTxEvent {
+                        json: Arc::new(text),
+                        accounts: accts.into(),
+                    });
                 }
             }
         }
@@ -5243,6 +5390,7 @@ mod tests {
             ws_tx_work_tx: None,
             last_ws_streamed_validated_seq: 0,
             last_broadcast_phase_str: "open",
+            last_broadcast_server_state: "",
             validated_tip_tx,
             rpc_metrics,
             recent_tx_cache: Arc::new(crate::rpc::history::RecentTxCache::default()),
@@ -8205,5 +8353,45 @@ mod tests {
         rt.enqueue_validated_ledgers_for_ws(unval_hash, unval_seq);
         assert!(matches!(sub.try_recv(), Ok(ValidatedTxStreamItem::Gap)));
         rt.overlay.shutdown().await;
+    }
+
+    #[test]
+    fn extract_tx_books_preserves_direction_and_reads_affected_nodes() {
+        let issuer = AccountId::from_bytes([0x33; 20]);
+        let usd = xrpl_codec::Currency::from_iso("USD").unwrap();
+        let usd_issue = xrpl_codec::Issue::iou(usd, issuer).unwrap();
+        let gets = xrpl_codec::STAmount::xrp(1_000_000).unwrap();
+        let pays = xrpl_codec::STAmount::iou_from_u64(5, 0, false, usd, issuer).unwrap();
+
+        let mut final_fields = xrpl_codec::STObject::new();
+        final_fields
+            .set_amount(xrpl_codec::sf::TAKER_GETS, gets)
+            .unwrap();
+        final_fields
+            .set_amount(xrpl_codec::sf::TAKER_PAYS, pays)
+            .unwrap();
+
+        let mut offer_node = xrpl_codec::STObject::new();
+        offer_node
+            .set_u16(
+                xrpl_codec::sf::LEDGER_ENTRY_TYPE,
+                xrpl_codec::LedgerEntryType::Offer as u16,
+            )
+            .unwrap();
+        offer_node
+            .set_object(xrpl_codec::sf::FINAL_FIELDS, final_fields)
+            .unwrap();
+
+        let mut affected = xrpl_codec::STArray::new();
+        affected
+            .push(xrpl_codec::sf::MODIFIED_NODE, offer_node)
+            .unwrap();
+        let mut meta = xrpl_codec::STObject::new();
+        meta.set_array(xrpl_codec::sf::AFFECTED_NODES, affected)
+            .unwrap();
+
+        let tx = xrpl_codec::STObject::new();
+        let books = extract_tx_books(&tx, &meta);
+        assert_eq!(books.as_ref(), &[(xrpl_codec::Issue::Xrp, usd_issue)]);
     }
 }

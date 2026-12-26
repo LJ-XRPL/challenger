@@ -2466,41 +2466,62 @@ impl NodeRuntime {
             })
             .ok_or_else(|| RpcError::invalid_params("Invalid field 'public_key'."))?;
 
-        // Check local validator manifest if configured via `[validator_token]`.
-        if let Some(raw) = self
-            .cfg
-            .validator_keys
-            .as_ref()
-            .and_then(|id| id.manifest.as_deref())
-        {
+        // Prefer ValidatorList (which holds own manifest plus any newer UNL/peer rotations
+        // or revocations). Only fall back to static `[validator_token]` if ValidatorList
+        // has NO manifest at all for that token's master key (prevents resurrecting a
+        // retired ephemeral key after rotation or revocation).
+        let candidate_raw = self.validator_list.lookup_manifest_raw(&pk).or_else(|| {
+            self.cfg
+                .validator_keys
+                .as_ref()
+                .and_then(|id| id.manifest.as_deref())
+                .filter(|raw| {
+                    deserialize(raw).ok().is_some_and(|obj| {
+                        let mk = obj
+                            .get_vl(&sf::PUBLIC_KEY)
+                            .and_then(|b| xrpl_crypto::NodePublicKey::from_slice(b).ok());
+                        let ek = obj
+                            .get_vl(&sf::SIGNING_PUB_KEY)
+                            .and_then(|b| xrpl_crypto::NodePublicKey::from_slice(b).ok());
+                        let matches_key = mk == Some(pk) || ek == Some(pk);
+                        let superseded = mk
+                            .is_some_and(|m| self.validator_list.lookup_manifest_raw(&m).is_some());
+                        matches_key && !superseded
+                    })
+                })
+        });
+
+        if let Some(raw) = candidate_raw {
             if let Ok(obj) = deserialize(raw) {
-                let master = obj
+                if let Some(mk) = obj
                     .get_vl(&sf::PUBLIC_KEY)
-                    .and_then(|b| xrpl_crypto::NodePublicKey::from_slice(b).ok());
-                let ephemeral = obj
-                    .get_vl(&sf::SIGNING_PUB_KEY)
-                    .and_then(|b| xrpl_crypto::NodePublicKey::from_slice(b).ok());
-                if let (Some(mk), Some(ek)) = (master, ephemeral) {
-                    if pk == mk || pk == ek {
-                        let mut details = serde_json::Map::new();
-                        details.insert("master_key".to_owned(), Value::String(mk.to_base58()));
+                    .and_then(|b| xrpl_crypto::NodePublicKey::from_slice(b).ok())
+                {
+                    let mut details = serde_json::Map::new();
+                    details.insert("master_key".to_owned(), Value::String(mk.to_base58()));
+                    if let Some(ek) = obj
+                        .get_vl(&sf::SIGNING_PUB_KEY)
+                        .and_then(|b| xrpl_crypto::NodePublicKey::from_slice(b).ok())
+                    {
                         details.insert("ephemeral_key".to_owned(), Value::String(ek.to_base58()));
-                        if let Some(seq) = obj.get_u32(&sf::SEQUENCE) {
-                            details.insert("seq".to_owned(), json!(seq));
-                        }
-                        if let Some(domain_bytes) = obj.get_vl(&sf::DOMAIN) {
-                            if let Ok(domain) = std::str::from_utf8(domain_bytes) {
-                                details
-                                    .insert("domain".to_owned(), Value::String(domain.to_owned()));
-                            }
-                        }
-                        return Ok(json!({
-                            "requested": pk_str,
-                            "details": Value::Object(details),
-                            "manifest": xrpl_overlay::encode_base64(raw),
-                            "status": "success",
-                        }));
                     }
+                    if let Some(seq) = obj.get_u32(&sf::SEQUENCE) {
+                        details.insert("seq".to_owned(), json!(seq));
+                        if seq == u32::MAX {
+                            details.insert("revoked".to_owned(), json!(true));
+                        }
+                    }
+                    if let Some(domain_bytes) = obj.get_vl(&sf::DOMAIN) {
+                        if let Ok(domain) = std::str::from_utf8(domain_bytes) {
+                            details.insert("domain".to_owned(), Value::String(domain.to_owned()));
+                        }
+                    }
+                    return Ok(json!({
+                        "requested": pk_str,
+                        "details": Value::Object(details),
+                        "manifest": xrpl_overlay::encode_base64(raw),
+                        "status": "success",
+                    }));
                 }
             }
         }

@@ -165,7 +165,7 @@ Flags that only affect `init` (`--rpc-port`, `--peer-port`, `--peer-tls`, `--clu
 ./target/debug/xrpl-validator init --dir ./xrpl-validator-data
 ```
 
-Defaults if you omit flags: directory `./xrpl-validator-data` (relative to cwd), RPC port `5005`, peer port `51235`, RPC IP `0.0.0.0`, peer IP `127.0.0.1`, peer TLS `tls`, cluster size `1`, not standalone, no overwrite.
+Defaults if you omit flags: directory `./xrpl-validator-data` (relative to cwd), RPC port `5005`, peer port `51235`, RPC IP `127.0.0.1`, peer IP `127.0.0.1`, peer TLS `tls`, cluster size `1`, not standalone, no overwrite.
 
 `init` (or the alias `--init`) writes keys, an `xrpld.cfg`, and an empty `db/nudb/` directory. It does not start the node and does not write a genesis ledger. Genesis is created on the first run with `--start`.
 
@@ -176,7 +176,7 @@ Every `init` flag:
 | `-d`, `--dir <path>` or `--dir=<path>` | `./xrpl-validator-data` | Output directory. Cluster size 1 writes `xrpld.cfg` here. Size `>= 2` writes `node0` … `node{N-1}` underneath. |
 | `--rpc-port <port>` or `--rpc-port=<port>` | `5005` | Base HTTP port. Node `i` gets `base+i`. Port `0` is rejected. |
 | `--peer-port <port>` or `--peer-port=<port>` | `51235` | Base overlay port. Node `i` gets `base+i`. |
-| `--rpc-ip <ip>` or `--rpc-ip=<ip>` | `0.0.0.0` | HTTP bind address written into `[port_rpc_admin_local]`. |
+| `--rpc-ip <ip>` or `--rpc-ip=<ip>` | `127.0.0.1` | HTTP bind address written into `[port_rpc_admin_local]`. |
 | `--peer-ip <ip>` or `--peer-ip=<ip>` | `127.0.0.1` | Overlay bind address. If this is `0.0.0.0`, `[ips_fixed]` still uses `127.0.0.1` as the connect address. |
 | `--peer-tls [MODE]` or `--peer-tls=<MODE>` | `tls` | `plain`, `tls`, or `auto`. Bare `--peer-tls` means `tls`. Boolean aliases accepted by the parser are listed in [CONFIGURATION.md](CONFIGURATION.md). |
 | `--cluster [N]` or `--cluster=<N>` | `1`. Bare `--cluster` means `5`. | Must be `>= 1`. The last port in each range must fit in a `u16`, and the RPC range must not overlap the peer range. |
@@ -265,7 +265,7 @@ A generated file contains:
 
 `[ssl_verify]`, `online_delete`, and `advisory_delete` are parsed and not applied. See [CONFIGURATION.md](CONFIGURATION.md).
 
-The name list those amendments come from is also in `fixtures/mainnet-features.txt` (names only, one per line). `fixtures/xrpld.cfg` is a sample file used by tests. It points at absolute paths such as `/var/lib/xrpld/db` and declares a WebSocket port. This binary does not serve WebSocket. Do not start a local node from that fixture unless you have edited the paths.
+The name list those amendments come from is also in `fixtures/mainnet-features.txt` (names only, one per line). `fixtures/xrpld.cfg` is a sample file used by tests. It points at absolute paths such as `/var/lib/xrpld/db` and declares a WebSocket port. Do not start a local node from that fixture unless you have edited the paths.
 
 Relative paths in a config file are resolved against the directory that contains the file, not against cwd.
 
@@ -390,7 +390,7 @@ The one-click script redirects the binary's stdout and stderr to `<node_dir>/std
 | `unrecognized CLI flag` | Exit code 1. `--help` lists the accepted run flags. `init --help` lists init flags. |
 | One-click: `validator exited early` | The child died during the 10 s probe. The script prints the last 30 lines of `stdout.log`. Typical causes: port in use, bad config, missing `--start` on a wiped db. |
 | One-click: `telemetry endpoint on port N still starting` | Process is alive but `127.0.0.1:N` did not answer in 10 s. If you changed `--rpc-port` on a re-run without `--force`, `N` may not be the port in `xrpld.cfg`. Also fails if the config binds an address that is not reachable as `127.0.0.1`. |
-| Dashboard URL prints, browser does not connect | Printed `<host>` is not the bind address. A generated config binds `0.0.0.0`, so use the host that actually routes to this machine, or `127.0.0.1` on the machine itself. A no-config run binds `127.0.0.1` only. |
+| Dashboard URL prints, browser does not connect | Printed `<host>` is not the bind address. A generated config binds `127.0.0.1` by default (use `--rpc-ip` if you intend to bind another interface). A no-config run binds `127.0.0.1` only. |
 | No dashboard line at all | No `[port_rpc_admin_local]` (and no other HTTP port) in the file, so `rpc_addr` is unset and the HTTP server is not started. |
 | Logs look empty in the terminal | You used the one-click script (output is in `stdout.log`) or `[debug_logfile]` opened and tracing went there. |
 | `RUST_LOG` seems to ignore `-q` / `-v` / `--silent` | A parseable `RUST_LOG` replaces those flags. |
@@ -404,9 +404,9 @@ Exit code is `0` after a clean shutdown, and `1` on parse, config, startup, or s
 
 Read this before binding a generated config on a reachable network.
 
-**The HTTP port has no password.** `submit`, `feature`, and `consensus_info` are refused unless the client address is on the `admin` allowlist. An empty list denies them. `GET /`, `GET /dashboard`, `GET /api/telemetry`, and `GET /metrics` are not on that list. The page's RPC inspector will submit whatever blob you paste, and that call still has to come from an allowlisted address.
+**The HTTP port has no password.** `submit`, `submit_batch`, `submit_multisigned`, `sign`, `sign_for`, `wallet_propose`, `channel_authorize`, `feature`, `consensus_info`, and `ledger` with `full` or `accounts` are refused unless the client address is on the port's `admin` allowlist. So are `GET /api/telemetry`, `GET /api/events`, and `GET /metrics`. An empty list denies them. `GET /` and `GET /dashboard` are not gated. The page's RPC inspector will submit whatever blob you paste, and that call still has to come from an allowlisted address.
 
-`protocol = https` is treated as "this port is the HTTP port" and is still plain HTTP. There is no TLS terminator in this process.
+HTTP and WebSocket sections that request TLS (`https`, `wss`, `wss2`, `ssl`, `tls`, or `tls = tls/auto`) are skipped with a startup warning, and no listener is bound. There is no TLS terminator in this process; terminate TLS at a reverse proxy.
 
 **Generated configs bind RPC to `127.0.0.1`.** That is the `init` default (`--rpc-ip`). Pass `--rpc-ip 0.0.0.0` only if you mean to. A run with no config file also binds `127.0.0.1:5005`.
 

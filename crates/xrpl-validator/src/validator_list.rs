@@ -69,6 +69,12 @@ impl Manifest {
     fn from_base64(raw: &str) -> Option<Self> {
         Self::decode(&decode_base64(raw).ok()?)
     }
+
+    fn from_base64_with_raw(raw: &str) -> Option<(Self, Vec<u8>)> {
+        let bytes = decode_base64(raw).ok()?;
+        let m = Self::decode(&bytes)?;
+        Some((m, bytes))
+    }
 }
 
 #[derive(Deserialize)]
@@ -110,6 +116,7 @@ pub(crate) struct ValidatorList {
     expires: u32,
     listed: HashSet<NodePublicKey>,
     manifests: HashMap<NodePublicKey, Manifest>,
+    manifest_raw: HashMap<NodePublicKey, Vec<u8>>,
 }
 
 impl ValidatorList {
@@ -250,28 +257,29 @@ impl ValidatorList {
                 return Err("duplicate validator master key");
             }
             if let Some(raw) = entry.manifest {
-                let m = Manifest::from_base64(&raw)
-                    .filter(|m| m.master == master)
+                let (m, raw_bytes) = Manifest::from_base64_with_raw(&raw)
+                    .filter(|(m, _)| m.master == master)
                     .ok_or("invalid validator manifest")?;
-                manifests.push(m);
+                manifests.push((m, raw_bytes));
             }
         }
         self.listed = listed;
         self.sequence = Some(list.sequence);
         self.expires = list.expiration;
-        for manifest in manifests {
-            self.apply_manifest(manifest);
+        for (manifest, raw_bytes) in manifests {
+            self.apply_manifest(manifest, &raw_bytes);
         }
         Ok(())
     }
 
-    fn apply_manifest(&mut self, manifest: Manifest) -> bool {
+    fn apply_manifest(&mut self, manifest: Manifest, raw: &[u8]) -> bool {
         if self
             .manifests
             .get(&manifest.master)
             .is_none_or(|m| m.sequence < manifest.sequence)
         {
             self.manifests.insert(manifest.master, manifest);
+            self.manifest_raw.insert(manifest.master, raw.to_vec());
             true
         } else {
             false
@@ -281,7 +289,7 @@ impl ValidatorList {
     /// Ingests the node's own configured `[validator_token]` manifest on startup so ephemeral
     /// signing keys map to their UNL master key immediately, even before the first VL fetch.
     pub(crate) fn ingest_own_manifest(&mut self, raw: &[u8]) -> bool {
-        Manifest::decode(raw).is_some_and(|m| self.apply_manifest(m))
+        Manifest::decode(raw).is_some_and(|m| self.apply_manifest(m, raw))
     }
 
     pub(crate) fn ingest_peer_manifest(
@@ -290,14 +298,14 @@ impl ValidatorList {
         static_keys: &[NodePublicKey],
     ) -> bool {
         let pinned = self.pinned;
-        let publisher = self.publisher;
+        let publisher_seq = self.publisher.as_ref().map(|p| p.sequence);
         let listed = &self.listed;
         let manifests = &self.manifests;
         // Pre-filter unknown master keys and non-advancing sequences BEFORE running any
         // expensive ECDSA/Ed25519 signature verifications on the consensus event loop.
         let Some(m) = Manifest::decode_if(raw, |master, seq| {
             if Some(master) == pinned && seq == u32::MAX {
-                return publisher.is_none_or(|pub_m| seq > pub_m.sequence);
+                return publisher_seq.is_none_or(|pseq| seq > pseq);
             }
             if !static_keys.contains(&master) && !listed.contains(&master) {
                 return false;
@@ -318,8 +326,21 @@ impl ValidatorList {
             }
             return false;
         }
-        (static_keys.contains(&m.master) || self.listed.contains(&m.master))
-            && self.apply_manifest(m)
+        let master = m.master;
+        (static_keys.contains(&master) || self.listed.contains(&master))
+            && self.apply_manifest(m, raw)
+    }
+
+    /// Looks up the raw serialized manifest bytes for a master or ephemeral validator public key.
+    pub(crate) fn lookup_manifest_raw(&self, pk: &NodePublicKey) -> Option<&[u8]> {
+        if let Some(raw) = self.manifest_raw.get(pk) {
+            return Some(raw.as_slice());
+        }
+        self.manifests.iter().find_map(|(master, m)| {
+            (m.signing == Some(*pk))
+                .then(|| self.manifest_raw.get(master).map(Vec::as_slice))
+                .flatten()
+        })
     }
 
     pub(crate) fn keys(
@@ -826,5 +847,55 @@ mod tests {
         assert_eq!(vl.sequence, Some(11));
         assert!(vl.listed.contains(&val_2));
         assert!(!vl.listed.contains(&val_1));
+    }
+
+    #[test]
+    fn manifest_raw_lookup_tracks_rotation_and_revocation() {
+        let (master, master_sk) = keypair("manifest-rot-master");
+        let (eph1, eph1_sk) = keypair("manifest-rot-eph1");
+        let (eph2, eph2_sk) = keypair("manifest-rot-eph2");
+        let mut vl = ValidatorList::default();
+
+        let raw1 = crate::ops::keys::build_signed_manifest(
+            KeyType::Ed25519,
+            &master,
+            &master_sk,
+            Some((KeyType::Ed25519, &eph1, &eph1_sk)),
+            1,
+            None,
+        )
+        .unwrap();
+        assert!(vl.ingest_peer_manifest(&raw1, &[master]));
+        assert_eq!(vl.lookup_manifest_raw(&master), Some(raw1.as_slice()));
+        assert_eq!(vl.lookup_manifest_raw(&eph1), Some(raw1.as_slice()));
+
+        // Rotation to seq 2 updates both master and new ephemeral lookup, retiring old eph1.
+        let raw2 = crate::ops::keys::build_signed_manifest(
+            KeyType::Ed25519,
+            &master,
+            &master_sk,
+            Some((KeyType::Ed25519, &eph2, &eph2_sk)),
+            2,
+            None,
+        )
+        .unwrap();
+        assert!(vl.ingest_peer_manifest(&raw2, &[master]));
+        assert_eq!(vl.lookup_manifest_raw(&master), Some(raw2.as_slice()));
+        assert_eq!(vl.lookup_manifest_raw(&eph2), Some(raw2.as_slice()));
+        assert_eq!(vl.lookup_manifest_raw(&eph1), None);
+
+        // Revocation (seq = u32::MAX) updates manifest_raw to the revocation manifest and clears eph2.
+        let rev = crate::ops::keys::build_signed_manifest(
+            KeyType::Ed25519,
+            &master,
+            &master_sk,
+            None,
+            u32::MAX,
+            None,
+        )
+        .unwrap();
+        assert!(vl.ingest_peer_manifest(&rev, &[master]));
+        assert_eq!(vl.lookup_manifest_raw(&master), Some(rev.as_slice()));
+        assert_eq!(vl.lookup_manifest_raw(&eph2), None);
     }
 }
