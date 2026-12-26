@@ -1850,19 +1850,24 @@ impl SyncEngine {
             };
             (tip, base)
         };
-        let base_seq = base_seq?;
-        // For `target_seq < tip_seq`, `commit_flat_locked` diffs against Bonneville's retained
-        // `base_seq` (retained `target_seq` or its parent), NOT `tip_seq`. Only prune a subtree
-        // when it matches BOTH `tip_seq` and `base_seq` so `diff_flat_seq_to_shamap` never hits
-        // an unloaded subtree whose hash matched `tip_seq` but differs from `base_seq`.
+        // For `target_seq < tip_seq`:
+        // - When Bonneville retains `base_seq` (`target_seq` or `target_seq - 1`),
+        //   `commit_flat_locked` diffs against `base_seq`, so only prune a subtree when it
+        //   matches BOTH `tip_seq` and `base_seq` to prevent `diff_flat_seq_to_shamap` from
+        //   hitting an unloaded subtree whose hash matched `tip_seq` but differs from `base_seq`.
+        // - When Bonneville retains neither (`base_seq == None`, e.g. multi-ledger gap backfill),
+        //   `commit_flat_locked` skips state diffing (`Ok((false, None))`) and only persists the
+        //   header + tx map, so pruning against `tip_seq` avoids hydrating the entire ~20M-node
+        //   Mainnet state tree into RAM and OOM-killing the node.
         Some(std::sync::Arc::new(
             move |depth: u8, path: &[u8; 32], hash: &[u8; 32]| {
                 flat_lock.lock().ok().is_some_and(|g| {
                     let matches_tip = g.slot_hash_at(tip_seq, depth, path) == Some(*hash);
-                    if target_seq < tip_seq {
-                        matches_tip && g.slot_hash_at(base_seq, depth, path) == Some(*hash)
-                    } else {
-                        matches_tip
+                    match base_seq {
+                        Some(b) if target_seq < tip_seq => {
+                            matches_tip && g.slot_hash_at(b, depth, path) == Some(*hash)
+                        }
+                        _ => matches_tip,
                     }
                 })
             },
@@ -5639,6 +5644,94 @@ mod tests {
         fork2_hdr.update_hash();
         mgr.store_acquired_ledger(fork2_hdr, state3, fork2_tx)
             .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bonneville_external_base_prunes_multi_ledger_gap_backfill_against_tip() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrpl-sync-gap-backfill-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = crate::config::ValidatorConfig::default_for_standalone();
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.start_fresh = true;
+        let mut mgr = LedgerManager::open_or_init(&cfg).unwrap();
+        let hdr1 = mgr.lcl_snapshot().unwrap().header;
+        let state1 = mgr.lcl_snapshot().unwrap().state_map;
+
+        // Commit seq 2 with leaf K = V1.
+        let mut key_k = [0xAAu8; 32];
+        key_k[0] = 0xE0;
+        let mut state2 = state1.snapshot();
+        state2.insert(key_k, vec![0x11u8; 32]).unwrap();
+        state2.set_immutable();
+        let mut tx2 = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        tx2.set_immutable();
+        let mut hdr2 = LedgerHeader {
+            ledger_seq: 2,
+            parent_hash: hdr1.hash,
+            account_hash: state2.root_hash(),
+            tx_hash: tx2.root_hash(),
+            close_time: 120,
+            close_time_resolution: 10,
+            ..LedgerHeader::default()
+        };
+        hdr2.update_hash();
+        mgr.store_acquired_ledger(hdr2.clone(), state2.clone(), tx2)
+            .unwrap();
+
+        // Jump straight to seq 5 (leaving a multi-ledger gap at seqs 3 and 4) with leaf K = V2.
+        let mut state5 = state2.snapshot();
+        state5.update(key_k, vec![0x22u8; 32]).unwrap();
+        state5.set_immutable();
+        let mut tx5 = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        tx5.set_immutable();
+        let mut hdr5 = LedgerHeader {
+            ledger_seq: 5,
+            parent_hash: [0x44u8; 32],
+            account_hash: state5.root_hash(),
+            tx_hash: tx5.root_hash(),
+            close_time: 150,
+            close_time_resolution: 10,
+            ..LedgerHeader::default()
+        };
+        hdr5.update_hash();
+        mgr.store_acquired_ledger(hdr5, state5, tx5).unwrap();
+
+        let flat = mgr.flat_state().unwrap();
+        let (nibble_path, tip_slot_hash) = {
+            let g = flat.lock().unwrap();
+            assert_eq!(g.latest_seq(), 5);
+            assert!(g.root_at(3).is_none());
+            assert!(g.root_at(4).is_none());
+            let mut p = [0x00u8; 32];
+            p[0] = 0xE0;
+            (p, g.slot_hash_at(5, 1, &p).expect("tip slot at nibble 0xE"))
+        };
+
+        // Seq 4 has neither seq 4 nor parent seq 3 retained in Bonneville, yet
+        // `bonneville_external_base` must still prune against tip (seq 5) instead of
+        // returning `None` and triggering full-tree hydration.
+        let ext4 = SyncEngine::bonneville_external_base(&mgr, 4)
+            .expect("multi-ledger gap backfill must still prune against tip_seq");
+        assert!(
+            ext4(1, &nibble_path, &tip_slot_hash),
+            "gap backfill without retained base_seq should prune subtrees matching tip_seq"
+        );
+
+        // Seq 3 has parent seq 2 retained, so it must still require matching both tip and seq 2.
+        let ext3 = SyncEngine::bonneville_external_base(&mgr, 3)
+            .expect("gap edge with retained parent seq 2");
+        assert!(
+            !ext3(1, &nibble_path, &tip_slot_hash),
+            "when parent seq 2 is retained, must not prune tip-only subtree that differs from seq 2"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
