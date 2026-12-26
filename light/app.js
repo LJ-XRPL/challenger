@@ -4,7 +4,7 @@ import {
   normalizeRelay,
   parseRelayList,
 } from "./challenger-light.js";
-import { initChallengerPay } from "./pay.js?v=60";
+import { initChallengerPay } from "./pay.js?v=81";
 
 let payController = null;
 
@@ -1108,10 +1108,13 @@ function connectRelays(rawList) {
   if (!payController) {
     payController = initChallengerPay({
       client,
+      getClient: () => state.client,
       apiBase: "https://challenger.sh",
       pushFeed,
       onSwitchToPay: () => switchTab("pay"),
     });
+  } else {
+    payController.setClient(client);
   }
 
   function recordQuorumHeader(h) {

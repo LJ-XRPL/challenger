@@ -1,10 +1,10 @@
-const CACHE_NAME = "challenger-light-v83";
+const CACHE_NAME = "challenger-light-v84";
 const SHELL = [
   "./",
   "./index.html",
   "./terms.html",
-  "./app.js?v=80",
-  "./pay.js?v=77",
+  "./app.js?v=81",
+  "./pay.js?v=81",
   "./qr.js?v=60",
   "./worker.js",
   "./challenger-light.js",
