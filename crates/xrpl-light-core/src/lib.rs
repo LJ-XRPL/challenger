@@ -1767,7 +1767,9 @@ impl LightVerifier {
     /// Returns `true` (and counts the skip) when the signature check for a signer that did not
     /// resolve to an active UNL validator should be skipped.
     fn skip_untrusted_signer(&mut self, signer_on_unl: bool) -> bool {
-        let skip = self.unl_signers_only && !signer_on_unl && !self.unl_validators.is_empty();
+        let skip = self.unl_signers_only
+            && !signer_on_unl
+            && (self.unl_sequence.is_some() || self.publisher_revoked);
         if skip {
             self.skipped_untrusted_sigs += 1;
         }

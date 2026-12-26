@@ -1267,12 +1267,15 @@ async fn run_overlay_loop(
                             continue;
                         }
                         let res = state.verifier.write().await.verify_proposal_bytes(&wire);
-                        if res.is_ok_and(|r| r.valid_sig) {
+                        if res.is_ok_and(|r| r.valid_sig && r.in_unl) {
                             recent_signed.insert(key, None);
                         }
                     }
                 }
                 PeerMessage::Validation(val) => {
+                    if val.validation.len() > 2048 {
+                        continue;
+                    }
                     let key = xrpl_crypto::sha512_half(&val.validation);
                     if let Some(remembered) = recent_signed.get(&key) {
                         state
@@ -1309,12 +1312,16 @@ async fn run_overlay_loop(
                         if !vr.valid_sig {
                             continue;
                         }
-                        recent_signed.insert(
-                            key,
-                            hex::decode(&vr.ledger_hash)
-                                .ok()
-                                .and_then(|b| <[u8; 32]>::try_from(b).ok()),
-                        );
+                        // Cache only UNL-counted validations so messages seen before the UNL or
+                        // a validator manifest loads can still be counted when relayed again.
+                        if vr.on_unl {
+                            recent_signed.insert(
+                                key,
+                                hex::decode(&vr.ledger_hash)
+                                    .ok()
+                                    .and_then(|b| <[u8; 32]>::try_from(b).ok()),
+                            );
+                        }
                         if vr.quorum_met && !first_quorum_logged {
                             first_quorum_logged = true;
                             info!(
