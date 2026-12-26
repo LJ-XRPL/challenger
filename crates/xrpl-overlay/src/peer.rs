@@ -1460,13 +1460,17 @@ impl Txrr2PullBucket {
         }
     }
 
-    fn try_consume(&mut self, bytes: usize) -> bool {
+    fn available(&mut self) -> f64 {
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_refill).as_secs_f64();
         self.last_refill = now;
         self.tokens = (self.tokens + elapsed * self.rate_per_sec).min(self.capacity);
+        self.tokens
+    }
+
+    fn try_consume(&mut self, bytes: usize) -> bool {
         let cost = bytes as f64;
-        if self.tokens >= cost {
+        if self.available() >= cost {
             self.tokens -= cost;
             true
         } else {
@@ -1546,6 +1550,7 @@ struct Txrr2ReaderState {
     pull_bucket: Txrr2PullBucket,
     have_short_ids_bucket: Txrr2PullBucket,
     inflight_pulls: Txrr2InflightPulls,
+    max_reply_batch_bytes: usize,
 }
 
 impl Txrr2ReaderState {
@@ -1590,6 +1595,11 @@ impl Txrr2ReaderState {
                     TXRR2_INFLIGHT_PULL_TTL
                 },
             ),
+            max_reply_batch_bytes: if high_tps {
+                HIGH_TPS_OUTBOUND_TX_BATCH_BYTES
+            } else {
+                MAX_OUTBOUND_TX_BATCH_BYTES
+            },
         }
     }
 }
@@ -4302,39 +4312,82 @@ async fn process_buffered_frames_with_dedup(
                 if let (Some(reader), Some(cache)) = (txrr2_reader.as_deref_mut(), recent_tx_cache)
                 {
                     let min_headroom = (bulk_write_tx.max_capacity() / 4).max(1);
-                    if bulk_write_tx.capacity() <= min_headroom {
-                        tracing::trace!(
-                            %peer_id,
-                            "deferring TMGetShortTxs reply to preserve bulk_write_tx headroom"
-                        );
-                        continue;
-                    }
+                    let max_batch_bytes = reader.max_reply_batch_bytes;
                     let candidates = reader.shared.lookup_announced_batch(&req.short_ids);
-                    let mut served_sids = Vec::with_capacity(candidates.len());
-                    let mut txs = Vec::with_capacity(candidates.len());
+                    let mut chunk_sids = Vec::with_capacity(candidates.len().min(64));
+                    let mut chunk_txs = Vec::with_capacity(candidates.len().min(64));
+                    let mut chunk_bytes = 0usize;
+
+                    let flush_chunk = |txs: &mut Vec<TMTransaction>,
+                                       sids: &mut Vec<u64>,
+                                       bytes: &mut usize,
+                                       reader: &mut Txrr2ReaderState|
+                     -> bool {
+                        if txs.is_empty() {
+                            return true;
+                        }
+                        if bulk_write_tx.capacity() <= min_headroom {
+                            tracing::trace!(
+                                %peer_id,
+                                "deferring TMGetShortTxs reply chunk to preserve bulk_write_tx headroom"
+                            );
+                            txs.clear();
+                            sids.clear();
+                            *bytes = 0;
+                            return false;
+                        }
+                        let reply = TMTransactions {
+                            transactions: std::mem::take(txs),
+                        };
+                        let mut frame = BytesMut::new();
+                        if reply
+                            .encode_frame_zstd(peer_supports_txzstd, &mut frame)
+                            .is_ok()
+                            && bulk_write_tx.try_send(frame.freeze()).is_ok()
+                        {
+                            let _ = reader.pull_bucket.try_consume(*bytes);
+                            reader.shared.remove_announced_batch(sids);
+                            sids.clear();
+                            *bytes = 0;
+                            true
+                        } else {
+                            sids.clear();
+                            *bytes = 0;
+                            false
+                        }
+                    };
+
                     for (sid, tx_hash) in candidates {
                         let Some(raw) = cache.get(&tx_hash) else {
                             continue;
                         };
-                        if !reader.pull_bucket.try_consume(raw.len()) {
+                        if !chunk_txs.is_empty()
+                            && chunk_bytes.saturating_add(raw.len()) > max_batch_bytes
+                            && !flush_chunk(
+                                &mut chunk_txs,
+                                &mut chunk_sids,
+                                &mut chunk_bytes,
+                                reader,
+                            )
+                        {
                             break;
                         }
-                        served_sids.push(sid);
-                        txs.push(TMTransaction {
+                        let projected = chunk_bytes.saturating_add(raw.len());
+                        if (projected as f64) > reader.pull_bucket.available() {
+                            break;
+                        }
+                        chunk_bytes = projected;
+                        chunk_sids.push(sid);
+                        chunk_txs.push(TMTransaction {
                             raw_transaction: raw.to_vec(),
                             status: TransactionStatus::TsNew,
                             receive_timestamp: None,
                             deferred: None,
                         });
                     }
-                    if !txs.is_empty() {
-                        let reply = PeerMessage::Transactions(TMTransactions { transactions: txs });
-                        let mut frame = BytesMut::new();
-                        if reply.encode_frame(&mut frame).is_ok()
-                            && bulk_write_tx.try_send(frame.freeze()).is_ok()
-                        {
-                            reader.shared.remove_announced_batch(&served_sids);
-                        }
+                    if !chunk_txs.is_empty() {
+                        let _ =
+                            flush_chunk(&mut chunk_txs, &mut chunk_sids, &mut chunk_bytes, reader);
                     }
                 }
                 continue;
@@ -7957,14 +8010,19 @@ mod tests {
         .await
         .expect("TMGetShortTxs pull should succeed");
 
-        let mut reply_buf = BytesMut::from(&bulk_write_rx.try_recv().expect("expected reply")[..]);
-        let (mt, payload) = try_decode_frame(&mut reply_buf).unwrap().unwrap();
-        let PeerMessage::Transactions(reply) = PeerMessage::decode(mt, &payload).unwrap() else {
-            panic!("expected TMTransactions reply");
-        };
-        assert_eq!(reply.transactions.len(), 2);
-        assert_eq!(reply.transactions[0].raw_transaction.len(), 300 * 1024);
-        assert_eq!(reply.transactions[1].raw_transaction.len(), 600 * 1024);
+        let mut delivered_lens = Vec::new();
+        while let Ok(raw_frame) = bulk_write_rx.try_recv() {
+            let mut reply_buf = BytesMut::from(&raw_frame[..]);
+            let (mt, payload) = try_decode_frame(&mut reply_buf).unwrap().unwrap();
+            let PeerMessage::Transactions(reply) = PeerMessage::decode(mt, &payload).unwrap()
+            else {
+                panic!("expected TMTransactions reply");
+            };
+            for tx in reply.transactions {
+                delivered_lens.push(tx.raw_transaction.len());
+            }
+        }
+        assert_eq!(delivered_lens, vec![300 * 1024, 600 * 1024]);
         assert!(shared.lookup_announced_batch(&[sid_300k, sid_a]).is_empty());
         assert_eq!(
             shared.lookup_announced_batch(&[sid_b]),
@@ -8604,5 +8662,118 @@ mod tests {
         }
         assert!(ooo.contains(100));
         assert!(ooo.order.len() <= 8);
+    }
+
+    #[tokio::test]
+    async fn txrr2_high_tps_get_short_txs_chunks_16_mib_pull_within_frame_limit() {
+        let peer_id = PeerId(901);
+        let pk = test_pubkey();
+        let (write_tx, _write_rx) = mpsc::channel::<Bytes>(16);
+        let (bulk_raw_tx, mut bulk_write_rx) = mpsc::channel(64);
+        let bulk_write_tx = BulkWriteSender::new(
+            bulk_raw_tx,
+            Arc::new(Semaphore::new(32 * 1024 * 1024)),
+            Arc::new(Semaphore::new(64 * 1024 * 1024)),
+        );
+        let (event_tx, _event_rx) = OverlayEventSender::channel(16, 16);
+        let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
+        let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
+        let (_peer_sd_tx, mut peer_sd_rx) = watch::channel(false);
+        let pings_sent = AtomicU64::new(0);
+        let gossip_stats = GossipStats::default();
+        let trusted = RwLock::new(None);
+        let info = test_peer_info(peer_id, pk);
+        let (short_id_tx, _short_id_rx) = mpsc::channel::<u64>(64);
+        let key = [0x6Bu8; 16];
+        let shared = Arc::new(Txrr2PeerState::new_with_caps(
+            key,
+            short_id_tx,
+            &[],
+            HIGH_TPS_TXRR2_ANNOUNCED_CAP,
+            HIGH_TPS_TXRR2_KNOWN_SHORT_IDS_CAP,
+        ));
+        let mut reader = Txrr2ReaderState::new_with_high_tps(Arc::clone(&shared), true);
+        let cache = RecentTxCache::with_limits(
+            HIGH_TPS_TXRR2_RECENT_TX_CACHE_CAP,
+            HIGH_TPS_TXRR2_RECENT_TX_CACHE_MAX_BYTES,
+            1024 * 1024,
+        );
+        let mut pending_ping = None;
+        let mut limiter = PeerControlLimiter::with_max_tx_admit_per_sec(16_384);
+        let mut oversized = false;
+
+        // 16 x 1 MiB transactions: total raw bytes == 16 MiB (fits pull_bucket, but
+        // would exceed 16 MiB `max_payload_len(MtTransactions)` if packed in one frame).
+        let mut sids = Vec::with_capacity(16);
+        for i in 0..16u8 {
+            let raw = Bytes::from(vec![i.wrapping_add(1); 1024 * 1024]);
+            let mut h = [0u8; 32];
+            h[0] = i.wrapping_add(1);
+            let hash = Hash256(h);
+            let sid = short_tx_id(&key, &hash);
+            assert!(cache.insert(hash, raw));
+            assert!(shared.enqueue_announcement(hash));
+            sids.push(sid);
+        }
+
+        let mut buf = BytesMut::new();
+        PeerMessage::GetShortTxs(TMGetShortTxs {
+            short_ids: sids.clone(),
+        })
+        .encode_frame(&mut buf)
+        .unwrap();
+
+        process_buffered_frames_with_dedup(
+            peer_id,
+            pk,
+            &mut buf,
+            &mut oversized,
+            &mut pending_ping,
+            &mut limiter,
+            &info,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            false,
+            None,
+            Some(&cache),
+            Some(&mut reader),
+            &trusted,
+            None,
+            true,
+        )
+        .await
+        .expect("high-TPS 16 MiB TMGetShortTxs pull must succeed across chunked frames");
+
+        let mut delivered = 0usize;
+        let mut frame_count = 0usize;
+        while let Ok(raw_frame) = bulk_write_rx.try_recv() {
+            let mut reply_buf = BytesMut::from(&raw_frame[..]);
+            let (mt, payload) = try_decode_frame(&mut reply_buf).unwrap().unwrap();
+            assert_eq!(mt, MessageType::MtTransactions);
+            let (batch, _) = TMTransactions::decode_proto_with_options(&payload, true).unwrap();
+            for tx in &batch.transactions {
+                assert_eq!(tx.raw_transaction.len(), 1024 * 1024);
+                delivered += 1;
+            }
+            frame_count += 1;
+        }
+        assert_eq!(
+            delivered, 16,
+            "all 16 x 1 MiB transactions must be delivered"
+        );
+        assert_eq!(
+            frame_count, 16,
+            "each 1 MiB tx must be sent in its own <= 1 MiB chunked frame"
+        );
+        assert!(
+            shared.lookup_announced_batch(&sids).is_empty(),
+            "all 16 delivered short IDs must be removed from announced"
+        );
     }
 }

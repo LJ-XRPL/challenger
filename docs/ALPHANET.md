@@ -38,7 +38,7 @@ Requires stable Rust **1.89+**, a C toolchain, Make, and Perl (for vendored Open
 
 ## Sub-Second `[consensus]` Configuration
 
-To run a local 350ms test cluster or private sub-second XRPL network using the unified `challenger` binary, add a `[consensus]` section to your validator config:
+To run a local 350ms test cluster or private sub-second XRPL network using the unified `challenger` binary, add a `[consensus]` section (legacy `[consensus_parms]` is also accepted as an alias, though the two are mutually exclusive) to your validator config:
 
 ```ini
 [network_id]

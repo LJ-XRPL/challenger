@@ -282,6 +282,7 @@ pub struct ConsensusEngine {
     last_validation_time_s: u32,
     boot_lcl_seq: u32,
     proposal_fallback_target: Option<Hash256>,
+    wrong_ledger_target_since_mono_ms: Option<u64>,
     validated_seq: u32,
     validated_hash: Option<Hash256>,
     last_clock_offset_s: i64,
@@ -362,6 +363,7 @@ impl ConsensusEngine {
             last_validation_time_s: 0,
             boot_lcl_seq,
             proposal_fallback_target: None,
+            wrong_ledger_target_since_mono_ms: None,
             validated_seq,
             validated_hash,
             last_clock_offset_s: 0,
@@ -726,6 +728,7 @@ impl ConsensusEngine {
             open_time: ConsensusTimer::new(now_mono_ms),
         };
         self.proposal_fallback_target = None;
+        self.wrong_ledger_target_since_mono_ms = None;
         self.set_mode(mode, actions);
         self.now_s = now_s;
         self.prev_ledger_id = prev_ledger_id;
@@ -1336,7 +1339,7 @@ impl ConsensusEngine {
         let empty_required_unl =
             self.config.require_trusted_proposals && self.validation_tracker.unl_size() == 0;
         let quorum = self.validation_tracker.quorum();
-        let max_unvalidated_gap: u32 = if self.config.parms.ledger_min_close_ms < 1_000 {
+        let max_unvalidated_gap: u32 = if self.config.parms.is_subsecond() {
             4
         } else {
             2
@@ -1458,7 +1461,7 @@ impl ConsensusEngine {
 
         if self.mode == ConsensusMode::WrongLedger {
             let conflicts_with_validated = self.conflicts_with_validated(hash, seq);
-            let max_unvalidated_gap: u32 = if self.config.parms.ledger_min_close_ms < 1_000 {
+            let max_unvalidated_gap: u32 = if self.config.parms.is_subsecond() {
                 4
             } else {
                 2
@@ -1669,7 +1672,7 @@ impl ConsensusEngine {
         }
         let majority = (effective_unl / 2).saturating_add(1);
         let plurality_min = (effective_unl / 3).saturating_add(1).max(2);
-        let max_unvalidated_gap: u32 = if self.config.parms.ledger_min_close_ms < 1_000 {
+        let max_unvalidated_gap: u32 = if self.config.parms.is_subsecond() {
             4
         } else {
             2
@@ -1842,11 +1845,28 @@ impl ConsensusEngine {
                                 == 0
                     }
                     (None, _) => {
-                        // Do not cancel an active unacquired target (`net_lgr != prev_ledger`)
-                        // in favor of an unknown-sequence proposal hash; only allow when we are
-                        // already on `prev_ledger` or the proposal target is known to advance past
-                        // `validated_seq`.
+                        // Do not cancel a freshly requested non-fallback target (`net_lgr != prev_ledger`)
+                        // in favor of an unknown-sequence proposal hash; allow switching when:
+                        // 1. We are already on `prev_ledger`, OR
+                        // 2. The proposal target is known to advance past `validated_seq`, OR
+                        // 3. The current unacquired target itself came from proposal fallback
+                        //    (so abandoning a dead/superseded unacquired fallback target never
+                        //    wedges `WrongLedger`), OR
+                        // 4. An unacquired non-fallback target whose validations have expired
+                        //    has exceeded the bounded acquisition timeout.
+                        let target_timed_out =
+                            self.wrong_ledger_target_since_mono_ms.is_some_and(|since| {
+                                let timeout_ms = self
+                                    .config
+                                    .parms
+                                    .ledger_idle_interval_ms
+                                    .max(self.config.parms.ledger_min_close_ms)
+                                    .max(1_000);
+                                now_mono_ms.saturating_sub(since) >= timeout_ms
+                            });
                         net_lgr == self.prev_ledger.hash256()
+                            || self.proposal_fallback_target == Some(net_lgr)
+                            || target_timed_out
                             || proposal_seq.is_some_and(|p_seq| p_seq > self.validated_seq)
                     }
                 };
@@ -1962,6 +1982,7 @@ impl ConsensusEngine {
         }
 
         if self.prev_ledger.hash256() == self.prev_ledger_id {
+            self.wrong_ledger_target_since_mono_ms = None;
             if ledger_changed {
                 self.playback_proposals(actions);
             }
@@ -1987,6 +2008,9 @@ impl ConsensusEngine {
             self.phase_state = PhaseState::Open {
                 open_time: ConsensusTimer::new(now_mono_ms),
             };
+            if ledger_changed || self.wrong_ledger_target_since_mono_ms.is_none() {
+                self.wrong_ledger_target_since_mono_ms = Some(now_mono_ms);
+            }
             if ledger_changed {
                 self.playback_proposals(actions);
             }
@@ -6352,5 +6376,164 @@ mod tests {
                 .any(|p| p.proposal.prev_ledger == unknown_replay),
             "unknown-ledger replay must be dropped when all slots hold class 0/1 entries"
         );
+    }
+
+    #[test]
+    fn check_ledger_retargets_abandoned_proposal_fallback_in_wrong_ledger() {
+        let keys: Vec<_> = (0..5)
+            .map(|i| make_key(&format!("fallback-retarget-{i}")))
+            .collect();
+        let now_s = 3_000u32;
+        let mut l10 = make_genesis();
+        l10.ledger_seq = 10;
+        l10.close_time = now_s;
+        l10.validated = true;
+        l10.hash = xrpl_crypto::sha512_half(b"fallback-retarget-l10");
+
+        let mut subsecond_parms = ConsensusParms::rippled_modern();
+        subsecond_parms.ledger_min_close_ms = 166;
+        subsecond_parms.ledger_idle_interval_ms = 166;
+        subsecond_parms.ledger_min_consensus_ms = 180;
+        subsecond_parms.enforce_resolution_idle_floor = false;
+        subsecond_parms.use_monotonic_idle_timer = true;
+        subsecond_parms.allow_subsecond_validation_signing_time = true;
+
+        for parms in [ConsensusParms::rippled_modern(), subsecond_parms] {
+            let mut engine = ConsensusEngine::new(
+                ConsensusConfig {
+                    validator_keys: Some(keys[0].clone()),
+                    parms,
+                    trusted_unl: keys.iter().map(|(pk, _)| *pk).collect(),
+                    proposing: true,
+                    require_trusted_proposals: true,
+                    validation_cookie: 88,
+                    quorum_override: None,
+                },
+                l10.clone(),
+                now_s,
+                0,
+            );
+            let _ = engine.start_round(now_s, 1_000, l10.hash256(), l10.clone(), &[], true);
+
+            let h11_a = Hash256(xrpl_crypto::sha512_half(b"unacquired-h11-a"));
+            let h12 = Hash256(xrpl_crypto::sha512_half(b"unacquired-h12"));
+            let tx_a = Hash256(xrpl_crypto::sha512_half(b"tx-a"));
+            let tx_b = Hash256(xrpl_crypto::sha512_half(b"tx-b"));
+
+            // 3/5 trusted peers propose on unacquired H11_A with no newer validations.
+            for (pk, sk) in keys.iter().skip(1).take(3) {
+                let prop = PeerProposal::sign_new(
+                    Proposal::new_initial(pk.node_id(), h11_a, tx_a, now_s, now_s),
+                    pk,
+                    sk,
+                )
+                .unwrap();
+                let _ = engine.peer_proposal(now_s, prop).unwrap();
+            }
+
+            let mut actions_a = Vec::new();
+            engine.check_ledger(now_s, 1_200, &mut actions_a);
+            assert_eq!(engine.mode, ConsensusMode::WrongLedger);
+            assert_eq!(engine.prev_ledger_id(), h11_a);
+            assert_eq!(engine.proposal_fallback_target, Some(h11_a));
+            assert!(actions_a.iter().any(|a| matches!(
+                a,
+                ConsensusAction::AcquireLedger { ledger_hash, .. } if *ledger_hash == h11_a
+            )));
+
+            // Proposing majority abandons H11_A and moves on to unacquired H12.
+            for (pk, sk) in keys.iter().skip(1).take(3) {
+                let prop = PeerProposal::sign_new(
+                    Proposal::new_initial(pk.node_id(), h12, tx_b, now_s + 1, now_s + 1),
+                    pk,
+                    sk,
+                )
+                .unwrap();
+                let _ = engine.peer_proposal(now_s + 1, prop).unwrap();
+            }
+
+            let mut actions_b = Vec::new();
+            engine.check_ledger(now_s + 1, 1_550, &mut actions_b);
+            assert_eq!(engine.mode, ConsensusMode::WrongLedger);
+            assert_eq!(engine.prev_ledger_id(), h12);
+            assert_eq!(engine.proposal_fallback_target, Some(h12));
+            assert!(actions_b.iter().any(|a| matches!(
+                a,
+                ConsensusAction::AcquireLedger { ledger_hash, .. } if *ledger_hash == h12
+            )));
+        }
+    }
+
+    #[test]
+    fn check_ledger_retargets_unacquirable_non_fallback_target_after_timeout() {
+        let keys: Vec<_> = (0..5)
+            .map(|i| make_key(&format!("timeout-retarget-{i}")))
+            .collect();
+        let now_s = 4_000u32;
+        let mut l10 = make_genesis();
+        l10.ledger_seq = 10;
+        l10.close_time = now_s;
+        l10.validated = true;
+        l10.hash = xrpl_crypto::sha512_half(b"timeout-retarget-l10");
+
+        let parms = ConsensusParms::rippled_modern();
+        let timeout_ms = parms
+            .ledger_idle_interval_ms
+            .max(parms.ledger_min_close_ms)
+            .max(1_000);
+        let mut engine = ConsensusEngine::new(
+            ConsensusConfig {
+                validator_keys: Some(keys[0].clone()),
+                parms,
+                trusted_unl: keys.iter().map(|(pk, _)| *pk).collect(),
+                proposing: true,
+                require_trusted_proposals: true,
+                validation_cookie: 89,
+                quorum_override: None,
+            },
+            l10.clone(),
+            now_s,
+            0,
+        );
+        let _ = engine.start_round(now_s, 1_000, l10.hash256(), l10.clone(), &[], true);
+
+        // Enter WrongLedger targeting an unacquired non-fallback ledger X (e.g. whose
+        // validations later expired so `get_preferred` returns `None`).
+        let dead_x = Hash256(xrpl_crypto::sha512_half(b"dead-non-fallback-x"));
+        let live_y = Hash256(xrpl_crypto::sha512_half(b"live-proposal-majority-y"));
+        let mut init_actions = Vec::new();
+        engine.handle_wrong_ledger(now_s, 2_000, dead_x, None, &mut init_actions);
+        assert_eq!(engine.mode, ConsensusMode::WrongLedger);
+        assert_eq!(engine.prev_ledger_id(), dead_x);
+        assert_eq!(engine.proposal_fallback_target, None);
+
+        // Trusted majority proposes on unknown ledger Y.
+        let tx_y = Hash256(xrpl_crypto::sha512_half(b"tx-y"));
+        for (pk, sk) in keys.iter().skip(1).take(3) {
+            let prop = PeerProposal::sign_new(
+                Proposal::new_initial(pk.node_id(), live_y, tx_y, now_s + 1, now_s + 1),
+                pk,
+                sk,
+            )
+            .unwrap();
+            let _ = engine.peer_proposal(now_s + 1, prop).unwrap();
+        }
+
+        // Before timeout: anti-thrash guard keeps targeting X.
+        let actions_early = engine.timer_entry(now_s + 1, 2_000 + timeout_ms - 1);
+        assert_eq!(engine.prev_ledger_id(), dead_x);
+        assert!(actions_early.iter().any(|a| matches!(
+            a,
+            ConsensusAction::AcquireLedger { ledger_hash, .. } if *ledger_hash == dead_x
+        )));
+
+        // After timeout: timer_entry retargets to live proposal majority Y.
+        let actions_after = engine.timer_entry(now_s + 16, 2_000 + timeout_ms);
+        assert_eq!(engine.prev_ledger_id(), live_y);
+        assert_eq!(engine.proposal_fallback_target, Some(live_y));
+        assert!(actions_after.iter().any(|a| matches!(
+            a,
+            ConsensusAction::AcquireLedger { ledger_hash, .. } if *ledger_hash == live_y
+        )));
     }
 }

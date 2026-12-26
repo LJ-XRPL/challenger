@@ -5,3 +5,11 @@ bench/
 e2e/
 docs/
 *.log
+data/
+xrpl-validator-data/
+**/xrpld.cfg
+!fixtures/xrpld.cfg
+.env
+.env.*
+*.pem
+*.key

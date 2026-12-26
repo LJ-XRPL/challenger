@@ -197,6 +197,19 @@ impl ConsensusParms {
             .max(1)
     }
 
+    /// Returns `true` when the minimum possible block time (`min(idle, min_close) + min_consensus`)
+    /// is strictly below 1 second (`1_000ms`).
+    #[must_use]
+    pub const fn is_subsecond(&self) -> bool {
+        (if self.ledger_idle_interval_ms < self.ledger_min_close_ms {
+            self.ledger_idle_interval_ms
+        } else {
+            self.ledger_min_close_ms
+        })
+        .saturating_add(self.ledger_min_consensus_ms)
+            < 1_000
+    }
+
     /// Validates internal ordering and sub-second consistency invariants.
     pub fn validate(&self) -> Result<(), String> {
         if self.ledger_max_consensus_ms < self.ledger_min_consensus_ms {
@@ -220,11 +233,7 @@ impl ConsensusParms {
                 ));
             }
         }
-        let min_block_ms = self
-            .ledger_idle_interval_ms
-            .min(self.ledger_min_close_ms)
-            .saturating_add(self.ledger_min_consensus_ms);
-        if min_block_ms < 1_000 {
+        if self.is_subsecond() {
             if self.enforce_resolution_idle_floor {
                 return Err(
                     "sub-second consensus timing requires `enforce_resolution_idle_floor = false`"
@@ -376,5 +385,27 @@ mod tests {
         assert_eq!(participants_needed(5, 75), 4);
         assert_eq!(participants_needed(4, 75), 3);
         assert_eq!(participants_needed(10, 75), 7);
+    }
+
+    #[test]
+    fn is_subsecond_uses_min_open_plus_consensus() {
+        let mut p = ConsensusParms::rippled_modern();
+        assert!(!p.is_subsecond());
+
+        // Fast min_close alone is NOT sub-second when min_consensus keeps total >= 1_000ms.
+        p.ledger_min_close_ms = 500;
+        p.ledger_idle_interval_ms = 15_000;
+        p.ledger_min_consensus_ms = 500;
+        assert!(!p.is_subsecond());
+
+        // Strictly below 1_000ms via min_close + min_consensus.
+        p.ledger_min_consensus_ms = 499;
+        assert!(p.is_subsecond());
+
+        // Strictly below 1_000ms via idle_interval + min_consensus even when min_close >= 1_000ms.
+        p.ledger_min_close_ms = 2_000;
+        p.ledger_idle_interval_ms = 300;
+        p.ledger_min_consensus_ms = 500;
+        assert!(p.is_subsecond());
     }
 }

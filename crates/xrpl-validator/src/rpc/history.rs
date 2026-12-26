@@ -1722,18 +1722,95 @@ fn sle_raw_entry_type(raw: &[u8]) -> Result<Option<u16>, RpcError> {
     Ok(sle.get_u16(&sf::LEDGER_ENTRY_TYPE))
 }
 
+/// Maximum concurrent `ledger_data` cold state-leaf scans across both fast-path and
+/// `NodeCommand::LedgerData` RPC handlers (bounds random-marker disk pread amplification).
+pub(crate) const MAX_CONCURRENT_LEDGER_DATA_SCANS: usize = 8;
+
+/// Soft response payload budget per `ledger_data` page (`8 MiB`) to bound per-request
+/// JSON allocation when large SLEs are returned. Always emits at least one matching entry
+/// so pagination makes forward progress.
+const MAX_LEDGER_DATA_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+struct LedgerDataScanGate {
+    in_flight: std::sync::atomic::AtomicUsize,
+}
+
+impl LedgerDataScanGate {
+    const fn new() -> Self {
+        Self {
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn try_acquire(&self, max_concurrent: usize) -> Result<LedgerDataScanPermit<'_>, RpcError> {
+        use std::sync::atomic::Ordering;
+        let mut current = self.in_flight.load(Ordering::Acquire);
+        loop {
+            if current >= max_concurrent {
+                return Err(RpcError::too_busy(
+                    "ledger_data scan concurrency limit reached; try again shortly.",
+                ));
+            }
+            match self.in_flight.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(LedgerDataScanPermit(self)),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+/// RAII concurrency permit for `ledger_data` cold state scans.
+pub(crate) struct LedgerDataScanPermit<'a>(&'a LedgerDataScanGate);
+
+impl Drop for LedgerDataScanPermit<'_> {
+    fn drop(&mut self) {
+        self.0
+            .in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn ledger_data_scan_gate() -> &'static LedgerDataScanGate {
+    static GATE: LedgerDataScanGate = LedgerDataScanGate::new();
+    &GATE
+}
+
+/// Acquires a non-blocking `ledger_data` scan permit or returns `tooBusy` (HTTP 503).
+pub(crate) fn try_acquire_ledger_data_scan_permit(
+) -> Result<LedgerDataScanPermit<'static>, RpcError> {
+    ledger_data_scan_gate().try_acquire(MAX_CONCURRENT_LEDGER_DATA_SCANS)
+}
+
 fn ledger_data_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, ReadErr> {
     let (binary, lim, marker, type_filter) = parse_ledger_data_params(params)?;
     let (items, has_more) = state.iter_leaves_after(marker.as_ref().map(|m| &m.0), lim)?;
     let mut result_state = Vec::with_capacity(items.len());
     let mut last = None;
+    let mut approx_bytes: usize = 0;
+    let mut truncated = false;
     for (key, raw) in items {
         let index = hex::encode_upper(key);
-        last = Some(index.clone());
         if let Some(expected_type) = type_filter {
             if sle_raw_entry_type(&raw)? != Some(expected_type.as_u16()) {
+                last = Some(index);
                 continue;
             }
+        }
+        let entry_bytes = if binary {
+            raw.len().saturating_mul(2).saturating_add(128)
+        } else {
+            raw.len().saturating_mul(4).saturating_add(256)
+        };
+        if !result_state.is_empty()
+            && approx_bytes.saturating_add(entry_bytes) > MAX_LEDGER_DATA_RESPONSE_BYTES
+        {
+            truncated = true;
+            break;
         }
         let entry = if binary {
             json!({"index": index, "data": hex::encode_upper(&raw)})
@@ -1743,6 +1820,8 @@ fn ledger_data_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, Re
             entry["index"] = json!(index);
             entry
         };
+        approx_bytes = approx_bytes.saturating_add(entry_bytes);
+        last = Some(index);
         result_state.push(entry);
     }
     let header = state.header();
@@ -1771,7 +1850,7 @@ fn ledger_data_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, Re
             })
         };
     }
-    if has_more {
+    if (has_more || truncated) && last.is_some() {
         result["marker"] = json!(last);
     }
     Ok(result)
@@ -2335,7 +2414,31 @@ fn insert_ledger_id_fields<S: StateRead>(res: &mut Value, state: &S) {
 // Public entry points (LedgerSnapshot, StateSnapshot, and pure-RAM cached)
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
+fn ledger_data_with_gate(
+    snapshot: &LedgerSnapshot,
+    params: &Value,
+    gate: &LedgerDataScanGate,
+    max_concurrent: usize,
+) -> Result<Value, RpcError> {
+    let _permit = gate.try_acquire(max_concurrent)?;
+    ledger_data_with_permit(snapshot, params)
+}
+
+#[cfg(test)]
 pub(crate) fn ledger_data(snapshot: &LedgerSnapshot, params: &Value) -> Result<Value, RpcError> {
+    ledger_data_with_gate(
+        snapshot,
+        params,
+        ledger_data_scan_gate(),
+        MAX_CONCURRENT_LEDGER_DATA_SCANS,
+    )
+}
+
+pub(crate) fn ledger_data_with_permit(
+    snapshot: &LedgerSnapshot,
+    params: &Value,
+) -> Result<Value, RpcError> {
     unwrap_no_miss(ledger_data_read(snapshot, params))
 }
 
@@ -2481,6 +2584,16 @@ pub(crate) fn ledger_data_from_snapshot(
     validated: bool,
     params: &Value,
 ) -> Result<Value, RpcError> {
+    let _permit = try_acquire_ledger_data_scan_permit()?;
+    ledger_data_from_snapshot_with_permit(header, snap, validated, params)
+}
+
+pub(crate) fn ledger_data_from_snapshot_with_permit(
+    header: &LedgerHeader,
+    snap: &StateSnapshot,
+    validated: bool,
+    params: &Value,
+) -> Result<Value, RpcError> {
     unwrap_no_miss(ledger_data_read(
         &SnapshotView(header, snap, validated),
         params,
@@ -2522,6 +2635,25 @@ pub(crate) fn account_lines_from_snapshot(
     validated: bool,
     params: &Value,
 ) -> Result<Value, RpcError> {
+    account_lines_from_snapshot_with_permit(
+        header,
+        snap,
+        validated,
+        params,
+        crate::rpc::niche::try_acquire_gateway_scan_permit,
+    )
+}
+
+fn account_lines_from_snapshot_with_permit<P, F>(
+    header: &LedgerHeader,
+    snap: &StateSnapshot,
+    validated: bool,
+    params: &Value,
+    try_acquire_permit: F,
+) -> Result<Value, RpcError>
+where
+    F: FnOnce() -> Result<P, RpcError>,
+{
     let account = parse_account(params.get("account"), "account")?;
     let acct_key = Keylet::account(&account).key.0;
     let Some(acct_loc) = snap.find_loc(&acct_key) else {
@@ -2556,6 +2688,7 @@ pub(crate) fn account_lines_from_snapshot(
         None => (0u64, None),
     };
     let max_scan = lim.clamp(200, 400);
+    let _scan_permit = try_acquire_permit()?;
     let pool = crate::rpc::niche::gateway_scan_pool()?;
 
     // Phase 1: Collect up to `max_scan` candidate keys from owner-directory pages using
@@ -3479,5 +3612,93 @@ mod parity_tests {
         let objs = res["account_objects"].as_array().unwrap();
         assert_eq!(objs.len(), 1);
         assert_eq!(objs[0]["index"], hex::encode_upper(own_page.as_bytes()));
+    }
+
+    #[test]
+    fn ledger_data_scan_gate_rejects_when_saturated() {
+        let snap = LedgerSnapshot {
+            header: LedgerHeader {
+                ledger_seq: 10,
+                validated: true,
+                ..LedgerHeader::default()
+            },
+            state_map: SHAMap::new(SHAMapKind::State),
+            tx_map: SHAMap::new(SHAMapKind::TransactionWithMeta),
+        };
+        let gate = LedgerDataScanGate::new();
+        let mut permits = Vec::new();
+        while let Ok(p) = gate.try_acquire(MAX_CONCURRENT_LEDGER_DATA_SCANS) {
+            permits.push(p);
+        }
+        assert_eq!(permits.len(), MAX_CONCURRENT_LEDGER_DATA_SCANS);
+        let err = ledger_data_with_gate(
+            &snap,
+            &json!({"binary": true, "limit": 2048}),
+            &gate,
+            MAX_CONCURRENT_LEDGER_DATA_SCANS,
+        )
+        .unwrap_err();
+        assert_eq!(err.error, "tooBusy");
+        assert_eq!(err.code, Some(9));
+
+        drop(permits);
+        let ok = ledger_data_with_gate(
+            &snap,
+            &json!({"binary": true, "limit": 10}),
+            &gate,
+            MAX_CONCURRENT_LEDGER_DATA_SCANS,
+        )
+        .unwrap();
+        assert_eq!(ok["status"], "success");
+    }
+
+    #[test]
+    fn account_lines_from_snapshot_acquires_gateway_scan_gate() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrpl-acct-lines-gate-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = crate::config::ValidatorConfig::default_for_standalone();
+        cfg.database_path = dir.clone();
+        cfg.resolved_node_db_path = dir.join("nudb");
+        let mgr = crate::ledger_store::LedgerManager::open_or_init(&cfg).unwrap();
+        let (header, snap) = mgr.validated_state_snapshot().expect("bonneville snapshot");
+
+        // Use a local gate so saturating permits cannot cause spurious `tooBusy`
+        // failures in parallel tests sharing the process-wide gateway scan gate.
+        let local_gate = LedgerDataScanGate::new();
+        let permit = local_gate.try_acquire(1).unwrap();
+
+        let err = account_lines_from_snapshot_with_permit(
+            &header,
+            &snap,
+            true,
+            &json!({
+                "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+                "limit": 200,
+            }),
+            || local_gate.try_acquire(1),
+        )
+        .unwrap_err();
+        assert_eq!(err.error, "tooBusy");
+        assert_eq!(err.code, Some(9));
+
+        drop(permit);
+        let ok = account_lines_from_snapshot_with_permit(
+            &header,
+            &snap,
+            true,
+            &json!({
+                "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+                "limit": 200,
+            }),
+            || local_gate.try_acquire(1),
+        )
+        .unwrap();
+        assert_eq!(ok["status"], "success");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

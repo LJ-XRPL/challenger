@@ -1,13 +1,14 @@
 # Replace with your domain for automatic Let's Encrypt HTTPS + WSS.
 # Security note: if Caddy is exposed directly to the internet (NOT behind Cloudflare),
-# strip any client-supplied CF-Connecting-IP and overwrite it with the real {remote_host}
+# overwrite any client-supplied CF-Connecting-IP with the real {remote_host}
 # so xrpl-light-relay's --trust-cf-headers cannot be spoofed by untrusted clients.
+# (Do not add `header_up -CF-Connecting-IP`: Caddy applies header deletes after sets,
+# which would strip the overwritten header before it reaches xrpl-light-relay.)
 relay.example.com {
     encode zstd gzip
     @metrics path /metrics
     respond @metrics 404
     reverse_proxy 127.0.0.1:8080 {
-        header_up -CF-Connecting-IP
         header_up CF-Connecting-IP {remote_host}
         header_up X-Forwarded-For {remote_host}
     }

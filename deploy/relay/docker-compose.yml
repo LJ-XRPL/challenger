@@ -39,7 +39,9 @@ services:
       - "${MAX_CLIENTS:-15000}"
       - "--max-proofs-per-min"
       - "${MAX_PROOFS_PER_MIN:-120}"
-      # Operators behind Cloudflare Tunnel may opt in by adding "--trust-cf-headers".
+      # Loopback-only binding assumes a local reverse proxy (Caddy/Cloudflare Tunnel) that overwrites CF-Connecting-IP.
+      # Proxies that do not set CF-Connecting-IP (e.g. Tailscale Serve) share a single per-IP bucket.
+      - "--trust-cf-headers"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
       interval: 30s

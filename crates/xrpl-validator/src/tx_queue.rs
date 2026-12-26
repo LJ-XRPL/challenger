@@ -1,7 +1,7 @@
 //! Local fee admission and bounded transaction queue. Consensus replay is not fee-scaled.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use xrpl_codec::{deserialize, sf, STAmount, STObject};
 use xrpl_consensus::SeqProxy;
@@ -13,6 +13,14 @@ use crate::config::TransactionQueueConfig;
 const BASE_LEVEL: u128 = 256;
 const MIN_CAPACITY: usize = 1024;
 const RETRIES: u8 = 6;
+/// Hard entry cap for `TxQueue` on Mainnet.
+pub(crate) const MAINNET_MAX_QUEUE_ENTRIES: usize = 16_384;
+/// Hard entry cap for `TxQueue` in sub-second high-TPS mode.
+pub(crate) const SUBSECOND_MAX_QUEUE_ENTRIES: usize = 32_768;
+/// Hard raw-byte cap for `TxQueue` on Mainnet (16 MiB).
+pub(crate) const MAINNET_MAX_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+/// Hard raw-byte cap for `TxQueue` in sub-second high-TPS mode (64 MiB).
+pub(crate) const SUBSECOND_MAX_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(crate) struct QueuedTx {
@@ -40,9 +48,17 @@ pub(crate) struct FeeQueueMetrics {
 
 pub(crate) struct TxQueue {
     txs: BTreeMap<Hash256, QueuedTx>,
+    by_identity: BTreeMap<(AccountId, SeqProxy), Hash256>,
+    acct_seqs: BTreeMap<AccountId, BTreeMap<u32, Hash256>>,
+    eligible_tails: BTreeSet<(u128, Hash256)>,
+    eligible_heads: BTreeSet<(u128, Reverse<Hash256>)>,
+    per_account: BTreeMap<AccountId, usize>,
+    total_bytes: usize,
     target: usize,
     floor: usize,
     target_cap: usize,
+    max_entries: usize,
+    max_bytes: usize,
     min_escalation: u128,
     max_per_account: usize,
     ledgers_in_queue: usize,
@@ -52,21 +68,43 @@ pub(crate) struct TxQueue {
 impl TxQueue {
     #[allow(dead_code)]
     pub(crate) fn new(standalone: bool) -> Self {
-        Self::with_config(standalone, &TransactionQueueConfig::default())
+        Self::with_config_and_mode(standalone, &TransactionQueueConfig::default(), false)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn with_config(standalone: bool, cfg: &TransactionQueueConfig) -> Self {
+        Self::with_config_and_mode(standalone, cfg, false)
+    }
+
+    pub(crate) fn with_config_and_mode(
+        standalone: bool,
+        cfg: &TransactionQueueConfig,
+        is_subsecond: bool,
+    ) -> Self {
         let floor = if standalone {
             cfg.minimum_txn_in_ledger_standalone.max(1)
         } else {
             cfg.minimum_txn_in_ledger.max(1)
         };
         let min_escalation = BASE_LEVEL.saturating_mul(cfg.minimum_escalation_multiplier.max(1));
+        let (max_entries, max_bytes) = if is_subsecond {
+            (SUBSECOND_MAX_QUEUE_ENTRIES, SUBSECOND_MAX_QUEUE_BYTES)
+        } else {
+            (MAINNET_MAX_QUEUE_ENTRIES, MAINNET_MAX_QUEUE_BYTES)
+        };
         Self {
             txs: BTreeMap::new(),
+            by_identity: BTreeMap::new(),
+            acct_seqs: BTreeMap::new(),
+            eligible_tails: BTreeSet::new(),
+            eligible_heads: BTreeSet::new(),
+            per_account: BTreeMap::new(),
+            total_bytes: 0,
             target: floor,
             floor,
             target_cap: cfg.target_txn_in_ledger,
+            max_entries,
+            max_bytes,
             min_escalation,
             max_per_account: cfg.maximum_txn_per_account.max(1),
             ledgers_in_queue: cfg.ledgers_in_queue.max(1),
@@ -74,13 +112,117 @@ impl TxQueue {
         }
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.txs.is_empty()
+    }
+
     fn capacity(&self) -> usize {
         self.target
             .saturating_mul(self.ledgers_in_queue)
             .max(MIN_CAPACITY)
+            .min(self.max_entries)
     }
 
-    pub(crate) fn update_from_closed_ledger(&mut self, count: usize, mut fee_levels: Vec<u128>) {
+    fn insert_indexed(&mut self, id: Hash256, item: QueuedTx) {
+        if self.txs.contains_key(&id) {
+            let _ = self.remove_indexed(&id);
+        }
+        if let Some(old_id) = self.by_identity.get(&item.identity).copied() {
+            if old_id != id {
+                let _ = self.remove_indexed(&old_id);
+            }
+        }
+        let identity = item.identity;
+        let level = item.level;
+        let raw_len = item.raw.len();
+        self.txs.insert(id, item);
+        self.by_identity.insert(identity, id);
+        *self.per_account.entry(identity.0).or_insert(0) += 1;
+        self.total_bytes = self.total_bytes.saturating_add(raw_len);
+        if identity.1.is_ticket {
+            self.eligible_tails.insert((level, id));
+            self.eligible_heads.insert((level, Reverse(id)));
+        } else {
+            let seq = identity.1.value;
+            let seqs = self.acct_seqs.entry(identity.0).or_default();
+            let old_head = seqs.first_key_value().map(|(&s, &h)| (s, h));
+            let old_tail = seqs.last_key_value().map(|(&s, &t)| (s, t));
+            seqs.insert(seq, id);
+            if old_head.is_none_or(|(s, _)| seq < s) {
+                if let Some((_, old_h)) = old_head {
+                    if let Some(old_tx) = self.txs.get(&old_h) {
+                        self.eligible_heads.remove(&(old_tx.level, Reverse(old_h)));
+                    }
+                }
+                self.eligible_heads.insert((level, Reverse(id)));
+            }
+            if old_tail.is_none_or(|(s, _)| seq > s) {
+                if let Some((_, old_t)) = old_tail {
+                    if let Some(old_tx) = self.txs.get(&old_t) {
+                        self.eligible_tails.remove(&(old_tx.level, old_t));
+                    }
+                }
+                self.eligible_tails.insert((level, id));
+            }
+        }
+    }
+
+    fn remove_indexed(&mut self, id: &Hash256) -> Option<QueuedTx> {
+        let removed = self.txs.remove(id)?;
+        if self.by_identity.get(&removed.identity) == Some(id) {
+            self.by_identity.remove(&removed.identity);
+        }
+        if let Some(cnt) = self.per_account.get_mut(&removed.identity.0) {
+            if *cnt <= 1 {
+                self.per_account.remove(&removed.identity.0);
+            } else {
+                *cnt -= 1;
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_sub(removed.raw.len());
+        self.eligible_tails.remove(&(removed.level, *id));
+        self.eligible_heads.remove(&(removed.level, Reverse(*id)));
+        if !removed.identity.1.is_ticket {
+            let acct = removed.identity.0;
+            let seq = removed.identity.1.value;
+            let mut remove_acct = false;
+            if let Some(seqs) = self.acct_seqs.get_mut(&acct) {
+                if seqs.get(&seq) == Some(id) {
+                    seqs.remove(&seq);
+                }
+                if seqs.is_empty() {
+                    remove_acct = true;
+                } else {
+                    if let Some((_, &head_id)) = seqs.first_key_value() {
+                        if let Some(head_tx) = self.txs.get(&head_id) {
+                            self.eligible_heads
+                                .insert((head_tx.level, Reverse(head_id)));
+                        }
+                    }
+                    if let Some((_, &tail_id)) = seqs.last_key_value() {
+                        if let Some(tail_tx) = self.txs.get(&tail_id) {
+                            self.eligible_tails.insert((tail_tx.level, tail_id));
+                        }
+                    }
+                }
+            }
+            if remove_acct {
+                self.acct_seqs.remove(&acct);
+            }
+        }
+        Some(removed)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn update_from_closed_ledger(&mut self, count: usize, fee_levels: Vec<u128>) {
+        let _ = self.update_from_closed_ledger_with_evicted(count, fee_levels);
+    }
+
+    pub(crate) fn update_from_closed_ledger_with_evicted(
+        &mut self,
+        count: usize,
+        mut fee_levels: Vec<u128>,
+    ) -> Vec<Hash256> {
         let mut next = count.max(self.floor);
         if self.target_cap > 0 {
             next = next.min(self.target_cap.max(self.floor));
@@ -93,46 +235,18 @@ impl TxQueue {
             self.median_level = fee_levels[fee_levels.len() / 2].max(self.min_escalation);
         }
         let cap = self.capacity();
-        if self.txs.len() > cap {
-            // Evict in O(n log n) while respecting per-account sequence dependencies
-            // (matching rippled TxQ.cpp:762-773): only an account's highest-sequence
-            // tail (or independent ticket transactions) is eligible for eviction so
-            // shrinking never orphans higher-sequence successors.
-            let mut per_account_seqs: BTreeMap<AccountId, Vec<(u32, u128, Hash256)>> =
-                BTreeMap::new();
-            let mut heap: BinaryHeap<Reverse<(u128, Hash256, Option<AccountId>)>> =
-                BinaryHeap::new();
-            for (&id, q) in &self.txs {
-                if q.identity.1.is_ticket {
-                    heap.push(Reverse((q.level, id, None)));
-                } else {
-                    per_account_seqs.entry(q.identity.0).or_default().push((
-                        q.identity.1.value,
-                        q.level,
-                        id,
-                    ));
-                }
-            }
-            for (acct, chain) in &mut per_account_seqs {
-                chain.sort_unstable_by_key(|&(seq, _, _)| seq);
-                if let Some((_, level, id)) = chain.pop() {
-                    heap.push(Reverse((level, id, Some(*acct))));
-                }
-            }
-            while self.txs.len() > cap {
-                let Some(Reverse((_, id, acct_opt))) = heap.pop() else {
-                    break;
-                };
-                self.txs.remove(&id);
-                if let Some(acct) = acct_opt {
-                    if let Some(chain) = per_account_seqs.get_mut(&acct) {
-                        if let Some((_, level, next_id)) = chain.pop() {
-                            heap.push(Reverse((level, next_id, Some(acct))));
-                        }
-                    }
-                }
+        let mut evicted = Vec::new();
+        // Evict only eligible tails (highest-sequence tx per account or independent tickets)
+        // so shrinking never orphans higher-sequence successors.
+        while self.txs.len() > cap || self.total_bytes > self.max_bytes {
+            let Some(&(_, id)) = self.eligible_tails.first() else {
+                break;
+            };
+            if self.remove_indexed(&id).is_some() {
+                evicted.push(id);
             }
         }
+        evicted
     }
 
     /// Computes live `rippled`-compatible `fee` RPC metrics for the current open ledger.
@@ -218,6 +332,7 @@ impl TxQueue {
         Some((account, sequence))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn enqueue(
         &mut self,
         view: &OpenView,
@@ -225,51 +340,142 @@ impl TxQueue {
         tx: &STObject,
         raw: Vec<u8>,
     ) -> TER {
+        self.enqueue_with_evicted(view, id, tx, raw).0
+    }
+
+    pub(crate) fn enqueue_with_evicted(
+        &mut self,
+        view: &OpenView,
+        id: Hash256,
+        tx: &STObject,
+        raw: Vec<u8>,
+    ) -> (TER, Vec<Hash256>) {
         if self.txs.contains_key(&id) {
-            return TER::TerQueued;
+            return (TER::TerQueued, Vec::new());
         }
         let Some((identity, level)) = Self::identity(tx).zip(Self::fee_level(view, tx)) else {
-            return TER::TelCanNotQueue;
+            return (TER::TelCanNotQueue, Vec::new());
         };
         if tx
             .get_u32(&sf::LAST_LEDGER_SEQUENCE)
             .is_some_and(|seq| seq <= view.seq())
         {
-            return TER::TelCanNotQueue;
+            return (TER::TelCanNotQueue, Vec::new());
         }
-        let mut replaced = false;
-        if let Some((&old_id, old)) = self.txs.iter().find(|(_, old)| old.identity == identity) {
+        let new_len = raw.len();
+        if new_len > self.max_bytes {
+            return (TER::TelCanNotQueueFull, Vec::new());
+        }
+        let replaced_id = self.by_identity.get(&identity).copied();
+        let replaced_len = if let Some(old_id) = replaced_id {
+            let old = &self.txs[&old_id];
             if level <= old.level.saturating_mul(125) / 100 {
-                return TER::TelCanNotQueueFee;
+                return (TER::TelCanNotQueueFee, Vec::new());
             }
-            self.txs.remove(&old_id);
-            replaced = true;
-        }
-        if !replaced {
-            let acct_count = self
-                .txs
-                .values()
-                .filter(|old| old.identity.0 == identity.0)
-                .count();
+            old.raw.len()
+        } else {
+            let acct_count = self.per_account.get(&identity.0).copied().unwrap_or(0);
             if acct_count >= self.max_per_account {
-                return TER::TelCanNotQueueFull;
+                return (TER::TelCanNotQueueFull, Vec::new());
             }
+            0
+        };
+
+        let single_tx_cap = if self.max_bytes >= SUBSECOND_MAX_QUEUE_BYTES {
+            64 * 1024
+        } else {
+            16 * 1024
         }
-        if self.txs.len() >= self.capacity() {
-            let Some((min_id, min_level)) = self
-                .txs
-                .iter()
-                .min_by_key(|(&h, q)| (q.level, h))
-                .map(|(&h, q)| (h, q.level))
-            else {
-                return TER::TelCanNotQueueFull;
+        .min(self.max_bytes);
+        if new_len > single_tx_cap {
+            return (TER::TelCanNotQueue, Vec::new());
+        }
+
+        let cap = self.capacity();
+        let mut projected_len = if replaced_id.is_some() {
+            self.txs.len()
+        } else {
+            self.txs.len() + 1
+        };
+        let mut projected_bytes = self
+            .total_bytes
+            .saturating_sub(replaced_len)
+            .saturating_add(new_len);
+
+        // Plan tail-only evictions before mutating so a failed entry/byte budget check never
+        // partially evicts existing entries, and never orphans a higher-sequence successor.
+        let mut to_evict: Vec<Hash256> = Vec::new();
+        if projected_len > cap || projected_bytes > self.max_bytes {
+            let is_protected = |cand_id: Hash256, cand: &QueuedTx| -> bool {
+                if Some(cand_id) == replaced_id {
+                    return true;
+                }
+                !identity.1.is_ticket
+                    && !cand.identity.1.is_ticket
+                    && cand.identity.0 == identity.0
+                    && cand.identity.1.value < identity.1.value
             };
-            if level <= min_level.saturating_mul(125) / 100 {
-                return TER::TelCanNotQueueFull;
+
+            let mut base_iter = self.eligible_tails.iter().copied().peekable();
+            let mut exposed: BinaryHeap<Reverse<(u128, Hash256)>> = BinaryHeap::new();
+            let mut victim_levels: u128 = 0;
+
+            while projected_len > cap || projected_bytes > self.max_bytes {
+                let next_cand = match (base_iter.peek().copied(), exposed.peek().copied()) {
+                    (Some(b), Some(Reverse(e))) => {
+                        if b <= e {
+                            base_iter.next()
+                        } else {
+                            exposed.pop().map(|Reverse(x)| x)
+                        }
+                    }
+                    (Some(_), None) => base_iter.next(),
+                    (None, Some(_)) => exposed.pop().map(|Reverse(x)| x),
+                    (None, None) => None,
+                };
+                let Some((cand_level, cand_id)) = next_cand else {
+                    break;
+                };
+                let cand = &self.txs[&cand_id];
+                if is_protected(cand_id, cand) {
+                    continue;
+                }
+                victim_levels = victim_levels.saturating_add(cand_level);
+                if level <= victim_levels.saturating_mul(125) / 100 {
+                    return (TER::TelCanNotQueueFull, Vec::new());
+                }
+                to_evict.push(cand_id);
+                projected_len = projected_len.saturating_sub(1);
+                projected_bytes = projected_bytes.saturating_sub(cand.raw.len());
+                if !cand.identity.1.is_ticket {
+                    if let Some(seqs) = self.acct_seqs.get(&cand.identity.0) {
+                        if let Some((_, &prev_id)) = seqs.range(..cand.identity.1.value).next_back()
+                        {
+                            let prev_tx = &self.txs[&prev_id];
+                            if !is_protected(prev_id, prev_tx) {
+                                exposed.push(Reverse((prev_tx.level, prev_id)));
+                            }
+                        }
+                    }
+                }
             }
-            self.txs.remove(&min_id);
+            if projected_len > cap || projected_bytes > self.max_bytes {
+                return (TER::TelCanNotQueueFull, Vec::new());
+            }
         }
-        self.txs.insert(
+
+        let mut evicted = Vec::with_capacity(to_evict.len() + usize::from(replaced_id.is_some()));
+        if let Some(old_id) = replaced_id {
+            if self.remove_indexed(&old_id).is_some() {
+                evicted.push(old_id);
+            }
+        }
+        for evict_id in to_evict {
+            if self.remove_indexed(&evict_id).is_some() {
+                evicted.push(evict_id);
+            }
+        }
+        self.insert_indexed(
             id,
             QueuedTx {
                 raw,
@@ -278,97 +484,65 @@ impl TxQueue {
                 level,
             },
         );
-        TER::TerQueued
+        (TER::TerQueued, evicted)
     }
 
     pub(crate) fn remove_applied(&mut self, tx: &STObject) {
         if let Some(identity) = Self::identity(tx) {
-            self.txs.retain(|_, old| old.identity != identity);
+            if let Some(id) = self.by_identity.get(&identity).copied() {
+                self.remove_indexed(&id);
+            }
         }
     }
 
+    /// Pops the single highest-fee eligible candidate (either a ticket or the lowest-sequence
+    /// queued transaction of an account) directly from the indexed queue in O(log n), leaving
+    /// all unattempted entries indexed in place.
+    pub(crate) fn pop_next_eligible(&mut self) -> Option<(Hash256, QueuedTx)> {
+        let &(_, Reverse(id)) = self.eligible_heads.last()?;
+        self.remove_indexed(&id).map(|item| (id, item))
+    }
+
+    /// Deserializes, checks `LastLedgerSequence`, and re-prices a single popped candidate.
+    pub(crate) fn decode_eligible(view: &OpenView, item: &mut QueuedTx) -> Option<STObject> {
+        let tx = deserialize(&item.raw).ok()?;
+        if tx
+            .get_u32(&sf::LAST_LEDGER_SEQUENCE)
+            .is_some_and(|seq| seq < view.seq())
+        {
+            return None;
+        }
+        item.level = Self::fee_level(view, &tx)?;
+        Some(tx)
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn drain(&mut self, view: &OpenView) -> Vec<(Hash256, QueuedTx, STObject)> {
-        let mut by_account: BTreeMap<AccountId, Vec<(Hash256, QueuedTx, STObject)>> =
-            BTreeMap::new();
-        let mut tickets: Vec<(Hash256, QueuedTx, STObject)> = Vec::new();
-        let mut total = 0usize;
-
-        for (id, mut item) in std::mem::take(&mut self.txs) {
-            let Ok(tx) = deserialize(&item.raw) else {
-                continue;
-            };
-            if tx
-                .get_u32(&sf::LAST_LEDGER_SEQUENCE)
-                .is_some_and(|seq| seq < view.seq())
-            {
-                continue;
-            }
-            let Some(level) = Self::fee_level(view, &tx) else {
-                continue;
-            };
-            item.level = level;
-            total += 1;
-            if item.identity.1.is_ticket {
-                tickets.push((id, item, tx));
-            } else {
-                by_account
-                    .entry(item.identity.0)
-                    .or_default()
-                    .push((id, item, tx));
-            }
-        }
-
-        // Preserve strict per-account ascending Sequence order while selecting the
-        // highest fee-level eligible transaction across accounts and tickets.
-        let mut acct_queues: Vec<std::vec::IntoIter<(Hash256, QueuedTx, STObject)>> =
-            Vec::with_capacity(by_account.len());
-        let mut heads: Vec<Option<(Hash256, QueuedTx, STObject)>> =
-            Vec::with_capacity(by_account.len() + tickets.len());
-        let mut heap: BinaryHeap<(u128, Reverse<Hash256>, usize)> =
-            BinaryHeap::with_capacity(by_account.len() + tickets.len());
-
-        for mut txs in by_account.into_values() {
-            txs.sort_unstable_by_key(|(id, item, _)| (item.identity.1.value, *id));
-            let mut iter = txs.into_iter();
-            if let Some(first) = iter.next() {
-                let slot = heads.len();
-                heap.push((first.1.level, Reverse(first.0), slot));
-                heads.push(Some(first));
-                acct_queues.push(iter);
-            }
-        }
-        let acct_slot_count = acct_queues.len();
-        for ticket in tickets {
-            let slot = heads.len();
-            heap.push((ticket.1.level, Reverse(ticket.0), slot));
-            heads.push(Some(ticket));
-        }
-
-        let mut ready = Vec::with_capacity(total);
-        while let Some((_, _, slot)) = heap.pop() {
-            if let Some(entry) = heads[slot].take() {
-                ready.push(entry);
-            }
-            if slot < acct_slot_count {
-                if let Some(next_entry) = acct_queues[slot].next() {
-                    heap.push((next_entry.1.level, Reverse(next_entry.0), slot));
-                    heads[slot] = Some(next_entry);
-                }
+        let mut ready = Vec::new();
+        while let Some((id, mut item)) = self.pop_next_eligible() {
+            if let Some(tx) = Self::decode_eligible(view, &mut item) {
+                ready.push((id, item, tx));
             }
         }
         ready
     }
 
     pub(crate) fn retry(&mut self, id: Hash256, mut tx: QueuedTx) {
-        if tx.ttl > 1 && (self.txs.len() < self.capacity() || self.txs.contains_key(&id)) {
+        if tx.ttl > 1
+            && (self.txs.contains_key(&id)
+                || (self.txs.len() < self.capacity()
+                    && self.total_bytes.saturating_add(tx.raw.len()) <= self.max_bytes))
+        {
             tx.ttl -= 1;
-            self.txs.insert(id, tx);
+            self.insert_indexed(id, tx);
         }
     }
 
     pub(crate) fn requeue_unattempted(&mut self, id: Hash256, tx: QueuedTx) {
-        if self.txs.len() < self.capacity() {
-            self.txs.insert(id, tx);
+        if self.txs.len() < self.capacity()
+            && self.total_bytes.saturating_add(tx.raw.len()) <= self.max_bytes
+        {
+            self.insert_indexed(id, tx);
         }
     }
 }
@@ -402,11 +576,12 @@ mod tests {
 
         let cap = q.capacity();
         let max_per_acct = q.max_per_account;
-        // Fill queue to capacity across distinct accounts (respecting max_per_account)
+        // Fill queue to capacity across distinct accounts (respecting max_per_account),
+        // placing the lowest-fee tx at account 0's highest sequence (eligible tail).
         for i in 0..cap {
             let acct = (i / max_per_acct) as u8;
             let seq = (i % max_per_acct) as u32 + 1;
-            let fee = if i == 0 { 100 } else { 200 };
+            let fee = if i == max_per_acct - 1 { 100 } else { 200 };
             let (id, obj, raw) = make_tx(acct, seq, fee);
             assert_eq!(q.enqueue(&view, id, &obj, raw), TER::TerQueued);
         }
@@ -432,7 +607,7 @@ mod tests {
         q.requeue_unattempted(id_a, item_a);
         assert_eq!(q.txs.get(&id_a).unwrap().ttl, orig_ttl);
 
-        let item_b = q.txs.remove(&id_a).unwrap();
+        let item_b = q.remove_indexed(&id_a).unwrap();
         q.retry(id_a, item_b);
         assert_eq!(q.txs.get(&id_a).unwrap().ttl, orig_ttl - 1);
     }
@@ -709,12 +884,12 @@ mod tests {
         // TTL expiration: starts at RETRIES (6); RETRIES - 1 retries decrement ttl down to 1 while keeping entry,
         // and the final retry at ttl == 1 drops the entry permanently.
         for expected_remaining in (1..RETRIES).rev() {
-            let item = q.txs.remove(&id).unwrap();
+            let item = q.remove_indexed(&id).unwrap();
             q.retry(id, item);
             let stored = q.txs.get(&id).expect("entry should remain while ttl > 1");
             assert_eq!(stored.ttl, expected_remaining);
         }
-        let last_item = q.txs.remove(&id).unwrap();
+        let last_item = q.remove_indexed(&id).unwrap();
         assert_eq!(last_item.ttl, 1);
         q.retry(id, last_item);
         assert!(
@@ -812,5 +987,132 @@ mod tests {
         q.retry(extra_id, extra_item);
         assert_eq!(q.txs.len(), MIN_CAPACITY);
         assert!(!q.txs.contains_key(&extra_id));
+    }
+
+    #[test]
+    fn enqueue_with_evicted_reports_replaced_and_evicted_ids() {
+        let view = OpenView::genesis(Rules::default(), FeeSettings::default(), false);
+        let mut q = TxQueue::new(false);
+        let cap = q.capacity();
+        let max_per_acct = q.max_per_account;
+
+        let (lowest_id, lowest_obj, lowest_raw) = make_tx(0xFD, 1, 100);
+        let (ter, evicted) = q.enqueue_with_evicted(&view, lowest_id, &lowest_obj, lowest_raw);
+        assert_eq!(ter, TER::TerQueued);
+        assert!(evicted.is_empty());
+
+        for i in 0..(cap - 1) {
+            let acct = (i / max_per_acct) as u8;
+            let seq = (i % max_per_acct) as u32 + 1;
+            let (id, obj, raw) = make_tx(acct, seq, 200);
+            let (t, ev) = q.enqueue_with_evicted(&view, id, &obj, raw);
+            assert_eq!(t, TER::TerQueued);
+            assert!(ev.is_empty());
+        }
+
+        // Capacity eviction returns the evicted lowest-fee tx ID.
+        let (hi_id, hi_obj, hi_raw) = make_tx(0xFE, 1, 500);
+        let (ter, evicted) = q.enqueue_with_evicted(&view, hi_id, &hi_obj, hi_raw);
+        assert_eq!(ter, TER::TerQueued);
+        assert_eq!(evicted, vec![lowest_id]);
+
+        // Same-(account, seq) fee-bump replacement returns the replaced tx ID.
+        let (rep_id, rep_obj, rep_raw) = make_tx(0xFE, 1, 1_000);
+        let (ter, evicted) = q.enqueue_with_evicted(&view, rep_id, &rep_obj, rep_raw);
+        assert_eq!(ter, TER::TerQueued);
+        assert_eq!(evicted, vec![hi_id]);
+    }
+
+    #[test]
+    fn lazy_drain_preserves_unpopped_entries_and_enforces_entry_and_byte_caps() {
+        let view = OpenView::genesis(Rules::default(), FeeSettings::default(), false);
+        let cfg = TransactionQueueConfig::default();
+
+        // 1. Absolute entry caps bound capacity() even for high-TPS closed ledger counts.
+        let mut mainnet_q = TxQueue::with_config_and_mode(false, &cfg, false);
+        mainnet_q.update_from_closed_ledger(3_500, vec![BASE_LEVEL]);
+        assert_eq!(mainnet_q.capacity(), MAINNET_MAX_QUEUE_ENTRIES);
+
+        let mut subsec_q = TxQueue::with_config_and_mode(false, &cfg, true);
+        subsec_q.update_from_closed_ledger(3_500, vec![BASE_LEVEL]);
+        assert_eq!(subsec_q.capacity(), SUBSECOND_MAX_QUEUE_ENTRIES);
+
+        // 2. Byte cap refuses entries that exceed max_bytes without losing existing entries.
+        let mut byte_q = TxQueue::new(false);
+        let (id1, obj1, raw1) = make_tx(1, 1, 500);
+        let one_len = raw1.len();
+        byte_q.max_bytes = one_len * 2;
+        assert_eq!(byte_q.enqueue(&view, id1, &obj1, raw1), TER::TerQueued);
+        let (id2, obj2, raw2) = make_tx(2, 1, 500);
+        assert_eq!(byte_q.enqueue(&view, id2, &obj2, raw2), TER::TerQueued);
+        // Same-fee 3rd tx cannot evict (not >125%) and exceeds max_bytes -> TelCanNotQueueFull.
+        let (id3, obj3, raw3) = make_tx(3, 1, 500);
+        assert_eq!(
+            byte_q.enqueue(&view, id3, &obj3, raw3),
+            TER::TelCanNotQueueFull
+        );
+        assert_eq!(byte_q.txs.len(), 2);
+        assert!(byte_q.txs.contains_key(&id1) && byte_q.txs.contains_key(&id2));
+
+        // 3. Incremental pop_next_eligible decodes only popped items and leaves remaining indexed in place with original TTL.
+        let mut q = TxQueue::new(false);
+        for i in 0..200usize {
+            let acct = (i / 5) as u8;
+            let seq = (i % 5) as u32 + 1;
+            let (id, obj, raw) = make_tx(acct, seq, 100 + i as u64);
+            assert_eq!(q.enqueue(&view, id, &obj, raw), TER::TerQueued);
+        }
+        let mut popped = 0usize;
+        while popped < 3 {
+            let (_, mut item) = q.pop_next_eligible().expect("next eligible");
+            assert!(TxQueue::decode_eligible(&view, &mut item).is_some());
+            popped += 1;
+        }
+        assert_eq!(q.txs.len(), 197);
+        assert!(q.txs.values().all(|item| item.ttl == RETRIES));
+
+        // 4. Tail-only admission eviction never orphans seq N+1 by evicting lower-fee seq N.
+        let mut tail_q = TxQueue::new(false);
+        let cap = tail_q.capacity();
+        let max_per = tail_q.max_per_account;
+        // Account 0 has seq 1 (fee=100, low!) and seq 2 (fee=500, high!).
+        // Seq 1 is NOT a tail, so it must NOT be evicted even though it has the lowest fee in the queue.
+        let (s1_id, s1_obj, s1_raw) = make_tx(0, 1, 100);
+        let (s2_id, s2_obj, s2_raw) = make_tx(0, 2, 500);
+        assert_eq!(
+            tail_q.enqueue(&view, s1_id, &s1_obj, s1_raw),
+            TER::TerQueued
+        );
+        assert_eq!(
+            tail_q.enqueue(&view, s2_id, &s2_obj, s2_raw),
+            TER::TerQueued
+        );
+        // Fill remaining slots with other accounts at fee=300 (tails).
+        let mut idx = 0usize;
+        while tail_q.txs.len() < cap {
+            let acct = ((idx / max_per) + 1) as u8;
+            let seq = (idx % max_per) as u32 + 1;
+            let (id, obj, raw) = make_tx(acct, seq, 300);
+            assert_eq!(tail_q.enqueue(&view, id, &obj, raw), TER::TerQueued);
+            idx += 1;
+        }
+        // Incoming fee=200 (> 125% of 100, but <= 125% of 300) MUST be rejected because
+        // seq 1 (fee=100) is not an eligible tail and all eligible tails have fee >= 300.
+        let (rej_id, rej_obj, rej_raw) = make_tx(0xFE, 1, 200);
+        assert_eq!(
+            tail_q.enqueue(&view, rej_id, &rej_obj, rej_raw),
+            TER::TelCanNotQueueFull
+        );
+        assert!(tail_q.txs.contains_key(&s1_id));
+        assert!(tail_q.txs.contains_key(&s2_id));
+        // Incoming fee=400 (> 125% of 300) evicts an eligible tail (fee=300), leaving s1 & s2 intact.
+        let (ok_id, ok_obj, ok_raw) = make_tx(0xFF, 1, 400);
+        assert_eq!(
+            tail_q.enqueue(&view, ok_id, &ok_obj, ok_raw),
+            TER::TerQueued
+        );
+        assert!(tail_q.txs.contains_key(&s1_id));
+        assert!(tail_q.txs.contains_key(&s2_id));
+        assert!(tail_q.txs.contains_key(&ok_id));
     }
 }

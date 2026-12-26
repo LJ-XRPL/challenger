@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use xrpl_crypto::{KeyType, NodePublicKey, Seed};
+use xrpl_crypto::{Hash256, KeyType, NodePublicKey, Seed};
 use xrpl_overlay::TransportMode;
 use xrpl_tx_engine::AMENDMENTS_96;
 
@@ -268,10 +268,60 @@ fn render_xrpld_cfg(
     out
 }
 
+/// Environment variable supplying the trusted `[bootstrap_ledger]` hash (recent validated
+/// Mainnet 64-hex ledger hash) required by `init --topology shielded-validator`.
+pub const BOOTSTRAP_LEDGER_ENV: &str = "XRPL_BOOTSTRAP_LEDGER";
+
+const MAINNET_VL_SITE: &str = "https://vl.ripple.com";
+const MAINNET_VL_KEY: &str = "ED2677ABFFD1B33AC6FBC3062B71F1E8397C1505E1C42C64D11AD1B28FF73F4734";
+
+fn resolve_shielded_bootstrap_ledger(
+    bootstrap_ledger: Option<&str>,
+) -> Result<String, ValidatorError> {
+    let raw = match bootstrap_ledger {
+        Some(value) => value.trim().to_owned(),
+        None => std::env::var(BOOTSTRAP_LEDGER_ENV)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ValidatorError::Config(format!(
+                    "{BOOTSTRAP_LEDGER_ENV} is required for `--topology shielded-validator`: \
+                     set it to a recent validated 64-hex XRPL Mainnet ledger hash"
+                ))
+            })?,
+    };
+    if raw.is_empty() {
+        return Err(ValidatorError::Config(format!(
+            "invalid {BOOTSTRAP_LEDGER_ENV} `` (expected non-zero 64-hex ledger hash)"
+        )));
+    }
+    let parsed = raw
+        .parse::<Hash256>()
+        .ok()
+        .filter(|h| !h.is_zero())
+        .ok_or_else(|| {
+            ValidatorError::Config(format!(
+                "invalid {BOOTSTRAP_LEDGER_ENV} `{raw}` (expected non-zero 64-hex ledger hash)"
+            ))
+        })?;
+    Ok(hex::encode_upper(parsed.as_bytes()))
+}
+
 /// Generates a production 3-node shielded-validator topology:
 /// `hub-1` (public stock), `hub-2` (public stock), and `validator-private` (`[peer_private] 1`,
 /// peering ONLY with `hub-1` and `hub-2`), plus `docker-compose.yml` and `ufw-hardening.sh`.
 fn init_shielded_validator_topology(args: &InitArgs) -> Result<InitSummary, ValidatorError> {
+    init_shielded_validator_with_bootstrap(args, None)
+}
+
+/// Generates the 3-node shielded-validator topology using an explicit `bootstrap_ledger` hash
+/// when `Some`, or falling back to [`BOOTSTRAP_LEDGER_ENV`] when `None`.
+pub(crate) fn init_shielded_validator_with_bootstrap(
+    args: &InitArgs,
+    bootstrap_ledger: Option<&str>,
+) -> Result<InitSummary, ValidatorError> {
+    let bootstrap_ledger = resolve_shielded_bootstrap_ledger(bootstrap_ledger)?;
     let roles = [
         (
             "hub-1",
@@ -306,7 +356,7 @@ fn init_shielded_validator_topology(args: &InitArgs) -> Result<InitSummary, Vali
                 cfg_path.display()
             )));
         }
-        fs::create_dir_all(dir.join("db/nudb"))?;
+        fs::create_dir_all(dir.join("db/bonneville"))?;
         let seed = Seed::random();
         let (pub_key, _) = seed.derive_node_keypair(KeyType::Secp256k1)?;
         let seed_b58 = seed.to_base58();
@@ -328,6 +378,10 @@ fn init_shielded_validator_topology(args: &InitArgs) -> Result<InitSummary, Vali
             "[node_db]\ntype=bonneville\npath=/data/db/bonneville\n"
         );
         let _ = writeln!(cfg, "[database_path]\n/data/db\n");
+        let _ = writeln!(cfg, "[network_id]\n0\n");
+        let _ = writeln!(cfg, "[bootstrap_ledger]\n{bootstrap_ledger}\n");
+        let _ = writeln!(cfg, "[validator_list_sites]\n{MAINNET_VL_SITE}\n");
+        let _ = writeln!(cfg, "[validator_list_keys]\n{MAINNET_VL_KEY}\n");
         let _ = writeln!(cfg, "[peer_tls]\ntls\n");
         if is_validator {
             let _ = writeln!(cfg, "[peer_private]\n1\n");
@@ -373,7 +427,7 @@ services:
     security_opt: [no-new-privileges:true]
     mem_limit: 4g
     pids_limit: 512
-    tmpfs: [/tmp]
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=64m"]
     logging:
       driver: json-file
       options:
@@ -399,7 +453,7 @@ services:
     security_opt: [no-new-privileges:true]
     mem_limit: 4g
     pids_limit: 512
-    tmpfs: [/tmp]
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=64m"]
     logging:
       driver: json-file
       options:
@@ -425,7 +479,7 @@ services:
     security_opt: [no-new-privileges:true]
     mem_limit: 4g
     pids_limit: 512
-    tmpfs: [/tmp]
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=64m"]
     logging:
       driver: json-file
       options:
@@ -518,6 +572,9 @@ fn write_owner_only(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> 
 mod tests {
     use super::*;
     use crate::config::{CliCommand, ValidatorConfig};
+
+    const TEST_BOOTSTRAP_LEDGER: &str =
+        "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
 
     fn temp_dir(name: &str) -> PathBuf {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -712,7 +769,8 @@ mod tests {
         let CliCommand::Init(args_s) = cmd_s else {
             panic!("expected Init");
         };
-        let summary_s = run_init(&args_s).unwrap();
+        let summary_s =
+            init_shielded_validator_with_bootstrap(&args_s, Some(TEST_BOOTSTRAP_LEDGER)).unwrap();
         assert_eq!(summary_s.nodes.len(), 3);
         let keys: std::collections::HashSet<_> =
             summary_s.nodes.iter().map(|n| n.public_key).collect();
@@ -755,7 +813,8 @@ mod tests {
         let CliCommand::Init(args) = cmd else {
             panic!("expected Init");
         };
-        let summary = run_init(&args).unwrap();
+        let summary =
+            init_shielded_validator_with_bootstrap(&args, Some(TEST_BOOTSTRAP_LEDGER)).unwrap();
         let compose = fs::read_to_string(dir.join("docker-compose.yml")).unwrap();
 
         assert!(!compose.contains(":latest"));
@@ -772,7 +831,7 @@ mod tests {
             "security_opt: [no-new-privileges:true]",
             "mem_limit: 4g",
             "pids_limit: 512",
-            "tmpfs: [/tmp]",
+            r#"tmpfs: ["/tmp:rw,noexec,nosuid,size=64m"]"#,
             "driver: json-file",
             r#"max-size: "50m""#,
             r#"max-file: "3""#,
@@ -783,6 +842,10 @@ mod tests {
                 "expected 3 occurrences of `{directive}` in docker-compose.yml"
             );
         }
+        assert!(
+            !compose.contains("tmpfs: [/tmp]"),
+            "bare executable/unbounded tmpfs: [/tmp] must not be emitted"
+        );
 
         // Dedicated admin bridge subnets isolate validator-private RPC from hubs and validator_internal.
         for snippet in [
@@ -841,6 +904,114 @@ mod tests {
                 )),
                 "RPC must not bind to 0.0.0.0 in {}",
                 node.config_path.display()
+            );
+        }
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shielded_validator_cold_start_and_restart_preserve_state() {
+        use crate::ledger_store::LedgerManager;
+
+        let dir = temp_dir("init_shielded_cold_start");
+        let cmd = CliCommand::parse_from([
+            "init",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--topology",
+            "shielded-validator",
+        ])
+        .unwrap();
+        let CliCommand::Init(args) = cmd else {
+            panic!("expected Init");
+        };
+        let summary =
+            init_shielded_validator_with_bootstrap(&args, Some(TEST_BOOTSTRAP_LEDGER)).unwrap();
+
+        let remap_for_host = |node_dir: &std::path::Path, cfg_path: &std::path::Path| -> String {
+            fs::read_to_string(cfg_path)
+                .unwrap()
+                .replace("/data", node_dir.to_str().unwrap())
+                .replace("validator-private ", "127.0.0.1 ")
+                .replace("hub-1 ", "127.0.0.1 ")
+                .replace("hub-2 ", "127.0.0.1 ")
+                .replace("r.ripple.com ", "127.0.0.1 ")
+                .replace("s1.ripple.com ", "127.0.0.1 ")
+        };
+
+        // 1) Cold start on empty DB: every generated node config must parse and open without crash-looping.
+        for node in &summary.nodes {
+            let raw = remap_for_host(&node.dir, &node.config_path);
+            let cfg = ValidatorConfig::from_ini_str(&raw, &node.dir).unwrap();
+            assert_eq!(cfg.network_id, Some(0));
+            assert!(
+                cfg.bootstrap_ledger.is_some(),
+                "shielded node {} must emit [bootstrap_ledger]",
+                node.dir.display()
+            );
+            assert!(
+                cfg.validator_list.is_some(),
+                "shielded node {} must emit [validator_list_sites]/[validator_list_keys]",
+                node.dir.display()
+            );
+            let mgr = LedgerManager::open_or_init(&cfg).unwrap_or_else(|e| {
+                panic!(
+                    "cold-start LedgerManager::open_or_init failed for {}: {e}",
+                    node.dir.display()
+                )
+            });
+            assert_eq!(mgr.lcl().0, 0);
+        }
+
+        // 2) Restart case: existing persisted ledger state must be preserved when reopening with [bootstrap_ledger].
+        let node = &summary.nodes[0];
+        let raw = remap_for_host(&node.dir, &node.config_path);
+        let mut seed_cfg = ValidatorConfig::from_ini_str(&raw, &node.dir).unwrap();
+        seed_cfg.bootstrap_ledger = None;
+        seed_cfg.start_fresh = true;
+        let (initial_seq, initial_hash) = {
+            let mgr = LedgerManager::open_or_init(&seed_cfg).unwrap();
+            mgr.lcl()
+        };
+        assert_eq!(initial_seq, 1);
+
+        let restart_cfg = ValidatorConfig::from_ini_str(&raw, &node.dir).unwrap();
+        assert!(!restart_cfg.start_fresh);
+        let reopened = LedgerManager::open_or_init(&restart_cfg).unwrap();
+        assert_eq!(reopened.lcl(), (initial_seq, initial_hash));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shielded_validator_requires_valid_non_zero_bootstrap_ledger() {
+        let dir = temp_dir("init_shielded_bootstrap_validation");
+        let cmd = CliCommand::parse_from([
+            "init",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--topology",
+            "shielded-validator",
+        ])
+        .unwrap();
+        let CliCommand::Init(args) = cmd else {
+            panic!("expected Init");
+        };
+
+        for bad in ["", "   ", "not-a-hex-hash", &"0".repeat(64)] {
+            let err = init_shielded_validator_with_bootstrap(&args, Some(bad)).unwrap_err();
+            assert!(
+                matches!(err, ValidatorError::Config(_)),
+                "expected Config error for `{bad}`, got {err:?}"
+            );
+        }
+
+        if std::env::var_os(BOOTSTRAP_LEDGER_ENV).is_none() {
+            let err = run_init(&args).unwrap_err();
+            assert!(
+                matches!(err, ValidatorError::Config(ref msg) if msg.contains(BOOTSTRAP_LEDGER_ENV)),
+                "expected missing {BOOTSTRAP_LEDGER_ENV} Config error, got {err:?}"
             );
         }
 

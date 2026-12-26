@@ -1,5 +1,8 @@
 //! On-loop JSON-RPC and [`NodeCommand`] handlers for [`NodeRuntime`].
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use serde_json::{json, Value};
 use xrpl_codec::{deserialize, sf, stobject_to_json, transaction_id};
 #[cfg(test)]
@@ -16,9 +19,10 @@ use crate::node::{tx_account_seq, NodeRuntime};
 enum ResolvedStateTarget {
     /// Lazy off-loop Bonneville `StateSnapshot` handle (no consensus-loop disk I/O or mutex lock).
     Bonneville(crate::ledger_store::DeferredBonnevilleSnapshot),
-    /// Shallow-cloned open ledger `OpenView` (Bonneville backing + dirty overlay).
+    /// Lazily-cached immutable open ledger `OpenView` snapshot (shared across concurrent
+    /// `"current"` reads in O(1) without per-request `OpenView::clone()` on the event loop).
     OpenView {
-        view: OpenView,
+        view: Arc<OpenView>,
         header: xrpl_shamap::LedgerHeader,
     },
     /// Legacy in-memory `LedgerSnapshot` (only used when `!uses_bonneville_only_state()`).
@@ -28,6 +32,39 @@ enum ResolvedStateTarget {
         validated: bool,
     },
 }
+
+#[derive(Clone, PartialEq, Eq)]
+struct OpenViewFingerprint {
+    node_public_key: [u8; 33],
+    ledger_seq: u32,
+    parent_hash: [u8; 32],
+    account_hash: [u8; 32],
+    close_time: u32,
+    parent_close_time: u32,
+    drops: u64,
+    tx_count: u32,
+    tx_root_hash: [u8; 32],
+    state_root_hash: [u8; 32],
+    fees: xrpl_tx_engine::FeeSettings,
+    is_open: bool,
+    is_externally_backed: bool,
+}
+
+struct CachedOpenViewEntry {
+    fingerprint: OpenViewFingerprint,
+    view: Arc<OpenView>,
+}
+
+const MAX_CACHED_NODE_OPEN_VIEWS: usize = 16;
+
+fn open_view_snapshot_cache() -> &'static Mutex<HashMap<usize, CachedOpenViewEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<usize, CachedOpenViewEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+static OPEN_VIEW_SNAPSHOT_CLONES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 const MAX_LEDGER_INLINE_TXS: usize = 4096;
 const MAX_LEDGER_INLINE_ACCOUNTS: usize = 2048;
@@ -217,12 +254,20 @@ impl NodeRuntime {
                 })));
             }
             NodeCommand::LedgerData { params, reply } => {
+                let scan_permit = match crate::rpc::history::try_acquire_ledger_data_scan_permit() {
+                    Ok(permit) => permit,
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                        return;
+                    }
+                };
                 match self.resolve_state_target(&params, "validated") {
                     Ok(ResolvedStateTarget::Bonneville(deferred)) => {
                         tokio::task::spawn_blocking(move || {
+                            let _permit = scan_permit;
                             let res = match deferred.resolve() {
                                 Some((header, snap, validated)) => {
-                                    crate::rpc::history::ledger_data_from_snapshot(
+                                    crate::rpc::history::ledger_data_from_snapshot_with_permit(
                                         &header, &snap, validated, &params,
                                     )
                                 }
@@ -247,8 +292,10 @@ impl NodeRuntime {
                             )));
                         } else {
                             tokio::task::spawn_blocking(move || {
-                                let _ =
-                                    reply.send(crate::rpc::history::ledger_data(&snap, &params));
+                                let _permit = scan_permit;
+                                let _ = reply.send(crate::rpc::history::ledger_data_with_permit(
+                                    &snap, &params,
+                                ));
                             });
                         }
                     }
@@ -544,11 +591,12 @@ impl NodeRuntime {
                             let _ = reply.send(result);
                         });
                     }
-                    Ok(ResolvedStateTarget::OpenView { mut view, header }) => {
+                    Ok(ResolvedStateTarget::OpenView { view, header }) => {
                         let network_id = self.cfg.network_id;
                         tokio::task::spawn_blocking(move || {
+                            let mut sim_view = (*view).clone();
                             let result = crate::rpc::simulate::simulate_on_view_with_permit(
-                                &mut view,
+                                &mut sim_view,
                                 &header,
                                 true,
                                 false,
@@ -1237,7 +1285,7 @@ impl NodeRuntime {
 
         if is_current {
             return Ok(ResolvedStateTarget::OpenView {
-                view: self.open_view.clone(),
+                view: self.cached_open_view_snapshot(),
                 header: self.open_view.header().clone(),
             });
         }
@@ -1256,6 +1304,55 @@ impl NodeRuntime {
             is_open,
             validated,
         })
+    }
+
+    fn cached_open_view_snapshot(&self) -> Arc<OpenView> {
+        let header = self.open_view.header();
+        let is_externally_backed = self.open_view.is_externally_backed();
+        let fingerprint = OpenViewFingerprint {
+            node_public_key: *self.cfg.node_public_key.as_bytes(),
+            ledger_seq: header.ledger_seq,
+            parent_hash: header.parent_hash,
+            account_hash: header.account_hash,
+            close_time: header.close_time,
+            parent_close_time: header.parent_close_time,
+            drops: header.drops,
+            tx_count: self.open_view.tx_count(),
+            tx_root_hash: self.open_view.tx_map().root_hash(),
+            state_root_hash: if is_externally_backed {
+                [0u8; 32]
+            } else {
+                self.open_view.state_map().root_hash()
+            },
+            fees: *self.open_view.fees(),
+            is_open: self.open_view.is_open(),
+            is_externally_backed,
+        };
+        let key = std::ptr::from_ref(self) as usize;
+        let cache = open_view_snapshot_cache();
+        if let Ok(guard) = cache.lock() {
+            if let Some(entry) = guard.get(&key) {
+                if entry.fingerprint == fingerprint {
+                    return Arc::clone(&entry.view);
+                }
+            }
+        }
+        #[cfg(test)]
+        OPEN_VIEW_SNAPSHOT_CLONES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let snap = Arc::new(self.open_view.clone());
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= MAX_CACHED_NODE_OPEN_VIEWS && !guard.contains_key(&key) {
+                guard.clear();
+            }
+            guard.insert(
+                key,
+                CachedOpenViewEntry {
+                    fingerprint,
+                    view: Arc::clone(&snap),
+                },
+            );
+        }
+        snap
     }
 
     fn resolve_target_ledger(
@@ -2174,7 +2271,9 @@ impl NodeRuntime {
             self.seen_txs.insert(tx_id);
             self.remove_held_tx(&tx_id);
             let (acct, seq_proxy) = tx_account_seq(&tx_obj);
-            self.insert_deferred_tx(tx_id, raw_tx.clone(), acct, seq_proxy);
+            if self.insert_deferred_tx(tx_id, raw_tx.clone(), acct, seq_proxy) {
+                self.emit_proposed_tx_event(tx_id, &tx_obj, acct, apply_res.ter.token());
+            }
             if admit_current_round {
                 let _ = self.engine.submit_open_tx(raw_tx.clone());
             }
@@ -2324,7 +2423,9 @@ impl NodeRuntime {
                 self.remove_held_tx(&tx_id);
                 self.ledger_mgr.cache_tx_leaf(tx_id, &raw_tx);
                 let (acct, seq_proxy) = tx_account_seq(&tx_obj);
-                self.insert_deferred_tx(tx_id, raw_tx.clone(), acct, seq_proxy);
+                if self.insert_deferred_tx(tx_id, raw_tx.clone(), acct, seq_proxy) {
+                    self.emit_proposed_tx_event(tx_id, &tx_obj, acct, apply_res.ter.token());
+                }
                 if admit_current_round {
                     let _ = self.engine.submit_open_tx(raw_tx.clone());
                 }
@@ -2819,5 +2920,98 @@ mod submit_multisigned_tests {
         )
         .unwrap();
         assert_eq!(ok["ledger"]["transactions"], json!([]));
+    }
+
+    #[test]
+    fn open_view_snapshot_cache_reuses_arc_and_invalidates_on_mutation() {
+        let mut view = OpenView::genesis(
+            xrpl_tx_engine::Rules::default(),
+            xrpl_tx_engine::FeeSettings::default(),
+            true,
+        );
+        // Populate 2,000 synthetic tx entries into open_view.
+        for i in 0u32..2_000 {
+            let mut key = [0u8; 32];
+            key[..4].copy_from_slice(&i.to_be_bytes());
+            view.raw_tx_insert(Hash256(key), &[0x11, 0x22, 0x33], None)
+                .unwrap();
+        }
+
+        let node_key = [0x42u8; 33];
+        let cache_key = 0xDEAD_BEEF_usize;
+        let local_clones = std::sync::atomic::AtomicUsize::new(0);
+        let snapshot_for = |v: &OpenView| -> Arc<OpenView> {
+            let header = v.header();
+            let is_externally_backed = v.is_externally_backed();
+            let fingerprint = OpenViewFingerprint {
+                node_public_key: node_key,
+                ledger_seq: header.ledger_seq,
+                parent_hash: header.parent_hash,
+                account_hash: header.account_hash,
+                close_time: header.close_time,
+                parent_close_time: header.parent_close_time,
+                drops: header.drops,
+                tx_count: v.tx_count(),
+                tx_root_hash: v.tx_map().root_hash(),
+                state_root_hash: if is_externally_backed {
+                    [0u8; 32]
+                } else {
+                    v.state_map().root_hash()
+                },
+                fees: *v.fees(),
+                is_open: v.is_open(),
+                is_externally_backed,
+            };
+            let cache = open_view_snapshot_cache();
+            if let Ok(guard) = cache.lock() {
+                if let Some(entry) = guard.get(&cache_key) {
+                    if entry.fingerprint == fingerprint {
+                        return Arc::clone(&entry.view);
+                    }
+                }
+            }
+            local_clones.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let snap = Arc::new(v.clone());
+            if let Ok(mut guard) = cache.lock() {
+                guard.insert(
+                    cache_key,
+                    CachedOpenViewEntry {
+                        fingerprint,
+                        view: Arc::clone(&snap),
+                    },
+                );
+            }
+            snap
+        };
+
+        let first = snapshot_for(&view);
+        for _ in 0..31 {
+            let next = snapshot_for(&view);
+            assert!(
+                Arc::ptr_eq(&first, &next),
+                "concurrent current reads must share one cached Arc<OpenView>"
+            );
+        }
+        assert_eq!(
+            local_clones.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "OpenView must be cloned at most once for identical fingerprints"
+        );
+        assert_eq!(first.tx_count(), 2_000);
+
+        // Mutating open_view invalidates the cached Arc and exposes the new state.
+        view.raw_tx_insert(Hash256([0xFFu8; 32]), &[0x44, 0x55], None)
+            .unwrap();
+        let updated = snapshot_for(&view);
+        assert!(!Arc::ptr_eq(&first, &updated));
+        assert_eq!(
+            local_clones.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "mutated OpenView must miss the cache and clone once"
+        );
+        assert_eq!(updated.tx_count(), 2_001);
+        let _ = open_view_snapshot_cache()
+            .lock()
+            .map(|mut g| g.remove(&cache_key));
     }
 }

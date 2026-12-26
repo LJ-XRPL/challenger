@@ -10,13 +10,22 @@ V="$HERE/vendor"
 DL="$V/dl"
 mkdir -p "$DL"
 
-fetch() { # name url
-  local name="$1" url="$2"
+verify_sha256() { # name expected_sha256
+  local name="$1" expected="$2"
+  ( cd "$DL" && printf '%s  %s\n' "$expected" "$name" | sha256sum -c - >/dev/null ) || {
+    echo "ERROR: SHA-256 verification failed for $DL/$name" >&2
+    exit 1
+  }
+}
+
+fetch() { # name expected_sha256 url
+  local name="$1" expected="$2" url="$3"
   if [ ! -s "$DL/$name" ]; then
     echo "fetch $name"
-    curl -fL --retry 5 --retry-delay 3 -o "$DL/$name.part" "$url"
+    curl --proto '=https' --tlsv1.2 -fL --retry 5 --retry-delay 3 -o "$DL/$name.part" "$url"
     mv "$DL/$name.part" "$DL/$name"
   fi
+  verify_sha256 "$name" "$expected"
 }
 
 unpack() { # tarball dest [tar member filter...]
@@ -30,11 +39,11 @@ unpack() { # tarball dest [tar member filter...]
   fi
 }
 
-fetch nudb-2.0.9.tar.gz     https://github.com/CPPAlliance/NuDB/archive/refs/tags/2.0.9.tar.gz
-fetch lz4-1.10.0.tar.gz     https://github.com/lz4/lz4/archive/refs/tags/v1.10.0.tar.gz
-fetch snappy-1.1.10.tar.gz  https://github.com/google/snappy/archive/refs/tags/1.1.10.tar.gz
-fetch rocksdb-10.5.1.tar.gz https://github.com/facebook/rocksdb/archive/refs/tags/v10.5.1.tar.gz
-fetch boost_1_91_0.tar.gz   https://archives.boost.io/release/1.91.0/source/boost_1_91_0.tar.gz
+fetch nudb-2.0.9.tar.gz     a088dac72931f7b51b4def1f1b505e4e6c4d1c8c8b41fa3c5f70b989ddcaeba9 https://github.com/CPPAlliance/NuDB/archive/refs/tags/2.0.9.tar.gz
+fetch lz4-1.10.0.tar.gz     537512904744b35e232912055ccf8ec66d768639ff3abe5788d90d792ec5f48b https://github.com/lz4/lz4/archive/refs/tags/v1.10.0.tar.gz
+fetch snappy-1.1.10.tar.gz  49d831bffcc5f3d01482340fe5af59852ca2fe76c3e05df0e67203ebbe0f1d90 https://github.com/google/snappy/archive/refs/tags/1.1.10.tar.gz
+fetch rocksdb-10.5.1.tar.gz 7ec942baab802b2845188d02bc5d4e42c29236e61bcbc08f5b3a6bdd92290c22 https://github.com/facebook/rocksdb/archive/refs/tags/v10.5.1.tar.gz
+fetch boost_1_91_0.tar.gz   5734305f40a76c30f951c9abd409a45a2a19fb546efe4162119250bbe4d3a463 https://archives.boost.io/release/1.91.0/source/boost_1_91_0.tar.gz
 
 unpack nudb-2.0.9.tar.gz     nudb
 unpack lz4-1.10.0.tar.gz     lz4

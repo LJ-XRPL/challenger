@@ -122,6 +122,16 @@ validate_region() {
   fi
 }
 
+validate_image_ref() {
+  local val="$1" name="$2"
+  reject_control_chars "$val" "$name"
+  if [ -z "$val" ] || [ "${#val}" -gt 256 ] || [[ "$val" == *".."* ]] \
+     || ! [[ "$val" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]]; then
+    echo "Error: Invalid ${name}: must be a clean container image reference." >&2
+    exit 1
+  fi
+}
+
 sha256_file() {
   local file="$1"
   if command -v sha256sum >/dev/null 2>&1; then
@@ -155,9 +165,11 @@ RELAY_CTR="challenger-community-relay"
 TUNNEL_CTR="challenger-community-tunnel"
 HB_CTR="challenger-community-heartbeat"
 IMAGE="${CHALLENGER_RELAY_IMAGE:-ghcr.io/lj-xrpl/challenger-light:latest}"
-CLOUDFLARED_IMAGE="${CHALLENGER_CLOUDFLARED_IMAGE:-cloudflare/cloudflared:2025.4.0}"
-CURL_IMAGE="${CHALLENGER_CURL_IMAGE:-curlimages/curl:8.12.1}"
-HB_IMAGE="challenger-community-heartbeat-img:local"
+CLOUDFLARED_IMAGE="${CHALLENGER_CLOUDFLARED_IMAGE:-cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4}"
+CURL_IMAGE="${CHALLENGER_CURL_IMAGE:-curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69}"
+validate_image_ref "$IMAGE" "CHALLENGER_RELAY_IMAGE"
+validate_image_ref "$CLOUDFLARED_IMAGE" "CHALLENGER_CLOUDFLARED_IMAGE"
+validate_image_ref "$CURL_IMAGE" "CHALLENGER_CURL_IMAGE"
 
 NATIVE_DIR="${HOME}/.challenger-relay"
 NATIVE_BIN_DIR="${HOME}/.local/bin"
@@ -165,6 +177,12 @@ NATIVE_PID_FILE="${NATIVE_DIR}/relay.pid"
 NATIVE_LOG_FILE="${NATIVE_DIR}/relay.log"
 NATIVE_PORT_FILE="${NATIVE_DIR}/relay.port"
 IDENTITY_KEY_FILE="${NATIVE_DIR}/node_identity.pem"
+DOCKER_HB_SCRIPT="${NATIVE_DIR}/docker-heartbeat.sh"
+DOCKER_HB_PID_FILE="${NATIVE_DIR}/docker-heartbeat.pid"
+DOCKER_HB_LOG_FILE="${NATIVE_DIR}/docker-heartbeat.log"
+DOCKER_HB_PLIST="${HOME}/Library/LaunchAgents/com.challenger.relay.heartbeat.plist"
+DOCKER_HB_USER_UNIT="${HOME}/.config/systemd/user/challenger-relay-heartbeat.service"
+DOCKER_HB_SYS_UNIT="/etc/systemd/system/challenger-relay-heartbeat.service"
 NATIVE_PLIST="${HOME}/Library/LaunchAgents/com.challenger.relay.plist"
 NATIVE_USER_UNIT="${HOME}/.config/systemd/user/challenger-relay.service"
 NATIVE_SYS_UNIT="/etc/systemd/system/challenger-relay.service"
@@ -321,7 +339,39 @@ stop_native() {
   fi
 }
 
+stop_docker_heartbeat() {
+  if [ "$(uname -s)" = "Darwin" ] && [ -f "$DOCKER_HB_PLIST" ]; then
+    local uid
+    uid=$(id -u)
+    launchctl bootout "gui/${uid}/com.challenger.relay.heartbeat" >/dev/null 2>&1 || launchctl unload "$DOCKER_HB_PLIST" >/dev/null 2>&1 || true
+    rm -f "$DOCKER_HB_PLIST"
+  fi
+  if systemd_system_ready && [ -f "$DOCKER_HB_SYS_UNIT" ]; then
+    systemctl disable --now challenger-relay-heartbeat.service >/dev/null 2>&1 || true
+    rm -f "$DOCKER_HB_SYS_UNIT"
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+  if systemd_user_ready && [ -f "$DOCKER_HB_USER_UNIT" ]; then
+    systemctl --user disable --now challenger-relay-heartbeat.service >/dev/null 2>&1 || true
+    rm -f "$DOCKER_HB_USER_UNIT"
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+  fi
+  if [ -f "$DOCKER_HB_PID_FILE" ]; then
+    local hb_pid
+    hb_pid=$(cat "$DOCKER_HB_PID_FILE" 2>/dev/null || true)
+    if [ -n "$hb_pid" ] && kill -0 "$hb_pid" >/dev/null 2>&1; then
+      kill "$hb_pid" >/dev/null 2>&1 || true
+    fi
+    rm -f "$DOCKER_HB_PID_FILE"
+  fi
+  if command -v pkill >/dev/null 2>&1; then
+    pkill -f "[d]ocker-heartbeat\.sh" >/dev/null 2>&1 || true
+  fi
+  rm -f "$DOCKER_HB_SCRIPT"
+}
+
 stop_docker() {
+  stop_docker_heartbeat
   if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     docker rm -f "$HB_CTR" "$TUNNEL_CTR" "$RELAY_CTR" >/dev/null 2>&1 || true
     docker network rm "$NET" >/dev/null 2>&1 || true
@@ -896,6 +946,7 @@ if ! docker run -d \
   --read-only \
   --cap-drop ALL \
   --security-opt no-new-privileges:true \
+  --user 65534:65534 \
   --memory 2g \
   --pids-limit 256 \
   --tmpfs /tmp:rw,noexec,nosuid,size=64m \
@@ -965,51 +1016,16 @@ for _ in $(seq 1 30); do
   sleep 2
 done
 
-HB_UID=$(id -u)
-HB_GID=$(id -g)
-if [ "$HB_UID" = "0" ]; then
-  HB_UID=65532
-  HB_GID=65532
-fi
-
-build_hb_image() {
-  docker image inspect "$HB_IMAGE" >/dev/null 2>&1 && return 0
-  docker build -q -t "$HB_IMAGE" - <<'EOF' >/dev/null 2>&1
-FROM alpine:3.20
-RUN apk add --no-cache curl openssl
-USER 65532:65532
-EOF
-}
-
 ensure_node_identity() {
   mkdir -p "$NATIVE_DIR"
   chmod 700 "$NATIVE_DIR" 2>/dev/null || true
   if [ ! -f "$IDENTITY_KEY_FILE" ]; then
     if command -v openssl >/dev/null 2>&1 && openssl genpkey -algorithm ED25519 -out "$IDENTITY_KEY_FILE" >/dev/null 2>&1; then
       chmod 600 "$IDENTITY_KEY_FILE" 2>/dev/null || true
-    elif [ "$HAS_DOCKER" = "1" ] && build_hb_image; then
-      (umask 077 && : > "$IDENTITY_KEY_FILE")
-      if [ "$(id -u)" = "0" ]; then
-        chown "${HB_UID}:${HB_GID}" "$IDENTITY_KEY_FILE" 2>/dev/null || true
-      fi
-      docker run --rm \
-        --read-only \
-        --cap-drop ALL \
-        --security-opt no-new-privileges:true \
-        --user "${HB_UID}:${HB_GID}" \
-        --memory 128m \
-        --pids-limit 64 \
-        -v "${IDENTITY_KEY_FILE}:/run/node_identity.pem" \
-        "$HB_IMAGE" \
-        openssl genpkey -algorithm ED25519 -out /run/node_identity.pem >/dev/null 2>&1 || true
-      [ -s "$IDENTITY_KEY_FILE" ] || rm -f "$IDENTITY_KEY_FILE"
     fi
   fi
   if [ -f "$IDENTITY_KEY_FILE" ]; then
     chmod 600 "$IDENTITY_KEY_FILE" 2>/dev/null || true
-    if [ "$(id -u)" = "0" ]; then
-      chown "${HB_UID}:${HB_GID}" "$IDENTITY_KEY_FILE" 2>/dev/null || true
-    fi
   fi
 }
 
@@ -1043,25 +1059,172 @@ FIRST_RESP=$(curl -sS --max-time 8 -X POST "$REGISTER_URL" \
   -d "$PAYLOAD" 2>&1 || true)
 echo "  Initial register -> ${FIRST_RESP}"
 
-# Static self-healing signed heartbeat script (all user values passed via -e env vars — zero injection).
-HB_SIGNED_SCRIPT='PK=$(openssl pkey -in /run/node_identity.pem -pubout -outform DER 2>/dev/null | tail -c 32 | od -An -v -tx1 | tr -d " \n")
-while true; do
-  HOST=$(curl -fsS --max-time 4 "http://${TUNNEL_CTR}:2000/quicktunnel" 2>/dev/null | sed -n "s/.*\"hostname\":\"\([^\"]*\)\".*/\1/p")
-  if [ -n "$HOST" ]; then
-    URL="https://${HOST}"
-    TS=$(date -u +%s)
-    printf "challenger-mesh-v1:%s:%s" "$URL" "$TS" > /tmp/hb_msg
-    SIG=$(openssl pkeyutl -sign -inkey /run/node_identity.pem -rawin -in /tmp/hb_msg 2>/dev/null | od -An -v -tx1 | tr -d " \n")
-    if [ "${#PK}" = "64" ] && [ "${#SIG}" = "128" ]; then
-      BODY="{\"url\":\"${URL}\",\"region\":\"${REGION}\",\"label\":\"${LABEL}\",\"node_pubkey\":\"${PK}\",\"timestamp\":${TS},\"signature\":\"${SIG}\"}"
-    else
-      BODY="{\"url\":\"${URL}\",\"region\":\"${REGION}\",\"label\":\"${LABEL}\"}"
-    fi
-    curl -sS --max-time 8 -X POST "$REGISTER_URL" -H "Content-Type: application/json" -d "$BODY" >/dev/null 2>&1 || true
-  fi
-  sleep 45
-done'
+start_host_docker_heartbeat() {
+  mkdir -p "$NATIVE_DIR"
+  chmod 700 "$NATIVE_DIR" 2>/dev/null || true
 
+  local q_net q_tctr q_cimg q_rurl q_reg q_lbl q_key q_turl
+  q_net=$(printf '%q' "$NET")
+  q_tctr=$(printf '%q' "$TUNNEL_CTR")
+  q_cimg=$(printf '%q' "$CURL_IMAGE")
+  q_rurl=$(printf '%q' "$REGISTER_URL")
+  q_reg=$(printf '%q' "$REGION")
+  q_lbl=$(printf '%q' "$LABEL")
+  q_key=$(printf '%q' "$IDENTITY_KEY_FILE")
+  q_turl=$(printf '%q' "$TUNNEL_URL")
+
+  cat > "$DOCKER_HB_SCRIPT" <<EOF
+#!/usr/bin/env bash
+set -uo pipefail
+NET=${q_net}
+TUNNEL_CTR=${q_tctr}
+CURL_IMAGE=${q_cimg}
+REGISTER_URL=${q_rurl}
+REGION=${q_reg}
+LABEL=${q_lbl}
+IDENTITY_KEY_FILE=${q_key}
+LAST_URL=${q_turl}
+
+build_register_payload() {
+  local url="\$1"
+  local ts pk="" sig="" tmp_msg=""
+  ts=\$(date -u +%s)
+  if [ -f "\$IDENTITY_KEY_FILE" ] && command -v openssl >/dev/null 2>&1; then
+    pk=\$(openssl pkey -in "\$IDENTITY_KEY_FILE" -pubout -outform DER 2>/dev/null | tail -c 32 | od -An -v -tx1 | tr -d ' \n' || true)
+    tmp_msg=\$(mktemp 2>/dev/null || echo "/tmp/challenger_hb_\$\$")
+    printf 'challenger-mesh-v1:%s:%s' "\$url" "\$ts" > "\$tmp_msg"
+    sig=\$(openssl pkeyutl -sign -inkey "\$IDENTITY_KEY_FILE" -rawin -in "\$tmp_msg" 2>/dev/null | od -An -v -tx1 | tr -d ' \n' || true)
+    rm -f "\$tmp_msg"
+  fi
+  if [ "\${#pk}" = "64" ] && [ "\${#sig}" = "128" ]; then
+    printf '{"url":"%s","region":"%s","label":"%s","node_pubkey":"%s","timestamp":%s,"signature":"%s"}' \\
+      "\$url" "\$REGION" "\$LABEL" "\$pk" "\$ts" "\$sig"
+  else
+    printf '{"url":"%s","region":"%s","label":"%s"}' "\$url" "\$REGION" "\$LABEL"
+  fi
+}
+
+while true; do
+  sleep 45
+  LIVE_HOST=\$(docker run --rm --network "\$NET" --read-only --cap-drop ALL --security-opt no-new-privileges:true --user 65532:65532 --memory 128m --pids-limit 64 "\$CURL_IMAGE" -fsS --max-time 4 "http://\${TUNNEL_CTR}:2000/quicktunnel" 2>/dev/null | sed -n 's/.*"hostname":"\\([^"]*\\)".*/\\1/p' || true)
+  if [ -n "\$LIVE_HOST" ] && [[ "\$LIVE_HOST" =~ ^[a-zA-Z0-9.-]+\$ ]]; then
+    LAST_URL="https://\${LIVE_HOST}"
+  fi
+  if [ -n "\$LAST_URL" ]; then
+    CUR_PAYLOAD=\$(build_register_payload "\$LAST_URL")
+    curl -sS --max-time 8 -X POST "\$REGISTER_URL" \\
+      -H "Content-Type: application/json" \\
+      -d "\$CUR_PAYLOAD" >/dev/null 2>&1 || true
+  fi
+done
+EOF
+  chmod 700 "$DOCKER_HB_SCRIPT"
+  : > "$DOCKER_HB_LOG_FILE"
+  chmod 600 "$DOCKER_HB_LOG_FILE" 2>/dev/null || true
+
+  local hb_started=0
+  local os_name
+  os_name=$(uname -s)
+
+  if [ "$os_name" = "Darwin" ]; then
+    mkdir -p "$(dirname "$DOCKER_HB_PLIST")"
+    local x_scr x_path x_log
+    x_scr=$(xml_escape "$DOCKER_HB_SCRIPT")
+    x_path=$(xml_escape "${NATIVE_BIN_DIR}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+    x_log=$(xml_escape "$DOCKER_HB_LOG_FILE")
+    cat > "$DOCKER_HB_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.challenger.relay.heartbeat</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/env</string>
+    <string>bash</string>
+    <string>${x_scr}</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>${x_path}</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>${x_log}</string>
+  <key>StandardErrorPath</key><string>${x_log}</string>
+</dict>
+</plist>
+EOF
+    local uid
+    uid=$(id -u)
+    if launchctl bootstrap "gui/${uid}" "$DOCKER_HB_PLIST" >/dev/null 2>&1 || launchctl load -w "$DOCKER_HB_PLIST" >/dev/null 2>&1; then
+      hb_started=1
+      echo "  Installed signed host-side heartbeat LaunchAgent: ${DOCKER_HB_PLIST}"
+    else
+      rm -f "$DOCKER_HB_PLIST"
+    fi
+  elif systemd_system_ready; then
+    cat > "$DOCKER_HB_SYS_UNIT" <<EOF
+[Unit]
+Description=Challenger Mesh Signed Host-Side Docker Relay Heartbeat
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+NoNewPrivileges=yes
+PrivateTmp=yes
+Environment="PATH=/usr/local/bin:/usr/bin:/bin"
+ExecStart=/usr/bin/env bash "${DOCKER_HB_SCRIPT}"
+Restart=always
+RestartSec=5
+StandardOutput=append:${DOCKER_HB_LOG_FILE}
+StandardError=append:${DOCKER_HB_LOG_FILE}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now challenger-relay-heartbeat.service
+    hb_started=1
+    echo "  Installed signed host-side heartbeat systemd service: ${DOCKER_HB_SYS_UNIT}"
+  elif systemd_user_ready; then
+    mkdir -p "$(dirname "$DOCKER_HB_USER_UNIT")"
+    cat > "$DOCKER_HB_USER_UNIT" <<EOF
+[Unit]
+Description=Challenger Mesh Signed Host-Side Docker Relay Heartbeat
+After=network-online.target
+
+[Service]
+Type=simple
+Environment="PATH=${NATIVE_BIN_DIR}:/usr/local/bin:/usr/bin:/bin"
+ExecStart=/usr/bin/env bash "${DOCKER_HB_SCRIPT}"
+Restart=always
+RestartSec=5
+StandardOutput=append:${DOCKER_HB_LOG_FILE}
+StandardError=append:${DOCKER_HB_LOG_FILE}
+
+[Install]
+WantedBy=default.target
+EOF
+    systemctl --user daemon-reload
+    systemctl --user enable --now challenger-relay-heartbeat.service
+    hb_started=1
+    local cur_user
+    cur_user=$(id -un)
+    loginctl enable-linger "$cur_user" >/dev/null 2>&1 || true
+    echo "  Installed signed host-side heartbeat systemd user service: ${DOCKER_HB_USER_UNIT}"
+  fi
+
+  if [ "$hb_started" != "1" ]; then
+    nohup /usr/bin/env bash "$DOCKER_HB_SCRIPT" </dev/null >> "$DOCKER_HB_LOG_FILE" 2>&1 &
+    echo $! > "$DOCKER_HB_PID_FILE"
+    disown 2>/dev/null || true
+    echo "  Started signed host-side heartbeat loop (PID $(cat "$DOCKER_HB_PID_FILE"); key stays host-only)."
+  fi
+}
+
+# Static unsigned heartbeat fallback (used only when no host Ed25519 identity key is available).
 HB_SCRIPT='while true; do
   HOST=$(curl -fsS --max-time 4 "http://${TUNNEL_CTR}:2000/quicktunnel" 2>/dev/null | sed -n "s/.*\"hostname\":\"\([^\"]*\)\".*/\1/p")
   if [ -n "$HOST" ]; then
@@ -1073,26 +1236,8 @@ HB_SCRIPT='while true; do
 done'
 
 if [ "$DAEMON" = "1" ]; then
-  if [ -f "$IDENTITY_KEY_FILE" ] && build_hb_image; then
-    docker run -d \
-      --restart unless-stopped \
-      --name "$HB_CTR" \
-      --network "$NET" \
-      --read-only \
-      --cap-drop ALL \
-      --security-opt no-new-privileges:true \
-      --user "${HB_UID}:${HB_GID}" \
-      --memory 128m \
-      --pids-limit 64 \
-      --tmpfs /tmp:rw,noexec,nosuid,size=16m \
-      -v "${IDENTITY_KEY_FILE}:/run/node_identity.pem:ro" \
-      -e "TUNNEL_CTR=${TUNNEL_CTR}" \
-      -e "REGISTER_URL=${REGISTER_URL}" \
-      -e "REGION=${REGION}" \
-      -e "LABEL=${LABEL}" \
-      --entrypoint /bin/sh \
-      "$HB_IMAGE" \
-      -c "$HB_SIGNED_SCRIPT" >/dev/null 2>&1 || echo "  Warning: Signed heartbeat sidecar unavailable on this arch (initial registration succeeded)."
+  if [ -f "$IDENTITY_KEY_FILE" ] && command -v openssl >/dev/null 2>&1; then
+    start_host_docker_heartbeat
   else
     docker run -d \
       --restart unless-stopped \

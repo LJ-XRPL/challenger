@@ -510,14 +510,19 @@ fn resolve_seed_and_key_type(
     params: &Value,
     allow_random: bool,
 ) -> Result<(xrpl_crypto::Seed, xrpl_crypto::KeyType), RpcError> {
-    let explicit_key_type = match params.get("key_type").and_then(Value::as_str) {
-        None => None,
-        Some("secp256k1") => Some(xrpl_crypto::KeyType::Secp256k1),
-        Some("ed25519") => Some(xrpl_crypto::KeyType::Ed25519),
-        Some(other) => {
-            return Err(RpcError::invalid_params(format!(
-                "Unsupported `key_type`: {other}"
-            )));
+    let explicit_key_type = match params.get("key_type") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match s.as_str() {
+            "secp256k1" => Some(xrpl_crypto::KeyType::Secp256k1),
+            "ed25519" => Some(xrpl_crypto::KeyType::Ed25519),
+            other => {
+                return Err(RpcError::invalid_params(format!(
+                    "Unsupported `key_type`: {other}"
+                )));
+            }
+        },
+        Some(_) => {
+            return Err(RpcError::invalid_params("`key_type` must be a string"));
         }
     };
 
@@ -681,11 +686,11 @@ pub fn sign_for_rpc(params: &Value, network_id: Option<u32>) -> Result<Value, Rp
         .map_err(|e| RpcError::invalid_params(format!("Key derivation failed: {e}")))?;
 
     // XRPL multi-signing requires an empty `SigningPubKey`.
-    match tx_json.get("SigningPubKey").and_then(Value::as_str) {
+    match tx_json.get("SigningPubKey") {
         None => {
             tx_json.insert("SigningPubKey".to_owned(), json!(""));
         }
-        Some("") => {}
+        Some(Value::String(s)) if s.is_empty() => {}
         Some(_) => {
             return Err(RpcError::invalid_params(
                 "Multi-signing requires empty `SigningPubKey`",
@@ -697,39 +702,54 @@ pub fn sign_for_rpc(params: &Value, network_id: Option<u32>) -> Result<Value, Rp
             "Multi-signing transaction must not contain `TxnSignature`",
         ));
     }
-    if let Some(fee_val) = tx_json.get("Fee") {
-        let fee_drops: u64 = match fee_val {
-            Value::String(s) => s
-                .parse::<u64>()
-                .map_err(|_| RpcError::invalid_params("Invalid `Fee` drops string"))?,
-            Value::Number(n) => {
-                let d = n
-                    .as_u64()
-                    .ok_or_else(|| RpcError::invalid_params("Invalid `Fee` drops integer"))?;
-                tx_json.insert("Fee".to_owned(), json!(d.to_string()));
-                d
-            }
-            _ => return Err(RpcError::invalid_params("Invalid `Fee` in `tx_json`")),
-        };
-        let max_fee_drops: u64 = if let Some(v) = params.get("max_fee_drops") {
-            v.as_u64()
-                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                .ok_or_else(|| RpcError::invalid_params("Invalid `max_fee_drops`"))?
-        } else if let Some(mult) = params.get("fee_mult_max").and_then(Value::as_u64) {
-            let div = params
-                .get("fee_div_max")
-                .and_then(Value::as_u64)
-                .unwrap_or(1)
-                .max(1);
-            12u64.saturating_mul(mult) / div
-        } else {
-            DEFAULT_SIGN_MAX_FEE_DROPS
-        };
-        if fee_drops > max_fee_drops {
-            return Err(RpcError::invalid_params(format!(
-                "Fee {fee_drops} drops exceeds safety cap of {max_fee_drops} drops (pass `max_fee_drops` to override)"
-            )));
+    let fee_val = tx_json
+        .get("Fee")
+        .ok_or_else(|| RpcError::invalid_params("Missing `Fee` in `tx_json`"))?;
+    let fee_drops: u64 = match fee_val {
+        Value::String(s) => s
+            .parse::<u64>()
+            .map_err(|_| RpcError::invalid_params("Invalid `Fee` drops string"))?,
+        Value::Number(n) => {
+            let d = n
+                .as_u64()
+                .ok_or_else(|| RpcError::invalid_params("Invalid `Fee` drops integer"))?;
+            tx_json.insert("Fee".to_owned(), json!(d.to_string()));
+            d
         }
+        _ => return Err(RpcError::invalid_params("Invalid `Fee` in `tx_json`")),
+    };
+    let max_fee_drops: u64 = if let Some(v) = params.get("max_fee_drops") {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            .ok_or_else(|| RpcError::invalid_params("Invalid `max_fee_drops`"))?
+    } else if let Some(mult) = params.get("fee_mult_max").and_then(Value::as_u64) {
+        let div = params
+            .get("fee_div_max")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1);
+        12u64.saturating_mul(mult) / div
+    } else {
+        DEFAULT_SIGN_MAX_FEE_DROPS
+    };
+    if fee_drops > max_fee_drops {
+        return Err(RpcError::invalid_params(format!(
+            "Fee {fee_drops} drops exceeds safety cap of {max_fee_drops} drops (pass `max_fee_drops` to override)"
+        )));
+    }
+    let Some(seq) = tx_json
+        .get("Sequence")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+    else {
+        return Err(RpcError::invalid_params(
+            "Missing or invalid `Sequence` in `tx_json`",
+        ));
+    };
+    if tx_json.contains_key("TicketSequence") && seq != 0 {
+        return Err(RpcError::invalid_params(
+            "`Sequence` must be 0 when `TicketSequence` is present in `tx_json`",
+        ));
     }
     if let Some(nid) = network_id.filter(|&n| n > 1024) {
         tx_json
@@ -803,6 +823,11 @@ pub fn sign_for_rpc(params: &Value, network_id: Option<u32>) -> Result<Value, Rp
         }
         let acct_id = xrpl_crypto::AccountId::from_base58(acct_s)
             .map_err(|_| RpcError::invalid_params("Malformed existing Signer `Account`"))?;
+        if acct_id == tx_account {
+            return Err(RpcError::invalid_params(
+                "Existing Signer `Account` must not equal `tx_json.Account`",
+            ));
+        }
         signer_map.insert(*acct_id.as_bytes(), entry);
     }
     signer_map.insert(*signing_account.as_bytes(), new_signer);
@@ -829,4 +854,164 @@ pub fn sign_for_rpc(params: &Value, network_id: Option<u32>) -> Result<Value, Rp
         "tx_blob": hex::encode_upper(raw),
         "tx_json": Value::Object(tx_json),
     }))
+}
+
+#[cfg(test)]
+mod sign_for_regression_tests {
+    use super::*;
+
+    #[test]
+    fn sign_for_rpc_rejects_missing_fee_sequence_nonstring_fields_and_self_signer() {
+        let tx_acct = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let signer_seed = xrpl_crypto::Seed::from_passphrase("multisig-signer-1");
+        let (signer_pk, _) = signer_seed
+            .derive_account_keypair(xrpl_crypto::KeyType::Secp256k1)
+            .unwrap();
+        let signer_acct = signer_pk.account_id().to_base58();
+
+        // (a) Missing Fee
+        let err = sign_for_rpc(
+            &json!({
+                "account": signer_acct,
+                "passphrase": "multisig-signer-1",
+                "tx_json": {
+                    "TransactionType": "AccountSet",
+                    "Account": tx_acct,
+                    "Sequence": 1
+                }
+            }),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.error, "invalidParams");
+
+        // (b) Missing both Sequence and TicketSequence
+        let err = sign_for_rpc(
+            &json!({
+                "account": signer_acct,
+                "passphrase": "multisig-signer-1",
+                "tx_json": {
+                    "TransactionType": "AccountSet",
+                    "Account": tx_acct,
+                    "Fee": "24"
+                }
+            }),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.error, "invalidParams");
+
+        // (c) Non-string SigningPubKey
+        let err = sign_for_rpc(
+            &json!({
+                "account": signer_acct,
+                "passphrase": "multisig-signer-1",
+                "tx_json": {
+                    "TransactionType": "AccountSet",
+                    "Account": tx_acct,
+                    "Fee": "24",
+                    "Sequence": 1,
+                    "SigningPubKey": 123
+                }
+            }),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.error, "invalidParams");
+
+        // (d) Non-string key_type
+        let err = sign_for_rpc(
+            &json!({
+                "account": signer_acct,
+                "passphrase": "multisig-signer-1",
+                "key_type": 123,
+                "tx_json": {
+                    "TransactionType": "AccountSet",
+                    "Account": tx_acct,
+                    "Fee": "24",
+                    "Sequence": 1
+                }
+            }),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.error, "invalidParams");
+
+        // (e) Existing Signers containing tx_json.Account
+        let err = sign_for_rpc(
+            &json!({
+                "account": signer_acct,
+                "passphrase": "multisig-signer-1",
+                "tx_json": {
+                    "TransactionType": "AccountSet",
+                    "Account": tx_acct,
+                    "Fee": "24",
+                    "Sequence": 1,
+                    "Signers": [{
+                        "Signer": {
+                            "Account": tx_acct,
+                            "SigningPubKey": "03AABB",
+                            "TxnSignature": "30440220CCDD"
+                        }
+                    }]
+                }
+            }),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.error, "invalidParams");
+
+        // (f) TicketSequence without explicit Sequence: 0 is rejected
+        let err = sign_for_rpc(
+            &json!({
+                "account": signer_acct,
+                "passphrase": "multisig-signer-1",
+                "tx_json": {
+                    "TransactionType": "AccountSet",
+                    "Account": tx_acct,
+                    "Fee": "24",
+                    "TicketSequence": 7
+                }
+            }),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.error, "invalidParams");
+
+        // (g) Nonzero Sequence combined with TicketSequence is rejected
+        let err = sign_for_rpc(
+            &json!({
+                "account": signer_acct,
+                "passphrase": "multisig-signer-1",
+                "tx_json": {
+                    "TransactionType": "AccountSet",
+                    "Account": tx_acct,
+                    "Fee": "24",
+                    "Sequence": 1,
+                    "TicketSequence": 7
+                }
+            }),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.error, "invalidParams");
+
+        // (h) Valid sign_for with Fee, Sequence: 0, and TicketSequence succeeds
+        let ok = sign_for_rpc(
+            &json!({
+                "account": signer_acct,
+                "passphrase": "multisig-signer-1",
+                "tx_json": {
+                    "TransactionType": "AccountSet",
+                    "Account": tx_acct,
+                    "Fee": "24",
+                    "Sequence": 0,
+                    "TicketSequence": 7
+                }
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok["status"], "success");
+    }
 }

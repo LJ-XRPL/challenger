@@ -854,7 +854,7 @@ impl ValidatorConfig {
                     &mut ws_admin,
                     &mut peer_transport,
                     &mut skipped_tls_ports,
-                );
+                )?;
                 ports.push(port_cfg);
                 parsed_port_sections.insert(sec_name.clone());
             }
@@ -877,7 +877,7 @@ impl ValidatorConfig {
                         &mut ws_admin,
                         &mut peer_transport,
                         &mut skipped_tls_ports,
-                    );
+                    )?;
                     ports.push(port_cfg);
                 }
             }
@@ -1083,7 +1083,33 @@ impl ValidatorConfig {
             Vec::new()
         };
 
-        let consensus_parms_override = if let Some(lines) = sections.get("consensus") {
+        if let (Some(rpc), Some(ws)) = (rpc_addr, ws_addr) {
+            if rpc == ws && rpc_admin != ws_admin {
+                return Err(ValidatorError::Config(format!(
+                    "HTTP RPC and WebSocket ports share {rpc} with conflicting `admin` allowlists"
+                )));
+            }
+        }
+
+        if sections.contains_key("consensus") && sections.contains_key("consensus_parms") {
+            return Err(ValidatorError::Config(
+                "[consensus] and [consensus_parms] are mutually exclusive".to_owned(),
+            ));
+        }
+        for sec_name in sections.keys() {
+            if sec_name.starts_with("consensus")
+                && sec_name != "consensus"
+                && sec_name != "consensus_parms"
+            {
+                return Err(ValidatorError::Config(format!(
+                    "unknown consensus section `[{sec_name}]`; use `[consensus]` (or `[consensus_parms]`)"
+                )));
+            }
+        }
+        let consensus_parms_override = if let Some(lines) = sections
+            .get("consensus")
+            .or_else(|| sections.get("consensus_parms"))
+        {
             Some(parse_consensus(lines)?)
         } else {
             None
@@ -1170,6 +1196,7 @@ impl ValidatorConfig {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assign_port_role(
     port_cfg: &PortConfig,
     rpc_addr: &mut Option<SocketAddr>,
@@ -1179,7 +1206,7 @@ fn assign_port_role(
     ws_admin: &mut Vec<String>,
     peer_transport: &mut TransportMode,
     skipped_tls_ports: &mut Vec<String>,
-) {
+) -> Result<(), ValidatorError> {
     let has_http_plain = port_cfg
         .protocols
         .iter()
@@ -1217,6 +1244,13 @@ fn assign_port_role(
             && !has_ws
             && !has_ws_tls_proto)
     {
+        if let Some(prev) = *peer_addr {
+            return Err(ValidatorError::Config(format!(
+                "multiple active peer ports configured ({prev} and `[{}]` at {}); only one peer listener is supported",
+                port_cfg.name,
+                port_cfg.socket_addr()
+            )));
+        }
         *peer_addr = Some(port_cfg.socket_addr());
         *peer_transport = port_cfg.tls.unwrap_or(TransportMode::Tls);
     } else if has_http_plain
@@ -1230,6 +1264,13 @@ fn assign_port_role(
                 port_cfg.socket_addr()
             ));
         } else {
+            if let Some(prev) = *rpc_addr {
+                return Err(ValidatorError::Config(format!(
+                    "multiple active HTTP RPC ports configured ({prev} and `[{}]` at {}); only one HTTP RPC listener is supported",
+                    port_cfg.name,
+                    port_cfg.socket_addr()
+                )));
+            }
             *rpc_addr = Some(port_cfg.socket_addr());
             rpc_admin.clone_from(&port_cfg.admin);
         }
@@ -1241,10 +1282,18 @@ fn assign_port_role(
                 port_cfg.socket_addr()
             ));
         } else {
+            if let Some(prev) = *ws_addr {
+                return Err(ValidatorError::Config(format!(
+                    "multiple active WebSocket ports configured ({prev} and `[{}]` at {}); only one WebSocket listener is supported",
+                    port_cfg.name,
+                    port_cfg.socket_addr()
+                )));
+            }
             *ws_addr = Some(port_cfg.socket_addr());
             ws_admin.clone_from(&port_cfg.admin);
         }
     }
+    Ok(())
 }
 
 struct ZeroizingIniSections(BTreeMap<String, Vec<String>>);
@@ -2270,7 +2319,11 @@ reference_fee = 18446744073709551615\r\n";
             "--force",
         ])
         .unwrap();
-        let summary = crate::init::run_init(&init_args).unwrap();
+        let summary = crate::init::init_shielded_validator_with_bootstrap(
+            &init_args,
+            Some("0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"),
+        )
+        .unwrap();
         let val_node = summary
             .nodes
             .iter()
@@ -2607,5 +2660,132 @@ tls = tls
         assert_eq!(cfg.peer_transport, TransportMode::Tls);
         assert_eq!(cfg.rpc_addr, None);
         assert_eq!(cfg.ws_addr, None);
+    }
+
+    #[test]
+    fn consensus_parms_alias_alphanet_sample_and_typo_rejection() {
+        let base_port = "\
+[server]
+port_peer
+
+[port_peer]
+port = 51235
+ip = 127.0.0.1
+protocol = peer
+
+[network_id]
+21339
+";
+        let alphanet_body = "\
+ledger_idle_interval_ms = 170
+ledger_min_close_ms = 166
+ledger_min_consensus_ms = 180
+ledger_max_consensus_ms = 600
+ledger_granularity_ms = 50
+tx_cutover_before_close_ms = 95
+use_monotonic_idle_timer = true
+enforce_resolution_idle_floor = false
+allow_subsecond_validation_signing_time = true
+";
+        // Canonical [consensus] section from docs/ALPHANET.md
+        let ini_canonical = format!("{base_port}\n[consensus]\n{alphanet_body}");
+        let cfg = ValidatorConfig::from_ini_str(&ini_canonical, Path::new(".")).unwrap();
+        let parms = cfg.consensus_parms_override.expect("consensus override");
+        assert_eq!(parms.ledger_min_close_ms, 166);
+        assert!(!parms.enforce_resolution_idle_floor);
+        assert!(parms.allow_subsecond_validation_signing_time);
+
+        // Legacy [consensus_parms] alias
+        let ini_alias = format!("{base_port}\n[consensus_parms]\n{alphanet_body}");
+        let cfg_alias = ValidatorConfig::from_ini_str(&ini_alias, Path::new(".")).unwrap();
+        let parms_alias = cfg_alias
+            .consensus_parms_override
+            .expect("consensus_parms alias override");
+        assert_eq!(parms_alias.ledger_min_close_ms, 166);
+
+        // Both [consensus] and [consensus_parms] must fail fast
+        let ini_both = format!(
+            "{base_port}\n[consensus]\n{alphanet_body}\n[consensus_parms]\n{alphanet_body}"
+        );
+        assert!(ValidatorConfig::from_ini_str(&ini_both, Path::new(".")).is_err());
+
+        // Misspelled consensus section must fail fast
+        let ini_typo = format!("{base_port}\n[consensus_params]\n{alphanet_body}");
+        assert!(ValidatorConfig::from_ini_str(&ini_typo, Path::new(".")).is_err());
+    }
+
+    #[test]
+    fn duplicate_active_rpc_ws_peer_ports_fail_fast() {
+        let dup_rpc = "\
+[server]
+port_peer
+port_rpc_admin_local
+port_rpc_public
+
+[port_peer]
+port = 51235
+ip = 127.0.0.1
+protocol = peer
+
+[port_rpc_admin_local]
+port = 5005
+ip = 127.0.0.1
+admin = 127.0.0.1
+protocol = http
+
+[port_rpc_public]
+port = 5006
+ip = 0.0.0.0
+protocol = http
+";
+        assert!(ValidatorConfig::from_ini_str(dup_rpc, Path::new(".")).is_err());
+
+        let dup_ws = "\
+[server]
+port_peer
+port_ws_admin_local
+port_ws_public
+
+[port_peer]
+port = 51235
+ip = 127.0.0.1
+protocol = peer
+
+[port_ws_admin_local]
+port = 6006
+ip = 127.0.0.1
+admin = 127.0.0.1
+protocol = ws
+
+[port_ws_public]
+port = 6007
+ip = 0.0.0.0
+protocol = ws
+";
+        assert!(ValidatorConfig::from_ini_str(dup_ws, Path::new(".")).is_err());
+
+        let same_addr_diff_admin = "\
+[server]
+port_peer
+port_rpc_admin_local
+port_ws_public
+
+[port_peer]
+port = 51235
+ip = 127.0.0.1
+protocol = peer
+
+[port_rpc_admin_local]
+port = 5005
+ip = 127.0.0.1
+admin = 127.0.0.1
+protocol = http
+
+[port_ws_public]
+port = 5005
+ip = 127.0.0.1
+protocol = ws
+";
+        assert!(ValidatorConfig::from_ini_str(same_addr_diff_admin, Path::new(".")).is_err());
     }
 }

@@ -1612,9 +1612,13 @@ pub(crate) fn try_ledger_header_from_tip(
 }
 
 const RECENT_TX_CACHE_CAP: usize = 128;
+const RECENT_TX_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 const RECENT_ACCOUNT_INDEX_CAP: usize = 1024;
+const RECENT_ACCOUNT_INDEX_MAX_ENTRIES: usize = 524_288;
 const RECENT_TX_INDEX_CAP: usize = 1024;
+const RECENT_TX_INDEX_MAX_ENTRIES: usize = 262_144;
 const RECENT_NFT_INDEX_CAP: usize = 1024;
+const RECENT_NFT_INDEX_MAX_ENTRIES: usize = 262_144;
 pub(super) const MAX_CONCURRENT_UNINDEXED_TX_SCANS: usize = 8;
 
 pub(super) struct TxStoreScanGate {
@@ -1749,22 +1753,26 @@ pub(super) struct CachedTxLedger {
 
 struct RecentTxCacheInner {
     ledgers: HashMap<Hash256, Arc<CachedTxLedger>>,
-    order: VecDeque<Hash256>,
+    order: VecDeque<(Hash256, usize)>,
+    cached_bytes: usize,
     /// Lightweight 1,024-ledger `tx_hash -> ledger_hash` index so `tx` lookups
     /// skip misses in O(1) RAM and load at most one ledger on hits beyond the 128-ledger SHAMap cache.
     tx_indexed_ledgers: HashSet<Hash256>,
     tx_indexed_order: VecDeque<(Hash256, Vec<[u8; 32]>)>,
     tx_index: HashMap<[u8; 32], Hash256>,
+    tx_index_entries: usize,
     /// Lightweight 1,024-ledger inverted index (`AccountId -> set of ledger_hashes`)
     /// so `account_tx_from_store` skips untouched ledgers in O(1) RAM without disk I/O.
     indexed_ledgers: HashSet<Hash256>,
     indexed_order: VecDeque<(Hash256, Vec<AccountId>)>,
     account_ledgers: HashMap<AccountId, HashSet<Hash256>>,
+    account_index_entries: usize,
     /// Lightweight 1,024-ledger inverted index (`nft_id -> set of ledger_hashes`)
     /// so `nft_history_from_store` skips untouched ledgers in O(1) RAM without disk I/O.
     nft_indexed_ledgers: HashSet<Hash256>,
     nft_indexed_order: VecDeque<(Hash256, Vec<Hash256>)>,
     nft_ledgers: HashMap<Hash256, HashSet<Hash256>>,
+    nft_index_entries: usize,
     max_validated_seq: u32,
 }
 
@@ -1795,15 +1803,19 @@ impl RecentTxCache {
             inner: RwLock::new(RecentTxCacheInner {
                 ledgers: HashMap::new(),
                 order: VecDeque::new(),
+                cached_bytes: 0,
                 tx_indexed_ledgers: HashSet::new(),
                 tx_indexed_order: VecDeque::new(),
                 tx_index: HashMap::new(),
+                tx_index_entries: 0,
                 indexed_ledgers: HashSet::new(),
                 indexed_order: VecDeque::new(),
                 account_ledgers: HashMap::new(),
+                account_index_entries: 0,
                 nft_indexed_ledgers: HashSet::new(),
                 nft_indexed_order: VecDeque::new(),
                 nft_ledgers: HashMap::new(),
+                nft_index_entries: 0,
                 max_validated_seq: 0,
             }),
             scan_gate: TxStoreScanGate::new(),
@@ -1850,12 +1862,20 @@ impl RecentTxCache {
         ledger_hash: Hash256,
         tx_hashes: Vec<[u8; 32]>,
     ) {
+        let add_len = tx_hashes.len();
+        if add_len > RECENT_TX_INDEX_MAX_ENTRIES {
+            return;
+        }
         if !guard.tx_indexed_ledgers.insert(ledger_hash) {
             return;
         }
-        while guard.tx_indexed_order.len() >= RECENT_TX_INDEX_CAP {
+        while !guard.tx_indexed_order.is_empty()
+            && (guard.tx_indexed_order.len() >= RECENT_TX_INDEX_CAP
+                || guard.tx_index_entries.saturating_add(add_len) > RECENT_TX_INDEX_MAX_ENTRIES)
+        {
             if let Some((old_hash, old_txs)) = guard.tx_indexed_order.pop_front() {
                 guard.tx_indexed_ledgers.remove(&old_hash);
+                guard.tx_index_entries = guard.tx_index_entries.saturating_sub(old_txs.len());
                 for h in old_txs {
                     if guard.tx_index.get(&h) == Some(&old_hash) {
                         guard.tx_index.remove(&h);
@@ -1866,6 +1886,7 @@ impl RecentTxCache {
         for &h in &tx_hashes {
             guard.tx_index.insert(h, ledger_hash);
         }
+        guard.tx_index_entries = guard.tx_index_entries.saturating_add(add_len);
         guard.tx_indexed_order.push_back((ledger_hash, tx_hashes));
     }
 
@@ -1891,15 +1912,23 @@ impl RecentTxCache {
     }
 
     fn insert_nft_index(&self, ledger_hash: Hash256, nft_ids: Vec<Hash256>) {
+        let add_len = nft_ids.len();
+        if add_len > RECENT_NFT_INDEX_MAX_ENTRIES {
+            return;
+        }
         let Ok(mut guard) = self.inner.write() else {
             return;
         };
         if !guard.nft_indexed_ledgers.insert(ledger_hash) {
             return;
         }
-        while guard.nft_indexed_order.len() >= RECENT_NFT_INDEX_CAP {
+        while !guard.nft_indexed_order.is_empty()
+            && (guard.nft_indexed_order.len() >= RECENT_NFT_INDEX_CAP
+                || guard.nft_index_entries.saturating_add(add_len) > RECENT_NFT_INDEX_MAX_ENTRIES)
+        {
             if let Some((old_hash, old_nfts)) = guard.nft_indexed_order.pop_front() {
                 guard.nft_indexed_ledgers.remove(&old_hash);
+                guard.nft_index_entries = guard.nft_index_entries.saturating_sub(old_nfts.len());
                 for id in old_nfts {
                     if let Some(set) = guard.nft_ledgers.get_mut(&id) {
                         set.remove(&old_hash);
@@ -1913,6 +1942,7 @@ impl RecentTxCache {
         for &id in &nft_ids {
             guard.nft_ledgers.entry(id).or_default().insert(ledger_hash);
         }
+        guard.nft_index_entries = guard.nft_index_entries.saturating_add(add_len);
         guard.nft_indexed_order.push_back((ledger_hash, nft_ids));
     }
 
@@ -1936,15 +1966,25 @@ impl RecentTxCache {
     }
 
     pub(super) fn insert_account_index(&self, ledger_hash: Hash256, accounts: Vec<AccountId>) {
+        let add_len = accounts.len();
+        if add_len > RECENT_ACCOUNT_INDEX_MAX_ENTRIES {
+            return;
+        }
         let Ok(mut guard) = self.inner.write() else {
             return;
         };
         if !guard.indexed_ledgers.insert(ledger_hash) {
             return;
         }
-        while guard.indexed_order.len() >= RECENT_ACCOUNT_INDEX_CAP {
+        while !guard.indexed_order.is_empty()
+            && (guard.indexed_order.len() >= RECENT_ACCOUNT_INDEX_CAP
+                || guard.account_index_entries.saturating_add(add_len)
+                    > RECENT_ACCOUNT_INDEX_MAX_ENTRIES)
+        {
             if let Some((old_hash, old_accts)) = guard.indexed_order.pop_front() {
                 guard.indexed_ledgers.remove(&old_hash);
+                guard.account_index_entries =
+                    guard.account_index_entries.saturating_sub(old_accts.len());
                 for acct in old_accts {
                     if let Some(set) = guard.account_ledgers.get_mut(&acct) {
                         set.remove(&old_hash);
@@ -1962,6 +2002,7 @@ impl RecentTxCache {
                 .or_default()
                 .insert(ledger_hash);
         }
+        guard.account_index_entries = guard.account_index_entries.saturating_add(add_len);
         guard.indexed_order.push_back((ledger_hash, accounts));
     }
 
@@ -1973,6 +2014,30 @@ impl RecentTxCache {
     ) {
         if self.get_ledger(&ledger_hash).is_none() {
             let _ = self.insert(ledger_hash, header, tx_map);
+        }
+    }
+
+    fn collect_tx_hashes_and_bytes(tx_map: &SHAMap) -> (Vec<[u8; 32]>, usize) {
+        let mut tx_hashes = Vec::new();
+        let mut approx_bytes: usize = 0;
+        for (k, payload) in tx_map.iter() {
+            tx_hashes.push(*k);
+            // Leaf payload + SHAMap node/key structural overhead (~128 B/leaf).
+            approx_bytes = approx_bytes.saturating_add(payload.len().saturating_add(128));
+        }
+        (tx_hashes, approx_bytes)
+    }
+
+    fn evict_ledgers_for_budget(guard: &mut RecentTxCacheInner, incoming_bytes: usize) {
+        while !guard.order.is_empty()
+            && (guard.order.len() >= RECENT_TX_CACHE_CAP
+                || guard.cached_bytes.saturating_add(incoming_bytes) > RECENT_TX_CACHE_MAX_BYTES)
+        {
+            if let Some((old_hash, old_bytes)) = guard.order.pop_front() {
+                if guard.ledgers.remove(&old_hash).is_some() {
+                    guard.cached_bytes = guard.cached_bytes.saturating_sub(old_bytes);
+                }
+            }
         }
     }
 
@@ -1997,16 +2062,16 @@ impl RecentTxCache {
         {
             return Err((header, tx_map));
         }
-        let tx_hashes: Vec<[u8; 32]> = tx_map.iter().map(|(k, _)| *k).collect();
-        let entry = Arc::new(CachedTxLedger { header, tx_map });
+        let (tx_hashes, approx_bytes) = Self::collect_tx_hashes_and_bytes(&tx_map);
         guard.max_validated_seq = guard.max_validated_seq.max(seq);
-        if guard.order.len() >= RECENT_TX_CACHE_CAP {
-            if let Some(old_hash) = guard.order.pop_front() {
-                guard.ledgers.remove(&old_hash);
-            }
+        if approx_bytes > RECENT_TX_CACHE_MAX_BYTES {
+            return Err((header, tx_map));
         }
+        let entry = Arc::new(CachedTxLedger { header, tx_map });
+        Self::evict_ledgers_for_budget(&mut guard, approx_bytes);
         Self::insert_tx_index_locked(&mut guard, ledger_hash, tx_hashes);
-        guard.order.push_back(ledger_hash);
+        guard.cached_bytes = guard.cached_bytes.saturating_add(approx_bytes);
+        guard.order.push_back((ledger_hash, approx_bytes));
         guard.ledgers.insert(ledger_hash, Arc::clone(&entry));
         Ok(entry)
     }
@@ -2017,7 +2082,7 @@ impl RecentTxCache {
         header: LedgerHeader,
         tx_map: SHAMap,
     ) -> Arc<CachedTxLedger> {
-        let tx_hashes: Vec<[u8; 32]> = tx_map.iter().map(|(k, _)| *k).collect();
+        let (tx_hashes, approx_bytes) = Self::collect_tx_hashes_and_bytes(&tx_map);
         let seq = header.ledger_seq;
         let entry = Arc::new(CachedTxLedger { header, tx_map });
         if let Ok(mut guard) = self.inner.write() {
@@ -2025,13 +2090,13 @@ impl RecentTxCache {
             if let Some(existing) = guard.ledgers.get(&ledger_hash) {
                 return Arc::clone(existing);
             }
-            if guard.order.len() >= RECENT_TX_CACHE_CAP {
-                if let Some(old_hash) = guard.order.pop_front() {
-                    guard.ledgers.remove(&old_hash);
-                }
+            if approx_bytes > RECENT_TX_CACHE_MAX_BYTES {
+                return entry;
             }
+            Self::evict_ledgers_for_budget(&mut guard, approx_bytes);
             Self::insert_tx_index_locked(&mut guard, ledger_hash, tx_hashes);
-            guard.order.push_back(ledger_hash);
+            guard.cached_bytes = guard.cached_bytes.saturating_add(approx_bytes);
+            guard.order.push_back((ledger_hash, approx_bytes));
             guard.ledgers.insert(ledger_hash, Arc::clone(&entry));
         }
         entry
@@ -2942,5 +3007,171 @@ pub(super) fn transaction_entry_from_store_with_gate(
         }
     } else {
         format_transaction_entry(&header, &tx_map, &tx_hash, false, api_version)
+    }
+}
+
+#[cfg(test)]
+mod recent_tx_cache_budget_tests {
+    use super::*;
+
+    #[test]
+    fn recent_tx_cache_bounds_bytes_and_index_entries() {
+        let cache = RecentTxCache::new();
+        let mut first_hash = Hash256::ZERO;
+        let mut last_hash = Hash256::ZERO;
+        let mut first_tx_hash = [0u8; 32];
+        let mut last_tx_hash = [0u8; 32];
+
+        // 128 ledgers x 4,000 txs (512,000 txs total, ~320+ MiB raw payload) exceeds both
+        // RECENT_TX_CACHE_MAX_BYTES (128 MiB) and RECENT_TX_INDEX_MAX_ENTRIES (262,144).
+        let payload = vec![0xAAu8; 512];
+        for lgr_idx in 0u32..128 {
+            let mut lgr_bytes = [0u8; 32];
+            lgr_bytes[..4].copy_from_slice(&lgr_idx.to_be_bytes());
+            let lgr_hash = Hash256(lgr_bytes);
+            if lgr_idx == 0 {
+                first_hash = lgr_hash;
+            }
+            last_hash = lgr_hash;
+
+            let mut tx_map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+            for tx_idx in 0u32..4_000 {
+                let mut key = [0u8; 32];
+                key[..4].copy_from_slice(&lgr_idx.to_be_bytes());
+                key[4..8].copy_from_slice(&tx_idx.to_be_bytes());
+                if lgr_idx == 0 && tx_idx == 0 {
+                    first_tx_hash = key;
+                }
+                if lgr_idx == 127 && tx_idx == 0 {
+                    last_tx_hash = key;
+                }
+                tx_map.put(key, payload.clone()).unwrap();
+            }
+            let header = LedgerHeader {
+                ledger_seq: 100 + lgr_idx,
+                hash: lgr_bytes,
+                validated: true,
+                ..LedgerHeader::default()
+            };
+            cache.insert(lgr_hash, header, tx_map);
+
+            // Also stress account & NFT inverted indexes past their entry caps.
+            let accts: Vec<AccountId> = (0u32..5_000)
+                .map(|i| {
+                    let mut b = [0u8; 20];
+                    b[..4].copy_from_slice(&lgr_idx.to_be_bytes());
+                    b[4..8].copy_from_slice(&i.to_be_bytes());
+                    AccountId::from_bytes(b)
+                })
+                .collect();
+            cache.insert_account_index(lgr_hash, accts);
+
+            let nfts: Vec<Hash256> = (0u32..3_000)
+                .map(|i| {
+                    let mut b = [0u8; 32];
+                    b[..4].copy_from_slice(&lgr_idx.to_be_bytes());
+                    b[4..8].copy_from_slice(&i.to_be_bytes());
+                    Hash256(b)
+                })
+                .collect();
+            cache.insert_nft_index(lgr_hash, nfts);
+        }
+
+        let guard = cache.inner.read().unwrap();
+        assert!(
+            guard.cached_bytes <= RECENT_TX_CACHE_MAX_BYTES,
+            "cached_bytes {} exceeded budget {}",
+            guard.cached_bytes,
+            RECENT_TX_CACHE_MAX_BYTES
+        );
+        assert!(
+            guard.tx_index.len() <= RECENT_TX_INDEX_MAX_ENTRIES,
+            "tx_index len {} exceeded budget {}",
+            guard.tx_index.len(),
+            RECENT_TX_INDEX_MAX_ENTRIES
+        );
+        assert!(
+            guard.account_index_entries <= RECENT_ACCOUNT_INDEX_MAX_ENTRIES,
+            "account_index_entries {} exceeded budget {}",
+            guard.account_index_entries,
+            RECENT_ACCOUNT_INDEX_MAX_ENTRIES
+        );
+        assert!(
+            guard.nft_index_entries <= RECENT_NFT_INDEX_MAX_ENTRIES,
+            "nft_index_entries {} exceeded budget {}",
+            guard.nft_index_entries,
+            RECENT_NFT_INDEX_MAX_ENTRIES
+        );
+        // Newest ledger must remain cached and indexed.
+        assert!(guard.ledgers.contains_key(&last_hash));
+        assert_eq!(guard.tx_index.get(&last_tx_hash), Some(&last_hash));
+        assert!(guard.indexed_ledgers.contains(&last_hash));
+        assert!(guard.nft_indexed_ledgers.contains(&last_hash));
+        // Oldest evicted ledger must be purged from every structure.
+        assert!(!guard.ledgers.contains_key(&first_hash));
+        assert!(!guard.tx_index.contains_key(&first_tx_hash));
+        assert!(!guard.tx_indexed_ledgers.contains(&first_hash));
+        assert!(!guard.indexed_ledgers.contains(&first_hash));
+        assert!(!guard.nft_indexed_ledgers.contains(&first_hash));
+
+        // Snapshot counts before attempting oversized single-entry insertions.
+        let ledgers_before = guard.ledgers.len();
+        let cached_bytes_before = guard.cached_bytes;
+        let tx_index_entries_before = guard.tx_index_entries;
+        let account_index_entries_before = guard.account_index_entries;
+        let nft_index_entries_before = guard.nft_index_entries;
+        drop(guard);
+
+        // Oversized single ledger (> RECENT_TX_CACHE_MAX_BYTES) and oversized index batches
+        // must be skipped without evicting existing entries or exceeding any budget.
+        let oversized_hash = Hash256([0xFFu8; 32]);
+        let mut oversized_tx_map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        oversized_tx_map
+            .put([0xEEu8; 32], vec![0xBBu8; RECENT_TX_CACHE_MAX_BYTES])
+            .unwrap();
+        let oversized_header = LedgerHeader {
+            ledger_seq: 100 + 128,
+            hash: [0xFFu8; 32],
+            validated: true,
+            ..LedgerHeader::default()
+        };
+        let (oversized_header, oversized_tx_map) = cache
+            .insert_if_recent_validated(oversized_hash, oversized_header, oversized_tx_map)
+            .err()
+            .expect("oversized ledger must not be cached by insert_if_recent_validated");
+        let _ = cache.insert(oversized_hash, oversized_header, oversized_tx_map);
+        cache.insert_tx_index(
+            oversized_hash,
+            vec![[0xEEu8; 32]; RECENT_TX_INDEX_MAX_ENTRIES + 1],
+        );
+        cache.insert_account_index(
+            oversized_hash,
+            vec![AccountId::from_bytes([0xEEu8; 20]); RECENT_ACCOUNT_INDEX_MAX_ENTRIES + 1],
+        );
+        cache.insert_nft_index(
+            oversized_hash,
+            vec![Hash256([0xEEu8; 32]); RECENT_NFT_INDEX_MAX_ENTRIES + 1],
+        );
+
+        let guard = cache.inner.read().unwrap();
+        assert_eq!(guard.ledgers.len(), ledgers_before);
+        assert_eq!(guard.cached_bytes, cached_bytes_before);
+        assert!(guard.cached_bytes <= RECENT_TX_CACHE_MAX_BYTES);
+        assert_eq!(guard.tx_index_entries, tx_index_entries_before);
+        assert!(guard.tx_index.len() <= RECENT_TX_INDEX_MAX_ENTRIES);
+        assert_eq!(guard.account_index_entries, account_index_entries_before);
+        assert!(guard.account_index_entries <= RECENT_ACCOUNT_INDEX_MAX_ENTRIES);
+        assert_eq!(guard.nft_index_entries, nft_index_entries_before);
+        assert!(guard.nft_index_entries <= RECENT_NFT_INDEX_MAX_ENTRIES);
+        // Existing cached/indexed entries must remain intact, and the oversized ledger
+        // must remain uncached/unindexed so unindexed lookup fallback is preserved.
+        assert!(guard.ledgers.contains_key(&last_hash));
+        assert_eq!(guard.tx_index.get(&last_tx_hash), Some(&last_hash));
+        assert!(guard.indexed_ledgers.contains(&last_hash));
+        assert!(guard.nft_indexed_ledgers.contains(&last_hash));
+        assert!(!guard.ledgers.contains_key(&oversized_hash));
+        assert!(!guard.tx_indexed_ledgers.contains(&oversized_hash));
+        assert!(!guard.indexed_ledgers.contains(&oversized_hash));
+        assert!(!guard.nft_indexed_ledgers.contains(&oversized_hash));
     }
 }

@@ -21,6 +21,15 @@ use crate::telemetry::TelemetrySnapshot;
 const MAX_INFLIGHT_RPC_READS: usize = 256;
 /// Maximum concurrent in-flight write/admin JSON-RPC requests admitted by the RPC runtime.
 const MAX_INFLIGHT_RPC_WRITES: usize = 32;
+/// Maximum concurrent off-loop `ledger` transaction-expansion requests so repeated
+/// `transactions=true`/`expand=true` calls cannot saturate Tokio blocking threads or
+/// starve the consensus loop on shared workers.
+const MAX_CONCURRENT_LEDGER_TX_EXPANDS: usize = 8;
+/// Broadcast ring capacity for validated transactions on Mainnet.
+pub(crate) const MAINNET_VALIDATED_TX_BROADCAST_CAP: usize = 16_384;
+/// Broadcast ring capacity for validated transactions in sub-second high-TPS mode
+/// (2x `SUBSECOND_MAX_OPEN_TXS` = 32,768 so back-to-back max-size ledgers never lag).
+pub(crate) const SUBSECOND_VALIDATED_TX_BROADCAST_CAP: usize = 65_536;
 
 /// Pre-serialized telemetry payload published off the validator loop onto a lock-free `watch`
 /// channel so unlimited HTTP dashboard / Prometheus readers incur zero consensus-loop load.
@@ -376,10 +385,22 @@ pub(crate) struct WsBroadcastChannels {
 }
 
 impl WsBroadcastChannels {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
-        let (proposed_tx_tx, _) = tokio::sync::broadcast::channel::<ProposedTxEvent>(2048);
+        Self::new_for_mode(false)
+    }
+
+    pub(crate) fn new_for_mode(is_subsecond: bool) -> Self {
+        let proposed_cap = if is_subsecond { 16_384 } else { 2048 };
+        let validated_cap = if is_subsecond {
+            SUBSECOND_VALIDATED_TX_BROADCAST_CAP
+        } else {
+            MAINNET_VALIDATED_TX_BROADCAST_CAP
+        };
+        let (proposed_tx_tx, _) = tokio::sync::broadcast::channel::<ProposedTxEvent>(proposed_cap);
         let (validation_tx, _) = tokio::sync::broadcast::channel::<Arc<String>>(512);
-        let (validated_tx_tx, _) = tokio::sync::broadcast::channel::<ValidatedTxStreamItem>(4096);
+        let (validated_tx_tx, _) =
+            tokio::sync::broadcast::channel::<ValidatedTxStreamItem>(validated_cap);
         let (consensus_phase_tx, _) = tokio::sync::broadcast::channel::<Arc<String>>(128);
         let (server_status_tx, _) = tokio::sync::broadcast::channel::<Arc<String>>(64);
         let (manifest_tx, _) = tokio::sync::broadcast::channel::<Arc<String>>(128);
@@ -406,6 +427,7 @@ pub struct ValidatorHandle {
     rpc_metrics: Arc<RpcRuntimeMetrics>,
     rpc_read_sem: Arc<Semaphore>,
     rpc_write_sem: Arc<Semaphore>,
+    ledger_expand_sem: Arc<Semaphore>,
     account_json_cache: Arc<AccountJsonCache>,
     recent_tx_cache: Arc<RecentTxCache>,
     local_peer_addr: SocketAddr,
@@ -439,6 +461,7 @@ impl ValidatorHandle {
             rpc_metrics,
             rpc_read_sem: Arc::new(Semaphore::new(MAX_INFLIGHT_RPC_READS)),
             rpc_write_sem: Arc::new(Semaphore::new(MAX_INFLIGHT_RPC_WRITES)),
+            ledger_expand_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_LEDGER_TX_EXPANDS)),
             account_json_cache: Arc::new(AccountJsonCache::default()),
             recent_tx_cache,
             local_peer_addr,
@@ -941,20 +964,42 @@ impl ValidatorHandle {
                     None
                 };
                 if let Some(ledger_hash) = target_hash {
+                    let wants_txs = params
+                        .get("transactions")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        || params
+                            .get("expand")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                    let expand_permit = if wants_txs {
+                        Some(
+                            Arc::clone(&self.ledger_expand_sem)
+                                .try_acquire_owned()
+                                .map_err(|_| {
+                                    RpcError::too_busy(
+                                        "Server is busy; too many concurrent ledger expansions.",
+                                    )
+                                })?,
+                        )
+                    } else {
+                        None
+                    };
                     let net_id = tip.network_id.unwrap_or(0);
-                    if let Some(res) = history_rpc::try_ledger_with_txs_cached(
-                        &self.recent_tx_cache,
-                        &ledger_hash,
-                        true,
-                        net_id,
-                        &params,
-                    ) {
-                        return res;
-                    }
                     let store = Arc::clone(&tip.tx_store);
                     let tx_cache = Arc::clone(&self.recent_tx_cache);
                     let params_owned = params.clone();
                     if let Some(val) = tokio::task::spawn_blocking(move || {
+                        let _permit = expand_permit;
+                        if let Some(res) = history_rpc::try_ledger_with_txs_cached(
+                            tx_cache.as_ref(),
+                            &ledger_hash,
+                            true,
+                            net_id,
+                            &params_owned,
+                        ) {
+                            return res.map(Some);
+                        }
                         history_rpc::ledger_with_txs_from_store(
                             store.as_ref(),
                             ledger_hash,
@@ -1803,6 +1848,117 @@ mod tests {
             min_recent,
             validated_seq
         ));
+    }
+
+    #[tokio::test]
+    async fn cached_ledger_expansion_runs_off_loop_and_enforces_concurrency_gate() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrpl-handle-expand-gate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = crate::config::ValidatorConfig::default_for_standalone();
+        cfg.node_db.path = Some(dir.clone());
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.peer_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.rpc_addr = None;
+
+        let running = crate::ValidatorNode::start(cfg).await.unwrap();
+        let handle = running.handle();
+        let tip = handle.validated_tip_rx.borrow().clone();
+        let header = tip.validated_header.as_deref().unwrap().clone();
+        let lgr_hash = tip.validated_hash;
+
+        // Seed RecentTxCache with a synthetic 500-tx validated ledger.
+        let mut tx_map = xrpl_shamap::SHAMap::new(xrpl_shamap::SHAMapKind::TransactionWithMeta);
+        let acct = xrpl_crypto::AccountId([0x11; 20]);
+        for i in 0u32..500 {
+            let mut tx = xrpl_codec::STObject::new();
+            tx.set_u16(
+                xrpl_codec::sf::TRANSACTION_TYPE,
+                xrpl_codec::TransactionType::AccountSet as u16,
+            )
+            .unwrap();
+            tx.set_account(xrpl_codec::sf::ACCOUNT, acct).unwrap();
+            tx.set_u32(xrpl_codec::sf::SEQUENCE, i + 1).unwrap();
+            tx.set_amount(xrpl_codec::sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+                .unwrap();
+            let tx_bytes = xrpl_codec::serialize(&tx).unwrap();
+
+            let mut meta = xrpl_codec::STObject::new();
+            meta.set_u32(xrpl_codec::sf::TRANSACTION_INDEX, i).unwrap();
+            meta.set_u8(xrpl_codec::sf::TRANSACTION_RESULT, 0).unwrap();
+            let meta_bytes = xrpl_codec::serialize(&meta).unwrap();
+
+            let mut payload = Vec::new();
+            xrpl_codec::write_vl(&tx_bytes, &mut payload).unwrap();
+            xrpl_codec::write_vl(&meta_bytes, &mut payload).unwrap();
+            let mut key = [0u8; 32];
+            key[0..4].copy_from_slice(&i.to_be_bytes());
+            tx_map.insert(key, payload).unwrap();
+        }
+        handle
+            .recent_tx_cache
+            .insert_if_absent(lgr_hash, header, tx_map);
+
+        // 1. Cached expansion must run off-loop via spawn_blocking without starving a sibling task.
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticks_bg = Arc::clone(&ticks);
+        let ticker = tokio::spawn(async move {
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                ticks_bg.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let expanded = handle
+            .call_rpc(
+                "ledger",
+                json!({
+                    "ledger_index": "validated",
+                    "transactions": true,
+                    "expand": true
+                }),
+            )
+            .await
+            .unwrap();
+        ticker.await.unwrap();
+        assert_eq!(
+            expanded["ledger"]["transactions"].as_array().map(Vec::len),
+            Some(500)
+        );
+        assert!(ticks.load(Ordering::Relaxed) >= 1);
+
+        // 2. Exhausting ledger_expand_sem must reject transactions=true with tooBusy,
+        //    while header-only ledger requests still succeed inline.
+        let mut held_permits = Vec::new();
+        for _ in 0..MAX_CONCURRENT_LEDGER_TX_EXPANDS {
+            held_permits.push(handle.ledger_expand_sem.try_acquire().unwrap());
+        }
+        let err = handle
+            .call_rpc(
+                "ledger",
+                json!({
+                    "ledger_index": "validated",
+                    "transactions": true,
+                    "expand": true
+                }),
+            )
+            .await
+            .expect_err("saturated ledger_expand_sem must return tooBusy");
+        assert_eq!(err.error, "tooBusy");
+
+        let hdr_only = handle
+            .call_rpc("ledger", json!({ "ledger_index": "validated" }))
+            .await
+            .expect("header-only ledger request must remain inline and unblocked");
+        assert_eq!(hdr_only["validated"], true);
+
+        drop(held_permits);
+        running.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

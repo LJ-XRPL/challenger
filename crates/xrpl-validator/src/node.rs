@@ -60,7 +60,76 @@ use crate::telemetry::{
 };
 use crate::tx_queue::TxQueue;
 use crate::validator_list::{fetch_periodically, ValidatorList};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Canonical sub-second operating-mode predicate matching `ConsensusParms::validate()`:
+/// returns `true` iff the minimum target block time (`min(idle, min_close) + min_consensus`)
+/// is strictly below 1,000 ms. Used uniformly across startup overlay/cache sizing and
+/// runtime mempool, replay-budget, and speculative-apply logic.
+pub(crate) const fn is_subsecond_parms(parms: &xrpl_consensus::ConsensusParms) -> bool {
+    parms.is_subsecond()
+}
+
+/// Hard per-account cap on `ter`-retry transactions held in `held_txs` so a single account
+/// cannot flood `held_txs` with future-sequence transactions and starve open-ledger replay.
+pub(crate) const MAX_HELD_TXS_PER_ACCOUNT: usize = 32;
+
+/// Work item delivered to the off-loop WebSocket validated-transaction broadcaster.
+pub(crate) enum WsTxWorkItem {
+    Ledger(Hash256, u32, Arc<xrpl_shamap::SHAMap>),
+    Gap,
+    Idle,
+}
+
+/// Runs the off-loop WebSocket validated-transaction worker, emitting `ValidatedTxStreamItem::Gap`
+/// strictly in-order whenever an explicit `Gap` sentinel is received, a non-contiguous ledger
+/// sequence arrives, or a gap was signaled while the work queue was full.
+async fn run_ws_tx_worker(
+    mut ws_tx_work_rx: mpsc::Receiver<WsTxWorkItem>,
+    validated_tx_tx: tokio::sync::broadcast::Sender<ValidatedTxStreamItem>,
+    pending_gap: Arc<AtomicBool>,
+) {
+    let mut last_emitted_seq: Option<u32> = None;
+    while let Some(item) = ws_tx_work_rx.recv().await {
+        if validated_tx_tx.receiver_count() == 0 {
+            last_emitted_seq = None;
+            pending_gap.store(false, Ordering::Release);
+            continue;
+        }
+        match item {
+            WsTxWorkItem::Idle => {}
+            WsTxWorkItem::Gap => {
+                pending_gap.store(false, Ordering::Release);
+                last_emitted_seq = None;
+                let _ = validated_tx_tx.send(ValidatedTxStreamItem::Gap);
+            }
+            WsTxWorkItem::Ledger(ledger_hash, ledger_seq, tx_map) => {
+                if let Some(prev) = last_emitted_seq {
+                    if ledger_seq != prev.saturating_add(1) {
+                        pending_gap.store(false, Ordering::Release);
+                        let _ = validated_tx_tx.send(ValidatedTxStreamItem::Gap);
+                    }
+                }
+                let tx_out = validated_tx_tx.clone();
+                if tokio::task::spawn_blocking(move || {
+                    publish_validated_txs_blocking(ledger_hash, ledger_seq, &tx_map, &tx_out);
+                })
+                .await
+                .is_err()
+                {
+                    last_emitted_seq = None;
+                    let _ = validated_tx_tx.send(ValidatedTxStreamItem::Gap);
+                } else {
+                    last_emitted_seq = Some(ledger_seq);
+                }
+            }
+        }
+        if ws_tx_work_rx.is_empty() && pending_gap.swap(false, Ordering::AcqRel) {
+            last_emitted_seq = None;
+            let _ = validated_tx_tx.send(ValidatedTxStreamItem::Gap);
+        }
+    }
+}
 
 const CONSENSUS_TICK_MS: u64 = 50;
 
@@ -276,12 +345,7 @@ impl ValidatorNode {
         // `TMTransactions` pull once >4 peers (e.g. a local observer) are connected.
         // Traditional Mainnet (`!is_subsecond`) keeps `txrr2=1` enabled for duplicate-tx
         // bandwidth savings across 50+ peers.
-        let is_subsecond = cfg.consensus_parms_override.as_ref().is_some_and(|p| {
-            p.ledger_idle_interval_ms
-                .min(p.ledger_min_close_ms)
-                .saturating_add(p.ledger_min_consensus_ms)
-                < 1_000
-        });
+        let is_subsecond = is_subsecond_parms(&cfg.effective_consensus_parms());
         if is_subsecond {
             ledger_mgr.set_tx_set_node_cache_cap(32_768);
             overlay_cfg.txrr2_enabled = false;
@@ -377,30 +441,16 @@ impl ValidatorNode {
         let (admin_cmd_tx, admin_cmd_rx) = mpsc::channel(64);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (telemetry_tx, telemetry_rx) = watch::channel(None);
-        let ws_streams = WsBroadcastChannels::new();
+        let ws_streams = WsBroadcastChannels::new_for_mode(is_subsecond);
         // Dedicated off-loop worker for decoding & broadcasting validated ledger transactions
         // to WebSocket subscribers so consensus never stalls under high-TPS load.
-        let (ws_tx_work_tx, mut ws_tx_work_rx) =
-            mpsc::channel::<(Hash256, u32, Arc<xrpl_shamap::SHAMap>)>(8);
-        {
-            let validated_tx_tx = ws_streams.validated_tx_tx.clone();
-            tokio::spawn(async move {
-                while let Some((ledger_hash, ledger_seq, tx_map)) = ws_tx_work_rx.recv().await {
-                    if validated_tx_tx.receiver_count() == 0 {
-                        continue;
-                    }
-                    let tx_out = validated_tx_tx.clone();
-                    if tokio::task::spawn_blocking(move || {
-                        publish_validated_txs_blocking(ledger_hash, ledger_seq, &tx_map, &tx_out);
-                    })
-                    .await
-                    .is_err()
-                    {
-                        let _ = validated_tx_tx.send(ValidatedTxStreamItem::Gap);
-                    }
-                }
-            });
-        }
+        let (ws_tx_work_tx, ws_tx_work_rx) = mpsc::channel::<WsTxWorkItem>(8);
+        let ws_tx_pending_gap = Arc::new(AtomicBool::new(false));
+        tokio::spawn(run_ws_tx_worker(
+            ws_tx_work_rx,
+            ws_streams.validated_tx_tx.clone(),
+            Arc::clone(&ws_tx_pending_gap),
+        ));
         let (validated_tip_tx, validated_tip_rx) = watch::channel(build_published_tip(&ledger_mgr));
         let rpc_metrics = Arc::new(RpcRuntimeMetrics::default());
         let recent_tx_cache = Arc::new(crate::rpc::history::RecentTxCache::default());
@@ -491,7 +541,8 @@ impl ValidatorNode {
             let keys = validator_list.keys(&trusted_unl, 0);
             engine.set_validator_signers(&keys);
         }
-        let mut tx_queue = TxQueue::with_config(cfg.standalone, &cfg.transaction_queue);
+        let mut tx_queue =
+            TxQueue::with_config_and_mode(cfg.standalone, &cfg.transaction_queue, is_subsecond);
         if let Some(tx_map) = ledger_mgr.get_resident_tx_map(&lcl_hash) {
             let (count, levels) = closed_ledger_fee_levels(&tx_map, &open_view);
             tx_queue.update_from_closed_ledger(count, levels);
@@ -522,7 +573,7 @@ impl ValidatorNode {
         let (close_tx, close_rx) = mpsc::channel::<CompletedLedgerClose>(4);
 
         let decider = DeciderPlugin::new(cfg.node_db.path.as_deref());
-        let seen_txs_cap = if cfg.effective_consensus_parms().ledger_min_close_ms < 1_000 {
+        let seen_txs_cap = if is_subsecond {
             ledger_mgr.set_verified_sig_cache_cap(SUBSECOND_MAX_SEEN_CACHE);
             SUBSECOND_MAX_SEEN_CACHE
         } else {
@@ -630,6 +681,7 @@ impl ValidatorNode {
             telemetry_tx,
             ws_streams,
             ws_tx_work_tx: Some(ws_tx_work_tx),
+            ws_tx_pending_gap,
             last_ws_streamed_validated_seq: initial_validated_seq,
             last_broadcast_phase_str: "open",
             last_broadcast_server_state: "",
@@ -646,6 +698,8 @@ impl ValidatorNode {
             deferred_slots: HashMap::new(),
             held_txs: BTreeMap::new(),
             held_txs_bytes: 0,
+            held_tx_accounts: HashMap::new(),
+            held_per_account: HashMap::new(),
             peer_bad_tx_strikes: HashMap::new(),
             seen_txs: RotatingSet::new(seen_txs_cap),
             rebroadcasted_txs: RotatingSet::new(seen_txs_cap),
@@ -889,7 +943,8 @@ pub(crate) struct NodeRuntime {
     shutdown_rx: watch::Receiver<bool>,
     telemetry_tx: watch::Sender<Option<Arc<CachedTelemetry>>>,
     ws_streams: WsBroadcastChannels,
-    ws_tx_work_tx: Option<mpsc::Sender<(Hash256, u32, Arc<xrpl_shamap::SHAMap>)>>,
+    ws_tx_work_tx: Option<mpsc::Sender<WsTxWorkItem>>,
+    ws_tx_pending_gap: Arc<AtomicBool>,
     last_ws_streamed_validated_seq: u32,
     last_broadcast_phase_str: &'static str,
     last_broadcast_server_state: &'static str,
@@ -904,6 +959,8 @@ pub(crate) struct NodeRuntime {
     deferred_slots: HashMap<(AccountId, SeqProxy), usize>,
     pub(crate) held_txs: BTreeMap<Hash256, (Vec<u8>, u8)>,
     pub(crate) held_txs_bytes: usize,
+    held_tx_accounts: HashMap<Hash256, AccountId>,
+    held_per_account: HashMap<AccountId, usize>,
     peer_bad_tx_strikes: HashMap<PeerId, (Instant, u32)>,
     pub(crate) tx_queue: TxQueue,
     pub(crate) seen_txs: RotatingSet<Hash256>,
@@ -1053,27 +1110,23 @@ pub(crate) fn format_validation_received_json(
     serde_json::Value::Object(map).to_string()
 }
 
-/// Extracts touched directional `(TakerGets, TakerPays)` currency pairs from a transaction
-/// and its `AffectedNodes` Offer entries so `books` WebSocket subscribers filter in O(k)
-/// without JSON scanning. Reverse-direction matching is handled by `both: true` on subscribe.
+/// Extracts touched directional `(TakerGets, TakerPays)` currency pairs from a transaction's
+/// `AffectedNodes` Offer entries so `books` WebSocket subscribers filter in O(k) without JSON
+/// scanning. Matches `rpc.rs` `subscribe` `books` parsing (`(taker_gets, taker_pays)`) and
+/// `offer.rs` / `book_offers` (`Keylet::book(&taker_pays, &taker_gets, domain)`).
+/// Reverse-direction matching is handled by `both: true` on subscribe.
 fn extract_tx_books(
-    tx_obj: &xrpl_codec::STObject,
+    _tx_obj: &xrpl_codec::STObject,
     meta_obj: &xrpl_codec::STObject,
 ) -> Arc<[(xrpl_codec::Issue, xrpl_codec::Issue)]> {
     let mut pairs: Vec<(xrpl_codec::Issue, xrpl_codec::Issue)> = Vec::new();
     let mut push_pair = |gets: xrpl_codec::STAmount, pays: xrpl_codec::STAmount| {
-        let g = gets.issue();
-        let p = pays.issue();
-        if !pairs.contains(&(g, p)) {
-            pairs.push((g, p));
+        let sub_gets = gets.issue();
+        let sub_pays = pays.issue();
+        if !pairs.contains(&(sub_gets, sub_pays)) {
+            pairs.push((sub_gets, sub_pays));
         }
     };
-    if let (Some(g), Some(p)) = (
-        tx_obj.get_amount(&xrpl_codec::sf::TAKER_GETS),
-        tx_obj.get_amount(&xrpl_codec::sf::TAKER_PAYS),
-    ) {
-        push_pair(g, p);
-    }
     if let Some(nodes) = meta_obj.get_array(&xrpl_codec::sf::AFFECTED_NODES) {
         for (entry_field, node) in nodes.iter() {
             if *entry_field != xrpl_codec::sf::CREATED_NODE
@@ -1582,13 +1635,10 @@ impl NodeRuntime {
                 self.on_tick().await;
                 self.record_handler_elapsed("tick", started);
             }
-            // 1b. Commit any finished off-loop ledger close before draining overlay bursts
-            //     so validations and next-round proposals are never delayed behind bulk traffic.
-            while let Ok(done) = self.close_rx.try_recv() {
-                let started = Instant::now();
-                self.handle_closed_ledger(done).await;
-                self.record_handler_elapsed("close_commit", started);
-            }
+            // 1b. Commit any finished off-loop ledger close, persistence, and compaction
+            //     completions before draining overlay bursts or `pending_submit_batches` so
+            //     sub-second traffic can never starve durability or compaction callbacks.
+            self.drain_internal_completions().await;
             // 2. Classify ready inbound overlay events in strict priority order:
             //    consensus > LedgerData (TxSet/sync replies) > bulk (transactions, GetLedger),
             //    while capping burst work before returning to `tokio::select!`.
@@ -1651,30 +1701,15 @@ impl NodeRuntime {
                     self.handle_closed_ledger(done).await;
                     self.record_handler_elapsed("close_commit", started);
                 }
-                _ = tokio::time::sleep_until(next_tick) => {}
                 Some(done) = self.store_rx.recv() => {
                     let started = Instant::now();
                     self.handle_stored_ledger(done).await;
                     self.record_handler_elapsed("store", started);
                 }
                 Some(compact_res) = self.compact_rx.recv() => {
-                    self.compaction_in_flight = false;
-                    let started = Instant::now();
-                    match compact_res {
-                        Ok(Some(stats)) => {
-                            self.publish_validated_tip_force();
-                            info!(
-                                segments = stats.segments_compacted,
-                                bytes_reclaimed = stats.bytes_reclaimed,
-                                log_bytes_after = stats.log_bytes_after,
-                                "Bonneville background compaction committed"
-                            );
-                        }
-                        Ok(None) => {}
-                        Err(e) => warn!(error = %e, "Bonneville background compaction failed"),
-                    }
-                    self.record_handler_elapsed("compact", started);
+                    self.handle_compaction_result(compact_res);
                 }
+                _ = tokio::time::sleep_until(next_tick) => {}
                 Some(ev) = self.overlay_rx.recv() => {
                     self.classify_overlay_event(ev);
                 }
@@ -2064,8 +2099,10 @@ impl NodeRuntime {
         let snapshot = self.ledger_mgr.anchor_bootstrap(hash, seq)?;
         self.open_view = self.ledger_mgr.new_open_view()?;
         let (tx_count, fee_levels) = closed_ledger_fee_levels(&snapshot.tx_map, &self.open_view);
-        self.tx_queue
-            .update_from_closed_ledger(tx_count, fee_levels);
+        let evicted = self
+            .tx_queue
+            .update_from_closed_ledger_with_evicted(tx_count, fee_levels);
+        self.cleanup_evicted_tx_queue_ids(evicted);
         self.update_negative_unl(&snapshot);
         self.engine.set_initial_checkpoint(
             snapshot.header.clone(),
@@ -2339,7 +2376,7 @@ impl NodeRuntime {
                 self.handle_inbound_transaction(Some(peer_id), tx_msg).await;
             }
             PeerMessage::Transactions(mut batch) if self.bootstrap.is_none() => {
-                let slice_cap = if self.engine.parms().ledger_min_close_ms < 1_000 {
+                let slice_cap = if self.is_subsecond() {
                     256
                 } else {
                     TX_BATCH_SLICE_CAP
@@ -2813,6 +2850,44 @@ impl NodeRuntime {
         }
     }
 
+    async fn drain_internal_completions(&mut self) {
+        while let Ok(done) = self.close_rx.try_recv() {
+            let started = Instant::now();
+            self.handle_closed_ledger(done).await;
+            self.record_handler_elapsed("close_commit", started);
+        }
+        while let Ok(done) = self.store_rx.try_recv() {
+            let started = Instant::now();
+            self.handle_stored_ledger(done).await;
+            self.record_handler_elapsed("store", started);
+        }
+        while let Ok(compact_res) = self.compact_rx.try_recv() {
+            self.handle_compaction_result(compact_res);
+        }
+    }
+
+    fn handle_compaction_result(
+        &mut self,
+        compact_res: Result<Option<xrpl_bonneville::CompactStats>, ValidatorError>,
+    ) {
+        self.compaction_in_flight = false;
+        let started = Instant::now();
+        match compact_res {
+            Ok(Some(stats)) => {
+                self.publish_validated_tip_force();
+                info!(
+                    segments = stats.segments_compacted,
+                    bytes_reclaimed = stats.bytes_reclaimed,
+                    log_bytes_after = stats.log_bytes_after,
+                    "Bonneville background compaction committed"
+                );
+            }
+            Ok(None) => {}
+            Err(e) => warn!(error = %e, "Bonneville background compaction failed"),
+        }
+        self.record_handler_elapsed("compact", started);
+    }
+
     async fn handle_stored_ledger(
         &mut self,
         done: (
@@ -2928,7 +3003,11 @@ impl NodeRuntime {
             let ter = if flags.contains(ApplyFlags::FAIL_HARD) {
                 TER::TelInsufFeeP
             } else {
-                self.tx_queue.enqueue(&self.open_view, id, tx, raw.to_vec())
+                let (ter, evicted) =
+                    self.tx_queue
+                        .enqueue_with_evicted(&self.open_view, id, tx, raw.to_vec());
+                self.cleanup_evicted_tx_queue_ids(evicted);
+                ter
             };
             return Ok(ApplyResult {
                 ter,
@@ -2950,11 +3029,11 @@ impl NodeRuntime {
         } else {
             engine.probe(&mut self.open_view, tx, flags)?
         };
+        if (result.applied || result.ter.is_ter_retry()) && !is_pseudo_tx(tx) {
+            self.ledger_mgr
+                .record_verified_sig(id, self.open_view.rules());
+        }
         if result.applied {
-            if !is_pseudo_tx(tx) {
-                self.ledger_mgr
-                    .record_verified_sig(id, self.open_view.rules());
-            }
             self.tx_queue.remove_applied(tx);
         }
         Ok(result)
@@ -3037,10 +3116,15 @@ impl NodeRuntime {
         }
 
         let outcome = self.admit_transaction(tx_id, &tx_msg.raw_transaction, &tx_obj, apply_flags);
-        match outcome {
+        let applied_ter = match outcome {
             Ok(r) if r.ter == TER::TerQueued => return,
+            Ok(r) if matches!(r.ter, TER::TelCanNotQueueFull | TER::TelCanNotQueueFee) => {
+                self.overlay.unmark_tx_seen(tx_id.0);
+                return;
+            }
             Ok(r) if r.applied => {
                 self.remove_held_tx(&tx_id);
+                r.ter
             }
             Ok(r) if r.ter.is_ter_retry() => {
                 if !self.insert_held_tx_if_absent(tx_id, tx_msg.raw_transaction, 6) {
@@ -3060,44 +3144,16 @@ impl NodeRuntime {
                 return;
             }
             _ => return,
-        }
+        };
         self.seen_txs.insert(tx_id);
         self.ledger_mgr
             .cache_tx_leaf(tx_id, &tx_msg.raw_transaction);
-        if self.ws_streams.proposed_tx_tx.receiver_count() > 0 {
-            if let Ok(mut tx_val) = xrpl_codec::stobject_to_json(&tx_obj) {
-                let mut accts = Vec::with_capacity(2);
-                accts.push(acct);
-                if let Some(dest) = tx_obj.get_account(&xrpl_codec::sf::DESTINATION) {
-                    if dest != acct {
-                        accts.push(dest);
-                    }
-                }
-                if let Some(obj) = tx_val.as_object_mut() {
-                    obj.insert(
-                        "hash".to_owned(),
-                        serde_json::Value::String(hex::encode_upper(tx_id.0)),
-                    );
-                }
-                let ev = serde_json::json!({
-                    "type": "transaction",
-                    "validated": false,
-                    "engine_result": "tesSUCCESS",
-                    "transaction": tx_val,
-                });
-                if let Ok(text) = serde_json::to_string(&ev) {
-                    let _ = self.ws_streams.proposed_tx_tx.send(ProposedTxEvent {
-                        json: Arc::new(text),
-                        accounts: accts.into(),
-                    });
-                }
-            }
-        }
         if !self.insert_deferred_tx(tx_id, tx_msg.raw_transaction.clone(), acct, seq_proxy) {
             self.seen_txs.remove(&tx_id);
             self.overlay.unmark_tx_seen(tx_id.0);
             return;
         }
+        self.emit_proposed_tx_event(tx_id, &tx_obj, acct, applied_ter.token());
         if self.should_admit_into_current_open_round() {
             let _ = self.engine.submit_open_tx(tx_msg.raw_transaction.clone());
         }
@@ -3116,12 +3172,51 @@ impl NodeRuntime {
         self.inc_tx("mtTRANSACTION", sent as u64);
     }
 
+    pub(crate) fn emit_proposed_tx_event(
+        &self,
+        tx_id: Hash256,
+        tx_obj: &xrpl_codec::STObject,
+        acct: AccountId,
+        engine_result: &str,
+    ) {
+        if self.ws_streams.proposed_tx_tx.receiver_count() == 0 {
+            return;
+        }
+        if let Ok(mut tx_val) = xrpl_codec::stobject_to_json(tx_obj) {
+            let mut accts = Vec::with_capacity(2);
+            accts.push(acct);
+            if let Some(dest) = tx_obj.get_account(&xrpl_codec::sf::DESTINATION) {
+                if dest != acct {
+                    accts.push(dest);
+                }
+            }
+            if let Some(obj) = tx_val.as_object_mut() {
+                obj.insert(
+                    "hash".to_owned(),
+                    serde_json::Value::String(hex::encode_upper(tx_id.0)),
+                );
+            }
+            let ev = serde_json::json!({
+                "type": "transaction",
+                "validated": false,
+                "engine_result": engine_result,
+                "transaction": tx_val,
+            });
+            if let Ok(text) = serde_json::to_string(&ev) {
+                let _ = self.ws_streams.proposed_tx_tx.send(ProposedTxEvent {
+                    json: Arc::new(text),
+                    accounts: accts.into(),
+                });
+            }
+        }
+    }
+
     pub(crate) fn has_deferred_slot(&self, acct: AccountId, seq_proxy: SeqProxy) -> bool {
         self.deferred_slots.contains_key(&(acct, seq_proxy))
     }
 
     pub(crate) fn is_subsecond(&self) -> bool {
-        self.engine.parms().ledger_min_close_ms < 1_000
+        is_subsecond_parms(self.engine.parms())
     }
 
     pub(crate) fn effective_max_open_txs(&self) -> usize {
@@ -3236,14 +3331,42 @@ impl NodeRuntime {
     }
 
     pub(crate) fn insert_held_tx(&mut self, tx_id: Hash256, raw_tx: Vec<u8>, ttl: u8) -> bool {
+        let acct = xrpl_codec::deserialize(&raw_tx)
+            .ok()
+            .and_then(|o| o.get_account(&sf::ACCOUNT));
+        self.insert_held_tx_for_account(tx_id, raw_tx, ttl, acct)
+    }
+
+    fn insert_held_tx_for_account(
+        &mut self,
+        tx_id: Hash256,
+        raw_tx: Vec<u8>,
+        ttl: u8,
+        acct: Option<AccountId>,
+    ) -> bool {
         let new_len = raw_tx.len();
         if !self.can_insert_held_tx(&tx_id, new_len) {
             return false;
         }
+        let existing_acct = self.held_tx_accounts.get(&tx_id).copied();
+        if let Some(a) = acct {
+            if existing_acct != Some(a)
+                && self.held_per_account.get(&a).copied().unwrap_or(0) >= MAX_HELD_TXS_PER_ACCOUNT
+            {
+                return false;
+            }
+        }
         if let Some((old, _)) = self.held_txs.insert(tx_id, (raw_tx, ttl)) {
             self.held_txs_bytes = self.held_txs_bytes.saturating_sub(old.len());
+            if let Some(old_acct) = self.held_tx_accounts.remove(&tx_id) {
+                self.dec_held_account(old_acct);
+            }
         }
         self.held_txs_bytes = self.held_txs_bytes.saturating_add(new_len);
+        if let Some(a) = acct {
+            self.held_tx_accounts.insert(tx_id, a);
+            *self.held_per_account.entry(a).or_insert(0) += 1;
+        }
         true
     }
 
@@ -3262,6 +3385,9 @@ impl NodeRuntime {
     pub(crate) fn remove_held_tx(&mut self, tx_id: &Hash256) -> Option<(Vec<u8>, u8)> {
         let removed = self.held_txs.remove(tx_id)?;
         self.held_txs_bytes = self.held_txs_bytes.saturating_sub(removed.0.len());
+        if let Some(acct) = self.held_tx_accounts.remove(tx_id) {
+            self.dec_held_account(acct);
+        }
         Some(removed)
     }
 
@@ -3269,11 +3395,27 @@ impl NodeRuntime {
     pub(crate) fn clear_held_txs(&mut self) {
         self.held_txs.clear();
         self.held_txs_bytes = 0;
+        self.held_tx_accounts.clear();
+        self.held_per_account.clear();
     }
 
     fn take_held_txs(&mut self) -> BTreeMap<Hash256, (Vec<u8>, u8)> {
         self.held_txs_bytes = 0;
+        self.held_tx_accounts.clear();
+        self.held_per_account.clear();
         std::mem::take(&mut self.held_txs)
+    }
+
+    fn dec_held_account(&mut self, acct: AccountId) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) =
+            self.held_per_account.entry(acct)
+        {
+            if *e.get() <= 1 {
+                e.remove();
+            } else {
+                *e.get_mut() -= 1;
+            }
+        }
     }
 
     fn dec_deferred_slot(&mut self, acct: AccountId, seq_proxy: SeqProxy) {
@@ -3619,10 +3761,35 @@ impl NodeRuntime {
         let _ = self.ws_streams.validation_tx.send(Arc::new(text));
     }
 
+    /// Signals a WebSocket validated-transaction stream gap strictly in-order behind any
+    /// already-queued ledgers in `ws_tx_work_tx` so reconnecting or newly subscribing clients
+    /// never miss a skipped ledger between queued items.
+    fn signal_ws_tx_gap(&self) {
+        if let Some(work_tx) = &self.ws_tx_work_tx {
+            match work_tx.try_send(WsTxWorkItem::Gap) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    self.ws_tx_pending_gap.store(true, Ordering::Release);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    let _ = self
+                        .ws_streams
+                        .validated_tx_tx
+                        .send(ValidatedTxStreamItem::Gap);
+                }
+            }
+        } else {
+            let _ = self
+                .ws_streams
+                .validated_tx_tx
+                .send(ValidatedTxStreamItem::Gap);
+        }
+    }
+
     /// Queues newly validated ledgers (including any skipped ancestors validated via jump)
     /// onto the off-loop WebSocket broadcast worker. If a ledger is uncached or the worker
-    /// queue is full, emits [`ValidatedTxStreamItem::Gap`] so subscribers disconnect and
-    /// resync rather than silently missing validated transactions.
+    /// queue is full, signals [`ValidatedTxStreamItem::Gap`] in-order so subscribers
+    /// disconnect and resync rather than silently missing validated transactions.
     fn enqueue_validated_ledgers_for_ws(&mut self, tip_hash: Hash256, tip_seq: u32) {
         let prev_seq = self.last_ws_streamed_validated_seq;
         if tip_seq <= prev_seq {
@@ -3630,15 +3797,15 @@ impl NodeRuntime {
         }
         self.last_ws_streamed_validated_seq = tip_seq;
         if self.ws_streams.validated_tx_tx.receiver_count() == 0 {
+            if let Some(tx) = &self.ws_tx_work_tx {
+                let _ = tx.try_send(WsTxWorkItem::Idle);
+            }
             return;
         }
-        let Some(work_tx) = &self.ws_tx_work_tx else {
-            let _ = self
-                .ws_streams
-                .validated_tx_tx
-                .send(ValidatedTxStreamItem::Gap);
+        if self.ws_tx_work_tx.is_none() {
+            self.signal_ws_tx_gap();
             return;
-        };
+        }
         let start_seq = if prev_seq > 0 {
             prev_seq.saturating_add(1)
         } else {
@@ -3650,10 +3817,7 @@ impl NodeRuntime {
                 start_seq,
                 tip_seq, "WS validated-tx stream jump exceeds worker queue capacity; signaling gap"
             );
-            let _ = self
-                .ws_streams
-                .validated_tx_tx
-                .send(ValidatedTxStreamItem::Gap);
+            self.signal_ws_tx_gap();
             return;
         }
         let mut to_queue = Vec::with_capacity((tip_seq - start_seq + 1) as usize);
@@ -3665,37 +3829,30 @@ impl NodeRuntime {
             };
             let Some(h) = hash_opt else {
                 warn!(seq, "WS validated-tx ancestor hash missing; signaling gap");
-                let _ = self
-                    .ws_streams
-                    .validated_tx_tx
-                    .send(ValidatedTxStreamItem::Gap);
+                self.signal_ws_tx_gap();
                 return;
             };
             let Some((header, tx_map)) = self.ledger_mgr.get_cached_header_and_tx_map(&h) else {
                 warn!(seq, %h, "WS validated-tx map not cached; signaling gap");
-                let _ = self
-                    .ws_streams
-                    .validated_tx_tx
-                    .send(ValidatedTxStreamItem::Gap);
+                self.signal_ws_tx_gap();
                 return;
             };
             if !header.validated {
                 warn!(seq, %h, "WS validated-tx ancestor is not validated; signaling gap");
-                let _ = self
-                    .ws_streams
-                    .validated_tx_tx
-                    .send(ValidatedTxStreamItem::Gap);
+                self.signal_ws_tx_gap();
                 return;
             }
             to_queue.push((h, seq, tx_map));
         }
         for (h, seq, tx_map) in to_queue {
-            if work_tx.try_send((h, seq, Arc::new(tx_map))).is_err() {
+            let send_res = self
+                .ws_tx_work_tx
+                .as_ref()
+                .expect("checked ws_tx_work_tx is Some")
+                .try_send(WsTxWorkItem::Ledger(h, seq, Arc::new(tx_map)));
+            if send_res.is_err() {
                 warn!(seq, %h, "WS validated-tx worker queue full; signaling gap");
-                let _ = self
-                    .ws_streams
-                    .validated_tx_tx
-                    .send(ValidatedTxStreamItem::Gap);
+                self.signal_ws_tx_gap();
                 return;
             }
         }
@@ -4045,8 +4202,10 @@ impl NodeRuntime {
         }
         if let Some(snap) = self.ledger_mgr.get_resident_snapshot(&prev_hash) {
             let (tx_count, fee_levels) = closed_ledger_fee_levels(&snap.tx_map, &self.open_view);
-            self.tx_queue
-                .update_from_closed_ledger(tx_count, fee_levels);
+            let evicted = self
+                .tx_queue
+                .update_from_closed_ledger_with_evicted(tx_count, fee_levels);
+            self.cleanup_evicted_tx_queue_ids(evicted);
             self.update_negative_unl(&snap);
         } else {
             self.update_negative_unl_for(&prev);
@@ -4054,7 +4213,7 @@ impl NodeRuntime {
         self.refresh_flag_pseudo_txs();
 
         let replay_started = Instant::now();
-        let replay_budget_ms = if self.engine.parms().ledger_min_close_ms < 1_000 {
+        let replay_budget_ms = if self.is_subsecond() {
             SUBSECOND_OPEN_VIEW_REPLAY_BUDGET_MS
         } else {
             OPEN_VIEW_REPLAY_BUDGET_MS
@@ -4082,7 +4241,10 @@ impl NodeRuntime {
             let held = self.take_held_txs();
 
             struct CandidateTx {
-                sort_key: ([u8; 20], SeqProxy, bool, Hash256),
+                // Replay deferred transactions (`false`) strictly before held `ter`-retry
+                // transactions (`true`) so a flood of future-sequence held txs from a
+                // low-sorting account can never starve honest deferred arrivals.
+                sort_key: (bool, [u8; 20], SeqProxy, Hash256),
                 tx_id: Hash256,
                 raw_tx: Vec<u8>,
                 acct: AccountId,
@@ -4101,7 +4263,7 @@ impl NodeRuntime {
                         .into_par_iter()
                         .filter_map(|(tx_id, entry)| {
                             let tx_obj = deserialize(&entry.raw_tx).ok()?;
-                            let sort_key = (entry.acct.0, entry.seq_proxy, false, tx_id);
+                            let sort_key = (false, entry.acct.0, entry.seq_proxy, tx_id);
                             Some(CandidateTx {
                                 sort_key,
                                 tx_id,
@@ -4120,7 +4282,7 @@ impl NodeRuntime {
                         .filter_map(|(tx_id, (raw_tx, ttl))| {
                             let tx_obj = deserialize(&raw_tx).ok()?;
                             let (acct, seq_proxy) = tx_account_seq(&tx_obj);
-                            let sort_key = (acct.0, seq_proxy, true, tx_id);
+                            let sort_key = (true, acct.0, seq_proxy, tx_id);
                             Some(CandidateTx {
                                 sort_key,
                                 tx_id,
@@ -4141,7 +4303,7 @@ impl NodeRuntime {
                 let mut out = Vec::with_capacity(total_cands);
                 for (tx_id, entry) in pending {
                     if let Ok(tx_obj) = deserialize(&entry.raw_tx) {
-                        let sort_key = (entry.acct.0, entry.seq_proxy, false, tx_id);
+                        let sort_key = (false, entry.acct.0, entry.seq_proxy, tx_id);
                         out.push(CandidateTx {
                             sort_key,
                             tx_id,
@@ -4158,7 +4320,7 @@ impl NodeRuntime {
                 for (tx_id, (raw_tx, ttl)) in held {
                     if let Ok(tx_obj) = deserialize(&raw_tx) {
                         let (acct, seq_proxy) = tx_account_seq(&tx_obj);
-                        let sort_key = (acct.0, seq_proxy, true, tx_id);
+                        let sort_key = (true, acct.0, seq_proxy, tx_id);
                         out.push(CandidateTx {
                             sort_key,
                             tx_id,
@@ -4191,8 +4353,9 @@ impl NodeRuntime {
                         remaining_pending_bytes.saturating_sub(cand.raw_tx.len());
                 }
                 if replay_started.elapsed() >= replay_budget {
-                    // Time-budget exceeded: preserve remaining (already age-pruned) candidates
-                    // up to count & byte caps instead of stalling the validator event loop.
+                    // Time-budget exceeded: preserve remaining (already age-pruned) deferred
+                    // candidates up to count & byte caps, and age unreached held TTLs so held
+                    // floods expire rather than persisting indefinitely.
                     match cand.held_ttl {
                         None => {
                             let tx_id = cand.tx_id;
@@ -4210,9 +4373,15 @@ impl NodeRuntime {
                                 self.overlay.unmark_tx_seen(tx_id.0);
                             }
                         }
-                        Some(ttl) => {
-                            self.insert_held_tx(cand.tx_id, cand.raw_tx, ttl);
+                        Some(ttl) if ttl > 1 => {
+                            self.insert_held_tx_for_account(
+                                cand.tx_id,
+                                cand.raw_tx,
+                                ttl - 1,
+                                Some(cand.acct),
+                            );
                         }
+                        Some(_) => {}
                     }
                     for rest in iter {
                         match rest.held_ttl {
@@ -4232,9 +4401,15 @@ impl NodeRuntime {
                                     self.overlay.unmark_tx_seen(tx_id.0);
                                 }
                             }
-                            Some(ttl) => {
-                                self.insert_held_tx(rest.tx_id, rest.raw_tx, ttl);
+                            Some(ttl) if ttl > 1 => {
+                                self.insert_held_tx_for_account(
+                                    rest.tx_id,
+                                    rest.raw_tx,
+                                    ttl - 1,
+                                    Some(rest.acct),
+                                );
                             }
+                            Some(_) => {}
                         }
                     }
                     return promoted;
@@ -4249,17 +4424,28 @@ impl NodeRuntime {
                         || !self.can_insert_deferred_tx(&cand.tx_id, cand.raw_tx.len()))
                 {
                     if let Some(ttl) = cand.held_ttl {
-                        self.insert_held_tx(cand.tx_id, cand.raw_tx, ttl);
+                        if ttl > 1 {
+                            self.insert_held_tx_for_account(
+                                cand.tx_id,
+                                cand.raw_tx,
+                                ttl - 1,
+                                Some(cand.acct),
+                            );
+                        }
                     }
                     continue;
                 }
                 if self.tx_queue.escalated(&self.open_view, &cand.tx_obj) {
-                    let _ = self.tx_queue.enqueue(
+                    let (ter, evicted) = self.tx_queue.enqueue_with_evicted(
                         &self.open_view,
                         cand.tx_id,
                         &cand.tx_obj,
                         cand.raw_tx,
                     );
+                    self.cleanup_evicted_tx_queue_ids(evicted);
+                    if matches!(ter, TER::TelCanNotQueueFull | TER::TelCanNotQueueFee) {
+                        self.cleanup_evicted_tx_queue_ids([cand.tx_id]);
+                    }
                     continue;
                 }
                 let replay_flags = if !is_pseudo_tx(&cand.tx_obj)
@@ -4272,11 +4458,14 @@ impl NodeRuntime {
                     ApplyFlags::NONE
                 };
                 if let Ok(res) = engine.apply(&mut self.open_view, &cand.tx_obj, replay_flags) {
+                    if (res.applied || res.ter.is_ter_retry())
+                        && replay_flags == ApplyFlags::NONE
+                        && !is_pseudo_tx(&cand.tx_obj)
+                    {
+                        self.ledger_mgr
+                            .record_verified_sig(cand.tx_id, self.open_view.rules());
+                    }
                     if res.applied {
-                        if replay_flags == ApplyFlags::NONE && !is_pseudo_tx(&cand.tx_obj) {
-                            self.ledger_mgr
-                                .record_verified_sig(cand.tx_id, self.open_view.rules());
-                        }
                         let newly_seen = self.seen_txs.insert(cand.tx_id);
                         let _ = self.engine.submit_open_tx(cand.raw_tx.clone());
                         let rebroadcasted =
@@ -4318,10 +4507,20 @@ impl NodeRuntime {
                     } else if res.ter.is_ter_retry() {
                         match cand.held_ttl {
                             None => {
-                                self.insert_held_tx(cand.tx_id, cand.raw_tx, 6);
+                                self.insert_held_tx_for_account(
+                                    cand.tx_id,
+                                    cand.raw_tx,
+                                    6,
+                                    Some(cand.acct),
+                                );
                             }
                             Some(ttl) if ttl > 1 => {
-                                self.insert_held_tx(cand.tx_id, cand.raw_tx, ttl - 1);
+                                self.insert_held_tx_for_account(
+                                    cand.tx_id,
+                                    cand.raw_tx,
+                                    ttl - 1,
+                                    Some(cand.acct),
+                                );
                             }
                             Some(_) => {}
                         }
@@ -4329,45 +4528,70 @@ impl NodeRuntime {
                 }
             }
         }
-        let mut engine = TransactionEngine::new();
-        if let Some(nid) = self.cfg.network_id {
-            engine = engine.with_network_id(nid);
-        }
-        let mut drained = self.tx_queue.drain(&self.open_view).into_iter();
-        while let Some((id, item, tx)) = drained.next() {
-            if replay_started.elapsed() >= replay_budget
-                || !self.can_insert_deferred_tx(&id, item.raw.len())
-            {
-                self.tx_queue.requeue_unattempted(id, item);
-                for (rid, ritem, _) in drained {
-                    self.tx_queue.requeue_unattempted(rid, ritem);
+        if replay_started.elapsed() < replay_budget && !self.tx_queue.is_empty() {
+            let mut engine = TransactionEngine::new();
+            if let Some(nid) = self.cfg.network_id {
+                engine = engine.with_network_id(nid);
+            }
+            let mut to_retry: Vec<(Hash256, crate::tx_queue::QueuedTx)> = Vec::new();
+            while replay_started.elapsed() < replay_budget {
+                let Some((id, mut item)) = self.tx_queue.pop_next_eligible() else {
+                    break;
+                };
+                let Some(tx) =
+                    crate::tx_queue::TxQueue::decode_eligible(&self.open_view, &mut item)
+                else {
+                    self.cleanup_evicted_tx_queue_ids([id]);
+                    continue;
+                };
+                if !self.can_insert_deferred_tx(&id, item.raw.len()) {
+                    self.tx_queue.requeue_unattempted(id, item);
+                    break;
                 }
-                break;
-            }
-            if self.tx_queue.escalated(&self.open_view, &tx) {
-                self.tx_queue.retry(id, item);
-                continue;
-            }
-            match engine.apply(&mut self.open_view, &tx, ApplyFlags::NONE) {
-                Ok(res) if res.applied => {
-                    self.remove_held_tx(&id);
-                    let newly_seen = self.seen_txs.insert(id);
-                    let _ = self.engine.submit_open_tx(item.raw.clone());
-                    if newly_seen && !self.rebroadcasted_txs.contains(&id) {
-                        promoted.push(PromotedTx {
-                            tx_id: id,
-                            raw_tx: item.raw.clone(),
-                            is_deferred_rebroadcast: false,
-                        });
+                if self.tx_queue.escalated(&self.open_view, &tx) {
+                    to_retry.push((id, item));
+                    continue;
+                }
+                match engine.apply(&mut self.open_view, &tx, ApplyFlags::NONE) {
+                    Ok(res) if res.applied => {
+                        self.remove_held_tx(&id);
+                        let newly_seen = self.seen_txs.insert(id);
+                        let _ = self.engine.submit_open_tx(item.raw.clone());
+                        if newly_seen && !self.rebroadcasted_txs.contains(&id) {
+                            promoted.push(PromotedTx {
+                                tx_id: id,
+                                raw_tx: item.raw.clone(),
+                                is_deferred_rebroadcast: false,
+                            });
+                        }
+                        let (acct, seq_proxy) = tx_account_seq(&tx);
+                        self.insert_deferred_tx(id, item.raw, acct, seq_proxy);
                     }
-                    let (acct, seq_proxy) = tx_account_seq(&tx);
-                    self.insert_deferred_tx(id, item.raw, acct, seq_proxy);
+                    Ok(res) if res.ter.is_ter_retry() => to_retry.push((id, item)),
+                    _ => {
+                        self.cleanup_evicted_tx_queue_ids([id]);
+                    }
                 }
-                Ok(res) if res.ter.is_ter_retry() => self.tx_queue.retry(id, item),
-                _ => {}
+            }
+            for (id, item) in to_retry {
+                let ttl_exhausted = item.ttl <= 1;
+                self.tx_queue.retry(id, item);
+                if ttl_exhausted {
+                    self.cleanup_evicted_tx_queue_ids([id]);
+                }
             }
         }
         promoted
+    }
+
+    fn cleanup_evicted_tx_queue_ids(&mut self, evicted: impl IntoIterator<Item = Hash256>) {
+        for ev_id in evicted {
+            if !self.deferred_txs.contains_key(&ev_id) && !self.held_txs.contains_key(&ev_id) {
+                self.seen_txs.remove(&ev_id);
+                self.rebroadcasted_txs.remove(&ev_id);
+                self.overlay.unmark_tx_seen(ev_id.0);
+            }
+        }
     }
 
     fn inc_rx(&mut self, msg_type: &str, count: u64) {
@@ -5313,21 +5537,22 @@ mod tests {
         let (_admin_cmd_tx, admin_cmd_rx) = mpsc::channel(16);
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let (telemetry_tx, _telemetry_rx) = watch::channel(None);
-        let ws_streams = WsBroadcastChannels::new();
+        let init_parms = cfg.effective_consensus_parms();
+        let is_subsecond = is_subsecond_parms(&init_parms);
+        let ws_streams = WsBroadcastChannels::new_for_mode(is_subsecond);
         let (validated_tip_tx, _validated_tip_rx) =
             watch::channel(build_published_tip(&ledger_mgr));
         let rpc_metrics = Arc::new(RpcRuntimeMetrics::default());
         let (compact_tx, compact_rx) = mpsc::channel(1);
         let (_close_tx, close_rx) = mpsc::channel(4);
         let decider = DeciderPlugin::new(cfg.node_db.path.as_deref());
-        let seen_txs_cap = if cfg.effective_consensus_parms().ledger_min_close_ms < 1_000 {
+        let seen_txs_cap = if is_subsecond {
             SUBSECOND_MAX_SEEN_CACHE
         } else {
             MAX_SEEN_CACHE
         };
         let compaction_check_interval =
             next_compaction_check_interval(cfg.resolved_node_db_path.to_string_lossy().as_bytes());
-        let init_parms = cfg.effective_consensus_parms();
         let init_open_floor = init_parms
             .ledger_idle_interval_ms
             .min(init_parms.ledger_min_close_ms);
@@ -5337,7 +5562,11 @@ mod tests {
             &[],
         );
         NodeRuntime {
-            tx_queue: TxQueue::new(standalone),
+            tx_queue: TxQueue::with_config_and_mode(
+                standalone,
+                &cfg.transaction_queue,
+                is_subsecond,
+            ),
             static_unl: cfg.validators.clone(),
             discovery_tx: mpsc::channel(1).0,
             bootstrap: None,
@@ -5391,6 +5620,7 @@ mod tests {
             telemetry_tx,
             ws_streams,
             ws_tx_work_tx: None,
+            ws_tx_pending_gap: Arc::new(AtomicBool::new(false)),
             last_ws_streamed_validated_seq: 0,
             last_broadcast_phase_str: "open",
             last_broadcast_server_state: "",
@@ -5408,6 +5638,8 @@ mod tests {
             deferred_slots: HashMap::new(),
             held_txs: BTreeMap::new(),
             held_txs_bytes: 0,
+            held_tx_accounts: HashMap::new(),
+            held_per_account: HashMap::new(),
             peer_bad_tx_strikes: HashMap::new(),
             seen_txs: RotatingSet::new(seen_txs_cap),
             rebroadcasted_txs: RotatingSet::new(seen_txs_cap),
@@ -8301,17 +8533,17 @@ mod tests {
     #[tokio::test]
     async fn ws_validated_tx_queue_full_and_missing_ancestor_signal_gap() {
         let mut rt = build_test_runtime(true).await;
-        let (work_tx, mut work_rx) = mpsc::channel::<(Hash256, u32, Arc<xrpl_shamap::SHAMap>)>(2);
+        let (work_tx, mut work_rx) = mpsc::channel::<WsTxWorkItem>(2);
         rt.ws_tx_work_tx = Some(work_tx);
-        let mut sub = rt.ws_streams.validated_tx_tx.subscribe();
+        let _sub = rt.ws_streams.validated_tx_tx.subscribe();
 
-        // Missing/uncached ledger signals Gap immediately instead of silent drop.
+        // Missing/uncached ledger enqueues an in-order Gap sentinel instead of silent drop.
         rt.enqueue_validated_ledgers_for_ws(Hash256([0x11; 32]), 5);
-        assert!(matches!(sub.try_recv(), Ok(ValidatedTxStreamItem::Gap)));
+        assert!(matches!(work_rx.try_recv(), Ok(WsTxWorkItem::Gap)));
         assert!(work_rx.try_recv().is_err());
 
         // Unvalidated ancestor (e.g., losing local fork cached at seq N when N+1 validates)
-        // must signal Gap and queue nothing.
+        // must enqueue Gap and queue no ledger.
         let lcl_snap = rt.ledger_mgr.lcl_snapshot().unwrap();
         let lcl_hash = lcl_snap.header.hash256();
         let lcl_seq = lcl_snap.header.ledger_seq;
@@ -8331,13 +8563,15 @@ mod tests {
         let unval_hash = unval_hdr.hash256();
         let unval_seq = unval_hdr.ledger_seq;
         rt.last_ws_streamed_validated_seq = lcl_seq;
-        // Jump directly to unval_seq (which is cached in LCL but NOT validated): must emit Gap
-        // and enqueue nothing.
+        // Jump directly to unval_seq (which is cached in LCL but NOT validated): must enqueue Gap
+        // and no ledger.
         rt.enqueue_validated_ledgers_for_ws(unval_hash, unval_seq);
-        assert!(matches!(sub.try_recv(), Ok(ValidatedTxStreamItem::Gap)));
+        assert!(matches!(work_rx.try_recv(), Ok(WsTxWorkItem::Gap)));
         assert!(work_rx.try_recv().is_err());
 
-        // Mark unval_seq validated, fill the 2-slot worker queue, and verify full queue signals Gap.
+        // Mark unval_seq validated, fill the 2-slot worker queue, and verify full queue sets
+        // the deferred in-order pending_gap flag rather than emitting an out-of-band Gap ahead
+        // of the queued ledgers.
         let _ = rt
             .ledger_mgr
             .mark_validated_deferred_io(unval_hash, unval_seq)
@@ -8345,16 +8579,24 @@ mod tests {
         rt.ws_tx_work_tx
             .as_ref()
             .unwrap()
-            .try_send((lcl_hash, lcl_seq, Arc::new(lcl_snap.tx_map.clone())))
+            .try_send(WsTxWorkItem::Ledger(
+                lcl_hash,
+                lcl_seq,
+                Arc::new(lcl_snap.tx_map.clone()),
+            ))
             .unwrap();
         rt.ws_tx_work_tx
             .as_ref()
             .unwrap()
-            .try_send((lcl_hash, lcl_seq, Arc::new(lcl_snap.tx_map.clone())))
+            .try_send(WsTxWorkItem::Ledger(
+                lcl_hash,
+                lcl_seq,
+                Arc::new(lcl_snap.tx_map.clone()),
+            ))
             .unwrap();
         rt.last_ws_streamed_validated_seq = lcl_seq;
         rt.enqueue_validated_ledgers_for_ws(unval_hash, unval_seq);
-        assert!(matches!(sub.try_recv(), Ok(ValidatedTxStreamItem::Gap)));
+        assert!(rt.ws_tx_pending_gap.load(Ordering::Acquire));
         rt.overlay.shutdown().await;
     }
 
@@ -8363,15 +8605,17 @@ mod tests {
         let issuer = AccountId::from_bytes([0x33; 20]);
         let usd = xrpl_codec::Currency::from_iso("USD").unwrap();
         let usd_issue = xrpl_codec::Issue::iou(usd, issuer).unwrap();
-        let gets = xrpl_codec::STAmount::xrp(1_000_000).unwrap();
-        let pays = xrpl_codec::STAmount::iou_from_u64(5, 0, false, usd, issuer).unwrap();
+        // Offer with TakerGets=USD, TakerPays=XRP must match a subscription for
+        // taker_gets=USD, taker_pays=XRP (matching rpc.rs subscribe + offer.rs book_dir).
+        let offer_gets = xrpl_codec::STAmount::iou_from_u64(5, 0, false, usd, issuer).unwrap();
+        let offer_pays = xrpl_codec::STAmount::xrp(1_000_000).unwrap();
 
         let mut final_fields = xrpl_codec::STObject::new();
         final_fields
-            .set_amount(xrpl_codec::sf::TAKER_GETS, gets)
+            .set_amount(xrpl_codec::sf::TAKER_GETS, offer_gets)
             .unwrap();
         final_fields
-            .set_amount(xrpl_codec::sf::TAKER_PAYS, pays)
+            .set_amount(xrpl_codec::sf::TAKER_PAYS, offer_pays)
             .unwrap();
 
         let mut offer_node = xrpl_codec::STObject::new();
@@ -8393,8 +8637,393 @@ mod tests {
         meta.set_array(xrpl_codec::sf::AFFECTED_NODES, affected)
             .unwrap();
 
-        let tx = xrpl_codec::STObject::new();
+        // Transaction's own TakerGets/TakerPays (opposite side) must NOT be emitted
+        // without an affected Offer node.
+        let mut tx = xrpl_codec::STObject::new();
+        tx.set_amount(xrpl_codec::sf::TAKER_GETS, offer_pays)
+            .unwrap();
+        tx.set_amount(xrpl_codec::sf::TAKER_PAYS, offer_gets)
+            .unwrap();
+        let empty_meta = xrpl_codec::STObject::new();
+        assert!(extract_tx_books(&tx, &empty_meta).is_empty());
+
         let books = extract_tx_books(&tx, &meta);
-        assert_eq!(books.as_ref(), &[(xrpl_codec::Issue::Xrp, usd_issue)]);
+        assert_eq!(books.as_ref(), &[(usd_issue, xrpl_codec::Issue::Xrp)]);
+        assert!(!books.contains(&(xrpl_codec::Issue::Xrp, usd_issue)));
+    }
+
+    #[test]
+    fn validated_tx_broadcast_ring_handles_4200_tx_ledger_without_lag() {
+        let mut tx_map = xrpl_shamap::SHAMap::new(SHAMapKind::TransactionWithMeta);
+        let acct = AccountId([0x22; 20]);
+        for i in 0u32..4_200 {
+            let mut tx = xrpl_codec::STObject::new();
+            tx.set_u16(
+                sf::TRANSACTION_TYPE,
+                xrpl_codec::TransactionType::AccountSet as u16,
+            )
+            .unwrap();
+            tx.set_account(sf::ACCOUNT, acct).unwrap();
+            tx.set_u32(sf::SEQUENCE, i + 1).unwrap();
+            tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+                .unwrap();
+            let tx_bytes = xrpl_codec::serialize(&tx).unwrap();
+
+            let mut meta = xrpl_codec::STObject::new();
+            meta.set_u32(sf::TRANSACTION_INDEX, i).unwrap();
+            meta.set_u8(sf::TRANSACTION_RESULT, 0).unwrap();
+            let meta_bytes = xrpl_codec::serialize(&meta).unwrap();
+
+            let mut payload = Vec::new();
+            xrpl_codec::write_vl(&tx_bytes, &mut payload).unwrap();
+            xrpl_codec::write_vl(&meta_bytes, &mut payload).unwrap();
+            let mut key = [0u8; 32];
+            key[0..4].copy_from_slice(&i.to_be_bytes());
+            tx_map.insert(key, payload).unwrap();
+        }
+
+        for is_subsecond in [false, true] {
+            let ws = WsBroadcastChannels::new_for_mode(is_subsecond);
+            let mut rx = ws.validated_tx_tx.subscribe();
+            publish_validated_txs_blocking(Hash256([0xAA; 32]), 42, &tx_map, &ws.validated_tx_tx);
+            let mut received = 0usize;
+            loop {
+                match rx.try_recv() {
+                    Ok(ValidatedTxStreamItem::Event { .. }) => received += 1,
+                    Ok(ValidatedTxStreamItem::Gap) => panic!("unexpected Gap"),
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
+                        panic!("broadcast ring lagged by {n} (is_subsecond={is_subsecond})")
+                    }
+                    Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
+                }
+            }
+            assert_eq!(received, 4_200);
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_tx_worker_emits_gap_in_order_between_queued_and_post_gap_ledgers() {
+        let ws = WsBroadcastChannels::new_for_mode(true);
+        let (work_tx, work_rx) = mpsc::channel::<WsTxWorkItem>(2);
+        let pending_gap = Arc::new(AtomicBool::new(false));
+
+        let make_single_tx_map = |seq: u32| {
+            let mut tx_map = xrpl_shamap::SHAMap::new(SHAMapKind::TransactionWithMeta);
+            let mut tx = xrpl_codec::STObject::new();
+            tx.set_u16(
+                sf::TRANSACTION_TYPE,
+                xrpl_codec::TransactionType::AccountSet as u16,
+            )
+            .unwrap();
+            tx.set_account(sf::ACCOUNT, AccountId([0x44; 20])).unwrap();
+            tx.set_u32(sf::SEQUENCE, seq).unwrap();
+            tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+                .unwrap();
+            let tx_bytes = xrpl_codec::serialize(&tx).unwrap();
+            let mut meta = xrpl_codec::STObject::new();
+            meta.set_u32(sf::TRANSACTION_INDEX, 0).unwrap();
+            meta.set_u8(sf::TRANSACTION_RESULT, 0).unwrap();
+            let meta_bytes = xrpl_codec::serialize(&meta).unwrap();
+            let mut payload = Vec::new();
+            xrpl_codec::write_vl(&tx_bytes, &mut payload).unwrap();
+            xrpl_codec::write_vl(&meta_bytes, &mut payload).unwrap();
+            let mut key = [0u8; 32];
+            key[0..4].copy_from_slice(&seq.to_be_bytes());
+            tx_map.insert(key, payload).unwrap();
+            Arc::new(tx_map)
+        };
+
+        // Fill the 2-slot worker queue with ledgers 101 and 102 before worker starts.
+        work_tx
+            .try_send(WsTxWorkItem::Ledger(
+                Hash256([101; 32]),
+                101,
+                make_single_tx_map(101),
+            ))
+            .unwrap();
+        work_tx
+            .try_send(WsTxWorkItem::Ledger(
+                Hash256([102; 32]),
+                102,
+                make_single_tx_map(102),
+            ))
+            .unwrap();
+        // Queue is full for ledger 103 -> sets pending_gap (no out-of-band Gap sent yet).
+        assert!(work_tx
+            .try_send(WsTxWorkItem::Ledger(
+                Hash256([103; 32]),
+                103,
+                make_single_tx_map(103),
+            ))
+            .is_err());
+        pending_gap.store(true, Ordering::Release);
+
+        // Fresh subscriber joins AFTER ledger 103 overflowed, BEFORE worker drains.
+        let mut sub = ws.validated_tx_tx.subscribe();
+        let worker = tokio::spawn(run_ws_tx_worker(
+            work_rx,
+            ws.validated_tx_tx.clone(),
+            Arc::clone(&pending_gap),
+        ));
+
+        // Enqueue ledger 104 once space opens, then close channel so worker exits.
+        work_tx
+            .send(WsTxWorkItem::Ledger(
+                Hash256([104; 32]),
+                104,
+                make_single_tx_map(104),
+            ))
+            .await
+            .unwrap();
+        drop(work_tx);
+        worker.await.unwrap();
+
+        let mut seqs: Vec<Option<u32>> = Vec::new();
+        while let Ok(item) = sub.try_recv() {
+            match item {
+                ValidatedTxStreamItem::Event { json, .. } => {
+                    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+                    seqs.push(Some(v["ledger_index"].as_u64().unwrap() as u32));
+                }
+                ValidatedTxStreamItem::Gap => seqs.push(None),
+            }
+        }
+        assert_eq!(
+            seqs,
+            vec![Some(101), Some(102), None, Some(104)],
+            "Gap must appear strictly between ledger 102 and ledger 104"
+        );
+    }
+
+    #[test]
+    fn subsecond_mode_predicate_is_unified_across_boundary_configs() {
+        let mainnet = xrpl_consensus::ConsensusParms::default();
+        assert!(!is_subsecond_parms(&mainnet));
+
+        let mut alphanet = xrpl_consensus::ConsensusParms::default();
+        alphanet.ledger_idle_interval_ms = 170;
+        alphanet.ledger_min_close_ms = 166;
+        alphanet.ledger_min_consensus_ms = 180;
+        assert!(is_subsecond_parms(&alphanet));
+
+        // 500ms close + 600ms consensus = 1,100ms >= 1,000ms -> NOT sub-second.
+        let mut slow_close = xrpl_consensus::ConsensusParms::default();
+        slow_close.ledger_idle_interval_ms = 2_000;
+        slow_close.ledger_min_close_ms = 500;
+        slow_close.ledger_min_consensus_ms = 600;
+        assert!(!is_subsecond_parms(&slow_close));
+
+        // 900ms close + default 1,950ms consensus -> NOT sub-second.
+        let mut close_900 = xrpl_consensus::ConsensusParms::default();
+        close_900.ledger_min_close_ms = 900;
+        assert!(!is_subsecond_parms(&close_900));
+
+        // 200ms idle (< 1,000ms close) + 200ms consensus = 400ms < 1,000ms -> sub-second.
+        let mut fast_idle = xrpl_consensus::ConsensusParms::default();
+        fast_idle.ledger_idle_interval_ms = 200;
+        fast_idle.ledger_min_close_ms = 1_000;
+        fast_idle.ledger_min_consensus_ms = 200;
+        assert!(is_subsecond_parms(&fast_idle));
+    }
+
+    #[tokio::test]
+    async fn held_txs_per_account_cap_sig_cache_ttl_aging_and_deferred_priority() {
+        let mut rt = build_test_runtime(true).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+        let dst = Seed::from_passphrase("dst-held-cap")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id();
+
+        // 1. Admitting a validly signed future-sequence tx (terPRE_SEQ) must cache its verified sig.
+        let (fut_id, fut_raw) = make_signed_payment("masterpassphrase", dst, 10_000_000, 50);
+        let fut_obj = xrpl_codec::deserialize(&fut_raw).unwrap();
+        let res = rt
+            .admit_transaction(fut_id, &fut_raw, &fut_obj, ApplyFlags::NONE)
+            .unwrap();
+        assert!(res.ter.is_ter_retry());
+        assert!(
+            rt.ledger_mgr.is_sig_verified(&fut_id, rt.open_view.rules()),
+            "ter-retry tx with valid signature must be cached in verified sig cache"
+        );
+
+        // 2. Per-account held_txs cap rejects entries beyond MAX_HELD_TXS_PER_ACCOUNT.
+        let mut accepted = 0usize;
+        for seq in 100..(100 + MAX_HELD_TXS_PER_ACCOUNT as u32 + 10) {
+            let (id, raw) = make_signed_payment("masterpassphrase", dst, 10_000_000, seq);
+            if rt.insert_held_tx(id, raw, 6) {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, MAX_HELD_TXS_PER_ACCOUNT);
+        assert_eq!(rt.held_txs.len(), MAX_HELD_TXS_PER_ACCOUNT);
+
+        // 3. Deferred transaction replays BEFORE held transactions and all held TTLs decrement.
+        let (def_id, def_raw) = make_signed_payment("masterpassphrase", dst, 10_000_000, 1);
+        let def_obj = xrpl_codec::deserialize(&def_raw).unwrap();
+        let (def_acct, def_seq) = tx_account_seq(&def_obj);
+        assert!(rt.insert_deferred_tx(def_id, def_raw.clone(), def_acct, def_seq));
+
+        let _ = rt.sync_open_view_to_engine();
+        assert!(rt.deferred_txs.contains_key(&def_id));
+        assert!(rt.held_txs.values().all(|(_, ttl)| *ttl == 5));
+
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn drain_internal_completions_processes_compact_before_burst() {
+        let mut rt = build_test_runtime(true).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+
+        rt.compaction_in_flight = true;
+        rt.compact_tx.try_send(Ok(None)).unwrap();
+        // Even with queued bulk work, drain_internal_completions must clear compaction_in_flight.
+        rt.drain_internal_completions().await;
+        assert!(
+            !rt.compaction_in_flight,
+            "drain_internal_completions must process ready compact_rx completions immediately"
+        );
+
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn tx_queue_rejection_unmarks_overlay_dedup_filter() {
+        let mut rt = build_test_runtime(true).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+
+        let (pk_a, sk_a) = Seed::from_passphrase("txq-dedup-peer-a")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (pk_b, sk_b) = Seed::from_passphrase("txq-dedup-peer-b")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let mut cfg_a = OverlayConfig::new(pk_a, sk_a, "127.0.0.1:0".parse().unwrap());
+        cfg_a.shared_cookie = Some(Hash256(sha512_half(b"XRPL-PLAIN-TCP")));
+        let mut cfg_b = OverlayConfig::new(pk_b, sk_b, "127.0.0.1:0".parse().unwrap());
+        cfg_b.shared_cookie = Some(Hash256(sha512_half(b"XRPL-PLAIN-TCP")));
+        let (peer_a, mut rx_a) = OverlayManager::start(cfg_a).await.unwrap();
+        let (peer_b, mut rx_b) = OverlayManager::start(cfg_b).await.unwrap();
+        let a_to_node = peer_a.connect(rt.overlay.local_addr()).await.unwrap();
+        let b_to_node = peer_b.connect(rt.overlay.local_addr()).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(3), rx_a.recv()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), rx_b.recv()).await;
+        let mut connected = 0usize;
+        while connected < 2 {
+            let ev = tokio::time::timeout(Duration::from_secs(3), rt.overlay_rx.recv())
+                .await
+                .expect("timeout waiting for peer connect")
+                .expect("overlay closed");
+            if matches!(ev, OverlayEvent::PeerConnected(_)) {
+                connected += 1;
+            }
+        }
+
+        let dst = Seed::from_passphrase("dst-txq-dedup")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id();
+
+        // Force fee escalation with maximum_txn_per_account = 1.
+        let mut tx_cfg = crate::config::TransactionQueueConfig::default();
+        tx_cfg.minimum_txn_in_ledger = 1;
+        tx_cfg.minimum_txn_in_ledger_standalone = 1;
+        tx_cfg.maximum_txn_per_account = 1;
+        rt.tx_queue = TxQueue::with_config_and_mode(true, &tx_cfg, false);
+
+        // Apply two txs so open_view.tx_count() > target (1) and fee escalation activates.
+        for seq in 1..=2u32 {
+            let (id, raw) = make_signed_payment("masterpassphrase", dst, 10_000_000, seq);
+            let obj = xrpl_codec::deserialize(&raw).unwrap();
+            let res = rt
+                .admit_transaction(id, &raw, &obj, ApplyFlags::NONE)
+                .unwrap();
+            assert!(res.applied);
+        }
+
+        // Fill the 1-slot per-account queue with seq 3.
+        let (id3, raw3) = make_signed_payment("masterpassphrase", dst, 10_000_000, 3);
+        let obj3 = xrpl_codec::deserialize(&raw3).unwrap();
+        assert_eq!(
+            rt.admit_transaction(id3, &raw3, &obj3, ApplyFlags::NONE)
+                .unwrap()
+                .ter,
+            TER::TerQueued
+        );
+
+        // Peer A delivers a competing seq 3 tx (same fee -> <= 125% of queued id3) ->
+        // hits TelCanNotQueueFee -> must unmark overlay dedup filter.
+        let dst2 = Seed::from_passphrase("dst-txq-dedup-2")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id();
+        let (id4, raw4) = make_signed_payment("masterpassphrase", dst2, 10_000_000, 3);
+        let wire_tx = TMTransaction {
+            raw_transaction: raw4.clone(),
+            status: TransactionStatus::TsCurrent,
+            receive_timestamp: None,
+            deferred: Some(false),
+        };
+        peer_a
+            .send_to(a_to_node, &PeerMessage::Transaction(wire_tx.clone()))
+            .await
+            .unwrap();
+        let ev_a = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(
+                    ev @ OverlayEvent::Message {
+                        message: PeerMessage::Transaction(_),
+                        ..
+                    },
+                ) = rt.overlay_rx.recv().await
+                {
+                    break ev;
+                }
+            }
+        })
+        .await
+        .expect("timeout waiting for peer A tx");
+        rt.handle_overlay_event(ev_a).await;
+
+        // Free queue capacity and relay the same tx from peer B: must NOT be suppressed by dedup!
+        let _ = rt.tx_queue.drain(&rt.open_view);
+        peer_b
+            .send_to(b_to_node, &PeerMessage::Transaction(wire_tx))
+            .await
+            .unwrap();
+        let ev_b = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(ev) = rt.overlay_rx.recv().await {
+                    if matches!(
+                        &ev,
+                        OverlayEvent::Message {
+                            message: PeerMessage::Transaction(t),
+                            ..
+                        } if t.transaction_id() == id4
+                    ) {
+                        break ev;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("peer B redelivery must reach overlay_rx after TelCanNotQueueFull unmark");
+        rt.handle_overlay_event(ev_b).await;
+        assert!(
+            !rt.tx_queue.is_empty(),
+            "redelivered tx from peer B must be queued once capacity frees"
+        );
+
+        peer_a.shutdown().await;
+        peer_b.shutdown().await;
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
     }
 }
