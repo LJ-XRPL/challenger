@@ -268,11 +268,14 @@ impl ValidatorNode {
             cfg.peers_max_inbound
         };
         overlay_cfg.tx_relay_fanout = 0;
-        // On sub-second consensus networks (<1s target block time), keep `txrr2=1` enabled
-        // (with 4ms short-ID linger and high-TPS frame/cache caps in `xrpl-overlay`): up to
-        // `TXRR2_EAGER_PUSH_K` (4: 2 lowest-RTT + 2 hash-rotated) peers receive 0.5-RTT
-        // micro-batched push (`TMTransactions` + `txzstd=1`), while larger meshes (5..N peers)
-        // automatically get 8-byte `TMHaveShortTxs` duplicate suppression.
+        // On sub-second consensus networks (<1s target block time), disable `txrr2=1`
+        // short-ID pull gossip and use direct eager push (`try_send_tx` with 2ms
+        // micro-batching and `tx_relay_fanout = 0`), targeting approximately 0.5 RTT
+        // propagation to eligible peers (plus batching, queueing, and transport overhead)
+        // rather than falling back to 1.5-RTT `TMHaveShortTxs` -> `TMGetShortTxs` ->
+        // `TMTransactions` pull once >4 peers (e.g. a local observer) are connected.
+        // Traditional Mainnet (`!is_subsecond`) keeps `txrr2=1` enabled for duplicate-tx
+        // bandwidth savings across 50+ peers.
         let is_subsecond = cfg.consensus_parms_override.as_ref().is_some_and(|p| {
             p.ledger_idle_interval_ms
                 .min(p.ledger_min_close_ms)
@@ -281,7 +284,7 @@ impl ValidatorNode {
         });
         if is_subsecond {
             ledger_mgr.set_tx_set_node_cache_cap(32_768);
-            overlay_cfg.txrr2_enabled = true;
+            overlay_cfg.txrr2_enabled = false;
             overlay_cfg.tx_batch_linger = Duration::from_millis(2);
             overlay_cfg.ping_interval = Duration::from_secs(5);
             overlay_cfg.max_tx_admit_per_sec = 16_384;
