@@ -835,6 +835,8 @@ struct PeerControlLimiter {
     transactions_window: Option<(Instant, u32, usize)>,
     tx_admit_window: Option<(Instant, u32)>,
     max_tx_admit_per_sec: u32,
+    drop_inbound_transactions: bool,
+    drop_inbound_proposals: bool,
     consensus_dedup: ConsensusDedupCache,
 }
 
@@ -2611,6 +2613,8 @@ pub(crate) struct PeerSessionArgs<S> {
     pub(crate) gossip_stats: Arc<GossipStats>,
     pub(crate) manager_shutdown_rx: watch::Receiver<bool>,
     pub(crate) verify_consensus_signatures: bool,
+    pub(crate) drop_inbound_transactions: bool,
+    pub(crate) drop_inbound_proposals: bool,
     pub(crate) tx_dedup: Option<Arc<TxDedupFilter>>,
     pub(crate) recent_tx_cache: Option<Arc<RecentTxCache>>,
     pub(crate) trusted_signers: Arc<std::sync::RwLock<Option<std::collections::HashSet<Vec<u8>>>>>,
@@ -2757,6 +2761,8 @@ where
         args.event_tx,
         args.table,
         args.verify_consensus_signatures,
+        args.drop_inbound_transactions,
+        args.drop_inbound_proposals,
         args.tx_dedup,
         args.recent_tx_cache,
         args.trusted_signers,
@@ -2798,6 +2804,8 @@ async fn run_peer_session<S>(
     event_tx: OverlayEventSender,
     table: Arc<RwLock<PeerTable>>,
     verify_consensus_signatures: bool,
+    drop_inbound_transactions: bool,
+    drop_inbound_proposals: bool,
     tx_dedup: Option<Arc<TxDedupFilter>>,
     recent_tx_cache: Option<Arc<RecentTxCache>>,
     trusted_signers: Arc<std::sync::RwLock<Option<std::collections::HashSet<Vec<u8>>>>>,
@@ -3568,6 +3576,8 @@ async fn run_peer_session<S>(
 
     let mut pending_ping: Option<(u32, Instant)> = None;
     let mut control_limiter = PeerControlLimiter::with_max_tx_admit_per_sec(max_tx_admit_per_sec);
+    control_limiter.drop_inbound_transactions = drop_inbound_transactions;
+    control_limiter.drop_inbound_proposals = drop_inbound_proposals;
     let mut read_buf_oversized = read_buf.capacity() > 1024 * 1024;
     let mut last_ping_sent: Option<Instant> = None;
     let tick_period = compute_tick_period(ping_interval, ping_timeout);
@@ -4191,6 +4201,20 @@ async fn process_buffered_frames_with_dedup(
         };
 
         let (msg_type, payload) = decoded;
+        if control_limiter.drop_inbound_transactions
+            && matches!(
+                msg_type,
+                MessageType::MtTransaction
+                    | MessageType::MtTransactions
+                    | MessageType::MtHaveShortTxs
+                    | MessageType::MtHaveTransactions
+            )
+        {
+            continue;
+        }
+        if control_limiter.drop_inbound_proposals && msg_type == MessageType::MtProposeLedger {
+            continue;
+        }
         let allowed = match msg_type {
             MessageType::MtPing => control_limiter.allow_ping(),
             MessageType::MtStatusChange => control_limiter.allow_status_change(),
@@ -4584,14 +4608,14 @@ async fn process_buffered_frames_with_dedup(
                     );
                     continue;
                 }
+                let trusted = trusted_signers.read().ok().is_none_or(|g| {
+                    g.as_ref()
+                        .is_none_or(|set| set.contains(&prop.node_pub_key))
+                });
+                if !trusted {
+                    continue;
+                }
                 if verify_consensus_signatures {
-                    let trusted = trusted_signers.read().ok().is_none_or(|g| {
-                        g.as_ref()
-                            .is_none_or(|set| set.contains(&prop.node_pub_key))
-                    });
-                    if !trusted {
-                        continue;
-                    }
                     match prop.verify_signature() {
                         Ok(true) => {
                             prop.sig_preverified = true;
@@ -4688,7 +4712,31 @@ async fn process_buffered_frames_with_dedup(
                     }
                     pending_consensus_key = Some(val_key);
                 } else {
-                    let val_key = val.signing_key().unwrap_or_else(|_| val.key()).0;
+                    let val_key = if let Ok(guard) = trusted_signers.read() {
+                        if let Some(set) = guard.as_ref() {
+                            if val.validation.len() < MIN_VALIDATION_WIRE_BYTES
+                                || val.validation.len() > MAX_VALIDATION_WIRE_BYTES
+                            {
+                                continue;
+                            }
+                            let Ok(obj) = val.decode_strict_stobject() else {
+                                continue;
+                            };
+                            let Some(pk) = obj.get_vl(&xrpl_codec::sf::SIGNING_PUB_KEY) else {
+                                continue;
+                            };
+                            if !set.contains(pk) {
+                                continue;
+                            }
+                            TMValidation::signing_key_from_stobject(&obj)
+                                .unwrap_or_else(|_| val.key())
+                                .0
+                        } else {
+                            val.signing_key().unwrap_or_else(|_| val.key()).0
+                        }
+                    } else {
+                        val.signing_key().unwrap_or_else(|_| val.key()).0
+                    };
                     if control_limiter.has_seen_consensus(&val_key)
                         || (verify_consensus_signatures
                             && consensus_dedup.is_some_and(|d| d.has_seen(&val_key)))

@@ -198,6 +198,9 @@ pub struct ValidationResult {
     pub on_unl: bool,
     /// Hex-encoded 32-byte ledger hash.
     pub ledger_hash: String,
+    /// Raw 32-byte ledger hash (cached for zero-allocation hot paths; use [`Self::ledger_hash_bytes`]).
+    #[serde(skip)]
+    ledger_hash_bytes: Option<[u8; 32]>,
     /// Ledger sequence number.
     pub ledger_seq: u32,
     /// Hex-encoded 33-byte validator master public key.
@@ -212,6 +215,19 @@ pub struct ValidationResult {
     pub quorum_met: bool,
     /// Cumulative count of cryptographically verified signatures in this session.
     pub total_verified_sigs: u64,
+}
+
+impl ValidationResult {
+    /// Returns the raw 32-byte ledger hash, avoiding hex decoding on freshly verified results
+    /// while remaining consistent if the struct was deserialized from JSON.
+    #[must_use]
+    pub fn ledger_hash_bytes(&self) -> Option<[u8; 32]> {
+        self.ledger_hash_bytes.or_else(|| {
+            hex::decode(&self.ledger_hash)
+                .ok()
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+        })
+    }
 }
 
 /// Result of verifying a canonical `LedgerHeader`.
@@ -543,6 +559,7 @@ pub struct LightVerifier {
     quorum_ledgers: HashSet<[u8; 32]>,
     quorum_order: VecDeque<[u8; 32]>,
     headers: HashMap<[u8; 32], LedgerHeader>,
+    headers_by_seq: HashMap<u32, [u8; 32]>,
     headers_order: VecDeque<[u8; 32]>,
     unvalidated_headers: HashMap<[u8; 32], LedgerHeader>,
     unvalidated_headers_order: VecDeque<[u8; 32]>,
@@ -582,6 +599,7 @@ impl LightVerifier {
             quorum_ledgers: HashSet::new(),
             quorum_order: VecDeque::new(),
             headers: HashMap::new(),
+            headers_by_seq: HashMap::new(),
             headers_order: VecDeque::new(),
             unvalidated_headers: HashMap::new(),
             unvalidated_headers_order: VecDeque::new(),
@@ -1161,14 +1179,19 @@ impl LightVerifier {
                 }
                 if let Some(hdr) = self.unvalidated_headers.remove(&lh) {
                     if !self.headers.contains_key(&lh) {
-                        evict_fifo_map(
+                        if let Some(evicted) = evict_fifo_map(
                             &mut self.headers,
                             &mut self.headers_order,
                             256,
                             &[self.latest_quorum_hash, self.latest_quorum_header_hash],
-                        );
+                        ) {
+                            if self.headers_by_seq.get(&evicted.ledger_seq) == Some(&evicted.hash) {
+                                self.headers_by_seq.remove(&evicted.ledger_seq);
+                            }
+                        }
                         self.headers_order.push_back(lh);
                     }
+                    self.headers_by_seq.insert(hdr.ledger_seq, lh);
                     self.headers.insert(lh, hdr);
                 }
                 self.note_quorum_header(lh);
@@ -1194,6 +1217,7 @@ impl LightVerifier {
             valid_sig,
             on_unl,
             ledger_hash: hex::encode(lh),
+            ledger_hash_bytes: Some(lh),
             ledger_seq,
             validator_master: hex::encode(master_key.as_bytes()),
             signing_key: hex::encode(signing_key.as_bytes()),
@@ -1221,14 +1245,19 @@ impl LightVerifier {
         if quorum_validated {
             self.unvalidated_headers.remove(&header.hash);
             if !self.headers.contains_key(&header.hash) {
-                evict_fifo_map(
+                if let Some(evicted) = evict_fifo_map(
                     &mut self.headers,
                     &mut self.headers_order,
                     256,
                     &[self.latest_quorum_hash, self.latest_quorum_header_hash],
-                );
+                ) {
+                    if self.headers_by_seq.get(&evicted.ledger_seq) == Some(&evicted.hash) {
+                        self.headers_by_seq.remove(&evicted.ledger_seq);
+                    }
+                }
                 self.headers_order.push_back(header.hash);
             }
+            self.headers_by_seq.insert(header.ledger_seq, header.hash);
             self.headers.insert(header.hash, header.clone());
             self.note_quorum_header(header.hash);
             if header.ledger_seq > 0 && header.ledger_seq >= self.latest_quorum_seq {
@@ -1700,10 +1729,25 @@ impl LightVerifier {
         self.latest_quorum_hash.map(|h| (h, self.latest_quorum_seq))
     }
 
-    /// Looks up a previously verified quorum-validated header by ledger sequence.
+    /// Looks up a previously verified quorum-validated header by ledger sequence in O(1).
     #[must_use]
     pub fn header_by_seq(&self, seq: u32) -> Option<&LedgerHeader> {
-        self.headers.values().find(|h| h.ledger_seq == seq)
+        self.headers_by_seq
+            .get(&seq)
+            .and_then(|h| self.headers.get(h))
+            .or_else(|| self.headers.values().find(|h| h.ledger_seq == seq))
+    }
+
+    /// Returns the set of raw 33-byte public keys (master + active ephemeral signing keys)
+    /// belonging to active UNL validators, or `None` if no UNL has been loaded yet.
+    ///
+    /// Suitable for passing directly to `xrpl_overlay::OverlayHandle::set_trusted_signers`.
+    #[must_use]
+    pub fn trusted_signing_keys(&self) -> Option<HashSet<Vec<u8>>> {
+        if self.unl_sequence.is_none() && !self.publisher_revoked {
+            return None;
+        }
+        Some(self.trusted_signer_keys())
     }
 
     /// Looks up a previously verified quorum-validated header by 32-byte ledger hash.
@@ -1797,6 +1841,7 @@ impl LightVerifier {
         self.quorum_ledgers.clear();
         self.quorum_order.clear();
         self.headers.clear();
+        self.headers_by_seq.clear();
         self.headers_order.clear();
         self.unvalidated_headers.clear();
         self.unvalidated_headers_order.clear();
@@ -2079,8 +2124,9 @@ fn evict_fifo_map<V>(
     order: &mut VecDeque<[u8; 32]>,
     cap: usize,
     keep: &[Option<[u8; 32]>],
-) {
+) -> Option<V> {
     let mut skipped = 0usize;
+    let mut last_evicted = None;
     while map.len() >= cap {
         let Some(oldest) = order.pop_front() else {
             break;
@@ -2094,8 +2140,11 @@ fn evict_fifo_map<V>(
             continue;
         }
         skipped = 0;
-        map.remove(&oldest);
+        if let Some(v) = map.remove(&oldest) {
+            last_evicted = Some(v);
+        }
     }
+    last_evicted
 }
 
 fn evict_fifo_set(

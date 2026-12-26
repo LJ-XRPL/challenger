@@ -123,6 +123,14 @@ pub struct OverlayConfig {
     /// delivered with `sig_preverified = true`. Diagnostic tools such as `peer-probe`
     /// may disable this to inspect raw invalid frames.
     pub verify_consensus_signatures: bool,
+    /// When `true`, drop inbound `TMTransaction` / `TMTransactions` frames at the peer edge
+    /// before protobuf decoding or event delivery (default `false`; useful for light clients
+    /// that never gossip or execute inbound mempool transactions).
+    pub drop_inbound_transactions: bool,
+    /// When `true`, drop inbound `TMProposeSet` frames at the peer edge before protobuf decoding
+    /// or event delivery (default `false`; useful for headless light clients that only track
+    /// quorum validations and proofs).
+    pub drop_inbound_proposals: bool,
     /// Total capacity of the shared wire-level transaction deduplication filter across
     /// all peer reader tasks (default `65_536`).
     ///
@@ -188,6 +196,8 @@ impl OverlayConfig {
             supported_versions: vec![ProtocolVersion::V2_3, ProtocolVersion::V2_2],
             transport_mode: TransportMode::Plain,
             verify_consensus_signatures: true,
+            drop_inbound_transactions: false,
+            drop_inbound_proposals: false,
             tx_dedup_capacity: DEFAULT_TX_DEDUP_CAPACITY,
             tx_relay_fanout: DEFAULT_TX_RELAY_FANOUT,
             tx_batch_linger: DEFAULT_TX_BATCH_LINGER,
@@ -1688,6 +1698,8 @@ async fn register_authenticated_peer(
                 gossip_stats: Arc::clone(&inner.gossip_stats),
                 manager_shutdown_rx: inner.shutdown_tx.subscribe(),
                 verify_consensus_signatures: inner.config.verify_consensus_signatures,
+                drop_inbound_transactions: inner.config.drop_inbound_transactions,
+                drop_inbound_proposals: inner.config.drop_inbound_proposals,
                 tx_dedup: inner.tx_dedup.clone(),
                 recent_tx_cache: inner.recent_tx_cache.clone(),
                 trusted_signers: Arc::clone(&inner.trusted_signers),
@@ -3223,6 +3235,8 @@ mod tests {
                 gossip_stats: Arc::clone(&handle.inner.gossip_stats),
                 manager_shutdown_rx: handle.inner.shutdown_tx.subscribe(),
                 verify_consensus_signatures: false,
+                drop_inbound_transactions: false,
+                drop_inbound_proposals: false,
                 tx_dedup: None,
                 recent_tx_cache: handle.inner.recent_tx_cache.clone(),
                 trusted_signers: Arc::clone(&handle.inner.trusted_signers),

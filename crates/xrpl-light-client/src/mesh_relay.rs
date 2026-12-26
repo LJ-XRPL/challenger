@@ -1547,6 +1547,7 @@ mod tests {
             pending_raw_ledger_data: Arc::new(Mutex::new(HashMap::new())),
             next_cookie: AtomicU64::new(1),
             proof_rr: AtomicUsize::new(0),
+            peer_latency: crate::PeerLatencyTracker::default(),
             discovered_peers: Mutex::new(VecDeque::new()),
             rpc_requests: AtomicU64::new(0),
             header_requests: crate::HeaderRequestStats::default(),

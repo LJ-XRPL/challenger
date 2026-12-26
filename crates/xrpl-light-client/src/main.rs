@@ -50,6 +50,8 @@ const RIPPLE_EPOCH_OFFSET: u64 = 946_684_800;
 const DEFAULT_MAX_TIP_AGE_SECS: u64 = 120;
 const PROOF_TIMEOUT: Duration = Duration::from_secs(10);
 const PROOF_FIRST_TRY: Duration = Duration::from_secs(3);
+/// Hedge a slow primary proof request to the 2nd-fastest peer after 300ms.
+const PROOF_HEDGE_DELAY: Duration = Duration::from_millis(300);
 const UNL_REFRESH_INTERVAL: Duration = Duration::from_secs(3600);
 const UNL_REFRESH_JITTER_MAX_SECS: u64 = 300;
 const UNL_RETRY_BASE_SECS: u64 = 5;
@@ -145,6 +147,7 @@ struct CliConfig {
     max_tip_age_secs: u64,
     stateless_propose: bool,
     stateless_verify: bool,
+    verify_proposals: bool,
     proposer_seed: Option<String>,
     tui: Option<bool>,
     callsign: Option<String>,
@@ -176,6 +179,7 @@ where
     let mut stateless_propose = false;
     let mut allow_mainnet_propose = false;
     let mut stateless_verify = false;
+    let mut verify_proposals_explicit = false;
     let mut proposer_seed: Option<String> = None;
     let mut tui: Option<bool> = None;
     let mut callsign: Option<String> = None;
@@ -338,6 +342,9 @@ OPTIONS:
             "--stateless-verify" => {
                 stateless_verify = true;
             }
+            "--verify-proposals" => {
+                verify_proposals_explicit = true;
+            }
             "--proposer-seed" => {
                 proposer_seed = Some(
                     args.next()
@@ -413,6 +420,7 @@ OPTIONS:
         max_tip_age_secs,
         stateless_propose,
         stateless_verify,
+        verify_proposals: verify_proposals_explicit || stateless_propose || tui == Some(true),
         proposer_seed,
         tui,
         callsign,
@@ -733,6 +741,7 @@ struct ClientState {
     pending_raw_ledger_data: Arc<PendingRawLedgerData>,
     next_cookie: AtomicU64,
     proof_rr: AtomicUsize,
+    peer_latency: PeerLatencyTracker,
     discovered_peers: Mutex<VecDeque<SocketAddr>>,
     rpc_requests: AtomicU64,
     header_requests: HeaderRequestStats,
@@ -830,6 +839,12 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    // Enable proposal verification automatically whenever the TUI dashboard is active.
+    let mut config = config;
+    if use_tui {
+        config.verify_proposals = true;
+    }
+
     let mut overlay_cfg =
         OverlayConfig::new(pub_key, priv_key, SocketAddr::from(([127, 0, 0, 1], 0)));
     overlay_cfg.network_id = config.network.network_id();
@@ -838,6 +853,12 @@ async fn main() {
     // `LightVerifier` is the single place validation and proposal signatures are checked; the
     // overlay's peer-edge check would verify every one of them a second time.
     overlay_cfg.verify_consensus_signatures = false;
+    // Drop mempool transactions (and disable txrr2 pulls) at the peer edge unless stateless
+    // proposing is enabled, and drop inbound consensus proposals unless proposal verification
+    // is enabled (explicit --verify-proposals, --stateless-propose, or TUI).
+    overlay_cfg.drop_inbound_transactions = !config.stateless_propose;
+    overlay_cfg.txrr2_enabled = config.stateless_propose;
+    overlay_cfg.drop_inbound_proposals = !config.verify_proposals;
     overlay_cfg.user_agent = "challenger-light/0.1.0".to_owned();
 
     let (overlay, event_rx) = match OverlayManager::start(overlay_cfg).await {
@@ -891,6 +912,7 @@ async fn main() {
         pending_raw_ledger_data: Arc::new(Mutex::new(HashMap::new())),
         next_cookie: AtomicU64::new(1),
         proof_rr: AtomicUsize::new(0),
+        peer_latency: PeerLatencyTracker::default(),
         discovered_peers: Mutex::new(VecDeque::with_capacity(64)),
         rpc_requests: AtomicU64::new(0),
         header_requests: HeaderRequestStats::default(),
@@ -920,7 +942,15 @@ async fn main() {
                     {
                         Ok(body) => {
                             let now = ripple_epoch_now();
-                            match st.verifier.write().await.ingest_unl(&body, now) {
+                            // Ingest and publish trusted_signers under a single write guard so
+                            // UNL and manifest updates stay strictly ordered and never deadlock.
+                            let ingest_res = {
+                                let mut v = st.verifier.write().await;
+                                let r = v.ingest_unl(&body, now);
+                                st.overlay.set_trusted_signers(v.trusted_signing_keys());
+                                r
+                            };
+                            match ingest_res {
                                 Ok(summary) => {
                                     info!(
                                         seq = summary.sequence,
@@ -1251,6 +1281,9 @@ async fn run_overlay_loop(
                     }
                 }
                 PeerMessage::ProposeSet(prop) => {
+                    if !state.config.verify_proposals {
+                        continue;
+                    }
                     if let Ok(wire) = try_pack_proposal_wire(
                         prop.propose_seq,
                         prop.close_time,
@@ -1314,13 +1347,11 @@ async fn run_overlay_loop(
                         }
                         // Cache only UNL-counted validations so messages seen before the UNL or
                         // a validator manifest loads can still be counted when relayed again.
+                        let Some(arr) = vr.ledger_hash_bytes() else {
+                            continue;
+                        };
                         if vr.on_unl {
-                            recent_signed.insert(
-                                key,
-                                hex::decode(&vr.ledger_hash)
-                                    .ok()
-                                    .and_then(|b| <[u8; 32]>::try_from(b).ok()),
-                            );
+                            recent_signed.insert(key, Some(arr));
                         }
                         if vr.quorum_met && !first_quorum_logged {
                             first_quorum_logged = true;
@@ -1332,66 +1363,47 @@ async fn run_overlay_loop(
                             );
                         }
                         if vr.valid_sig && vr.on_unl {
-                            if let Ok(lh_bytes) = hex::decode(&vr.ledger_hash) {
-                                if let Ok(arr) = <[u8; 32]>::try_from(lh_bytes) {
-                                    let lh = Hash256(arr);
-                                    let need_header =
-                                        state.verifier.read().await.header_by_hash(&arr).is_none();
-                                    if need_header {
-                                        let now = Instant::now();
-                                        if header_requests.can_request(
-                                            lh,
-                                            peer_id,
-                                            vr.quorum_met,
-                                            now,
-                                        ) {
-                                            if request_ledger_header(&state.overlay, peer_id, lh)
-                                                .await
-                                            {
-                                                header_requests.record_request(lh, peer_id, now);
-                                                state
-                                                    .header_requests
-                                                    .sent
-                                                    .fetch_add(1, Ordering::Relaxed);
-                                            }
-                                        } else if vr.quorum_met {
-                                            state
-                                                .header_requests
-                                                .deduplicated
-                                                .fetch_add(1, Ordering::Relaxed);
-                                        }
-                                    } else if vr.quorum_met {
-                                        maybe_broadcast_quorum_ledger(&state).await;
-                                        if state.config.stateless_verify {
-                                            maybe_spawn_stateless_verify(&state).await;
-                                        }
+                            let lh = Hash256(arr);
+                            let need_header =
+                                state.verifier.read().await.header_by_hash(&arr).is_none();
+                            if need_header {
+                                request_header_if_due(
+                                    &state,
+                                    &mut header_requests,
+                                    lh,
+                                    peer_id,
+                                    vr.quorum_met,
+                                )
+                                .await;
+                            } else if vr.quorum_met {
+                                maybe_broadcast_quorum_ledger(&state).await;
+                                if state.config.stateless_verify {
+                                    maybe_spawn_stateless_verify(&state).await;
+                                }
+                            }
+                            if vr.quorum_met && state.config.stateless_propose {
+                                let prop_res = state
+                                    .proposer
+                                    .lock()
+                                    .await
+                                    .build_and_sign_proposal(arr, ripple_epoch_now());
+                                match prop_res {
+                                    Ok(Some(prop)) => {
+                                        let tx_hash = hex::encode(prop.current_tx_hash.as_bytes());
+                                        let sent = state
+                                            .overlay
+                                            .broadcast(&PeerMessage::ProposeSet(prop))
+                                            .await;
+                                        info!(
+                                            parent_seq = vr.ledger_seq,
+                                            tx_set = %tx_hash,
+                                            peers_sent = sent,
+                                            "broadcast on-device stateless PRP\\0 proposal directly to P2P peers"
+                                        );
                                     }
-                                    if vr.quorum_met && state.config.stateless_propose {
-                                        let prop_res = state
-                                            .proposer
-                                            .lock()
-                                            .await
-                                            .build_and_sign_proposal(arr, ripple_epoch_now());
-                                        match prop_res {
-                                            Ok(Some(prop)) => {
-                                                let tx_hash =
-                                                    hex::encode(prop.current_tx_hash.as_bytes());
-                                                let sent = state
-                                                    .overlay
-                                                    .broadcast(&PeerMessage::ProposeSet(prop))
-                                                    .await;
-                                                info!(
-                                                    parent_seq = vr.ledger_seq,
-                                                    tx_set = %tx_hash,
-                                                    peers_sent = sent,
-                                                    "broadcast on-device stateless PRP\\0 proposal directly to P2P peers"
-                                                );
-                                            }
-                                            Ok(None) => {}
-                                            Err(e) => {
-                                                warn!(error = %e, "stateless proposal build failed")
-                                            }
-                                        }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        warn!(error = %e, "stateless proposal build failed")
                                     }
                                 }
                             }
@@ -1420,8 +1432,14 @@ async fn run_overlay_loop(
                 }
                 PeerMessage::Manifests(manifests) => {
                     let mut v = state.verifier.write().await;
+                    let mut updated = false;
                     for m in manifests.list {
-                        v.ingest_manifest_bytes(&m.stobject);
+                        if v.ingest_manifest_bytes(&m.stobject) {
+                            updated = true;
+                        }
+                    }
+                    if updated {
+                        state.overlay.set_trusted_signers(v.trusted_signing_keys());
                     }
                 }
                 PeerMessage::Endpoints(eps) => {
@@ -2197,12 +2215,162 @@ async fn request_proof_from_single_peer(
     }
 }
 
+/// Tracks per-peer proof RTT EWMA and consecutive failures so proof queries prefer the fastest
+/// healthy peer and hedge slow requests after [`PROOF_HEDGE_DELAY`].
+#[derive(Default)]
+struct PeerLatencyTracker {
+    peers: std::sync::Mutex<HashMap<PeerId, PeerPerf>>,
+}
+
+#[derive(Clone, Copy)]
+struct PeerPerf {
+    ewma_ms: f64,
+    consecutive_failures: u32,
+}
+
+impl PeerLatencyTracker {
+    const MAX_ENTRIES: usize = 64;
+    const DEFAULT_EWMA_MS: f64 = 120.0;
+    const FAILURE_PENALTY_MS: f64 = 1_500.0;
+
+    fn rank_peers(&self, peers: &[PeerId], rr_tiebreak: usize) -> Vec<PeerId> {
+        let mut scored: Vec<(f64, usize, PeerId)> = {
+            let guard = self
+                .peers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            peers
+                .iter()
+                .enumerate()
+                .map(|(i, &pid)| {
+                    let score = match guard.get(&pid) {
+                        Some(p) => {
+                            p.ewma_ms
+                                + f64::from(p.consecutive_failures.min(4))
+                                    * Self::FAILURE_PENALTY_MS
+                        }
+                        None => Self::DEFAULT_EWMA_MS,
+                    };
+                    let tie =
+                        (i + peers.len() - (rr_tiebreak % peers.len().max(1))) % peers.len().max(1);
+                    (score, tie, pid)
+                })
+                .collect()
+        };
+        scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, _, pid)| pid).collect()
+    }
+
+    fn record_success(&self, peer_id: PeerId, rtt: Duration) {
+        let ms = (rtt.as_secs_f64() * 1_000.0).clamp(1.0, 30_000.0);
+        let mut guard = self
+            .peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= Self::MAX_ENTRIES && !guard.contains_key(&peer_id) {
+            if let Some(&victim) = guard.keys().next() {
+                guard.remove(&victim);
+            }
+        }
+        guard
+            .entry(peer_id)
+            .and_modify(|p| {
+                p.ewma_ms = p.ewma_ms * 0.75 + ms * 0.25;
+                p.consecutive_failures = 0;
+            })
+            .or_insert(PeerPerf {
+                ewma_ms: ms,
+                consecutive_failures: 0,
+            });
+    }
+
+    fn record_failure(&self, peer_id: PeerId) {
+        let mut guard = self
+            .peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= Self::MAX_ENTRIES && !guard.contains_key(&peer_id) {
+            if let Some(&victim) = guard.keys().next() {
+                guard.remove(&victim);
+            }
+        }
+        guard
+            .entry(peer_id)
+            .and_modify(|p| {
+                p.consecutive_failures = p.consecutive_failures.saturating_add(1);
+            })
+            .or_insert(PeerPerf {
+                ewma_ms: Self::DEFAULT_EWMA_MS,
+                consecutive_failures: 1,
+            });
+    }
+
+    /// Penalizes a primary peer that lost a hedged race while still pending so a stalled peer
+    /// does not retain top rank on subsequent requests.
+    fn record_stalled(&self, peer_id: PeerId, elapsed: Duration) {
+        let floor_ms = (elapsed.as_secs_f64() * 1_000.0).clamp(300.0, 30_000.0);
+        let mut guard = self
+            .peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= Self::MAX_ENTRIES && !guard.contains_key(&peer_id) {
+            if let Some(&victim) = guard.keys().next() {
+                guard.remove(&victim);
+            }
+        }
+        guard
+            .entry(peer_id)
+            .and_modify(|p| {
+                p.ewma_ms = p.ewma_ms.max(floor_ms);
+                p.consecutive_failures = p.consecutive_failures.saturating_add(1);
+            })
+            .or_insert(PeerPerf {
+                ewma_ms: floor_ms,
+                consecutive_failures: 1,
+            });
+    }
+}
+
+async fn classify_and_verify_proof<T, F>(
+    state: &Arc<ClientState>,
+    peer_id: PeerId,
+    started: Instant,
+    resp: TMProofPathResponse,
+    verify_fn: &mut F,
+) -> Result<T, PeerProofFailure>
+where
+    F: FnMut(&LightVerifier, &TMProofPathResponse) -> Result<T, xrpl_light_core::LightError>,
+{
+    if let Some(err) = resp.error {
+        state.peer_latency.record_failure(peer_id);
+        return Err(PeerProofFailure::PeerError(format!(
+            "peer returned proof error {err:?}"
+        )));
+    }
+    let verified = {
+        let v = state.verifier.read().await;
+        verify_fn(&v, &resp)
+    };
+    match verified {
+        Ok(val) => {
+            state
+                .peer_latency
+                .record_success(peer_id, started.elapsed());
+            Ok(val)
+        }
+        Err(e) => {
+            state.peer_latency.record_failure(peer_id);
+            Err(PeerProofFailure::Verification(e))
+        }
+    }
+}
+
 async fn fetch_verified_proof_from_peers<T, F>(
     state: &Arc<ClientState>,
     ledger_hash: [u8; 32],
     key: [u8; 32],
     map_type: TMLedgerMapType,
-    verify_fn: F,
+    mut verify_fn: F,
 ) -> Result<T, PeerProofFailure>
 where
     F: FnMut(&LightVerifier, &TMProofPathResponse) -> Result<T, xrpl_light_core::LightError>,
@@ -2212,22 +2380,121 @@ where
         return Err(PeerProofFailure::NoPeers);
     }
     let peer_ids: Vec<PeerId> = peers.into_iter().map(|p| p.id).collect();
-    let start_idx = state.proof_rr.fetch_add(1, Ordering::Relaxed) % peer_ids.len();
-    try_peers_with_verifier(
-        &state.verifier,
-        &peer_ids,
-        start_idx,
-        |pid, is_last| {
-            let timeout = if is_last {
-                PROOF_TIMEOUT
-            } else {
-                PROOF_FIRST_TRY
-            };
-            request_proof_from_single_peer(state, pid, ledger_hash, key, map_type, timeout)
-        },
-        verify_fn,
-    )
-    .await
+    let rr = state.proof_rr.fetch_add(1, Ordering::Relaxed);
+    let ranked = state.peer_latency.rank_peers(&peer_ids, rr);
+
+    // Fast path for >= 2 peers: race peer[0] with a 300ms hedged request to peer[1] so a slow
+    // or stalled primary peer never forces a 3-second stall.
+    let mut last_err: Option<PeerProofFailure> = None;
+    let remaining_start = if ranked.len() >= 2 {
+        let p0 = ranked[0];
+        let p1 = ranked[1];
+        let t0 = Instant::now();
+        let f0 =
+            request_proof_from_single_peer(state, p0, ledger_hash, key, map_type, PROOF_FIRST_TRY);
+        tokio::pin!(f0);
+
+        match tokio::time::timeout(PROOF_HEDGE_DELAY, &mut f0).await {
+            Ok(Ok(resp)) => {
+                match classify_and_verify_proof(state, p0, t0, resp, &mut verify_fn).await {
+                    Ok(val) => return Ok(val),
+                    Err(e) => last_err = Some(e),
+                }
+                1
+            }
+            Ok(Err(e)) => {
+                state.peer_latency.record_failure(p0);
+                last_err = Some(PeerProofFailure::Network(e));
+                1
+            }
+            Err(_) => {
+                // Primary did not respond within 300ms: hedge to peer[1] while keeping f0 alive.
+                let t1 = Instant::now();
+                let f1_timeout = if ranked.len() == 2 {
+                    PROOF_TIMEOUT
+                } else {
+                    PROOF_FIRST_TRY
+                };
+                let f1 = request_proof_from_single_peer(
+                    state,
+                    p1,
+                    ledger_hash,
+                    key,
+                    map_type,
+                    f1_timeout,
+                );
+                tokio::pin!(f1);
+                let mut f0_done = false;
+                let mut f1_done = false;
+                while !(f0_done && f1_done) {
+                    let (winner_pid, started, res) = tokio::select! {
+                        r0 = &mut f0, if !f0_done => {
+                            f0_done = true;
+                            (p0, t0, r0)
+                        }
+                        r1 = &mut f1, if !f1_done => {
+                            f1_done = true;
+                            (p1, t1, r1)
+                        }
+                    };
+                    match res {
+                        Ok(resp) => {
+                            match classify_and_verify_proof(
+                                state,
+                                winner_pid,
+                                started,
+                                resp,
+                                &mut verify_fn,
+                            )
+                            .await
+                            {
+                                Ok(val) => {
+                                    // If p1 won while p0 is still stalled, penalize p0 so it
+                                    // doesn't keep ranking first on subsequent queries.
+                                    if winner_pid == p1 && !f0_done {
+                                        state.peer_latency.record_stalled(p0, t0.elapsed());
+                                    }
+                                    return Ok(val);
+                                }
+                                Err(e) => last_err = Some(e),
+                            }
+                        }
+                        Err(e) => {
+                            state.peer_latency.record_failure(winner_pid);
+                            last_err = Some(PeerProofFailure::Network(e));
+                        }
+                    }
+                }
+                2
+            }
+        }
+    } else {
+        0
+    };
+
+    for (idx, &pid) in ranked[remaining_start..].iter().enumerate() {
+        let is_last = remaining_start + idx + 1 == ranked.len();
+        let timeout = if is_last {
+            PROOF_TIMEOUT
+        } else {
+            PROOF_FIRST_TRY
+        };
+        let started = Instant::now();
+        match request_proof_from_single_peer(state, pid, ledger_hash, key, map_type, timeout).await
+        {
+            Ok(resp) => {
+                match classify_and_verify_proof(state, pid, started, resp, &mut verify_fn).await {
+                    Ok(val) => return Ok(val),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(e) => {
+                state.peer_latency.record_failure(pid);
+                last_err = Some(PeerProofFailure::Network(e));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| PeerProofFailure::Network("all peers failed".to_owned())))
 }
 
 async fn fetch_proof_from_peers(
@@ -3716,6 +3983,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn peer_latency_tracker_ranks_fastest_and_penalizes_failures() {
+        let tracker = PeerLatencyTracker::default();
+        let peers = [PeerId(1), PeerId(2), PeerId(3)];
+        tracker.record_success(PeerId(1), Duration::from_millis(250));
+        tracker.record_success(PeerId(2), Duration::from_millis(35));
+        tracker.record_success(PeerId(3), Duration::from_millis(90));
+        assert_eq!(
+            tracker.rank_peers(&peers, 0),
+            vec![PeerId(2), PeerId(3), PeerId(1)]
+        );
+
+        // A failure on the fastest peer pushes it behind healthy peers.
+        tracker.record_failure(PeerId(2));
+        assert_eq!(
+            tracker.rank_peers(&peers, 0),
+            vec![PeerId(3), PeerId(1), PeerId(2)]
+        );
+
+        // Recovery clears the consecutive-failure penalty.
+        tracker.record_success(PeerId(2), Duration::from_millis(30));
+        assert_eq!(tracker.rank_peers(&peers, 0)[0], PeerId(2));
+
+        // Stalled primary peer that loses a hedged race drops behind healthy peers.
+        tracker.record_stalled(PeerId(2), Duration::from_millis(350));
+        assert_ne!(tracker.rank_peers(&peers, 0)[0], PeerId(2));
+
+        // Map stays bounded under peer churn.
+        for id in 0..200u64 {
+            tracker.record_success(PeerId(id), Duration::from_millis(50));
+        }
+        assert!(tracker.peers.lock().unwrap().len() <= PeerLatencyTracker::MAX_ENTRIES);
+    }
+
+    #[test]
     fn recent_signed_messages_remembers_keys_with_their_ledger() {
         let mut seen = RecentSignedMessages::new(4);
         assert_eq!(seen.get(&[1; 32]), None);
@@ -4413,6 +4714,7 @@ mod tests {
             pending_raw_ledger_data: Arc::new(Mutex::new(HashMap::new())),
             next_cookie: AtomicU64::new(1),
             proof_rr: AtomicUsize::new(0),
+            peer_latency: PeerLatencyTracker::default(),
             discovered_peers: Mutex::new(VecDeque::new()),
             rpc_requests: AtomicU64::new(0),
             header_requests: HeaderRequestStats::default(),
@@ -4699,6 +5001,7 @@ mod tests {
             pending_raw_ledger_data: Arc::new(Mutex::new(HashMap::new())),
             next_cookie: AtomicU64::new(1),
             proof_rr: AtomicUsize::new(0),
+            peer_latency: PeerLatencyTracker::default(),
             discovered_peers: Mutex::new(VecDeque::new()),
             rpc_requests: AtomicU64::new(0),
             header_requests: HeaderRequestStats::default(),
@@ -4838,6 +5141,7 @@ mod tests {
             pending_raw_ledger_data: Arc::new(Mutex::new(HashMap::new())),
             next_cookie: AtomicU64::new(1),
             proof_rr: AtomicUsize::new(0),
+            peer_latency: PeerLatencyTracker::default(),
             discovered_peers: Mutex::new(VecDeque::new()),
             rpc_requests: AtomicU64::new(0),
             header_requests: HeaderRequestStats::default(),
