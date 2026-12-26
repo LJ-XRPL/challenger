@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [features]
 decider = ["dep:xrpl-decider"]
+pq = ["xrpl-crypto/pq", "xrpl-codec/pq", "xrpl-tx-engine/pq"]
 # Experimental: enable Rattle-verified native O3 kernels across crypto (SHA-512Half, Base58),
 # codec (VL), shamap (prefix), and consensus (close-time rounding) on x86_64-linux, with
 # automatic portable `rustc` fallback on all cross-compile targets.

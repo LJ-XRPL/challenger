@@ -1328,7 +1328,7 @@ pub const AMENDMENTS_96: [AmendmentInfo; 96] = [
 ];
 
 /// Additional amendments present in `rippled`'s `features.macro` outside the 96 mainnet set.
-pub const EXTRA_KNOWN_AMENDMENTS: [AmendmentInfo; 18] = [
+pub const EXTRA_KNOWN_AMENDMENTS: [AmendmentInfo; 19] = [
     AmendmentInfo {
         name: "ConfidentialMPTKeyRotation",
         id: feature_ids::CONFIDENTIAL_MPT_KEY_ROTATION,
@@ -1429,6 +1429,12 @@ pub const EXTRA_KNOWN_AMENDMENTS: [AmendmentInfo; 18] = [
         name: "fixCleanup3_6_0",
         id: feature_ids::FIX_CLEANUP3_6_0,
         supported: false,
+        default_vote: VoteBehavior::DefaultNo,
+    },
+    AmendmentInfo {
+        name: "Quantum",
+        id: feature_ids::QUANTUM,
+        supported: cfg!(feature = "pq"),
         default_vote: VoteBehavior::DefaultNo,
     },
     AmendmentInfo {
