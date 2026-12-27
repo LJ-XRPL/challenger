@@ -333,22 +333,35 @@ pub async fn fetch_live_tip(rpc: &RpcClient) -> Result<LiveTip, String> {
         .ok_or_else(|| "server_info missing `info` object".to_owned())?;
     let vl = node_info
         .get("validated_ledger")
-        .ok_or_else(|| "node has no validated_ledger yet".to_owned())?;
+        .and_then(Value::as_object)
+        .ok_or_else(|| "node has no validated_ledger object yet".to_owned())?;
     let seq = vl
         .get("seq")
         .and_then(Value::as_u64)
         .and_then(|n| u32::try_from(n).ok())
-        .unwrap_or(1);
+        .filter(|&s| s > 0)
+        .ok_or_else(|| "validated_ledger missing valid non-zero `seq`".to_owned())?;
     let hash = vl
         .get("hash")
         .and_then(Value::as_str)
         .and_then(|s| s.parse::<Hash256>().ok())
-        .unwrap_or(Hash256([0u8; 32]));
-    let close_time = vl
-        .get("close_time")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .unwrap_or(800_000_000);
+        .filter(|h| *h != Hash256([0u8; 32]))
+        .ok_or_else(|| "validated_ledger missing valid 32-byte `hash`".to_owned())?;
+    let close_time = match vl.get("close_time").and_then(Value::as_u64) {
+        Some(n) => Some(n),
+        None => rpc
+            .call(
+                "ledger",
+                json!({ "ledger_hash": hex::encode_upper(hash.as_bytes()) }),
+            )
+            .await
+            .map_err(|e| format!("failed to fetch validated ledger close_time: {e}"))?
+            .pointer("/ledger/close_time")
+            .and_then(Value::as_u64),
+    }
+    .and_then(|n| u32::try_from(n).ok())
+    .filter(|&n| n > 0)
+    .ok_or_else(|| "validated ledger missing valid `close_time`".to_owned())?;
     let base_fee_xrp = vl
         .get("base_fee_xrp")
         .and_then(Value::as_f64)

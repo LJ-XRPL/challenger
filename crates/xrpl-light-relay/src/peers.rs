@@ -296,8 +296,18 @@ async fn dial_discovered_peers_bounded(
                 match outcome.result {
                     Ok(Ok(peer_id)) => {
                         connector.record_success(outcome.target_ip, outcome.target_subnet);
+                        let live_ids: std::collections::HashSet<PeerId> = state
+                            .overlay
+                            .peers()
+                            .await
+                            .into_iter()
+                            .map(|p| p.id)
+                            .collect();
                         if let Ok(mut pm) = state.peer_model.lock() {
-                            pm.observe_connect_rtt(peer_id, outcome.elapsed_ms);
+                            pm.prune_to_live_peers(&live_ids);
+                            if live_ids.contains(&peer_id) {
+                                pm.observe_connect_rtt(peer_id, outcome.elapsed_ms);
+                            }
                         }
                         info!(
                             peer_id = %peer_id,
@@ -449,8 +459,18 @@ async fn run_peer_connector_cycle(
                                 Ok(peer_id) => {
                                     connector.seed_peer_ids.insert(peer_id);
                                     let connect_ms = dial_t0.elapsed().as_millis() as u64;
+                                    let live_ids: std::collections::HashSet<PeerId> = state
+                                        .overlay
+                                        .peers()
+                                        .await
+                                        .into_iter()
+                                        .map(|p| p.id)
+                                        .collect();
                                     if let Ok(mut pm) = state.peer_model.lock() {
-                                        pm.observe_connect_rtt(peer_id, connect_ms);
+                                        pm.prune_to_live_peers(&live_ids);
+                                        if live_ids.contains(&peer_id) {
+                                            pm.observe_connect_rtt(peer_id, connect_ms);
+                                        }
                                     }
                                     info!(peer_id = %peer_id, addr = %addr, connect_ms, "connected to XRPL hub");
                                     break;

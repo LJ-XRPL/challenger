@@ -702,13 +702,14 @@ fn build_crawl_json(inner: &OverlayInner) -> Arc<str> {
                 );
             }
         }
+        let public_server_state = match crawl_info.server_state.as_str() {
+            "" => "disconnected",
+            "validating" | "proposing" => "full",
+            other => other,
+        };
         server.insert(
             "server_state".to_owned(),
-            serde_json::Value::String(if crawl_info.server_state.is_empty() {
-                "disconnected".to_owned()
-            } else {
-                crawl_info.server_state
-            }),
+            serde_json::Value::String(public_server_state.to_owned()),
         );
         server.insert(
             "uptime".to_owned(),
@@ -1837,6 +1838,11 @@ async fn handle_inbound_owned(
     // Drop per-IP-capped connections immediately at TCP accept without performing an
     // asymmetric TLS handshake or burning an inbound_sem permit on 503 redirects.
     if ip_full {
+        return;
+    }
+    // Shielded private nodes refusing all inbound peers drop at TCP accept without
+    // burning asymmetric TLS handshake CPU or fingerprinting the peer port with 503.
+    if inner.config.peer_private && max_inbound == 0 {
         return;
     }
     if slot_full {

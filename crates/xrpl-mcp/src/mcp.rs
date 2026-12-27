@@ -336,13 +336,12 @@ impl McpServer {
         Ok(build_explain_tx_output(hash, res))
     }
 
-    async fn resolve_tip(&self) -> LiveTip {
+    async fn resolve_tip(&self) -> Result<LiveTip, String> {
         if let Some(rpc) = &self.rpc {
-            if let Ok(tip) = fetch_live_tip(rpc).await {
-                return tip;
-            }
+            fetch_live_tip(rpc).await
+        } else {
+            Ok(LiveTip::default())
         }
-        LiveTip::default()
     }
 
     async fn run_blocking<F, T>(&self, label: &'static str, f: F) -> Result<T, String>
@@ -387,7 +386,16 @@ impl McpServer {
                     .await
                 {
                     Ok(res) => {
+                        let engine_result = res
+                            .get("engine_result")
+                            .or_else(|| res.pointer("/meta/TransactionResult"))
+                            .and_then(Value::as_str);
+                        let ok = res.get("error").is_none()
+                            && res.get("status").and_then(Value::as_str) != Some("error")
+                            && engine_result == Some("tesSUCCESS");
                         return Ok(json!({
+                            "simulated_ok": ok,
+                            "engine_result": engine_result,
                             "simulation_mode": "rpc_xls69",
                             "result": res,
                         }));
@@ -407,7 +415,7 @@ impl McpServer {
                 m.insert("allow_high_fee".to_owned(), Value::Bool(true));
             }
         }
-        let tip = self.resolve_tip().await;
+        let tip = self.resolve_tip().await?;
         let rpc = self.rpc.clone();
         self.run_blocking("simulation", move || {
             simulate_tx_sync(rpc, &tip, &tx_json, None)
@@ -462,7 +470,7 @@ impl McpServer {
             Some(Value::Bool(b)) => *b,
             Some(_) => return Err("`quantum` must be a boolean".to_owned()),
         };
-        let tip = self.resolve_tip().await;
+        let tip = self.resolve_tip().await?;
         let sandboxes = Arc::clone(&self.sandboxes);
         let rpc = self.rpc.clone();
         self.run_blocking("sandbox create", move || {
@@ -543,7 +551,7 @@ impl McpServer {
                 m.insert("allow_high_fee".to_owned(), Value::Bool(true));
             }
         }
-        let tip = self.resolve_tip().await;
+        let tip = self.resolve_tip().await?;
         let rpc = self.rpc.clone();
         self.run_blocking("prepare_tx", move || {
             prepare_tx_sync(rpc, &tip, &tx_json, None)
@@ -882,7 +890,7 @@ impl McpServer {
                 }
             }]);
         }
-        let tip = self.resolve_tip().await;
+        let tip = self.resolve_tip().await?;
         let rpc = self.rpc.clone();
         let mut prepared = self
             .run_blocking("pay_prepare", move || {
@@ -1436,7 +1444,9 @@ impl McpServer {
                             .get("engine_result")
                             .or_else(|| res.pointer("/meta/TransactionResult"))
                             .and_then(Value::as_str);
-                        let ok = engine_result == Some("tesSUCCESS");
+                        let ok = res.get("error").is_none()
+                            && res.get("status").and_then(Value::as_str) != Some("error")
+                            && engine_result == Some("tesSUCCESS");
                         Some(json!({
                             "simulated_ok": ok,
                             "engine_result": engine_result,
@@ -1451,7 +1461,7 @@ impl McpServer {
                     })),
                 }
             } else {
-                let tip = self.resolve_tip().await;
+                let tip = self.resolve_tip().await?;
                 let tx_clone = tx_json.clone();
                 match self
                     .run_blocking("policy_simulate", move || {
@@ -1492,7 +1502,7 @@ impl McpServer {
 
     async fn tool_channel_prepare(&self, args: &Value) -> Result<Value, String> {
         let tx_json = crate::policy::build_channel_tx_json(args)?;
-        let tip = self.resolve_tip().await;
+        let tip = self.resolve_tip().await?;
         let rpc = self.rpc.clone();
         self.run_blocking("channel_prepare", move || {
             prepare_tx_sync(rpc, &tip, &tx_json, None)
@@ -1502,7 +1512,7 @@ impl McpServer {
 
     async fn tool_escrow_prepare(&self, args: &Value) -> Result<Value, String> {
         let tx_json = crate::policy::build_escrow_tx_json(args)?;
-        let tip = self.resolve_tip().await;
+        let tip = self.resolve_tip().await?;
         let rpc = self.rpc.clone();
         self.run_blocking("escrow_prepare", move || {
             prepare_tx_sync(rpc, &tip, &tx_json, None)

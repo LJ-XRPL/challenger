@@ -82,6 +82,26 @@ impl PeerDecisionModel {
         self.peers.remove(&peer);
     }
 
+    pub(crate) fn prune_to_live_peers(&mut self, live: &std::collections::HashSet<PeerId>) {
+        self.peers.retain(|id, _| live.contains(id));
+    }
+
+    fn evict_if_full(&mut self, incoming: PeerId) {
+        const MAX_TRACKED_PEERS: usize = 256;
+        if self.peers.len() < MAX_TRACKED_PEERS || self.peers.contains_key(&incoming) {
+            return;
+        }
+        // Evict one lowest-value entry (preferring non-toxic peers with fewest observations)
+        // instead of clearing the entire table and wiping toxicity state for live peers.
+        if let Some((&victim, _)) = self
+            .peers
+            .iter()
+            .min_by_key(|(id, st)| (st.is_toxic(), st.bad_replies > 0, st.obs, *id))
+        {
+            self.peers.remove(&victim);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn peer_stats_snapshot(&self, peer: PeerId) -> Option<(u32, u32, u32)> {
         self.peers
@@ -92,6 +112,7 @@ impl PeerDecisionModel {
     /// Seeds a peer's initial RTT estimate from its TCP+TLS connect handshake time
     /// so regional relays immediately know which peers are local vs cross-ocean.
     pub(crate) fn observe_connect_rtt(&mut self, peer: PeerId, connect_ms: u64) {
+        self.evict_if_full(peer);
         // TCP+TLS handshake is roughly ~2 RTTs; divide by 2 for a realistic 1-RTT estimate.
         let est_rtt = (connect_ms as f64 / 2.0).clamp(5.0, 2_000.0);
         self.peers
@@ -158,9 +179,7 @@ impl PeerDecisionModel {
             is_backfill: false,
             stalled: false,
         };
-        if self.peers.len() > 256 && !self.peers.contains_key(&peer) {
-            self.peers.clear();
-        }
+        self.evict_if_full(peer);
         let st = self
             .peers
             .entry(peer)
@@ -194,9 +213,7 @@ impl PeerDecisionModel {
             is_backfill: false,
             stalled: false,
         };
-        if self.peers.len() > 256 && !self.peers.contains_key(&peer) {
-            self.peers.clear();
-        }
+        self.evict_if_full(peer);
         let st = self
             .peers
             .entry(peer)
@@ -220,9 +237,7 @@ impl PeerDecisionModel {
             is_backfill: false,
             stalled: false,
         };
-        if self.peers.len() > 256 && !self.peers.contains_key(&peer) {
-            self.peers.clear();
-        }
+        self.evict_if_full(peer);
         let st = self
             .peers
             .entry(peer)
@@ -246,9 +261,7 @@ impl PeerDecisionModel {
     /// that occasionally lose a simultaneous race are not unfairly crushed.
     pub(crate) fn record_dual_cast_loss(&mut self, peer: PeerId, elapsed_ms: u64) {
         let lat = (elapsed_ms as f64).clamp(1.0, 10_000.0);
-        if self.peers.len() > 256 && !self.peers.contains_key(&peer) {
-            self.peers.clear();
-        }
+        self.evict_if_full(peer);
         let st = self
             .peers
             .entry(peer)

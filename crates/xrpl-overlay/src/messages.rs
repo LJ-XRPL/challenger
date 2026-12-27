@@ -1421,12 +1421,19 @@ impl TMLedgerData {
         // Conservative upper bound on per-node Protobuf framing (outer field-4 tag/len,
         // inner nodedata tag/len, and nodeid/id/depth tag/len <= 14 B beyond 33-B nodeid).
         const PER_NODE_PROTO_OVERHEAD_BYTES: usize = 16;
+        // Cumulative cross-call work cap (counting both unique and overlapping duplicate
+        // nodes returned by `get_node_fat_bounded`) so overlapping ancestor/descendant
+        // `node_ids` at `query_depth == 3` cannot amplify CPU or transient heap allocation.
+        const MAX_CUMULATIVE_WORK_NODES: usize = SOFT_MAX_REPLY_NODES * 2;
+        const MAX_CUMULATIVE_WORK_BYTES: usize = MAX_LEDGER_DATA_REPLY_BYTES * 2;
         let fat_leaves = info_type != TMLedgerInfoType::LiTsCandidate;
         let depth = query_depth.min(MAX_QUERY_DEPTH);
         let mut nodes = Vec::new();
         let mut seen = HashSet::new();
         let mut seen_wanted = HashSet::new();
         let mut total_bytes: usize = OUTER_HEADER_OVERHEAD_BYTES;
+        let mut work_nodes: usize = 0;
+        let mut work_bytes: usize = 0;
 
         'outer: for wanted in node_ids {
             if !seen_wanted.insert(wanted.to_bytes()) {
@@ -1435,15 +1442,30 @@ impl TMLedgerData {
             if seen_wanted.len() > SOFT_MAX_REPLY_NODES {
                 break;
             }
-            let fat = map.get_node_fat(wanted, depth, fat_leaves)?;
+            let rem_reply_nodes = SOFT_MAX_REPLY_NODES.saturating_sub(nodes.len());
+            let rem_reply_bytes = MAX_LEDGER_DATA_REPLY_BYTES.saturating_sub(total_bytes);
+            let rem_work_nodes = MAX_CUMULATIVE_WORK_NODES.saturating_sub(work_nodes);
+            let rem_work_bytes = MAX_CUMULATIVE_WORK_BYTES.saturating_sub(work_bytes);
+            let call_max_nodes = rem_reply_nodes.min(rem_work_nodes);
+            let call_max_bytes = rem_reply_bytes.min(rem_work_bytes);
+            if call_max_nodes == 0 || call_max_bytes == 0 {
+                break;
+            }
+            let fat = map.get_node_fat_bounded(
+                wanted,
+                depth,
+                fat_leaves,
+                call_max_nodes,
+                call_max_bytes,
+            )?;
             for (id, wire_bytes) in fat {
+                let node_len = wire_bytes
+                    .len()
+                    .saturating_add(33 + PER_NODE_PROTO_OVERHEAD_BYTES);
+                work_nodes = work_nodes.saturating_add(1);
+                work_bytes = work_bytes.saturating_add(node_len);
                 if seen.insert(id.to_bytes()) {
-                    let node_len = wire_bytes
-                        .len()
-                        .saturating_add(33 + PER_NODE_PROTO_OVERHEAD_BYTES);
-                    if !nodes.is_empty()
-                        && total_bytes.saturating_add(node_len) > MAX_LEDGER_DATA_REPLY_BYTES
-                    {
+                    if total_bytes.saturating_add(node_len) > MAX_LEDGER_DATA_REPLY_BYTES {
                         break 'outer;
                     }
                     total_bytes = total_bytes.saturating_add(node_len);
@@ -1451,6 +1473,11 @@ impl TMLedgerData {
                     if nodes.len() >= SOFT_MAX_REPLY_NODES {
                         break 'outer;
                     }
+                }
+                if work_nodes >= MAX_CUMULATIVE_WORK_NODES
+                    || work_bytes >= MAX_CUMULATIVE_WORK_BYTES
+                {
+                    break 'outer;
                 }
             }
         }

@@ -1781,6 +1781,17 @@ async fn fetch_raw_ledger_data(
     itype: TMLedgerInfoType,
     node_ids: Vec<[u8; 33]>,
 ) -> Result<TMLedgerData, String> {
+    fetch_raw_ledger_data_with_depth(state, ledger_hash, itype, node_ids, 1, None).await
+}
+
+async fn fetch_raw_ledger_data_with_depth(
+    state: &Arc<ClientState>,
+    ledger_hash: [u8; 32],
+    itype: TMLedgerInfoType,
+    node_ids: Vec<[u8; 33]>,
+    query_depth: u32,
+    required_node_id: Option<SHAMapNodeID>,
+) -> Result<TMLedgerData, String> {
     let peers = state.overlay.peers().await;
     if peers.is_empty() {
         return Err("no connected XRPL peers".to_owned());
@@ -1823,7 +1834,7 @@ async fn fetch_raw_ledger_data(
             node_ids: node_ids.clone(),
             request_cookie: Some(u64::from(cookie)),
             query_type: None,
-            query_depth: Some(1),
+            query_depth: Some(query_depth),
         });
         if state.overlay.send_to(peer_id, &req).await.is_err() {
             last_err = "failed to send ledger data request to peer".to_owned();
@@ -1835,9 +1846,24 @@ async fn fetch_raw_ledger_data(
                     last_err = format!("peer ledger data error: {err:?}");
                     continue;
                 }
+                if resp.ledger_hash != Hash256(ledger_hash) || resp.info_type != itype {
+                    last_err =
+                        "peer returned ledger data for mismatched hash or info_type".to_owned();
+                    continue;
+                }
                 if resp.nodes.is_empty() {
                     last_err = "peer returned empty ledger data".to_owned();
                     continue;
+                }
+                if let Some(target_id) = required_node_id {
+                    let has_matching = resp.nodes.iter().any(|n| {
+                        n.resolve_node_id().ok().flatten() == Some(target_id)
+                            && DecodedNode::from_wire_bytes(&n.nodedata).is_ok()
+                    });
+                    if !has_matching {
+                        last_err = "peer returned no matching decodable SHAMap node".to_owned();
+                        continue;
+                    }
                 }
                 return Ok(resp);
             }
@@ -1917,31 +1943,25 @@ impl stateless_exec::WitnessFetcher for P2pWitnessFetcher {
     }
 
     fn fetch_node(&self, node_id: SHAMapNodeID) -> Result<DecodedNode, String> {
-        let data = self.rt.block_on(fetch_raw_ledger_data(
+        let data = self.rt.block_on(fetch_raw_ledger_data_with_depth(
             &self.state,
             self.parent_hash,
             TMLedgerInfoType::LiAsNode,
             vec![node_id.to_bytes()],
+            0,
+            Some(node_id),
         ))?;
         if let Some(err) = data.error {
             return Err(format!("peer node error: {err:?}"));
         }
-        let target_bytes = node_id.to_bytes();
         for node in &data.nodes {
-            let matches_id = node
-                .id
-                .as_deref()
-                .or(node.nodeid.as_deref())
-                .map(|b| b == target_bytes)
-                .unwrap_or(false);
-            if matches_id {
-                return DecodedNode::from_wire_bytes(&node.nodedata).map_err(|e| e.to_string());
+            if node.resolve_node_id().ok().flatten() == Some(node_id) {
+                if let Ok(decoded) = DecodedNode::from_wire_bytes(&node.nodedata) {
+                    return Ok(decoded);
+                }
             }
         }
-        data.nodes
-            .first()
-            .ok_or_else(|| "peer returned empty LiAsNode response".to_owned())
-            .and_then(|n| DecodedNode::from_wire_bytes(&n.nodedata).map_err(|e| e.to_string()))
+        Err("peer returned no matching decodable LiAsNode".to_owned())
     }
 }
 

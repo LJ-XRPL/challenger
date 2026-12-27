@@ -357,29 +357,55 @@ fn validate_simulation_gate(sim_result: Option<&Value>, reasons: &mut Vec<String
         return;
     };
 
-    // Extract engine_result from top-level or rpc_xls69 `result` wrapper.
-    let engine_result = sim_obj
-        .get("engine_result")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            if sim_obj.get("simulation_mode").and_then(Value::as_str) == Some("rpc_xls69") {
-                sim_obj
-                    .get("result")
-                    .and_then(|r| {
-                        r.get("engine_result")
-                            .or_else(|| r.pointer("/meta/TransactionResult"))
-                    })
-                    .and_then(Value::as_str)
-            } else {
-                None
+    let is_rpc_xls69 = sim_obj.get("simulation_mode").and_then(Value::as_str) == Some("rpc_xls69");
+    let nested_engine_result = if is_rpc_xls69 {
+        sim_obj
+            .get("result")
+            .and_then(|r| {
+                r.get("engine_result")
+                    .or_else(|| r.pointer("/meta/TransactionResult"))
+            })
+            .and_then(Value::as_str)
+    } else {
+        None
+    };
+    let top_engine_result = sim_obj.get("engine_result").and_then(Value::as_str);
+
+    // For rpc_xls69, treat the nested RPC result as authoritative and reject disagreement.
+    if is_rpc_xls69 {
+        let Some(nested_obj) = sim_obj.get("result").and_then(Value::as_object) else {
+            reasons.push("simulation gate failed: rpc_xls69 missing `result` object".to_owned());
+            return;
+        };
+        if nested_obj.get("error").is_some()
+            || nested_obj.get("status").and_then(Value::as_str) == Some("error")
+        {
+            reasons.push("simulation gate failed: rpc_xls69 returned an RPC error".to_owned());
+            return;
+        }
+        if let (Some(top), Some(nested)) = (top_engine_result, nested_engine_result) {
+            if top != nested {
+                reasons.push(format!(
+                    "simulation gate failed: contradictory engine_result `{top}` vs nested `{nested}`"
+                ));
+                return;
             }
-        });
+        }
+    }
+
+    let engine_result = if is_rpc_xls69 {
+        nested_engine_result
+    } else {
+        top_engine_result
+    };
 
     // Determine whether simulation explicitly reported success (fail-closed if missing).
     let simulated_ok = if let Some(v) = sim_obj.get("simulated_ok") {
         v.as_bool() == Some(true)
     } else if sim_obj.get("simulated").and_then(Value::as_bool) == Some(true) {
         sim_obj.get("success").and_then(Value::as_bool) == Some(true)
+    } else if is_rpc_xls69 {
+        engine_result == Some("tesSUCCESS")
     } else {
         false
     };
