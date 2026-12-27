@@ -73,6 +73,60 @@ pub(crate) fn decode_xrpl_base58_seed(
 /// passphrase fallback; passphrase otherwise), and `seed_hex`. Caps `Fee` at 1 XRP (`1,000,000`
 /// drops) unless overridden via `max_fee_drops` or `fee_mult_max`, and injects `NetworkID` when
 /// `network_id > 1024`.
+fn validate_and_normalize_sign_fee(
+    params: &Value,
+    tx_json: &mut serde_json::Map<String, Value>,
+    allow_default: bool,
+) -> Result<(), RpcError> {
+    if allow_default && !tx_json.contains_key("Fee") {
+        tx_json.insert("Fee".to_owned(), json!("12"));
+    }
+    let fee_val = tx_json
+        .get("Fee")
+        .ok_or_else(|| RpcError::invalid_params("Missing `Fee` in `tx_json`"))?;
+    let fee_drops: u64 = match fee_val {
+        Value::String(s) => s
+            .parse::<u64>()
+            .map_err(|_| RpcError::invalid_params("Invalid `Fee` drops string"))?,
+        Value::Number(n) => {
+            let d = n
+                .as_u64()
+                .ok_or_else(|| RpcError::invalid_params("Invalid `Fee` drops integer"))?;
+            tx_json.insert("Fee".to_owned(), json!(d.to_string()));
+            d
+        }
+        _ => return Err(RpcError::invalid_params("Invalid `Fee` in `tx_json`")),
+    };
+    let max_fee_drops: u64 = if let Some(v) = params.get("max_fee_drops") {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            .ok_or_else(|| RpcError::invalid_params("Invalid `max_fee_drops`"))?
+    } else if let Some(mult) = params.get("fee_mult_max").and_then(Value::as_u64) {
+        let div = params
+            .get("fee_div_max")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1);
+        12u64.saturating_mul(mult) / div
+    } else {
+        DEFAULT_SIGN_MAX_FEE_DROPS
+    };
+    if fee_drops > max_fee_drops {
+        return Err(RpcError::invalid_params(format!(
+            "Fee {fee_drops} drops exceeds safety cap of {max_fee_drops} drops (pass `max_fee_drops` to override)"
+        )));
+    }
+    Ok(())
+}
+
+fn inject_network_id(tx_json: &mut serde_json::Map<String, Value>, network_id: Option<u32>) {
+    if let Some(nid) = network_id.filter(|&n| n > 1024) {
+        tx_json
+            .entry("NetworkID".to_owned())
+            .or_insert_with(|| json!(nid));
+    }
+}
+
 pub fn sign_rpc(
     params: &Value,
     state_snap: Option<(&LedgerHeader, &StateSnapshot)>,
@@ -109,50 +163,8 @@ pub fn sign_rpc(
     if !tx_json.contains_key("Account") {
         tx_json.insert("Account".to_owned(), json!(derived_account.to_base58()));
     }
-    if !tx_json.contains_key("Fee") {
-        tx_json.insert("Fee".to_owned(), json!("12"));
-    }
-
-    let fee_drops: u64 = match tx_json.get("Fee") {
-        Some(Value::String(s)) => s
-            .parse::<u64>()
-            .map_err(|_| RpcError::invalid_params("Invalid `Fee` drops string"))?,
-        Some(Value::Number(n)) => {
-            let d = n
-                .as_u64()
-                .ok_or_else(|| RpcError::invalid_params("Invalid `Fee` drops integer"))?;
-            tx_json.insert("Fee".to_owned(), json!(d.to_string()));
-            d
-        }
-        _ => return Err(RpcError::invalid_params("Invalid `Fee` in `tx_json`")),
-    };
-
-    let max_fee_drops: u64 = if let Some(v) = params.get("max_fee_drops") {
-        v.as_u64()
-            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-            .ok_or_else(|| RpcError::invalid_params("Invalid `max_fee_drops`"))?
-    } else if let Some(mult) = params.get("fee_mult_max").and_then(Value::as_u64) {
-        let div = params
-            .get("fee_div_max")
-            .and_then(Value::as_u64)
-            .unwrap_or(1)
-            .max(1);
-        12u64.saturating_mul(mult) / div
-    } else {
-        DEFAULT_SIGN_MAX_FEE_DROPS
-    };
-
-    if fee_drops > max_fee_drops {
-        return Err(RpcError::invalid_params(format!(
-            "Fee {fee_drops} drops exceeds safety cap of {max_fee_drops} drops (pass `max_fee_drops` to override)"
-        )));
-    }
-
-    if let Some(nid) = network_id {
-        if nid > 1024 && !tx_json.contains_key("NetworkID") {
-            tx_json.insert("NetworkID".to_owned(), json!(nid));
-        }
-    }
+    validate_and_normalize_sign_fee(params, &mut tx_json, true)?;
+    inject_network_id(&mut tx_json, network_id);
 
     if !tx_json.contains_key("Sequence") && !tx_json.contains_key("TicketSequence") {
         let acct_str = tx_json
@@ -191,314 +203,6 @@ pub fn sign_rpc(
         "tx_blob": hex::encode_upper(blob),
         "tx_json": signed_json,
     }))
-}
-
-#[allow(dead_code)]
-fn amount_to_f64(amt: &STAmount) -> f64 {
-    match amt {
-        STAmount::Xrp { drops, negative } => {
-            let v = (*drops as f64) / 1_000_000.0;
-            if *negative {
-                -v
-            } else {
-                v
-            }
-        }
-        STAmount::Iou { value, .. } => {
-            let v = (value.mantissa as f64) * 10f64.powi(i32::from(value.exponent));
-            if value.negative {
-                -v
-            } else {
-                v
-            }
-        }
-        STAmount::Mpt { value, .. } => *value as f64,
-    }
-}
-
-#[allow(dead_code)]
-fn f64_to_amount(val: f64, issue: &Issue) -> Option<STAmount> {
-    if !val.is_finite() || val <= 0.0 {
-        return None;
-    }
-    match issue {
-        Issue::Xrp => {
-            let drops = (val * 1_000_000.0).ceil() as u64;
-            STAmount::xrp(drops.max(1)).ok()
-        }
-        Issue::Iou { currency, issuer } => {
-            let s = format!("{val:.15}");
-            let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-            xrpl_codec::amount_from_json(&json!({
-                "value": trimmed,
-                "currency": currency.to_string(),
-                "issuer": issuer.to_base58(),
-            }))
-            .ok()
-        }
-        Issue::Mpt { .. } => None,
-    }
-}
-
-#[allow(dead_code)]
-fn account_trustline_issues<S: StateRead>(
-    state: &S,
-    acct: &AccountId,
-    max_lines: usize,
-) -> Result<Vec<Issue>, ReadErr> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    let owner_dir = Keylet::owner_dir(acct);
-    let mut page: u64 = 0;
-    let mut pages_scanned = 0usize;
-    while pages_scanned < 16 && out.len() < max_lines {
-        pages_scanned += 1;
-        let page_key = if page == 0 {
-            owner_dir.key.0
-        } else {
-            Keylet::page(owner_dir.key, page).key.0
-        };
-        let Some(dir) = state.get_sle(&page_key)? else {
-            break;
-        };
-        if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
-            for item_key in indexes {
-                if out.len() >= max_lines {
-                    break;
-                }
-                let Some(sle) = state.get_sle(&item_key.0)? else {
-                    continue;
-                };
-                if sle.get_u16(&sf::LEDGER_ENTRY_TYPE)
-                    != Some(LedgerEntryType::RippleState.as_u16())
-                {
-                    continue;
-                }
-                if let Some(STAmount::Iou { currency, .. }) = sle.get_amount(&sf::BALANCE) {
-                    let low = match sle.get_amount(&sf::LOW_LIMIT) {
-                        Some(STAmount::Iou { issuer, .. }) => Some(issuer),
-                        _ => None,
-                    };
-                    let high = match sle.get_amount(&sf::HIGH_LIMIT) {
-                        Some(STAmount::Iou { issuer, .. }) => Some(issuer),
-                        _ => None,
-                    };
-                    let peer = match (low, high) {
-                        (Some(l), Some(h)) if l == *acct => h,
-                        (Some(l), Some(h)) if h == *acct => l,
-                        _ => continue,
-                    };
-                    if let Ok(issue) = Issue::iou(currency, peer) {
-                        if seen.insert(issue) {
-                            out.push(issue);
-                        }
-                    }
-                }
-            }
-        }
-        match dir.get_u64(&sf::INDEX_NEXT) {
-            Some(next) if next > 0 => page = next,
-            _ => break,
-        }
-    }
-    Ok(out)
-}
-
-#[allow(dead_code)]
-fn quote_book_one_hop<S: StateRead>(
-    state: &S,
-    src_issue: &Issue,
-    dest_issue: &Issue,
-    dest_needed: f64,
-) -> Result<Option<f64>, ReadErr> {
-    let book_base = Keylet::book(src_issue, dest_issue, None);
-    let book_end = Keylet::next(&book_base);
-    let mut next_key = if state.get_raw(&book_base.key.0)?.is_some() {
-        Some(book_base.key.0)
-    } else {
-        state.succ(&book_base.key.0, Some(&book_end.key.0))?
-    };
-    let mut rem_dest = dest_needed;
-    let mut total_src = 0.0_f64;
-    let mut dirs_scanned = 0usize;
-    while let Some(dir_key) = next_key {
-        if dir_key >= book_end.key.0 || rem_dest <= 0.0 || dirs_scanned >= 32 {
-            break;
-        }
-        dirs_scanned += 1;
-        if let Some(dir) = state.get_sle(&dir_key)? {
-            if dir.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::DirectoryNode.as_u16())
-            {
-                if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
-                    for offer_key in indexes {
-                        if rem_dest <= 0.0 {
-                            break;
-                        }
-                        let Some(offer) = state.get_sle(&offer_key.0)? else {
-                            continue;
-                        };
-                        let (Some(gets), Some(pays)) = (
-                            offer.get_amount(&sf::TAKER_GETS),
-                            offer.get_amount(&sf::TAKER_PAYS),
-                        ) else {
-                            continue;
-                        };
-                        let g = amount_to_f64(&gets);
-                        let p = amount_to_f64(&pays);
-                        if g <= 0.0 || p <= 0.0 {
-                            continue;
-                        }
-                        if g >= rem_dest {
-                            total_src += p * (rem_dest / g);
-                            rem_dest = 0.0;
-                        } else {
-                            total_src += p;
-                            rem_dest -= g;
-                        }
-                    }
-                }
-            }
-        }
-        next_key = state.succ(&dir_key, Some(&book_end.key.0))?;
-    }
-    Ok((rem_dest <= 1e-12 && total_src > 0.0).then_some(total_src))
-}
-
-#[allow(dead_code)]
-fn ripple_path_find_impl<S: StateRead>(state: &S, params: &Value) -> Result<Value, ReadErr> {
-    let src_str = params
-        .get("source_account")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ReadErr::Rpc(RpcError::invalid_params("Missing `source_account`")))?;
-    let dst_str = params
-        .get("destination_account")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ReadErr::Rpc(RpcError::invalid_params("Missing `destination_account`")))?;
-    let src_acct = AccountId::from_base58(src_str)
-        .map_err(|_| ReadErr::Rpc(RpcError::invalid_params("Malformed `source_account`")))?;
-    let dst_acct = AccountId::from_base58(dst_str)
-        .map_err(|_| ReadErr::Rpc(RpcError::invalid_params("Malformed `destination_account`")))?;
-    let dst_amt_val = params
-        .get("destination_amount")
-        .ok_or_else(|| ReadErr::Rpc(RpcError::invalid_params("Missing `destination_amount`")))?;
-    let dst_amt = xrpl_codec::amount_from_json(dst_amt_val).map_err(|e| {
-        ReadErr::Rpc(RpcError::invalid_params(format!(
-            "Invalid `destination_amount`: {e}"
-        )))
-    })?;
-
-    let src_root = state
-        .get_sle(&Keylet::account(&src_acct).key.0)?
-        .ok_or_else(|| ReadErr::Rpc(RpcError::act_not_found("Source account not found.")))?;
-    let src_xrp_drops = src_root
-        .get_amount(&sf::BALANCE)
-        .and_then(|a| match a {
-            STAmount::Xrp { drops, .. } => Some(drops),
-            _ => None,
-        })
-        .unwrap_or(0);
-
-    let dst_lines = account_trustline_issues(state, &dst_acct, 32)?;
-    let mut dst_currencies: Vec<String> = vec!["XRP".to_owned()];
-    let mut dst_cur_set: HashSet<String> = HashSet::from(["XRP".to_owned()]);
-    for issue in &dst_lines {
-        if let Issue::Iou { currency, .. } = issue {
-            let code = currency.to_string();
-            if dst_cur_set.insert(code.clone()) {
-                dst_currencies.push(code);
-            }
-        }
-    }
-
-    let mut candidate_sources: Vec<Issue> = Vec::new();
-    if let Some(arr) = params.get("source_currencies").and_then(Value::as_array) {
-        for item in arr.iter().take(16) {
-            candidate_sources.push(parse_issue(item, "source_currencies").map_err(ReadErr::Rpc)?);
-        }
-    } else {
-        candidate_sources.push(Issue::Xrp);
-        candidate_sources.extend(account_trustline_issues(state, &src_acct, 15)?);
-    }
-
-    let dst_issue = match &dst_amt {
-        STAmount::Xrp { .. } => Issue::Xrp,
-        STAmount::Iou {
-            currency, issuer, ..
-        } => Issue::iou(*currency, *issuer)
-            .map_err(|e| ReadErr::Rpc(RpcError::invalid_params(e.to_string())))?,
-        STAmount::Mpt { .. } => {
-            return Err(ReadErr::Rpc(RpcError::invalid_params(
-                "MPT `destination_amount` is not supported by ripple_path_find",
-            )));
-        }
-    };
-    let dst_needed = amount_to_f64(&dst_amt);
-    let mut alternatives = Vec::new();
-
-    for src_issue in candidate_sources {
-        if src_issue == dst_issue {
-            if matches!(src_issue, Issue::Xrp) {
-                if let STAmount::Xrp { drops, .. } = dst_amt {
-                    if src_xrp_drops >= drops {
-                        alternatives.push(json!({
-                            "paths_computed": [],
-                            "source_amount": xrpl_codec::amount_to_json(&dst_amt),
-                        }));
-                    }
-                }
-            } else {
-                alternatives.push(json!({
-                    "paths_computed": [],
-                    "source_amount": xrpl_codec::amount_to_json(&dst_amt),
-                }));
-            }
-            continue;
-        }
-        if let Some(src_needed) = quote_book_one_hop(state, &src_issue, &dst_issue, dst_needed)? {
-            if let Some(src_amt) = f64_to_amount(src_needed, &src_issue) {
-                let step = match dst_issue {
-                    Issue::Xrp => json!({ "currency": "XRP" }),
-                    Issue::Iou { currency, issuer } => json!({
-                        "currency": currency.to_string(),
-                        "issuer": issuer.to_base58(),
-                    }),
-                    Issue::Mpt { .. } => continue,
-                };
-                alternatives.push(json!({
-                    "paths_computed": [[step]],
-                    "source_amount": xrpl_codec::amount_to_json(&src_amt),
-                }));
-            }
-        }
-    }
-
-    let hdr = state.header();
-    Ok(json!({
-        "status": "success",
-        "alternatives": alternatives,
-        "destination_account": dst_acct.to_base58(),
-        "destination_currencies": dst_currencies,
-        "source_account": src_acct.to_base58(),
-        "ledger_index": hdr.ledger_seq,
-        "ledger_hash": hdr.hash256().to_string(),
-        "validated": state.validated(),
-    }))
-}
-
-#[allow(dead_code)]
-pub fn ripple_path_find(snap: &LedgerSnapshot, params: &Value) -> Result<Value, RpcError> {
-    unwrap_no_miss(ripple_path_find_impl(snap, params))
-}
-
-#[allow(dead_code)]
-pub fn ripple_path_find_from_snapshot(
-    header: &LedgerHeader,
-    snap: &StateSnapshot,
-    validated: bool,
-    params: &Value,
-) -> Result<Value, RpcError> {
-    let reader = SnapshotView(header, snap, validated);
-    unwrap_no_miss(ripple_path_find_impl(&reader, params))
 }
 
 fn wipe_bytes(buf: &mut [u8]) {
@@ -702,41 +406,7 @@ pub fn sign_for_rpc(params: &Value, network_id: Option<u32>) -> Result<Value, Rp
             "Multi-signing transaction must not contain `TxnSignature`",
         ));
     }
-    let fee_val = tx_json
-        .get("Fee")
-        .ok_or_else(|| RpcError::invalid_params("Missing `Fee` in `tx_json`"))?;
-    let fee_drops: u64 = match fee_val {
-        Value::String(s) => s
-            .parse::<u64>()
-            .map_err(|_| RpcError::invalid_params("Invalid `Fee` drops string"))?,
-        Value::Number(n) => {
-            let d = n
-                .as_u64()
-                .ok_or_else(|| RpcError::invalid_params("Invalid `Fee` drops integer"))?;
-            tx_json.insert("Fee".to_owned(), json!(d.to_string()));
-            d
-        }
-        _ => return Err(RpcError::invalid_params("Invalid `Fee` in `tx_json`")),
-    };
-    let max_fee_drops: u64 = if let Some(v) = params.get("max_fee_drops") {
-        v.as_u64()
-            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-            .ok_or_else(|| RpcError::invalid_params("Invalid `max_fee_drops`"))?
-    } else if let Some(mult) = params.get("fee_mult_max").and_then(Value::as_u64) {
-        let div = params
-            .get("fee_div_max")
-            .and_then(Value::as_u64)
-            .unwrap_or(1)
-            .max(1);
-        12u64.saturating_mul(mult) / div
-    } else {
-        DEFAULT_SIGN_MAX_FEE_DROPS
-    };
-    if fee_drops > max_fee_drops {
-        return Err(RpcError::invalid_params(format!(
-            "Fee {fee_drops} drops exceeds safety cap of {max_fee_drops} drops (pass `max_fee_drops` to override)"
-        )));
-    }
+    validate_and_normalize_sign_fee(params, &mut tx_json, false)?;
     let Some(seq) = tx_json
         .get("Sequence")
         .and_then(Value::as_u64)
@@ -751,11 +421,7 @@ pub fn sign_for_rpc(params: &Value, network_id: Option<u32>) -> Result<Value, Rp
             "`Sequence` must be 0 when `TicketSequence` is present in `tx_json`",
         ));
     }
-    if let Some(nid) = network_id.filter(|&n| n > 1024) {
-        tx_json
-            .entry("NetworkID".to_owned())
-            .or_insert_with(|| json!(nid));
-    }
+    inject_network_id(&mut tx_json, network_id);
 
     // Strip response-only `hash` field so chained `sign_for` calls work directly on prior output.
     tx_json.remove("hash");

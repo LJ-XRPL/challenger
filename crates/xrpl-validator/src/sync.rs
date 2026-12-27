@@ -152,24 +152,22 @@ pub fn serve_get_ledger_from_flat(
     let mut nodes = Vec::with_capacity(capped.len());
     for chunk in capped.chunks(FLAT_LOCK_CHUNK) {
         let Ok(guard) = flat.lock() else {
-            return TMLedgerData {
-                ledger_hash: hash,
-                ledger_seq: header.ledger_seq,
-                info_type: TMLedgerInfoType::LiAsNode,
-                nodes: Vec::new(),
-                request_cookie: cookie,
-                error: Some(TMReplyError::ReNoLedger),
-            };
+            return empty_ledger_reply(
+                hash,
+                header.ledger_seq,
+                TMLedgerInfoType::LiAsNode,
+                cookie,
+                TMReplyError::ReNoLedger,
+            );
         };
         if guard.root_at(header.ledger_seq) != Some(header.account_hash) {
-            return TMLedgerData {
-                ledger_hash: hash,
-                ledger_seq: header.ledger_seq,
-                info_type: TMLedgerInfoType::LiAsNode,
-                nodes: Vec::new(),
-                request_cookie: cookie,
-                error: Some(TMReplyError::ReNoLedger),
-            };
+            return empty_ledger_reply(
+                hash,
+                header.ledger_seq,
+                TMLedgerInfoType::LiAsNode,
+                cookie,
+                TMReplyError::ReNoLedger,
+            );
         }
         for nid in chunk {
             let raw = nid.to_bytes();
@@ -198,6 +196,24 @@ pub fn serve_get_ledger_from_flat(
 
 /// Builds a `TMLedgerData` reply for a non-resident ledger by loading it from `store`.
 /// Intended to run on a background blocking thread so `TMGetLedger` never stalls consensus.
+#[inline]
+fn empty_ledger_reply(
+    ledger_hash: Hash256,
+    ledger_seq: u32,
+    info_type: TMLedgerInfoType,
+    request_cookie: Option<u32>,
+    error: TMReplyError,
+) -> TMLedgerData {
+    TMLedgerData {
+        ledger_hash,
+        ledger_seq,
+        info_type,
+        nodes: Vec::new(),
+        request_cookie,
+        error: Some(error),
+    }
+}
+
 pub fn serve_get_ledger_from_store(
     store: &dyn NodeStore,
     hash: Hash256,
@@ -207,14 +223,13 @@ pub fn serve_get_ledger_from_store(
     let cookie = req.request_cookie.map(|c| c as u32);
     let fallback_seq = req.ledger_seq.unwrap_or(0);
     let Ok(Some(snap)) = load_ledger(store, &hash.0) else {
-        return TMLedgerData {
-            ledger_hash: hash,
-            ledger_seq: fallback_seq,
-            info_type: req.itype,
-            nodes: Vec::new(),
-            request_cookie: cookie,
-            error: Some(TMReplyError::ReNoLedger),
-        };
+        return empty_ledger_reply(
+            hash,
+            fallback_seq,
+            req.itype,
+            cookie,
+            TMReplyError::ReNoLedger,
+        );
     };
     reply_from_snapshot(&snap, req, use_v2_3)
 }
@@ -236,25 +251,23 @@ pub fn reply_from_snapshot(
             cookie,
         ) {
             Ok(data) => data,
-            Err(_) => TMLedgerData {
-                ledger_hash: hash,
-                ledger_seq: seq,
-                info_type: TMLedgerInfoType::LiBase,
-                nodes: Vec::new(),
-                request_cookie: cookie,
-                error: Some(TMReplyError::ReNoLedger),
-            },
+            Err(_) => empty_ledger_reply(
+                hash,
+                seq,
+                TMLedgerInfoType::LiBase,
+                cookie,
+                TMReplyError::ReNoLedger,
+            ),
         },
         TMLedgerInfoType::LiAsNode | TMLedgerInfoType::LiTxNode => {
             let Ok(node_ids) = req.parsed_node_ids() else {
-                return TMLedgerData {
-                    ledger_hash: hash,
-                    ledger_seq: seq,
-                    info_type: req.itype,
-                    nodes: Vec::new(),
-                    request_cookie: cookie,
-                    error: Some(TMReplyError::ReBadRequest),
-                };
+                return empty_ledger_reply(
+                    hash,
+                    seq,
+                    req.itype,
+                    cookie,
+                    TMReplyError::ReBadRequest,
+                );
             };
             let map = if req.itype == TMLedgerInfoType::LiAsNode {
                 &snap.state_map
@@ -266,24 +279,12 @@ pub fn reply_from_snapshot(
                 hash, seq, req.itype, map, &node_ids, depth, use_v2_3,
             ) {
                 Ok(data) => data.with_request_cookie(cookie),
-                Err(_) => TMLedgerData {
-                    ledger_hash: hash,
-                    ledger_seq: seq,
-                    info_type: req.itype,
-                    nodes: Vec::new(),
-                    request_cookie: cookie,
-                    error: Some(TMReplyError::ReNoNode),
-                },
+                Err(_) => empty_ledger_reply(hash, seq, req.itype, cookie, TMReplyError::ReNoNode),
             }
         }
-        TMLedgerInfoType::LiTsCandidate => TMLedgerData {
-            ledger_hash: hash,
-            ledger_seq: seq,
-            info_type: req.itype,
-            nodes: Vec::new(),
-            request_cookie: cookie,
-            error: Some(TMReplyError::ReNoNode),
-        },
+        TMLedgerInfoType::LiTsCandidate => {
+            empty_ledger_reply(hash, seq, req.itype, cookie, TMReplyError::ReNoNode)
+        }
     }
 }
 
@@ -792,27 +793,13 @@ impl SyncEngine {
     ) -> TMLedgerData {
         let cookie = req.request_cookie.map(|c| c as u32);
         let Ok(node_ids) = req.parsed_node_ids() else {
-            return TMLedgerData {
-                ledger_hash: hash,
-                ledger_seq: seq,
-                info_type: req.itype,
-                nodes: Vec::new(),
-                request_cookie: cookie,
-                error: Some(TMReplyError::ReBadRequest),
-            };
+            return empty_ledger_reply(hash, seq, req.itype, cookie, TMReplyError::ReBadRequest);
         };
         let depth = req.query_depth.unwrap_or(0);
         match TMLedgerData::from_shamap_nodes(hash, seq, req.itype, map, &node_ids, depth, use_v2_3)
         {
             Ok(data) => data.with_request_cookie(cookie),
-            Err(_) => TMLedgerData {
-                ledger_hash: hash,
-                ledger_seq: seq,
-                info_type: req.itype,
-                nodes: Vec::new(),
-                request_cookie: cookie,
-                error: Some(TMReplyError::ReNoNode),
-            },
+            Err(_) => empty_ledger_reply(hash, seq, req.itype, cookie, TMReplyError::ReNoNode),
         }
     }
 
@@ -856,14 +843,13 @@ impl SyncEngine {
                         use_v2_3,
                     )
                 } else {
-                    TMLedgerData {
-                        ledger_hash: hash,
-                        ledger_seq: header.ledger_seq,
-                        info_type: TMLedgerInfoType::LiAsNode,
-                        nodes: Vec::new(),
-                        request_cookie: cookie,
-                        error: Some(TMReplyError::ReNoLedger),
-                    }
+                    empty_ledger_reply(
+                        hash,
+                        header.ledger_seq,
+                        TMLedgerInfoType::LiAsNode,
+                        cookie,
+                        TMReplyError::ReNoLedger,
+                    )
                 }
             }
         }
@@ -883,14 +869,13 @@ impl SyncEngine {
 
         if let Err(e) = req.validate() {
             debug!(?peer_id, error = %e, "invalid TMGetLedger request");
-            return GetLedgerReply::Ready(TMLedgerData {
-                ledger_hash: fallback_hash,
-                ledger_seq: fallback_seq,
-                info_type: req.itype,
-                nodes: Vec::new(),
-                request_cookie: cookie,
-                error: Some(TMReplyError::ReBadRequest),
-            });
+            return GetLedgerReply::Ready(empty_ledger_reply(
+                fallback_hash,
+                fallback_seq,
+                req.itype,
+                cookie,
+                TMReplyError::ReBadRequest,
+            ));
         }
 
         let use_v2_3 = self
@@ -900,34 +885,31 @@ impl SyncEngine {
 
         if req.itype == TMLedgerInfoType::LiTsCandidate {
             let Some(tx_set_hash) = req.ledger_hash else {
-                return GetLedgerReply::Ready(TMLedgerData {
-                    ledger_hash: Hash256::ZERO,
-                    ledger_seq: 0,
-                    info_type: TMLedgerInfoType::LiTsCandidate,
-                    nodes: Vec::new(),
-                    request_cookie: cookie,
-                    error: Some(TMReplyError::ReBadRequest),
-                });
+                return GetLedgerReply::Ready(empty_ledger_reply(
+                    Hash256::ZERO,
+                    0,
+                    TMLedgerInfoType::LiTsCandidate,
+                    cookie,
+                    TMReplyError::ReBadRequest,
+                ));
             };
             let Some(tx_set) = ledger_mgr.get_tx_set_cached(&tx_set_hash) else {
-                return GetLedgerReply::Ready(TMLedgerData {
-                    ledger_hash: tx_set_hash,
-                    ledger_seq: 0,
-                    info_type: TMLedgerInfoType::LiTsCandidate,
-                    nodes: Vec::new(),
-                    request_cookie: cookie,
-                    error: Some(TMReplyError::ReNoLedger),
-                });
+                return GetLedgerReply::Ready(empty_ledger_reply(
+                    tx_set_hash,
+                    0,
+                    TMLedgerInfoType::LiTsCandidate,
+                    cookie,
+                    TMReplyError::ReNoLedger,
+                ));
             };
             let Ok(_node_ids) = req.parsed_node_ids() else {
-                return GetLedgerReply::Ready(TMLedgerData {
-                    ledger_hash: tx_set_hash,
-                    ledger_seq: 0,
-                    info_type: TMLedgerInfoType::LiTsCandidate,
-                    nodes: Vec::new(),
-                    request_cookie: cookie,
-                    error: Some(TMReplyError::ReBadRequest),
-                });
+                return GetLedgerReply::Ready(empty_ledger_reply(
+                    tx_set_hash,
+                    0,
+                    TMLedgerInfoType::LiTsCandidate,
+                    cookie,
+                    TMReplyError::ReBadRequest,
+                ));
             };
             return GetLedgerReply::OffloadMap {
                 hash: tx_set_hash,
@@ -948,14 +930,13 @@ impl SyncEngine {
         };
 
         let Some(hash) = target_hash else {
-            return GetLedgerReply::Ready(TMLedgerData {
-                ledger_hash: fallback_hash,
-                ledger_seq: fallback_seq,
-                info_type: req.itype,
-                nodes: Vec::new(),
-                request_cookie: cookie,
-                error: Some(TMReplyError::ReNoLedger),
-            });
+            return GetLedgerReply::Ready(empty_ledger_reply(
+                fallback_hash,
+                fallback_seq,
+                req.itype,
+                cookie,
+                TMReplyError::ReNoLedger,
+            ));
         };
 
         if let Some(snap) = ledger_mgr.get_resident_snapshot(&hash) {
@@ -966,41 +947,38 @@ impl SyncEngine {
         }
 
         let Some(header) = ledger_mgr.get_header(&hash) else {
-            return GetLedgerReply::Ready(TMLedgerData {
-                ledger_hash: hash,
-                ledger_seq: fallback_seq,
-                info_type: req.itype,
-                nodes: Vec::new(),
-                request_cookie: cookie,
-                error: Some(TMReplyError::ReNoLedger),
-            });
+            return GetLedgerReply::Ready(empty_ledger_reply(
+                hash,
+                fallback_seq,
+                req.itype,
+                cookie,
+                TMReplyError::ReNoLedger,
+            ));
         };
 
         if req.itype == TMLedgerInfoType::LiBase {
             return GetLedgerReply::Ready(
                 match TMLedgerData::from_ledger_base(&header, None, None, cookie) {
                     Ok(data) => data,
-                    Err(_) => TMLedgerData {
-                        ledger_hash: hash,
-                        ledger_seq: header.ledger_seq,
-                        info_type: TMLedgerInfoType::LiBase,
-                        nodes: Vec::new(),
-                        request_cookie: cookie,
-                        error: Some(TMReplyError::ReNoLedger),
-                    },
+                    Err(_) => empty_ledger_reply(
+                        hash,
+                        header.ledger_seq,
+                        TMLedgerInfoType::LiBase,
+                        cookie,
+                        TMReplyError::ReNoLedger,
+                    ),
                 },
             );
         }
 
         let Ok(node_ids) = req.parsed_node_ids() else {
-            return GetLedgerReply::Ready(TMLedgerData {
-                ledger_hash: hash,
-                ledger_seq: header.ledger_seq,
-                info_type: req.itype,
-                nodes: Vec::new(),
-                request_cookie: cookie,
-                error: Some(TMReplyError::ReBadRequest),
-            });
+            return GetLedgerReply::Ready(empty_ledger_reply(
+                hash,
+                header.ledger_seq,
+                req.itype,
+                cookie,
+                TMReplyError::ReBadRequest,
+            ));
         };
 
         // Fast path: serve `LiAsNode` directly from Bonneville `FlatState` on a blocking
@@ -3213,14 +3191,13 @@ mod tests {
         );
 
         // 4. Stale error reply with an older cookie must not clear the newer slot.
-        let stale_err = TMLedgerData {
-            ledger_hash: newer_hash,
-            ledger_seq: 10,
-            info_type: TMLedgerInfoType::LiAsNode,
-            nodes: Vec::new(),
-            request_cookie: Some(19),
-            error: Some(TMReplyError::ReNoNode),
-        };
+        let stale_err = empty_ledger_reply(
+            newer_hash,
+            10,
+            TMLedgerInfoType::LiAsNode,
+            Some(19),
+            TMReplyError::ReNoNode,
+        );
         sync.handle_ledger_data(peer, stale_err, 125, &mut dst, &overlay)
             .await
             .unwrap();
@@ -4094,14 +4071,13 @@ mod tests {
         sync.start_acquire_tx_set(tx_set_hash, 100, &overlay).await;
         let attempts_before = sync.pending_tx_sets.get(&tx_set_hash).unwrap().attempts;
 
-        let unsolicited_err = TMLedgerData {
-            ledger_hash: tx_set_hash,
-            ledger_seq: 0,
-            info_type: TMLedgerInfoType::LiTsCandidate,
-            nodes: Vec::new(),
-            request_cookie: None,
-            error: Some(TMReplyError::ReNoNode),
-        };
+        let unsolicited_err = empty_ledger_reply(
+            tx_set_hash,
+            0,
+            TMLedgerInfoType::LiTsCandidate,
+            None,
+            TMReplyError::ReNoNode,
+        );
         sync.handle_ledger_data(unqueried_peer, unsolicited_err, 110, &mut dst, &overlay)
             .await
             .unwrap();

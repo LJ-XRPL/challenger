@@ -106,17 +106,25 @@ pub enum PingType {
     PtPong = 1,
 }
 
-impl TryFrom<u32> for PingType {
-    type Error = OverlayError;
+macro_rules! impl_proto_enum_try_from {
+    ($ty:ident; $($val:literal => $variant:ident),+ $(,)?) => {
+        impl TryFrom<u32> for $ty {
+            type Error = OverlayError;
 
-    fn try_from(value: u32) -> Result<Self, Self::Error> {
-        match value {
-            0 => Ok(Self::PtPing),
-            1 => Ok(Self::PtPong),
-            other => Err(OverlayError::Protobuf(format!("invalid PingType {other}"))),
+            fn try_from(value: u32) -> Result<Self, Self::Error> {
+                match value {
+                    $($val => Ok(Self::$variant),)+
+                    other => Err(OverlayError::Protobuf(format!(
+                        concat!("invalid ", stringify!($ty), " {}"),
+                        other
+                    ))),
+                }
+            }
         }
-    }
+    };
 }
+
+impl_proto_enum_try_from!(PingType; 0 => PtPing, 1 => PtPong);
 
 /// Keepalive ping/pong message (`mtPING = 3`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,22 +197,7 @@ pub enum NodeStatus {
     NsShutting = 5,
 }
 
-impl TryFrom<u32> for NodeStatus {
-    type Error = OverlayError;
-
-    fn try_from(value: u32) -> Result<Self, Self::Error> {
-        match value {
-            1 => Ok(Self::NsConnecting),
-            2 => Ok(Self::NsConnected),
-            3 => Ok(Self::NsMonitoring),
-            4 => Ok(Self::NsValidating),
-            5 => Ok(Self::NsShutting),
-            other => Err(OverlayError::Protobuf(format!(
-                "invalid NodeStatus {other}"
-            ))),
-        }
-    }
-}
+impl_proto_enum_try_from!(NodeStatus; 1 => NsConnecting, 2 => NsConnected, 3 => NsMonitoring, 4 => NsValidating, 5 => NsShutting);
 
 /// Peer node state transition event (`TMStatusChange.NodeEvent`).
 #[repr(u32)]
@@ -220,19 +213,7 @@ pub enum NodeEvent {
     NeLostSync = 4,
 }
 
-impl TryFrom<u32> for NodeEvent {
-    type Error = OverlayError;
-
-    fn try_from(value: u32) -> Result<Self, Self::Error> {
-        match value {
-            1 => Ok(Self::NeClosingLedger),
-            2 => Ok(Self::NeAcceptedLedger),
-            3 => Ok(Self::NeSwitchedLedger),
-            4 => Ok(Self::NeLostSync),
-            other => Err(OverlayError::Protobuf(format!("invalid NodeEvent {other}"))),
-        }
-    }
-}
+impl_proto_enum_try_from!(NodeEvent; 1 => NeClosingLedger, 2 => NeAcceptedLedger, 3 => NeSwitchedLedger, 4 => NeLostSync);
 
 /// Peer status & ledger range announcement (`mtSTATUS_CHANGE = 34`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -704,25 +685,7 @@ pub enum TransactionStatus {
     TsHeldLedger = 8,
 }
 
-impl TryFrom<u32> for TransactionStatus {
-    type Error = OverlayError;
-
-    fn try_from(value: u32) -> Result<Self, Self::Error> {
-        match value {
-            1 => Ok(Self::TsNew),
-            2 => Ok(Self::TsCurrent),
-            3 => Ok(Self::TsCommitted),
-            4 => Ok(Self::TsRejectConflict),
-            5 => Ok(Self::TsRejectInvalid),
-            6 => Ok(Self::TsRejectFunds),
-            7 => Ok(Self::TsHeldSeq),
-            8 => Ok(Self::TsHeldLedger),
-            other => Err(OverlayError::Protobuf(format!(
-                "invalid TransactionStatus {other}"
-            ))),
-        }
-    }
-}
+impl_proto_enum_try_from!(TransactionStatus; 1 => TsNew, 2 => TsCurrent, 3 => TsCommitted, 4 => TsRejectConflict, 5 => TsRejectInvalid, 6 => TsRejectFunds, 7 => TsHeldSeq, 8 => TsHeldLedger);
 
 /// Single relayed transaction (`mtTRANSACTION = 30`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -988,21 +951,7 @@ pub enum TMLedgerInfoType {
     LiTsCandidate = 3,
 }
 
-impl TryFrom<u32> for TMLedgerInfoType {
-    type Error = OverlayError;
-
-    fn try_from(value: u32) -> Result<Self, Self::Error> {
-        match value {
-            0 => Ok(Self::LiBase),
-            1 => Ok(Self::LiTxNode),
-            2 => Ok(Self::LiAsNode),
-            3 => Ok(Self::LiTsCandidate),
-            other => Err(OverlayError::Protobuf(format!(
-                "invalid TMLedgerInfoType {other}"
-            ))),
-        }
-    }
-}
+impl_proto_enum_try_from!(TMLedgerInfoType; 0 => LiBase, 1 => LiTxNode, 2 => LiAsNode, 3 => LiTsCandidate);
 
 /// Target ledger category (`TMLedgerType`).
 #[repr(u32)]
@@ -1016,20 +965,7 @@ pub enum TMLedgerType {
     LtClosed = 2,
 }
 
-impl TryFrom<u32> for TMLedgerType {
-    type Error = OverlayError;
-
-    fn try_from(value: u32) -> Result<Self, Self::Error> {
-        match value {
-            0 => Ok(Self::LtAccepted),
-            1 => Ok(Self::LtCurrent),
-            2 => Ok(Self::LtClosed),
-            other => Err(OverlayError::Protobuf(format!(
-                "invalid TMLedgerType {other}"
-            ))),
-        }
-    }
-}
+impl_proto_enum_try_from!(TMLedgerType; 0 => LtAccepted, 1 => LtCurrent, 2 => LtClosed);
 
 /// Ledger query mode (`TMQueryType`).
 #[repr(u32)]
@@ -1039,18 +975,7 @@ pub enum TMQueryType {
     QtIndirect = 0,
 }
 
-impl TryFrom<u32> for TMQueryType {
-    type Error = OverlayError;
-
-    fn try_from(value: u32) -> Result<Self, Self::Error> {
-        match value {
-            0 => Ok(Self::QtIndirect),
-            other => Err(OverlayError::Protobuf(format!(
-                "invalid TMQueryType {other}"
-            ))),
-        }
-    }
-}
+impl_proto_enum_try_from!(TMQueryType; 0 => QtIndirect);
 
 mod serde_node_ids {
     use serde::{de, Deserializer, Serialize, Serializer};
@@ -1232,20 +1157,7 @@ pub enum TMReplyError {
     ReBadRequest = 3,
 }
 
-impl TryFrom<u32> for TMReplyError {
-    type Error = OverlayError;
-
-    fn try_from(value: u32) -> Result<Self, Self::Error> {
-        match value {
-            1 => Ok(Self::ReNoLedger),
-            2 => Ok(Self::ReNoNode),
-            3 => Ok(Self::ReBadRequest),
-            other => Err(OverlayError::Protobuf(format!(
-                "invalid TMReplyError {other}"
-            ))),
-        }
-    }
-}
+impl_proto_enum_try_from!(TMReplyError; 1 => ReNoLedger, 2 => ReNoNode, 3 => ReBadRequest);
 
 /// Serialized ledger/SHAMap node entry inside [`TMLedgerData`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1805,20 +1717,7 @@ pub enum TxSetStatus {
     TsNeed = 3,
 }
 
-impl TryFrom<u32> for TxSetStatus {
-    type Error = OverlayError;
-
-    fn try_from(value: u32) -> Result<Self, Self::Error> {
-        match value {
-            1 => Ok(Self::TsHave),
-            2 => Ok(Self::TsCanGet),
-            3 => Ok(Self::TsNeed),
-            other => Err(OverlayError::Protobuf(format!(
-                "invalid TxSetStatus {other}"
-            ))),
-        }
-    }
-}
+impl_proto_enum_try_from!(TxSetStatus; 1 => TsHave, 2 => TsCanGet, 3 => TsNeed);
 
 /// Transaction-set availability announcement (`mtHAVE_SET = 35`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2024,25 +1923,7 @@ pub enum ObjectType {
     OtTransactions = 7,
 }
 
-impl TryFrom<u32> for ObjectType {
-    type Error = OverlayError;
-
-    fn try_from(value: u32) -> Result<Self, Self::Error> {
-        match value {
-            0 => Ok(Self::OtUnknown),
-            1 => Ok(Self::OtLedger),
-            2 => Ok(Self::OtTransaction),
-            3 => Ok(Self::OtTransactionNode),
-            4 => Ok(Self::OtStateNode),
-            5 => Ok(Self::OtCasObject),
-            6 => Ok(Self::OtFetchPack),
-            7 => Ok(Self::OtTransactions),
-            other => Err(OverlayError::Protobuf(format!(
-                "invalid ObjectType {other}"
-            ))),
-        }
-    }
-}
+impl_proto_enum_try_from!(ObjectType; 0 => OtUnknown, 1 => OtLedger, 2 => OtTransaction, 3 => OtTransactionNode, 4 => OtStateNode, 5 => OtCasObject, 6 => OtFetchPack, 7 => OtTransactions);
 
 /// Indexed object entry inside [`TMGetObjectByHash`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2310,19 +2191,7 @@ pub enum TMLedgerMapType {
     LmAccountState = 2,
 }
 
-impl TryFrom<u32> for TMLedgerMapType {
-    type Error = OverlayError;
-
-    fn try_from(value: u32) -> Result<Self, Self::Error> {
-        match value {
-            1 => Ok(Self::LmTransaction),
-            2 => Ok(Self::LmAccountState),
-            other => Err(OverlayError::Protobuf(format!(
-                "invalid TMLedgerMapType {other}"
-            ))),
-        }
-    }
-}
+impl_proto_enum_try_from!(TMLedgerMapType; 1 => LmTransaction, 2 => LmAccountState);
 
 /// Merkle proof path request (`mtPROOF_PATH_REQ = 57`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2709,135 +2578,83 @@ pub enum PeerMessage {
     },
 }
 
-impl PeerMessage {
-    /// Returns the wire [`MessageType`] corresponding to this variant.
-    #[must_use]
-    pub const fn message_type(&self) -> MessageType {
-        match self {
-            Self::Hello(_) => MessageType::MtHello,
-            Self::Manifests(_) => MessageType::MtManifests,
-            Self::Ping(_) => MessageType::MtPing,
-            Self::Cluster(_) => MessageType::MtCluster,
-            Self::Endpoints(_) => MessageType::MtEndpoints,
-            Self::Transaction(_) => MessageType::MtTransaction,
-            Self::GetLedger(_) => MessageType::MtGetLedger,
-            Self::LedgerData(_) => MessageType::MtLedgerData,
-            Self::ProposeSet(_) => MessageType::MtProposeLedger,
-            Self::StatusChange(_) => MessageType::MtStatusChange,
-            Self::HaveTransactionSet(_) => MessageType::MtHaveSet,
-            Self::Validation(_) => MessageType::MtValidation,
-            Self::GetObjectByHash(_) => MessageType::MtGetObjects,
-            Self::Squelch(_) => MessageType::MtSquelch,
-            Self::ValidatorListCollection(_) => MessageType::MtValidatorListCollection,
-            Self::ProofPathRequest(_) => MessageType::MtProofPathReq,
-            Self::ProofPathResponse(_) => MessageType::MtProofPathResponse,
-            Self::ReplayDeltaRequest(_) => MessageType::MtReplayDeltaReq,
-            Self::ReplayDeltaResponse(_) => MessageType::MtReplayDeltaResponse,
-            Self::HaveTransactions(_) => MessageType::MtHaveTransactions,
-            Self::Transactions(_) => MessageType::MtTransactions,
-            Self::HaveShortTxs(_) => MessageType::MtHaveShortTxs,
-            Self::GetShortTxs(_) => MessageType::MtGetShortTxs,
-            Self::Unknown { message_type, .. } => MessageType::Unknown(*message_type),
-        }
-    }
+macro_rules! peer_message_dispatch {
+    ($(($variant:ident, $msg_type:ident, $ty:ty)),* $(,)?) => {
+        impl PeerMessage {
+            /// Returns the wire [`MessageType`] corresponding to this variant.
+            #[must_use]
+            pub const fn message_type(&self) -> MessageType {
+                match self {
+                    Self::Hello(_) => MessageType::MtHello,
+                    $(Self::$variant(_) => MessageType::$msg_type,)*
+                    Self::Unknown { message_type, .. } => MessageType::Unknown(*message_type),
+                }
+            }
 
-    /// Serializes this message's Protobuf payload (or raw bytes for `Hello` / `Unknown`).
-    #[must_use]
-    pub fn to_proto_bytes(&self) -> Bytes {
-        match self {
-            Self::Hello(raw) | Self::Unknown { payload: raw, .. } => Bytes::copy_from_slice(raw),
-            Self::Manifests(m) => m.to_proto_bytes(),
-            Self::Ping(m) => m.to_proto_bytes(),
-            Self::Cluster(m) => m.to_proto_bytes(),
-            Self::Endpoints(m) => m.to_proto_bytes(),
-            Self::Transaction(m) => m.to_proto_bytes(),
-            Self::GetLedger(m) => m.to_proto_bytes(),
-            Self::LedgerData(m) => m.to_proto_bytes(),
-            Self::ProposeSet(m) => m.to_proto_bytes(),
-            Self::StatusChange(m) => m.to_proto_bytes(),
-            Self::HaveTransactionSet(m) => m.to_proto_bytes(),
-            Self::Validation(m) => m.to_proto_bytes(),
-            Self::GetObjectByHash(m) => m.to_proto_bytes(),
-            Self::Squelch(m) => m.to_proto_bytes(),
-            Self::ValidatorListCollection(m) => m.to_proto_bytes(),
-            Self::ProofPathRequest(m) => m.to_proto_bytes(),
-            Self::ProofPathResponse(m) => m.to_proto_bytes(),
-            Self::ReplayDeltaRequest(m) => m.to_proto_bytes(),
-            Self::ReplayDeltaResponse(m) => m.to_proto_bytes(),
-            Self::HaveTransactions(m) => m.to_proto_bytes(),
-            Self::Transactions(m) => m.to_proto_bytes(),
-            Self::HaveShortTxs(m) => m.to_proto_bytes(),
-            Self::GetShortTxs(m) => m.to_proto_bytes(),
-        }
-    }
+            /// Serializes this message's Protobuf payload (or raw bytes for `Hello` / `Unknown`).
+            #[must_use]
+            pub fn to_proto_bytes(&self) -> Bytes {
+                match self {
+                    Self::Hello(raw) | Self::Unknown { payload: raw, .. } => {
+                        Bytes::copy_from_slice(raw)
+                    }
+                    $(Self::$variant(m) => m.to_proto_bytes(),)*
+                }
+            }
 
-    /// Encodes this message as a 6-byte framed overlay packet into `dst`.
-    pub fn encode_frame(&self, dst: &mut BytesMut) -> Result<(), OverlayError> {
-        let payload = self.to_proto_bytes();
-        encode_frame(self.message_type(), &payload, dst)
-    }
+            /// Encodes this message as a 6-byte framed overlay packet into `dst`.
+            pub fn encode_frame(&self, dst: &mut BytesMut) -> Result<(), OverlayError> {
+                let payload = self.to_proto_bytes();
+                encode_frame(self.message_type(), &payload, dst)
+            }
 
-    /// Decodes a [`PeerMessage`] from its wire [`MessageType`] and Protobuf payload.
-    pub fn decode(message_type: MessageType, payload: &[u8]) -> Result<Self, OverlayError> {
-        match message_type {
-            MessageType::MtHello => Ok(Self::Hello(payload.to_vec())),
-            MessageType::MtManifests => Ok(Self::Manifests(TMManifests::decode_proto(payload)?)),
-            MessageType::MtPing => Ok(Self::Ping(TMPing::decode_proto(payload)?)),
-            MessageType::MtCluster => Ok(Self::Cluster(TMCluster::decode_proto(payload)?)),
-            MessageType::MtEndpoints => Ok(Self::Endpoints(TMEndpoints::decode_proto(payload)?)),
-            MessageType::MtTransaction => {
-                Ok(Self::Transaction(TMTransaction::decode_proto(payload)?))
+            /// Decodes a [`PeerMessage`] from its wire [`MessageType`] and Protobuf payload.
+            pub fn decode(message_type: MessageType, payload: &[u8]) -> Result<Self, OverlayError> {
+                match message_type {
+                    MessageType::MtHello => Ok(Self::Hello(payload.to_vec())),
+                    $(MessageType::$msg_type => Ok(Self::$variant(<$ty>::decode_proto(payload)?)),)*
+                    MessageType::Unknown(code) => Ok(Self::Unknown {
+                        message_type: code,
+                        payload: payload.to_vec(),
+                    }),
+                }
             }
-            MessageType::MtGetLedger => Ok(Self::GetLedger(TMGetLedger::decode_proto(payload)?)),
-            MessageType::MtLedgerData => Ok(Self::LedgerData(TMLedgerData::decode_proto(payload)?)),
-            MessageType::MtProposeLedger => {
-                Ok(Self::ProposeSet(TMProposeSet::decode_proto(payload)?))
-            }
-            MessageType::MtStatusChange => {
-                Ok(Self::StatusChange(TMStatusChange::decode_proto(payload)?))
-            }
-            MessageType::MtHaveSet => Ok(Self::HaveTransactionSet(
-                TMHaveTransactionSet::decode_proto(payload)?,
-            )),
-            MessageType::MtValidation => Ok(Self::Validation(TMValidation::decode_proto(payload)?)),
-            MessageType::MtGetObjects => Ok(Self::GetObjectByHash(
-                TMGetObjectByHash::decode_proto(payload)?,
-            )),
-            MessageType::MtSquelch => Ok(Self::Squelch(TMSquelch::decode_proto(payload)?)),
-            MessageType::MtValidatorListCollection => Ok(Self::ValidatorListCollection(
-                TMValidatorListCollection::decode_proto(payload)?,
-            )),
-            MessageType::MtProofPathReq => Ok(Self::ProofPathRequest(
-                TMProofPathRequest::decode_proto(payload)?,
-            )),
-            MessageType::MtProofPathResponse => Ok(Self::ProofPathResponse(
-                TMProofPathResponse::decode_proto(payload)?,
-            )),
-            MessageType::MtReplayDeltaReq => Ok(Self::ReplayDeltaRequest(
-                TMReplayDeltaRequest::decode_proto(payload)?,
-            )),
-            MessageType::MtReplayDeltaResponse => Ok(Self::ReplayDeltaResponse(
-                TMReplayDeltaResponse::decode_proto(payload)?,
-            )),
-            MessageType::MtHaveTransactions => Ok(Self::HaveTransactions(
-                TMHaveTransactions::decode_proto(payload)?,
-            )),
-            MessageType::MtTransactions => {
-                Ok(Self::Transactions(TMTransactions::decode_proto(payload)?))
-            }
-            MessageType::MtHaveShortTxs => {
-                Ok(Self::HaveShortTxs(TMHaveShortTxs::decode_proto(payload)?))
-            }
-            MessageType::MtGetShortTxs => {
-                Ok(Self::GetShortTxs(TMGetShortTxs::decode_proto(payload)?))
-            }
-            MessageType::Unknown(code) => Ok(Self::Unknown {
-                message_type: code,
-                payload: payload.to_vec(),
-            }),
         }
-    }
+    };
 }
+
+peer_message_dispatch!(
+    (Manifests, MtManifests, TMManifests),
+    (Ping, MtPing, TMPing),
+    (Cluster, MtCluster, TMCluster),
+    (Endpoints, MtEndpoints, TMEndpoints),
+    (Transaction, MtTransaction, TMTransaction),
+    (GetLedger, MtGetLedger, TMGetLedger),
+    (LedgerData, MtLedgerData, TMLedgerData),
+    (ProposeSet, MtProposeLedger, TMProposeSet),
+    (StatusChange, MtStatusChange, TMStatusChange),
+    (HaveTransactionSet, MtHaveSet, TMHaveTransactionSet),
+    (Validation, MtValidation, TMValidation),
+    (GetObjectByHash, MtGetObjects, TMGetObjectByHash),
+    (Squelch, MtSquelch, TMSquelch),
+    (
+        ValidatorListCollection,
+        MtValidatorListCollection,
+        TMValidatorListCollection
+    ),
+    (ProofPathRequest, MtProofPathReq, TMProofPathRequest),
+    (ProofPathResponse, MtProofPathResponse, TMProofPathResponse),
+    (ReplayDeltaRequest, MtReplayDeltaReq, TMReplayDeltaRequest),
+    (
+        ReplayDeltaResponse,
+        MtReplayDeltaResponse,
+        TMReplayDeltaResponse
+    ),
+    (HaveTransactions, MtHaveTransactions, TMHaveTransactions),
+    (Transactions, MtTransactions, TMTransactions),
+    (HaveShortTxs, MtHaveShortTxs, TMHaveShortTxs),
+    (GetShortTxs, MtGetShortTxs, TMGetShortTxs),
+);
 
 #[cfg(test)]
 mod repeated_cap_tests {

@@ -1166,6 +1166,49 @@ fn format_trustline_balance(amt: Option<STAmount>, is_low: bool) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_ripple_state_json(
+    peer: AccountId,
+    currency: &Currency,
+    balance_str: String,
+    limit_str: String,
+    limit_peer_str: String,
+    quality_in: u32,
+    quality_out: u32,
+    flags: u32,
+    is_low: bool,
+) -> Value {
+    let mut entry = json!({
+        "account": peer.to_base58(),
+        "balance": balance_str,
+        "currency": format_currency(currency),
+        "limit": limit_str,
+        "limit_peer": limit_peer_str,
+        "quality_in": quality_in,
+        "quality_out": quality_out,
+    });
+    const FLAG_PAIRS: [(u32, u32, &str, &str); 4] = [
+        (0x0004_0000, 0x0008_0000, "authorized", "peer_authorized"),
+        (0x0010_0000, 0x0020_0000, "no_ripple", "no_ripple_peer"),
+        (0x0040_0000, 0x0080_0000, "freeze", "freeze_peer"),
+        (0x0200_0000, 0x0400_0000, "deep_freeze", "deep_freeze_peer"),
+    ];
+    for (low_bit, high_bit, key, peer_key) in FLAG_PAIRS {
+        let (mine, theirs) = if is_low {
+            (low_bit, high_bit)
+        } else {
+            (high_bit, low_bit)
+        };
+        if (flags & mine) != 0 {
+            entry[key] = json!(true);
+        }
+        if (flags & theirs) != 0 {
+            entry[peer_key] = json!(true);
+        }
+    }
+    entry
+}
+
 fn format_ripple_state(
     sle: &STObject,
     account: AccountId,
@@ -1216,48 +1259,17 @@ fn format_ripple_state(
     let limit_peer_str = sle
         .get_amount(peer_limit_field)
         .map_or_else(|| "0".to_owned(), |a| a.value_text());
-    let authorized = (flags & if is_low { 0x0004_0000 } else { 0x0008_0000 }) != 0;
-    let peer_authorized = (flags & if is_low { 0x0008_0000 } else { 0x0004_0000 }) != 0;
-    let no_ripple = (flags & if is_low { 0x0010_0000 } else { 0x0020_0000 }) != 0;
-    let no_ripple_peer = (flags & if is_low { 0x0020_0000 } else { 0x0010_0000 }) != 0;
-    let freeze = (flags & if is_low { 0x0040_0000 } else { 0x0080_0000 }) != 0;
-    let freeze_peer = (flags & if is_low { 0x0080_0000 } else { 0x0040_0000 }) != 0;
-    let deep_freeze = (flags & if is_low { 0x0200_0000 } else { 0x0400_0000 }) != 0;
-    let deep_freeze_peer = (flags & if is_low { 0x0400_0000 } else { 0x0200_0000 }) != 0;
-    let mut entry = json!({
-        "account": peer.to_base58(),
-        "balance": balance_str,
-        "currency": format_currency(&currency),
-        "limit": limit_str,
-        "limit_peer": limit_peer_str,
-        "quality_in": sle.get_u32(qin_field).unwrap_or(0),
-        "quality_out": sle.get_u32(qout_field).unwrap_or(0),
-    });
-    if authorized {
-        entry["authorized"] = json!(true);
-    }
-    if peer_authorized {
-        entry["peer_authorized"] = json!(true);
-    }
-    if no_ripple {
-        entry["no_ripple"] = json!(true);
-    }
-    if no_ripple_peer {
-        entry["no_ripple_peer"] = json!(true);
-    }
-    if freeze {
-        entry["freeze"] = json!(true);
-    }
-    if freeze_peer {
-        entry["freeze_peer"] = json!(true);
-    }
-    if deep_freeze {
-        entry["deep_freeze"] = json!(true);
-    }
-    if deep_freeze_peer {
-        entry["deep_freeze_peer"] = json!(true);
-    }
-    Some(entry)
+    Some(build_ripple_state_json(
+        peer,
+        &currency,
+        balance_str,
+        limit_str,
+        limit_peer_str,
+        sle.get_u32(qin_field).unwrap_or(0),
+        sle.get_u32(qout_field).unwrap_or(0),
+        flags,
+        is_low,
+    ))
 }
 
 /// Zero-allocation binary fast-scanner for `RippleState` entries in `account_lines`.
@@ -1406,48 +1418,17 @@ fn fast_format_ripple_state(
             high_qout,
         )
     };
-    let authorized = (flags & if is_low { 0x0004_0000 } else { 0x0008_0000 }) != 0;
-    let peer_authorized = (flags & if is_low { 0x0008_0000 } else { 0x0004_0000 }) != 0;
-    let no_ripple = (flags & if is_low { 0x0010_0000 } else { 0x0020_0000 }) != 0;
-    let no_ripple_peer = (flags & if is_low { 0x0020_0000 } else { 0x0010_0000 }) != 0;
-    let freeze = (flags & if is_low { 0x0040_0000 } else { 0x0080_0000 }) != 0;
-    let freeze_peer = (flags & if is_low { 0x0080_0000 } else { 0x0040_0000 }) != 0;
-    let deep_freeze = (flags & if is_low { 0x0200_0000 } else { 0x0400_0000 }) != 0;
-    let deep_freeze_peer = (flags & if is_low { 0x0400_0000 } else { 0x0200_0000 }) != 0;
-    let mut entry = json!({
-        "account": peer.to_base58(),
-        "balance": balance_str,
-        "currency": format_currency(&currency),
-        "limit": limit_str,
-        "limit_peer": limit_peer_str,
-        "quality_in": qin,
-        "quality_out": qout,
-    });
-    if authorized {
-        entry["authorized"] = json!(true);
-    }
-    if peer_authorized {
-        entry["peer_authorized"] = json!(true);
-    }
-    if no_ripple {
-        entry["no_ripple"] = json!(true);
-    }
-    if no_ripple_peer {
-        entry["no_ripple_peer"] = json!(true);
-    }
-    if freeze {
-        entry["freeze"] = json!(true);
-    }
-    if freeze_peer {
-        entry["freeze_peer"] = json!(true);
-    }
-    if deep_freeze {
-        entry["deep_freeze"] = json!(true);
-    }
-    if deep_freeze_peer {
-        entry["deep_freeze_peer"] = json!(true);
-    }
-    Some(Some(entry))
+    Some(Some(build_ripple_state_json(
+        peer,
+        &currency,
+        balance_str,
+        limit_str,
+        limit_peer_str,
+        qin,
+        qout,
+        flags,
+        is_low,
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -3156,7 +3137,7 @@ mod tests;
 pub(crate) use sign::decode_xrpl_base58_seed;
 #[cfg(test)]
 #[allow(unused_imports)]
-use sign::{ripple_path_find, ripple_path_find_from_snapshot, ED25519_SEED_PREFIX};
+use sign::ED25519_SEED_PREFIX;
 pub(crate) use sign::{sign_for_rpc, sign_rpc, wallet_propose_rpc};
 #[cfg(test)]
 #[allow(unused_imports)]

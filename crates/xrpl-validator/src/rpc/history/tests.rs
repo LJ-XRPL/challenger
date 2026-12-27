@@ -654,8 +654,12 @@ fn sign_rpc_produces_verifiable_tx_blob_and_ripple_path_find_quotes_direct_xrp()
         state_map,
         tx_map: SHAMap::new(SHAMapKind::TransactionWithMeta),
     };
-    let pf = ripple_path_find(
+    let pf = crate::rpc::pathfind::ripple_path_find_from_ledger_snapshot(
         &snap,
+        false,
+        true,
+        xrpl_tx_engine::Rules::default(),
+        xrpl_tx_engine::FeeSettings::default(),
         &json!({
             "source_account": src.to_base58(),
             "destination_account": dst.to_base58(),

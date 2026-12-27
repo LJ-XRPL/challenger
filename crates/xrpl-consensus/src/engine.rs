@@ -1001,6 +1001,56 @@ impl ConsensusEngine {
                                     ))))
             });
             if !dominated_or_dup {
+                fn insert_bounded_recent_proposal<K: Ord + Copy>(
+                    recent: &mut VecDeque<PeerProposal>,
+                    peer_pos: &PeerProposal,
+                    cap: usize,
+                    in_bucket: impl Fn(&PeerProposal) -> bool,
+                    class_of: impl Fn(&PeerProposal) -> u8,
+                    rank_of: impl Fn(&PeerProposal, u8) -> K,
+                ) {
+                    if recent.iter().filter(|p| in_bucket(p)).count() < cap {
+                        recent.push_back(peer_pos.clone());
+                        return;
+                    }
+                    let incoming_class = class_of(peer_pos);
+                    let incoming_rank = rank_of(peer_pos, incoming_class);
+                    // Evict the worst lower-priority entry (higher class number first) if any,
+                    // otherwise compete within the incoming proposal's own class (ties go to
+                    // the newcomer in class 2 so same-second 350ms unacquired arrivals survive).
+                    let victim = recent
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, p)| {
+                            if !in_bucket(p) {
+                                return None;
+                            }
+                            let class = class_of(p);
+                            (class > incoming_class)
+                                .then(|| (idx, std::cmp::Reverse(class), rank_of(p, class)))
+                        })
+                        .min_by_key(|&(_, rev_class, rank)| (rev_class, rank))
+                        .map(|(idx, _, _)| idx)
+                        .or_else(|| {
+                            let (min_idx, min_rank) = recent
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, p)| in_bucket(p) && class_of(p) == incoming_class)
+                                .map(|(idx, p)| (idx, rank_of(p, incoming_class)))
+                                .min_by_key(|&(_, rank)| rank)?;
+                            let beats = if incoming_class == 2 {
+                                incoming_rank >= min_rank
+                            } else {
+                                incoming_rank > min_rank
+                            };
+                            beats.then_some(min_idx)
+                        });
+                    if let Some(idx) = victim {
+                        recent.remove(idx);
+                        recent.push_back(peer_pos.clone());
+                    }
+                }
+
                 if peer_pos.proposal.close_time == 0 {
                     // Keep only the highest-propose_seq zero-close-time entry per (peer, prev_ledger)
                     // so repeated current-ledger updates cannot consume all slots and crowd out a
@@ -1009,68 +1059,14 @@ impl ConsensusEngine {
                         !(p.proposal.close_time == 0
                             && p.proposal.prev_ledger == peer_pos.proposal.prev_ledger)
                     });
-                    let zero_count = recent.iter().filter(|p| p.proposal.close_time == 0).count();
-                    if zero_count >= MAX_ZERO_CLOSE_TIME_PROPOSALS_PER_PEER {
-                        let incoming_class = zero_class(&peer_pos);
-                        let incoming_rank = zero_class_rank(&peer_pos, incoming_class);
-                        if incoming_class == 3 {
-                            // Known old entries never evict live classes (0/1/2); only compete
-                            // within class 3.
-                            if let Some((min_idx, min_rank)) = recent
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, p)| p.proposal.close_time == 0 && zero_class(p) == 3)
-                                .map(|(idx, p)| (idx, zero_class_rank(p, 3)))
-                                .min_by_key(|&(_, rank)| rank)
-                            {
-                                if incoming_rank > min_rank {
-                                    recent.remove(min_idx);
-                                    recent.push_back(peer_pos.clone());
-                                }
-                            }
-                        } else if let Some((evict_idx, _, _)) = recent
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(idx, p)| {
-                                if p.proposal.close_time != 0 {
-                                    return None;
-                                }
-                                let class = zero_class(p);
-                                (class > incoming_class).then(|| {
-                                    (idx, std::cmp::Reverse(class), zero_class_rank(p, class))
-                                })
-                            })
-                            .min_by_key(|&(_, rev_class, rank)| (rev_class, rank))
-                        {
-                            // Evict the worst lower-priority entry (class 3 first, then class 2
-                            // for class 0/1 newcomers, then class 1 for class 0 newcomers).
-                            recent.remove(evict_idx);
-                            recent.push_back(peer_pos.clone());
-                        } else if let Some((min_idx, min_rank)) = recent
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, p)| {
-                                p.proposal.close_time == 0 && zero_class(p) == incoming_class
-                            })
-                            .map(|(idx, p)| (idx, zero_class_rank(p, incoming_class)))
-                            .min_by_key(|&(_, rank)| rank)
-                        {
-                            // Otherwise compete ONLY within the incoming proposal's own class.
-                            // Ties (`<=`) go to the newcomer in class 2 so same-second 350ms
-                            // unacquired arrivals never drop the newcomer.
-                            let beats = if incoming_class == 2 {
-                                incoming_rank >= min_rank
-                            } else {
-                                incoming_rank > min_rank
-                            };
-                            if beats {
-                                recent.remove(min_idx);
-                                recent.push_back(peer_pos.clone());
-                            }
-                        }
-                    } else {
-                        recent.push_back(peer_pos.clone());
-                    }
+                    insert_bounded_recent_proposal(
+                        recent,
+                        &peer_pos,
+                        MAX_ZERO_CLOSE_TIME_PROPOSALS_PER_PEER,
+                        |p| p.proposal.close_time == 0,
+                        zero_class,
+                        zero_class_rank,
+                    );
                 } else {
                     // Deduplicate non-initial positive-close-time updates per (peer, prev_ledger)
                     // while preserving initial (`propose_seq == 0`) close-time samples needed by
@@ -1080,60 +1076,14 @@ impl ConsensusEngine {
                             && p.proposal.prev_ledger == peer_pos.proposal.prev_ledger
                             && !p.proposal.is_initial())
                     });
-                    let pos_count = recent.iter().filter(|p| p.proposal.close_time > 0).count();
-                    if pos_count >= MAX_POSITIVE_CLOSE_TIME_PROPOSALS_PER_PEER {
-                        let incoming_class = zero_class(&peer_pos);
-                        let incoming_key = pos_recency_key(&peer_pos);
-                        if incoming_class == 3 {
-                            if let Some((min_idx, min_key)) = recent
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, p)| p.proposal.close_time > 0 && zero_class(p) == 3)
-                                .map(|(idx, p)| (idx, pos_recency_key(p)))
-                                .min_by_key(|&(_, key)| key)
-                            {
-                                if incoming_key > min_key {
-                                    recent.remove(min_idx);
-                                    recent.push_back(peer_pos.clone());
-                                }
-                            }
-                        } else if let Some((evict_idx, _, _)) = recent
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(idx, p)| {
-                                if p.proposal.close_time == 0 {
-                                    return None;
-                                }
-                                let class = zero_class(p);
-                                (class > incoming_class)
-                                    .then(|| (idx, std::cmp::Reverse(class), pos_recency_key(p)))
-                            })
-                            .min_by_key(|&(_, rev_class, key)| (rev_class, key))
-                        {
-                            recent.remove(evict_idx);
-                            recent.push_back(peer_pos.clone());
-                        } else if let Some((min_idx, min_key)) = recent
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, p)| {
-                                p.proposal.close_time > 0 && zero_class(p) == incoming_class
-                            })
-                            .map(|(idx, p)| (idx, pos_recency_key(p)))
-                            .min_by_key(|&(_, key)| key)
-                        {
-                            let beats = if incoming_class == 2 {
-                                incoming_key >= min_key
-                            } else {
-                                incoming_key > min_key
-                            };
-                            if beats {
-                                recent.remove(min_idx);
-                                recent.push_back(peer_pos.clone());
-                            }
-                        }
-                    } else {
-                        recent.push_back(peer_pos.clone());
-                    }
+                    insert_bounded_recent_proposal(
+                        recent,
+                        &peer_pos,
+                        MAX_POSITIVE_CLOSE_TIME_PROPOSALS_PER_PEER,
+                        |p| p.proposal.close_time > 0,
+                        zero_class,
+                        |p, _| pos_recency_key(p),
+                    );
                 }
             }
         }

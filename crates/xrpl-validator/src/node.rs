@@ -4514,105 +4514,59 @@ impl NodeRuntime {
                 needs_initial_broadcast: bool,
             }
 
+            let build_deferred = |(tx_id, entry): (Hash256, DeferredTxEntry)| {
+                let tx_obj = deserialize(&entry.raw_tx).ok()?;
+                Some(CandidateTx {
+                    sort_key: (
+                        false,
+                        entry.needs_initial_broadcast,
+                        entry.acct.0,
+                        entry.seq_proxy,
+                        tx_id,
+                    ),
+                    tx_id,
+                    raw_tx: entry.raw_tx,
+                    acct: entry.acct,
+                    seq_proxy: entry.seq_proxy,
+                    tx_obj,
+                    held_ttl: None,
+                    admitted_epoch: entry.admitted_epoch,
+                    rebroadcasted: entry.rebroadcasted,
+                    is_local_rpc: entry.is_local_rpc,
+                    needs_initial_broadcast: entry.needs_initial_broadcast,
+                })
+            };
+            let build_held = |(tx_id, (raw_tx, ttl)): (Hash256, (Vec<u8>, u8))| {
+                let tx_obj = deserialize(&raw_tx).ok()?;
+                let (acct, seq_proxy) = tx_account_seq(&tx_obj);
+                Some(CandidateTx {
+                    sort_key: (true, false, acct.0, seq_proxy, tx_id),
+                    tx_id,
+                    raw_tx,
+                    acct,
+                    seq_proxy,
+                    tx_obj,
+                    held_ttl: Some(ttl),
+                    admitted_epoch: current_epoch,
+                    rebroadcasted: false,
+                    is_local_rpc: false,
+                    needs_initial_broadcast: false,
+                })
+            };
+
             let total_cands = pending.len() + held.len();
             let mut candidates: Vec<CandidateTx> = if total_cands >= 16 {
                 use rayon::prelude::*;
                 sig_verify_pool().install(|| {
-                    let mut out: Vec<CandidateTx> = pending
-                        .into_par_iter()
-                        .filter_map(|(tx_id, entry)| {
-                            let tx_obj = deserialize(&entry.raw_tx).ok()?;
-                            let sort_key = (
-                                false,
-                                entry.needs_initial_broadcast,
-                                entry.acct.0,
-                                entry.seq_proxy,
-                                tx_id,
-                            );
-                            Some(CandidateTx {
-                                sort_key,
-                                tx_id,
-                                raw_tx: entry.raw_tx,
-                                acct: entry.acct,
-                                seq_proxy: entry.seq_proxy,
-                                tx_obj,
-                                held_ttl: None,
-                                admitted_epoch: entry.admitted_epoch,
-                                rebroadcasted: entry.rebroadcasted,
-                                is_local_rpc: entry.is_local_rpc,
-                                needs_initial_broadcast: entry.needs_initial_broadcast,
-                            })
-                        })
-                        .collect();
-                    let held_cands: Vec<CandidateTx> = held
-                        .into_par_iter()
-                        .filter_map(|(tx_id, (raw_tx, ttl))| {
-                            let tx_obj = deserialize(&raw_tx).ok()?;
-                            let (acct, seq_proxy) = tx_account_seq(&tx_obj);
-                            let sort_key = (true, false, acct.0, seq_proxy, tx_id);
-                            Some(CandidateTx {
-                                sort_key,
-                                tx_id,
-                                raw_tx,
-                                acct,
-                                seq_proxy,
-                                tx_obj,
-                                held_ttl: Some(ttl),
-                                admitted_epoch: current_epoch,
-                                rebroadcasted: false,
-                                is_local_rpc: false,
-                                needs_initial_broadcast: false,
-                            })
-                        })
-                        .collect();
-                    out.extend(held_cands);
+                    let mut out: Vec<CandidateTx> =
+                        pending.into_par_iter().filter_map(build_deferred).collect();
+                    out.par_extend(held.into_par_iter().filter_map(build_held));
                     out
                 })
             } else {
                 let mut out = Vec::with_capacity(total_cands);
-                for (tx_id, entry) in pending {
-                    if let Ok(tx_obj) = deserialize(&entry.raw_tx) {
-                        let sort_key = (
-                            false,
-                            entry.needs_initial_broadcast,
-                            entry.acct.0,
-                            entry.seq_proxy,
-                            tx_id,
-                        );
-                        out.push(CandidateTx {
-                            sort_key,
-                            tx_id,
-                            raw_tx: entry.raw_tx,
-                            acct: entry.acct,
-                            seq_proxy: entry.seq_proxy,
-                            tx_obj,
-                            held_ttl: None,
-                            admitted_epoch: entry.admitted_epoch,
-                            rebroadcasted: entry.rebroadcasted,
-                            is_local_rpc: entry.is_local_rpc,
-                            needs_initial_broadcast: entry.needs_initial_broadcast,
-                        });
-                    }
-                }
-                for (tx_id, (raw_tx, ttl)) in held {
-                    if let Ok(tx_obj) = deserialize(&raw_tx) {
-                        let (acct, seq_proxy) = tx_account_seq(&tx_obj);
-                        let sort_key = (true, false, acct.0, seq_proxy, tx_id);
-                        out.push(CandidateTx {
-                            sort_key,
-                            tx_id,
-                            raw_tx,
-                            acct,
-                            seq_proxy,
-                            tx_obj,
-                            held_ttl: Some(ttl),
-                            admitted_epoch: current_epoch,
-                            rebroadcasted: false,
-                            is_local_rpc: false,
-                            needs_initial_broadcast: false,
-                        });
-                    }
-                }
+                out.extend(pending.into_iter().filter_map(build_deferred));
+                out.extend(held.into_iter().filter_map(build_held));
                 out
             };
             candidates.sort_by_key(|a| a.sort_key);
@@ -4635,53 +4589,20 @@ impl NodeRuntime {
                     // Time-budget exceeded: preserve remaining (already age-pruned) deferred
                     // candidates up to count & byte caps, and age unreached held TTLs so held
                     // floods expire rather than persisting indefinitely.
-                    match cand.held_ttl {
-                        None => {
-                            let tx_id = cand.tx_id;
-                            if !self.insert_deferred_tx_entry(
-                                tx_id,
-                                DeferredTxEntry {
-                                    raw_tx: cand.raw_tx,
-                                    acct: cand.acct,
-                                    seq_proxy: cand.seq_proxy,
-                                    admitted_epoch: cand.admitted_epoch,
-                                    rebroadcasted: cand.rebroadcasted,
-                                    is_local_rpc: cand.is_local_rpc,
-                                    needs_initial_broadcast: cand.needs_initial_broadcast,
-                                },
-                            ) {
-                                self.seen_txs.remove(&tx_id);
-                                self.overlay.unmark_tx_seen(tx_id.0);
-                            }
-                        }
-                        Some(ttl) if ttl > 1 => {
-                            if !self.insert_held_tx_for_account(
-                                cand.tx_id,
-                                cand.raw_tx,
-                                ttl - 1,
-                                Some(cand.acct),
-                            ) {
-                                self.cleanup_evicted_tx_queue_ids([cand.tx_id]);
-                            }
-                        }
-                        Some(_) => {
-                            self.cleanup_evicted_tx_queue_ids([cand.tx_id]);
-                        }
-                    }
-                    for rest in iter {
-                        match rest.held_ttl {
+                    for rem in std::iter::once(cand).chain(iter) {
+                        match rem.held_ttl {
                             None => {
-                                let tx_id = rest.tx_id;
+                                let tx_id = rem.tx_id;
                                 if !self.insert_deferred_tx_entry(
                                     tx_id,
                                     DeferredTxEntry {
-                                        raw_tx: rest.raw_tx,
-                                        acct: rest.acct,
-                                        seq_proxy: rest.seq_proxy,
-                                        admitted_epoch: rest.admitted_epoch,
-                                        rebroadcasted: rest.rebroadcasted,
-                                        is_local_rpc: rest.is_local_rpc,
-                                        needs_initial_broadcast: rest.needs_initial_broadcast,
+                                        raw_tx: rem.raw_tx,
+                                        acct: rem.acct,
+                                        seq_proxy: rem.seq_proxy,
+                                        admitted_epoch: rem.admitted_epoch,
+                                        rebroadcasted: rem.rebroadcasted,
+                                        is_local_rpc: rem.is_local_rpc,
+                                        needs_initial_broadcast: rem.needs_initial_broadcast,
                                     },
                                 ) {
                                     self.seen_txs.remove(&tx_id);
@@ -4690,16 +4611,16 @@ impl NodeRuntime {
                             }
                             Some(ttl) if ttl > 1 => {
                                 if !self.insert_held_tx_for_account(
-                                    rest.tx_id,
-                                    rest.raw_tx,
+                                    rem.tx_id,
+                                    rem.raw_tx,
                                     ttl - 1,
-                                    Some(rest.acct),
+                                    Some(rem.acct),
                                 ) {
-                                    self.cleanup_evicted_tx_queue_ids([rest.tx_id]);
+                                    self.cleanup_evicted_tx_queue_ids([rem.tx_id]);
                                 }
                             }
                             Some(_) => {
-                                self.cleanup_evicted_tx_queue_ids([rest.tx_id]);
+                                self.cleanup_evicted_tx_queue_ids([rem.tx_id]);
                             }
                         }
                     }

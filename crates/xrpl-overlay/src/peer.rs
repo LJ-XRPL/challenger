@@ -812,27 +812,11 @@ impl ConsensusDedupCache {
 /// Per-peer rate limiter and consensus suppression dedup cache for inbound control,
 /// consensus, and large-response frames so a single peer cannot starve shared lane
 /// budgets while preserving in-order delivery of legitimate peer sync traffic.
+const TXS_BUCKET_IDX: usize = 17;
+
 #[derive(Debug, Default)]
 struct PeerControlLimiter {
-    ping_window: Option<(Instant, u32)>,
-    status_window: Option<(Instant, u32)>,
-    endpoints_window: Option<(Instant, u32)>,
-    manifests_window: Option<(Instant, u32, usize)>,
-    vl_window: Option<(Instant, u32, usize)>,
-    propose_window: Option<(Instant, u32)>,
-    validation_window: Option<(Instant, u32)>,
-    have_tx_set_window: Option<(Instant, u32)>,
-    have_short_txs_window: Option<(Instant, u32)>,
-    get_short_txs_window: Option<(Instant, u32)>,
-    get_ledger_window: Option<(Instant, u32, usize)>,
-    have_transactions_window: Option<(Instant, u32, usize)>,
-    misc_control_window: Option<(Instant, u32)>,
-    ledger_data_window: Option<(Instant, u32, usize)>,
-    get_object_by_hash_window: Option<(Instant, u32, usize)>,
-    proof_path_response_window: Option<(Instant, u32, usize)>,
-    replay_delta_response_window: Option<(Instant, u32, usize)>,
-    transaction_window: Option<(Instant, u32, usize)>,
-    transactions_window: Option<(Instant, u32, usize)>,
+    buckets: [Option<(Instant, u32, usize)>; 19],
     tx_admit_window: Option<(Instant, u32)>,
     max_tx_admit_per_sec: u32,
     drop_inbound_transactions: bool,
@@ -856,194 +840,6 @@ impl PeerControlLimiter {
         }
     }
 
-    fn check(slot: &mut Option<(Instant, u32)>, max_per_window: u32, window: Duration) -> bool {
-        let now = Instant::now();
-        match slot {
-            Some((start, count)) if now.duration_since(*start) < window => {
-                if *count >= max_per_window {
-                    return false;
-                }
-                *count += 1;
-                true
-            }
-            _ => {
-                *slot = Some((now, 1));
-                true
-            }
-        }
-    }
-
-    fn check_frames_and_bytes(
-        slot: &mut Option<(Instant, u32, usize)>,
-        bytes: usize,
-        max_frames: u32,
-        max_bytes: usize,
-        window: Duration,
-    ) -> bool {
-        if bytes > max_bytes {
-            return false;
-        }
-        let now = Instant::now();
-        match slot {
-            Some((start, frames, total_bytes)) if now.duration_since(*start) < window => {
-                if *frames >= max_frames || total_bytes.saturating_add(bytes) > max_bytes {
-                    return false;
-                }
-                *frames += 1;
-                *total_bytes = total_bytes.saturating_add(bytes);
-                true
-            }
-            _ => {
-                *slot = Some((now, 1, bytes));
-                true
-            }
-        }
-    }
-
-    fn allow_ping(&mut self) -> bool {
-        Self::check(&mut self.ping_window, 32, Duration::from_secs(2))
-    }
-
-    fn allow_status_change(&mut self) -> bool {
-        Self::check(&mut self.status_window, 16, Duration::from_secs(2))
-    }
-
-    fn allow_endpoints(&mut self) -> bool {
-        Self::check(&mut self.endpoints_window, 4, Duration::from_secs(10))
-    }
-
-    fn allow_manifests(&mut self, bytes: usize) -> bool {
-        Self::check_frames_and_bytes(
-            &mut self.manifests_window,
-            bytes,
-            4,
-            2 * 1024 * 1024,
-            Duration::from_secs(10),
-        )
-    }
-
-    fn allow_validator_list_collection(&mut self, bytes: usize) -> bool {
-        Self::check_frames_and_bytes(
-            &mut self.vl_window,
-            bytes,
-            2,
-            2 * 1024 * 1024,
-            Duration::from_secs(10),
-        )
-    }
-
-    fn allow_propose_set(&mut self) -> bool {
-        Self::check(&mut self.propose_window, 256, Duration::from_secs(1))
-    }
-
-    fn allow_validation(&mut self) -> bool {
-        Self::check(&mut self.validation_window, 512, Duration::from_secs(1))
-    }
-
-    fn allow_have_tx_set(&mut self) -> bool {
-        Self::check(&mut self.have_tx_set_window, 256, Duration::from_secs(1))
-    }
-
-    fn allow_have_short_txs(&mut self) -> bool {
-        let max_frames = if self.effective_max_tx_admit() > DEFAULT_MAX_TX_ADMIT_PER_SEC {
-            512
-        } else {
-            64
-        };
-        Self::check(
-            &mut self.have_short_txs_window,
-            max_frames,
-            Duration::from_secs(1),
-        )
-    }
-
-    fn allow_get_short_txs(&mut self) -> bool {
-        let max_frames = if self.effective_max_tx_admit() > DEFAULT_MAX_TX_ADMIT_PER_SEC {
-            512
-        } else {
-            64
-        };
-        Self::check(
-            &mut self.get_short_txs_window,
-            max_frames,
-            Duration::from_secs(1),
-        )
-    }
-
-    fn allow_get_ledger(&mut self, bytes: usize) -> bool {
-        Self::check_frames_and_bytes(
-            &mut self.get_ledger_window,
-            bytes,
-            256,
-            4 * 1024 * 1024,
-            Duration::from_secs(1),
-        )
-    }
-
-    fn allow_have_transactions(&mut self, bytes: usize) -> bool {
-        Self::check_frames_and_bytes(
-            &mut self.have_transactions_window,
-            bytes,
-            256,
-            4 * 1024 * 1024,
-            Duration::from_secs(1),
-        )
-    }
-
-    fn allow_misc_control(&mut self) -> bool {
-        Self::check(&mut self.misc_control_window, 64, Duration::from_secs(1))
-    }
-
-    fn allow_ledger_data(&mut self, bytes: usize) -> bool {
-        Self::check_frames_and_bytes(
-            &mut self.ledger_data_window,
-            bytes,
-            128,
-            16 * 1024 * 1024,
-            Duration::from_secs(1),
-        )
-    }
-
-    fn allow_get_object_by_hash(&mut self, bytes: usize) -> bool {
-        Self::check_frames_and_bytes(
-            &mut self.get_object_by_hash_window,
-            bytes,
-            64,
-            4 * 1024 * 1024,
-            Duration::from_secs(1),
-        )
-    }
-
-    fn allow_proof_path_response(&mut self, bytes: usize) -> bool {
-        Self::check_frames_and_bytes(
-            &mut self.proof_path_response_window,
-            bytes,
-            64,
-            4 * 1024 * 1024,
-            Duration::from_secs(1),
-        )
-    }
-
-    fn allow_replay_delta_response(&mut self, bytes: usize) -> bool {
-        Self::check_frames_and_bytes(
-            &mut self.replay_delta_response_window,
-            bytes,
-            16,
-            4 * 1024 * 1024,
-            Duration::from_secs(1),
-        )
-    }
-
-    fn allow_transaction(&mut self, bytes: usize) -> bool {
-        Self::check_frames_and_bytes(
-            &mut self.transaction_window,
-            bytes,
-            1_024,
-            16 * 1024 * 1024,
-            Duration::from_secs(1),
-        )
-    }
-
     fn transactions_max_bytes(&self) -> usize {
         if self.effective_max_tx_admit() > DEFAULT_MAX_TX_ADMIT_PER_SEC {
             32 * 1024 * 1024
@@ -1052,20 +848,64 @@ impl PeerControlLimiter {
         }
     }
 
-    fn allow_transactions(&mut self, bytes: usize) -> bool {
+    fn allow_frame(&mut self, msg_type: MessageType, bytes: usize) -> bool {
         let high_tps = self.effective_max_tx_admit() > DEFAULT_MAX_TX_ADMIT_PER_SEC;
-        // High-TPS mode combines eager 2ms push batches (~500 frames/s) with txrr2=1
-        // TMGetShortTxs pull replies (~250 frames/s), so allow up to 1,024 frames/s
-        // while keeping the 32 MiB/s byte cap and 16,384 tx/s admit cap as the abuse bounds.
-        let max_frames = if high_tps { 1_024 } else { 128 };
-        let max_bytes = self.transactions_max_bytes();
-        Self::check_frames_and_bytes(
-            &mut self.transactions_window,
-            bytes,
-            max_frames,
-            max_bytes,
-            Duration::from_secs(1),
-        )
+        let (idx, max_frames, max_bytes, window_secs): (usize, u32, Option<usize>, u64) =
+            match msg_type {
+                MessageType::MtPing => (0, 32, None, 2),
+                MessageType::MtStatusChange => (1, 16, None, 2),
+                MessageType::MtEndpoints => (2, 4, None, 10),
+                MessageType::MtManifests => (3, 4, Some(2 * 1024 * 1024), 10),
+                MessageType::MtValidatorListCollection => (4, 2, Some(2 * 1024 * 1024), 10),
+                MessageType::MtProposeLedger => (5, 256, None, 1),
+                MessageType::MtValidation => (6, 512, None, 1),
+                MessageType::MtHaveSet => (7, 256, None, 1),
+                MessageType::MtHaveShortTxs => (8, if high_tps { 512 } else { 64 }, None, 1),
+                MessageType::MtGetShortTxs => (9, if high_tps { 512 } else { 64 }, None, 1),
+                MessageType::MtGetLedger => (10, 256, Some(4 * 1024 * 1024), 1),
+                MessageType::MtHaveTransactions => (11, 256, Some(4 * 1024 * 1024), 1),
+                MessageType::MtLedgerData => (12, 128, Some(16 * 1024 * 1024), 1),
+                MessageType::MtGetObjects => (13, 64, Some(4 * 1024 * 1024), 1),
+                MessageType::MtProofPathResponse => (14, 64, Some(4 * 1024 * 1024), 1),
+                MessageType::MtReplayDeltaResponse => (15, 16, Some(4 * 1024 * 1024), 1),
+                MessageType::MtTransaction => (16, 1_024, Some(16 * 1024 * 1024), 1),
+                MessageType::MtTransactions => (
+                    TXS_BUCKET_IDX,
+                    if high_tps { 1_024 } else { 128 },
+                    Some(self.transactions_max_bytes()),
+                    1,
+                ),
+                MessageType::MtHello
+                | MessageType::MtCluster
+                | MessageType::MtSquelch
+                | MessageType::MtProofPathReq
+                | MessageType::MtReplayDeltaReq
+                | MessageType::Unknown(_) => (18, 64, None, 1),
+            };
+        let charged = max_bytes.map_or(0, |_| bytes);
+        if let Some(limit) = max_bytes {
+            if charged > limit {
+                return false;
+            }
+        }
+        let window = Duration::from_secs(window_secs);
+        let now = Instant::now();
+        match &mut self.buckets[idx] {
+            Some((start, frames, total_bytes)) if now.duration_since(*start) < window => {
+                if *frames >= max_frames
+                    || max_bytes.is_some_and(|limit| total_bytes.saturating_add(charged) > limit)
+                {
+                    return false;
+                }
+                *frames += 1;
+                *total_bytes = total_bytes.saturating_add(charged);
+                true
+            }
+            slot => {
+                *slot = Some((now, 1, charged));
+                true
+            }
+        }
     }
 
     fn charge_transactions_extra_bytes(&mut self, extra_bytes: usize) -> bool {
@@ -1074,7 +914,7 @@ impl PeerControlLimiter {
         }
         let max_bytes = self.transactions_max_bytes();
         let now = Instant::now();
-        match &mut self.transactions_window {
+        match &mut self.buckets[TXS_BUCKET_IDX] {
             Some((start, _frames, total_bytes))
                 if now.duration_since(*start) < Duration::from_secs(1) =>
             {
@@ -1082,19 +922,19 @@ impl PeerControlLimiter {
                 if next > max_bytes {
                     // Saturate the window byte budget (never lowering an already-higher total)
                     // so subsequent compressed frames in this window are rejected pre-decode by
-                    // `allow_transactions` instead of repeatedly decompressing and failing.
+                    // `allow_frame` instead of repeatedly decompressing and failing.
                     *total_bytes = (*total_bytes).max(max_bytes);
                     return false;
                 }
                 *total_bytes = next;
                 true
             }
-            _ => {
+            slot => {
                 if extra_bytes > max_bytes {
-                    self.transactions_window = Some((now, 1, max_bytes));
+                    *slot = Some((now, 1, max_bytes));
                     return false;
                 }
-                self.transactions_window = Some((now, 1, extra_bytes));
+                *slot = Some((now, 1, extra_bytes));
                 true
             }
         }
@@ -1118,6 +958,52 @@ impl PeerControlLimiter {
 
     fn mark_seen_consensus(&mut self, key: [u8; 32]) {
         self.consensus_dedup.insert(key);
+    }
+}
+
+#[cfg(test)]
+impl PeerControlLimiter {
+    fn allow_ping(&mut self) -> bool {
+        self.allow_frame(MessageType::MtPing, 0)
+    }
+    fn allow_propose_set(&mut self) -> bool {
+        self.allow_frame(MessageType::MtProposeLedger, 0)
+    }
+    fn allow_validation(&mut self) -> bool {
+        self.allow_frame(MessageType::MtValidation, 0)
+    }
+    fn allow_have_tx_set(&mut self) -> bool {
+        self.allow_frame(MessageType::MtHaveSet, 0)
+    }
+    fn allow_have_short_txs(&mut self) -> bool {
+        self.allow_frame(MessageType::MtHaveShortTxs, 0)
+    }
+    fn allow_get_short_txs(&mut self) -> bool {
+        self.allow_frame(MessageType::MtGetShortTxs, 0)
+    }
+    fn allow_get_ledger(&mut self, b: usize) -> bool {
+        self.allow_frame(MessageType::MtGetLedger, b)
+    }
+    fn allow_have_transactions(&mut self, b: usize) -> bool {
+        self.allow_frame(MessageType::MtHaveTransactions, b)
+    }
+    fn allow_misc_control(&mut self) -> bool {
+        self.allow_frame(MessageType::MtCluster, 0)
+    }
+    fn allow_ledger_data(&mut self, b: usize) -> bool {
+        self.allow_frame(MessageType::MtLedgerData, b)
+    }
+    fn allow_get_object_by_hash(&mut self, b: usize) -> bool {
+        self.allow_frame(MessageType::MtGetObjects, b)
+    }
+    fn allow_proof_path_response(&mut self, b: usize) -> bool {
+        self.allow_frame(MessageType::MtProofPathResponse, b)
+    }
+    fn allow_replay_delta_response(&mut self, b: usize) -> bool {
+        self.allow_frame(MessageType::MtReplayDeltaResponse, b)
+    }
+    fn allow_transactions(&mut self, b: usize) -> bool {
+        self.allow_frame(MessageType::MtTransactions, b)
     }
 }
 
@@ -3916,6 +3802,27 @@ async fn send_event_with_wire_len_or_shutdown(
     let mut peer_byte_permits: Option<OwnedSemaphorePermit> = None;
     let mut peer_slot_permit: Option<OwnedSemaphorePermit> = None;
 
+    async fn acquire_permit_or_shutdown(
+        sem: Arc<tokio::sync::Semaphore>,
+        permits: u32,
+        lane_tx: &mpsc::Sender<QueuedEvent>,
+        peer_shutdown_rx: &mut Option<&mut watch::Receiver<bool>>,
+        manager_shutdown_rx: &mut watch::Receiver<bool>,
+    ) -> Option<OwnedSemaphorePermit> {
+        tokio::select! {
+            biased;
+            _ = lane_tx.closed() => None,
+            _ = async {
+                match peer_shutdown_rx.as_deref_mut() {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => None,
+            _ = manager_shutdown_rx.changed() => None,
+            p = sem.acquire_many_owned(permits) => p.ok(),
+        }
+    }
+
     // Acquire per-peer priority slot & byte budgets FIRST, then shared priority lane budget
     // (lifecycle control events return None from budget_for and never block on byte pressure).
     // Acquiring the per-peer semaphores first ensures a single flooding peer blocks on its
@@ -3937,103 +3844,43 @@ async fn send_event_with_wire_len_or_shutdown(
                 } else {
                     cost_kb
                 };
-                let slot_res = tokio::select! {
-                    biased;
-                    _ = lane_tx.closed() => return SendEventOutcome::ClosedOrShutdown,
-                    changed = async {
-                        match peer_shutdown_rx.as_deref_mut() {
-                            Some(rx) => rx.changed().await,
-                            None => std::future::pending().await,
-                        }
-                    } => {
-                        if changed.is_err() || peer_shutdown_rx.as_deref().is_some_and(|rx| *rx.borrow()) {
-                            return SendEventOutcome::ClosedOrShutdown;
-                        }
-                        None
-                    }
-                    changed = manager_shutdown_rx.changed() => {
-                        if changed.is_err() || *manager_shutdown_rx.borrow() {
-                            return SendEventOutcome::ClosedOrShutdown;
-                        }
-                        None
-                    }
-                    p = peer_slots.acquire_owned() => {
-                        match p {
-                            Ok(permit) => Some(permit),
-                            Err(_) => return SendEventOutcome::ClosedOrShutdown,
-                        }
-                    }
-                };
-                if let Some(permit) = slot_res {
-                    peer_slot_permit = Some(permit);
-                } else {
+                let Some(slot) = acquire_permit_or_shutdown(
+                    peer_slots,
+                    1,
+                    lane_tx,
+                    &mut peer_shutdown_rx,
+                    manager_shutdown_rx,
+                )
+                .await
+                else {
                     return SendEventOutcome::ClosedOrShutdown;
-                }
-                let peer_permit_res = tokio::select! {
-                    biased;
-                    _ = lane_tx.closed() => return SendEventOutcome::ClosedOrShutdown,
-                    changed = async {
-                        match peer_shutdown_rx.as_deref_mut() {
-                            Some(rx) => rx.changed().await,
-                            None => std::future::pending().await,
-                        }
-                    } => {
-                        if changed.is_err() || peer_shutdown_rx.as_deref().is_some_and(|rx| *rx.borrow()) {
-                            return SendEventOutcome::ClosedOrShutdown;
-                        }
-                        None
-                    }
-                    changed = manager_shutdown_rx.changed() => {
-                        if changed.is_err() || *manager_shutdown_rx.borrow() {
-                            return SendEventOutcome::ClosedOrShutdown;
-                        }
-                        None
-                    }
-                    p = peer_budget.acquire_many_owned(peer_cost_kb) => {
-                        match p {
-                            Ok(permit) => Some(permit),
-                            Err(_) => return SendEventOutcome::ClosedOrShutdown,
-                        }
-                    }
                 };
-                if let Some(permit) = peer_permit_res {
-                    peer_byte_permits = Some(permit);
-                } else {
+                peer_slot_permit = Some(slot);
+                let Some(peer_permit) = acquire_permit_or_shutdown(
+                    peer_budget,
+                    peer_cost_kb,
+                    lane_tx,
+                    &mut peer_shutdown_rx,
+                    manager_shutdown_rx,
+                )
+                .await
+                else {
                     return SendEventOutcome::ClosedOrShutdown;
-                }
+                };
+                peer_byte_permits = Some(peer_permit);
             }
-            let permit_res = tokio::select! {
-                biased;
-                _ = lane_tx.closed() => return SendEventOutcome::ClosedOrShutdown,
-                changed = async {
-                    match peer_shutdown_rx.as_deref_mut() {
-                        Some(rx) => rx.changed().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    if changed.is_err() || peer_shutdown_rx.as_deref().is_some_and(|rx| *rx.borrow()) {
-                        return SendEventOutcome::ClosedOrShutdown;
-                    }
-                    None
-                }
-                changed = manager_shutdown_rx.changed() => {
-                    if changed.is_err() || *manager_shutdown_rx.borrow() {
-                        return SendEventOutcome::ClosedOrShutdown;
-                    }
-                    None
-                }
-                p = Arc::clone(lane_budget).acquire_many_owned(cost_kb) => {
-                    match p {
-                        Ok(permit) => Some(permit),
-                        Err(_) => return SendEventOutcome::ClosedOrShutdown,
-                    }
-                }
-            };
-            if let Some(permit) = permit_res {
-                byte_permits = Some(permit);
-            } else {
+            let Some(permit) = acquire_permit_or_shutdown(
+                Arc::clone(lane_budget),
+                cost_kb,
+                lane_tx,
+                &mut peer_shutdown_rx,
+                manager_shutdown_rx,
+            )
+            .await
+            else {
                 return SendEventOutcome::ClosedOrShutdown;
-            }
+            };
+            byte_permits = Some(permit);
         }
     }
 
@@ -4043,19 +3890,20 @@ async fn send_event_with_wire_len_or_shutdown(
         _peer_byte_permits: peer_byte_permits,
         _peer_slot_permit: peer_slot_permit,
     });
+    let try_on_shutdown_send = |queued: &mut Option<QueuedEvent>| -> SendEventOutcome {
+        if try_on_shutdown {
+            if let Some(ev) = queued.take() {
+                if lane_tx.try_send(ev).is_ok() {
+                    return SendEventOutcome::Sent;
+                }
+            }
+        }
+        SendEventOutcome::ClosedOrShutdown
+    };
     loop {
         let peer_down = peer_shutdown_rx.as_deref().is_some_and(|rx| *rx.borrow());
         if peer_down || *manager_shutdown_rx.borrow() {
-            if try_on_shutdown {
-                if let Some(ev) = queued.take() {
-                    return if lane_tx.try_send(ev).is_ok() {
-                        SendEventOutcome::Sent
-                    } else {
-                        SendEventOutcome::ClosedOrShutdown
-                    };
-                }
-            }
-            return SendEventOutcome::ClosedOrShutdown;
+            return try_on_shutdown_send(&mut queued);
         }
         tokio::select! {
             biased;
@@ -4066,30 +3914,12 @@ async fn send_event_with_wire_len_or_shutdown(
                 }
             } => {
                 if changed.is_err() || peer_shutdown_rx.as_deref().is_some_and(|rx| *rx.borrow()) {
-                    if try_on_shutdown {
-                        if let Some(ev) = queued.take() {
-                            return if lane_tx.try_send(ev).is_ok() {
-                                SendEventOutcome::Sent
-                            } else {
-                                SendEventOutcome::ClosedOrShutdown
-                            };
-                        }
-                    }
-                    return SendEventOutcome::ClosedOrShutdown;
+                    return try_on_shutdown_send(&mut queued);
                 }
             }
             changed = manager_shutdown_rx.changed() => {
                 if changed.is_err() || *manager_shutdown_rx.borrow() {
-                    if try_on_shutdown {
-                        if let Some(ev) = queued.take() {
-                            return if lane_tx.try_send(ev).is_ok() {
-                                SendEventOutcome::Sent
-                            } else {
-                                SendEventOutcome::ClosedOrShutdown
-                            };
-                        }
-                    }
-                    return SendEventOutcome::ClosedOrShutdown;
+                    return try_on_shutdown_send(&mut queued);
                 }
             }
             permit = lane_tx.reserve() => {
@@ -4215,41 +4045,7 @@ async fn process_buffered_frames_with_dedup(
         if control_limiter.drop_inbound_proposals && msg_type == MessageType::MtProposeLedger {
             continue;
         }
-        let allowed = match msg_type {
-            MessageType::MtPing => control_limiter.allow_ping(),
-            MessageType::MtStatusChange => control_limiter.allow_status_change(),
-            MessageType::MtEndpoints => control_limiter.allow_endpoints(),
-            MessageType::MtManifests => control_limiter.allow_manifests(payload.len()),
-            MessageType::MtValidatorListCollection => {
-                control_limiter.allow_validator_list_collection(payload.len())
-            }
-            MessageType::MtProposeLedger => control_limiter.allow_propose_set(),
-            MessageType::MtValidation => control_limiter.allow_validation(),
-            MessageType::MtHaveSet => control_limiter.allow_have_tx_set(),
-            MessageType::MtHaveShortTxs => control_limiter.allow_have_short_txs(),
-            MessageType::MtGetShortTxs => control_limiter.allow_get_short_txs(),
-            MessageType::MtGetLedger => control_limiter.allow_get_ledger(payload.len()),
-            MessageType::MtHaveTransactions => {
-                control_limiter.allow_have_transactions(payload.len())
-            }
-            MessageType::MtLedgerData => control_limiter.allow_ledger_data(payload.len()),
-            MessageType::MtGetObjects => control_limiter.allow_get_object_by_hash(payload.len()),
-            MessageType::MtProofPathResponse => {
-                control_limiter.allow_proof_path_response(payload.len())
-            }
-            MessageType::MtReplayDeltaResponse => {
-                control_limiter.allow_replay_delta_response(payload.len())
-            }
-            MessageType::MtTransaction => control_limiter.allow_transaction(payload.len()),
-            MessageType::MtTransactions => control_limiter.allow_transactions(payload.len()),
-            MessageType::MtHello
-            | MessageType::MtCluster
-            | MessageType::MtSquelch
-            | MessageType::MtProofPathReq
-            | MessageType::MtReplayDeltaReq
-            | MessageType::Unknown(_) => control_limiter.allow_misc_control(),
-        };
-        if !allowed {
+        if !control_limiter.allow_frame(msg_type, payload.len()) {
             tracing::trace!(
                 %peer_id,
                 msg_type = msg_type.name(),

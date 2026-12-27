@@ -357,22 +357,25 @@ pub(crate) enum NodeCommand {
 }
 
 /// Lock-free byte-budgeted JSON payload for proposed (unvalidated) transaction WebSocket broadcasts.
+/// Lock-free byte-budgeted JSON payload for proposed and validated transaction WebSocket
+/// broadcasts. Tracks approximate retained bytes across the broadcast ring and live subscribers
+/// via a shared `Arc<AtomicUsize>`, incremented on admission and decremented on last `Arc` drop.
 #[derive(Debug)]
-pub(crate) struct TrackedProposedTxJson {
+pub(crate) struct TrackedTxJson {
     text: String,
     accounted_bytes: usize,
     end_pos: u64,
     retained_bytes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-impl TrackedProposedTxJson {
+impl TrackedTxJson {
     #[must_use]
     pub(crate) const fn end_pos(&self) -> u64 {
         self.end_pos
     }
 }
 
-impl std::ops::Deref for TrackedProposedTxJson {
+impl std::ops::Deref for TrackedTxJson {
     type Target = str;
 
     fn deref(&self) -> &Self::Target {
@@ -380,7 +383,7 @@ impl std::ops::Deref for TrackedProposedTxJson {
     }
 }
 
-impl Drop for TrackedProposedTxJson {
+impl Drop for TrackedTxJson {
     fn drop(&mut self) {
         self.retained_bytes
             .fetch_sub(self.accounted_bytes, Ordering::AcqRel);
@@ -391,43 +394,8 @@ impl Drop for TrackedProposedTxJson {
 /// accounts so `accounts_proposed` filtering runs in O(k) without substring scanning.
 #[derive(Debug, Clone)]
 pub(crate) struct ProposedTxEvent {
-    pub json: Arc<TrackedProposedTxJson>,
+    pub json: Arc<TrackedTxJson>,
     pub accounts: Arc<[xrpl_crypto::AccountId]>,
-}
-
-/// Lock-free byte-budgeted JSON payload for validated transaction WebSocket broadcasts.
-///
-/// Tracks approximate retained bytes across the broadcast ring and live subscribers via a shared
-/// `Arc<AtomicUsize>`. Incremented on admission and decremented exactly once when the last
-/// `Arc<TrackedValidatedTxJson>` drops.
-#[derive(Debug)]
-pub(crate) struct TrackedValidatedTxJson {
-    text: String,
-    accounted_bytes: usize,
-    end_pos: u64,
-    retained_bytes: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl TrackedValidatedTxJson {
-    #[must_use]
-    pub(crate) const fn end_pos(&self) -> u64 {
-        self.end_pos
-    }
-}
-
-impl std::ops::Deref for TrackedValidatedTxJson {
-    type Target = str;
-
-    fn deref(&self) -> &Self::Target {
-        &self.text
-    }
-}
-
-impl Drop for TrackedValidatedTxJson {
-    fn drop(&mut self) {
-        self.retained_bytes
-            .fetch_sub(self.accounted_bytes, Ordering::AcqRel);
-    }
 }
 
 /// Pre-formatted validated transaction WebSocket item with pre-extracted affected accounts
@@ -436,7 +404,7 @@ impl Drop for TrackedValidatedTxJson {
 #[derive(Debug, Clone)]
 pub(crate) enum ValidatedTxStreamItem {
     Event {
-        json: Arc<TrackedValidatedTxJson>,
+        json: Arc<TrackedTxJson>,
         accounts: Arc<[xrpl_crypto::AccountId]>,
         books: Arc<[(xrpl_codec::Issue, xrpl_codec::Issue)]>,
     },
@@ -537,6 +505,45 @@ impl WsBroadcastChannels {
         )
     }
 
+    fn reserve_tx_stream_budget(
+        retained_bytes: &Arc<std::sync::atomic::AtomicUsize>,
+        max_bytes: usize,
+        published_bytes: &Arc<std::sync::atomic::AtomicU64>,
+        accounted_bytes: usize,
+    ) -> Option<(usize, u64)> {
+        let mut cur = retained_bytes.load(Ordering::Acquire);
+        let queued_bytes = loop {
+            let next = cur.saturating_add(accounted_bytes);
+            if next > max_bytes {
+                return None;
+            }
+            match retained_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break next,
+                Err(actual) => cur = actual,
+            }
+        };
+        let end_pos = published_bytes
+            .fetch_add(accounted_bytes as u64, Ordering::AcqRel)
+            .saturating_add(accounted_bytes as u64);
+        Some((queued_bytes, end_pos))
+    }
+
+    fn advance_evict_watermark(evict_before: &watch::Sender<u64>, target: u64) {
+        let _ = evict_before.send_if_modified(|min| {
+            if target > *min {
+                *min = target;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
     /// Publishes a proposed (unvalidated) transaction event if doing so stays within
     /// `proposed_tx_max_bytes`. Drops silently on overload (proposed streams are best-effort)
     /// and advances the proactive eviction watermark whenever retained bytes exceed half the cap.
@@ -554,54 +561,32 @@ impl WsBroadcastChannels {
                 .len()
                 .saturating_mul(std::mem::size_of::<xrpl_crypto::AccountId>()),
         );
-        let mut cur = self.proposed_tx_retained_bytes.load(Ordering::Acquire);
-        let queued_bytes = loop {
-            let next = cur.saturating_add(accounted_bytes);
-            if next > self.proposed_tx_max_bytes {
-                let pub_pos = self.proposed_tx_published_bytes.load(Ordering::Acquire);
-                let _ = self.proposed_tx_evict_before.send_if_modified(|min| {
-                    let target = pub_pos.saturating_sub((self.proposed_tx_max_bytes / 2) as u64);
-                    if target > *min {
-                        *min = target;
-                        true
-                    } else {
-                        false
-                    }
-                });
-                return false;
-            }
-            match self.proposed_tx_retained_bytes.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break next,
-                Err(actual) => cur = actual,
-            }
+        let half_budget = self.proposed_tx_max_bytes / 2;
+        let Some((queued_bytes, end_pos)) = Self::reserve_tx_stream_budget(
+            &self.proposed_tx_retained_bytes,
+            self.proposed_tx_max_bytes,
+            &self.proposed_tx_published_bytes,
+            accounted_bytes,
+        ) else {
+            let pub_pos = self.proposed_tx_published_bytes.load(Ordering::Acquire);
+            Self::advance_evict_watermark(
+                &self.proposed_tx_evict_before,
+                pub_pos.saturating_sub(half_budget as u64),
+            );
+            return false;
         };
-        let end_pos = self
-            .proposed_tx_published_bytes
-            .fetch_add(accounted_bytes as u64, Ordering::AcqRel)
-            .saturating_add(accounted_bytes as u64);
-        let json = Arc::new(TrackedProposedTxJson {
+        let json = Arc::new(TrackedTxJson {
             text,
             accounted_bytes,
             end_pos,
             retained_bytes: Arc::clone(&self.proposed_tx_retained_bytes),
         });
         let _ = self.proposed_tx_tx.send(ProposedTxEvent { json, accounts });
-        let half_budget = self.proposed_tx_max_bytes / 2;
         if queued_bytes > half_budget {
-            let target = end_pos.saturating_sub(half_budget as u64);
-            let _ = self.proposed_tx_evict_before.send_if_modified(|min| {
-                if target > *min {
-                    *min = target;
-                    true
-                } else {
-                    false
-                }
-            });
+            Self::advance_evict_watermark(
+                &self.proposed_tx_evict_before,
+                end_pos.saturating_sub(half_budget as u64),
+            );
         }
         true
     }
@@ -627,28 +612,16 @@ impl WsBroadcastChannels {
                     .len()
                     .saturating_mul(std::mem::size_of::<(xrpl_codec::Issue, xrpl_codec::Issue)>()),
             );
-        let mut cur = self.validated_tx_retained_bytes.load(Ordering::Acquire);
-        let queued_bytes = loop {
-            let next = cur.saturating_add(accounted_bytes);
-            if next > self.validated_tx_max_bytes {
-                let _ = self.validated_tx_tx.send(ValidatedTxStreamItem::Gap);
-                return false;
-            }
-            match self.validated_tx_retained_bytes.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break next,
-                Err(actual) => cur = actual,
-            }
+        let Some((queued_bytes, end_pos)) = Self::reserve_tx_stream_budget(
+            &self.validated_tx_retained_bytes,
+            self.validated_tx_max_bytes,
+            &self.validated_tx_published_bytes,
+            accounted_bytes,
+        ) else {
+            let _ = self.validated_tx_tx.send(ValidatedTxStreamItem::Gap);
+            return false;
         };
-        let end_pos = self
-            .validated_tx_published_bytes
-            .fetch_add(accounted_bytes as u64, Ordering::AcqRel)
-            .saturating_add(accounted_bytes as u64);
-        let json = Arc::new(TrackedValidatedTxJson {
+        let json = Arc::new(TrackedTxJson {
             text,
             accounted_bytes,
             end_pos,
@@ -660,15 +633,10 @@ impl WsBroadcastChannels {
             books,
         });
         if queued_bytes >= self.validated_tx_max_bytes / 2 {
-            let threshold = end_pos.saturating_sub((self.validated_tx_max_bytes / 4) as u64);
-            self.validated_tx_evict_before.send_if_modified(|cur| {
-                if threshold > *cur {
-                    *cur = threshold;
-                    true
-                } else {
-                    false
-                }
-            });
+            Self::advance_evict_watermark(
+                &self.validated_tx_evict_before,
+                end_pos.saturating_sub((self.validated_tx_max_bytes / 4) as u64),
+            );
         }
         true
     }
@@ -1495,26 +1463,15 @@ impl ValidatorHandle {
             .await
             .map_err(|_| RpcError::bad_syntax("RPC submit preverify worker panicked"))??;
             let (tx, rx) = oneshot::channel();
-            match self.cmd_tx.try_send(QueuedCommand {
-                enqueued_at: Instant::now(),
-                cmd: NodeCommand::SubmitPreverified {
+            self.try_enqueue_command(
+                &self.cmd_tx,
+                NodeCommand::SubmitPreverified {
                     submit: Box::new(preverified),
                     reply: tx,
                 },
-            }) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    self.rpc_metrics
-                        .rpc_requests_rejected_overload_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Err(RpcError::too_busy(
-                        "Node command queue is saturated; try again shortly.",
-                    ));
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    return Err(RpcError::internal("Validator node is shutting down."));
-                }
-            }
+                "Node command queue is saturated; try again shortly.",
+                || RpcError::internal("Validator node is shutting down."),
+            )?;
             return rx
                 .await
                 .map_err(|_| RpcError::internal("Validator node dropped RPC reply."))?;
@@ -1555,47 +1512,47 @@ impl ValidatorHandle {
         } else {
             &self.cmd_tx
         };
-        match target_tx.try_send(QueuedCommand {
+        self.try_enqueue_command(
+            target_tx,
+            cmd,
+            "Node command queue is saturated; try again shortly.",
+            || RpcError::bad_syntax("validator node has shut down"),
+        )?;
+        rx.await
+            .map_err(|_| RpcError::bad_syntax("validator node dropped RPC reply"))?
+    }
+
+    fn try_enqueue_command(
+        &self,
+        tx: &mpsc::Sender<QueuedCommand>,
+        cmd: NodeCommand,
+        busy_msg: &'static str,
+        closed_err: impl FnOnce() -> RpcError,
+    ) -> Result<(), RpcError> {
+        match tx.try_send(QueuedCommand {
             enqueued_at: Instant::now(),
             cmd,
         }) {
-            Ok(()) => {}
+            Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.rpc_metrics
                     .rpc_requests_rejected_overload_total
                     .fetch_add(1, Ordering::Relaxed);
-                return Err(RpcError::too_busy(
-                    "Node command queue is saturated; try again shortly.",
-                ));
+                Err(RpcError::too_busy(busy_msg))
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                return Err(RpcError::bad_syntax("validator node has shut down"));
-            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(closed_err()),
         }
-        rx.await
-            .map_err(|_| RpcError::bad_syntax("validator node dropped RPC reply"))?
     }
 
     /// Fetches a comprehensive ground-level runtime telemetry snapshot.
     pub async fn telemetry(&self) -> Result<TelemetrySnapshot, RpcError> {
         let (tx, rx) = oneshot::channel();
-        match self.admin_cmd_tx.try_send(QueuedCommand {
-            enqueued_at: Instant::now(),
-            cmd: NodeCommand::Telemetry(tx),
-        }) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.rpc_metrics
-                    .rpc_requests_rejected_overload_total
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(RpcError::too_busy(
-                    "Node admin command queue is saturated; try again shortly.",
-                ));
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                return Err(RpcError::bad_syntax("validator node has shut down"));
-            }
-        }
+        self.try_enqueue_command(
+            &self.admin_cmd_tx,
+            NodeCommand::Telemetry(tx),
+            "Node admin command queue is saturated; try again shortly.",
+            || RpcError::bad_syntax("validator node has shut down"),
+        )?;
         tokio::time::timeout(Duration::from_secs(5), rx)
             .await
             .map_err(|_| RpcError::too_busy("telemetry request timed out; try again shortly."))?

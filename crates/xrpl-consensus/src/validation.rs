@@ -822,24 +822,31 @@ impl ValidationTracker {
         }
 
         const MAX_VALIDATION_BUCKETS: usize = 4_096;
-        if !self.by_seq.contains_key(&seq) && self.by_seq.len() >= MAX_VALIDATION_BUCKETS {
-            // Protect buckets holding current validator tips or multi-validator votes; prefer
-            // evicting the oldest single-validator non-tip bucket.
-            let live_seqs: HashSet<u32> = self.current.values().map(|v| v.ledger_seq).collect();
-            let victim = self
-                .by_seq_last_access
-                .iter()
-                .filter(|&(&s, _)| !live_seqs.contains(&s))
-                .min_by_key(|&(&s, &t)| {
-                    let count = self.by_seq.get(&s).map_or(0, HashMap::len);
-                    (count > 1, t, s)
-                })
-                .map(|(&s, _)| s);
-            if let Some(oldest_seq) = victim {
-                self.by_seq.remove(&oldest_seq);
-                self.by_seq_last_access.remove(&oldest_seq);
+        fn evict_oldest_bucket<K: Copy + Eq + std::hash::Hash + Ord, V>(
+            buckets: &mut HashMap<K, HashMap<[u8; 20], V>>,
+            last_access: &mut HashMap<K, u32>,
+            key: K,
+            live_keys_fn: impl FnOnce() -> HashSet<K>,
+        ) {
+            if !buckets.contains_key(&key) && buckets.len() >= MAX_VALIDATION_BUCKETS {
+                // Protect buckets holding current validator tips or multi-validator votes; prefer
+                // evicting the oldest single-validator non-tip bucket.
+                let live_keys = live_keys_fn();
+                if let Some(victim) = last_access
+                    .iter()
+                    .filter(|&(&k, _)| !live_keys.contains(&k))
+                    .min_by_key(|&(&k, &t)| (buckets.get(&k).map_or(0, HashMap::len) > 1, t, k))
+                    .map(|(&k, _)| k)
+                {
+                    buckets.remove(&victim);
+                    last_access.remove(&victim);
+                }
             }
         }
+
+        evict_oldest_bucket(&mut self.by_seq, &mut self.by_seq_last_access, seq, || {
+            self.current.values().map(|v| v.ledger_seq).collect()
+        });
         let seq_map = self.by_seq.entry(seq).or_default();
         self.by_seq_last_access.insert(seq, now_s);
         seq_map.insert(node_id, val.clone());
@@ -847,25 +854,12 @@ impl ValidationTracker {
         let enforcer = self.seq_enforcers.entry(node_id).or_default();
         let _ = enforcer.try_advance(now_s, seq, self.parms.validation_set_expires_s);
 
-        if !self.by_ledger.contains_key(&ledger_hash)
-            && self.by_ledger.len() >= MAX_VALIDATION_BUCKETS
-        {
-            let live_hashes: HashSet<Hash256> =
-                self.current.values().map(|v| v.ledger_hash).collect();
-            let victim = self
-                .by_ledger_last_access
-                .iter()
-                .filter(|&(&h, _)| !live_hashes.contains(&h))
-                .min_by_key(|&(&h, &t)| {
-                    let count = self.by_ledger.get(&h).map_or(0, HashMap::len);
-                    (count > 1, t, h)
-                })
-                .map(|(&h, _)| h);
-            if let Some(oldest_hash) = victim {
-                self.by_ledger.remove(&oldest_hash);
-                self.by_ledger_last_access.remove(&oldest_hash);
-            }
-        }
+        evict_oldest_bucket(
+            &mut self.by_ledger,
+            &mut self.by_ledger_last_access,
+            ledger_hash,
+            || self.current.values().map(|v| v.ledger_hash).collect(),
+        );
         self.by_ledger
             .entry(ledger_hash)
             .or_default()
