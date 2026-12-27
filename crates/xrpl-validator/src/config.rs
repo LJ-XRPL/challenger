@@ -767,7 +767,11 @@ impl ValidatorConfig {
         }
 
         if cfg.standalone && cfg.validators.is_empty() {
-            cfg.validators.push(cfg.node_public_key);
+            let pk = cfg
+                .validator_keys
+                .as_ref()
+                .map_or(cfg.node_public_key, |vk| vk.public_key);
+            cfg.validators.push(pk);
         }
 
         Ok(cfg)
@@ -834,7 +838,7 @@ impl ValidatorConfig {
 
     /// Parses `xrpld.cfg` INI text using `base_dir` for relative paths.
     pub fn from_ini_str(contents: &str, base_dir: &Path) -> Result<Self, ValidatorError> {
-        let sections = ZeroizingIniSections(parse_ini_sections(contents)?);
+        let sections = parse_ini_sections(contents)?;
 
         if sections.contains_key("validation_seed") && sections.contains_key("validator_token") {
             return Err(ValidatorError::Config(
@@ -993,7 +997,18 @@ impl ValidatorConfig {
             None
         };
 
-        let (node_public_key, node_private_key) = if let Some(vk) = &validator_keys {
+        let (node_public_key, node_private_key) = if let Some(lines) = sections.get("node_seed") {
+            let (pk, sk) = parse_node_seed(lines)?;
+            if validator_keys
+                .as_ref()
+                .is_some_and(|vk| vk.public_key == pk)
+            {
+                return Err(ValidatorError::Config(
+                    "[node_seed] must not reuse the validator signing key".to_owned(),
+                ));
+            }
+            (pk, sk)
+        } else if let Some(vk) = &validator_keys {
             (vk.public_key, vk.private_key.clone())
         } else {
             Seed::random().derive_node_keypair(KeyType::Secp256k1)?
@@ -1350,20 +1365,18 @@ impl std::ops::Deref for ZeroizingIniSections {
 
 impl Drop for ZeroizingIniSections {
     fn drop(&mut self) {
-        for key in ["validation_seed", "validator_token"] {
-            if let Some(lines) = self.0.get_mut(key) {
-                for line in lines.iter_mut() {
-                    drop(Zeroizing::new(std::mem::take(line)));
-                }
+        for lines in self.0.values_mut() {
+            for line in lines.iter_mut() {
+                drop(Zeroizing::new(std::mem::take(line)));
             }
         }
     }
 }
 
-fn parse_ini_sections(contents: &str) -> Result<BTreeMap<String, Vec<String>>, ValidatorError> {
+fn parse_ini_sections(contents: &str) -> Result<ZeroizingIniSections, ValidatorError> {
     let step1 = Zeroizing::new(contents.replace("\r\n", "\n"));
     let normalized = Zeroizing::new(step1.replace('\r', "\n"));
-    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut map = ZeroizingIniSections(BTreeMap::new());
     let mut current_section: Option<String> = None;
 
     for (idx, raw_line) in normalized.split('\n').enumerate() {
@@ -1375,17 +1388,17 @@ fn parse_ini_sections(contents: &str) -> Result<BTreeMap<String, Vec<String>>, V
             let sec = line[1..line.len() - 1].trim();
             if sec.is_empty() || sec.contains('[') || sec.contains(']') {
                 return Err(ValidatorError::Config(format!(
-                    "line {}: malformed section header `{line}`",
+                    "line {}: malformed section header",
                     idx + 1
                 )));
             }
             current_section = Some(sec.to_owned());
-            map.entry(sec.to_owned()).or_default();
+            map.0.entry(sec.to_owned()).or_default();
         } else if let Some(sec) = &current_section {
-            map.entry(sec.clone()).or_default().push(line.to_owned());
+            map.0.entry(sec.clone()).or_default().push(line.to_owned());
         } else {
             return Err(ValidatorError::Config(format!(
-                "line {}: content outside any [section]: `{line}`",
+                "line {}: content outside any [section]",
                 idx + 1
             )));
         }
@@ -1662,6 +1675,21 @@ fn parse_transport_mode(val: &str, field: &str) -> Result<TransportMode, Validat
             "invalid peer TLS transport mode `{val}` for {field} (expected plain, tls, auto, or boolean)"
         ))
     })
+}
+
+fn parse_node_seed(lines: &[String]) -> Result<(NodePublicKey, NodePrivateKey), ValidatorError> {
+    let raw = parse_single_line("node_seed", lines)?.trim();
+    if raw.is_empty() {
+        return Err(ValidatorError::Config(
+            "[node_seed] cannot be empty".to_owned(),
+        ));
+    }
+    // Require strict Base58Check XRPL seed (`s...`) matching `rippled`'s `[node_seed]`
+    // so typos never silently derive a weak passphrase key. Never echo `raw` in errors.
+    let seed = Seed::from_base58(raw).map_err(|_| {
+        ValidatorError::Config("invalid Base58Check [node_seed] (expected s...)".to_owned())
+    })?;
+    Ok(seed.derive_node_keypair(KeyType::Secp256k1)?)
 }
 
 fn parse_validation_seed(lines: &[String]) -> Result<ValidatorKeysConfig, ValidatorError> {
@@ -3077,5 +3105,58 @@ protocol = ws
                 "expected invalid domain `{bad_domain}` to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn parses_node_seed_deterministically_and_rejects_invalid_without_leaking() {
+        let seed_a = Seed::from_passphrase("persistent-hub-node-seed-a");
+        let seed_a_b58 = seed_a.to_base58();
+        let (expected_pk, _) = seed_a.derive_node_keypair(KeyType::Secp256k1).unwrap();
+
+        let ini = format!("[node_seed]\n{}\n", seed_a_b58.as_str());
+        let cfg1 = ValidatorConfig::from_ini_str(&ini, Path::new(".")).unwrap();
+        let cfg2 = ValidatorConfig::from_ini_str(&ini, Path::new(".")).unwrap();
+        assert_eq!(cfg1.node_public_key, expected_pk);
+        assert_eq!(cfg2.node_public_key, expected_pk);
+        assert!(cfg1.validator_keys.is_none());
+
+        // [node_seed] takes precedence over [validation_seed] for overlay node identity.
+        let val_seed = Seed::from_passphrase("separate-validator-key");
+        let (val_pk, _) = val_seed.derive_node_keypair(KeyType::Secp256k1).unwrap();
+        let both = format!(
+            "[node_seed]\n{}\n[validation_seed]\n{}\n",
+            seed_a_b58.as_str(),
+            val_seed.to_base58().as_str()
+        );
+        let cfg_both = ValidatorConfig::from_ini_str(&both, Path::new(".")).unwrap();
+        assert_eq!(cfg_both.node_public_key, expected_pk);
+        assert_eq!(cfg_both.validator_keys.as_ref().unwrap().public_key, val_pk);
+        assert_ne!(cfg_both.node_public_key, val_pk);
+
+        // Reusing the same seed for both [node_seed] and [validation_seed] must be rejected.
+        let reused = format!(
+            "[node_seed]\n{}\n[validation_seed]\n{}\n",
+            seed_a_b58.as_str(),
+            seed_a_b58.as_str()
+        );
+        assert!(ValidatorConfig::from_ini_str(&reused, Path::new(".")).is_err());
+
+        // Invalid seed or content outside a section must be rejected without echoing the secret.
+        let secret_typo = "sNotAValidBase58SeedSecret12345";
+        let err =
+            ValidatorConfig::from_ini_str(&format!("[node_seed]\n{secret_typo}\n"), Path::new("."))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            !err.contains(secret_typo),
+            "error message must not echo [node_seed]: {err}"
+        );
+        let stray_err = ValidatorConfig::from_ini_str(secret_typo, Path::new("."))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !stray_err.contains(secret_typo),
+            "stray INI line error must not echo secret: {stray_err}"
+        );
     }
 }
