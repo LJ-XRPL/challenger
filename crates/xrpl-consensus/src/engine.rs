@@ -204,6 +204,8 @@ struct RoundState {
     position: Proposal,
     disputes: BTreeMap<Hash256, DisputedTx>,
     compares: BTreeSet<Hash256>,
+    /// Persistent per-proposer count of non-`in_ours` disputes introduced in this round.
+    disputes_added_by_peer: BTreeMap<[u8; 20], usize>,
     round_time: ConsensusTimer,
     state: ConsensusState,
     consensus_fail: bool,
@@ -1070,17 +1072,61 @@ impl ConsensusEngine {
                         recent.push_back(peer_pos.clone());
                     }
                 } else {
+                    // Deduplicate non-initial positive-close-time updates per (peer, prev_ledger)
+                    // while preserving initial (`propose_seq == 0`) close-time samples needed by
+                    // `median_close_offset` playback.
+                    recent.retain(|p| {
+                        !(p.proposal.close_time > 0
+                            && p.proposal.prev_ledger == peer_pos.proposal.prev_ledger
+                            && !p.proposal.is_initial())
+                    });
                     let pos_count = recent.iter().filter(|p| p.proposal.close_time > 0).count();
                     if pos_count >= MAX_POSITIVE_CLOSE_TIME_PROPOSALS_PER_PEER {
+                        let incoming_class = zero_class(&peer_pos);
                         let incoming_key = pos_recency_key(&peer_pos);
-                        if let Some((min_idx, min_key)) = recent
+                        if incoming_class == 3 {
+                            if let Some((min_idx, min_key)) = recent
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, p)| p.proposal.close_time > 0 && zero_class(p) == 3)
+                                .map(|(idx, p)| (idx, pos_recency_key(p)))
+                                .min_by_key(|&(_, key)| key)
+                            {
+                                if incoming_key > min_key {
+                                    recent.remove(min_idx);
+                                    recent.push_back(peer_pos.clone());
+                                }
+                            }
+                        } else if let Some((evict_idx, _, _)) = recent
                             .iter()
                             .enumerate()
-                            .filter(|(_, p)| p.proposal.close_time > 0)
+                            .filter_map(|(idx, p)| {
+                                if p.proposal.close_time == 0 {
+                                    return None;
+                                }
+                                let class = zero_class(p);
+                                (class > incoming_class)
+                                    .then(|| (idx, std::cmp::Reverse(class), pos_recency_key(p)))
+                            })
+                            .min_by_key(|&(_, rev_class, key)| (rev_class, key))
+                        {
+                            recent.remove(evict_idx);
+                            recent.push_back(peer_pos.clone());
+                        } else if let Some((min_idx, min_key)) = recent
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, p)| {
+                                p.proposal.close_time > 0 && zero_class(p) == incoming_class
+                            })
                             .map(|(idx, p)| (idx, pos_recency_key(p)))
                             .min_by_key(|&(_, key)| key)
                         {
-                            if incoming_key > min_key {
+                            let beats = if incoming_class == 2 {
+                                incoming_key >= min_key
+                            } else {
+                                incoming_key > min_key
+                            };
+                            if beats {
                                 recent.remove(min_idx);
                                 recent.push_back(peer_pos.clone());
                             }
@@ -1277,8 +1323,14 @@ impl ConsensusEngine {
             return actions;
         }
 
+        let val_is_full = val.is_full;
+        let val_node_id = val.node_id;
         actions.push(ConsensusAction::RelayValidation(val));
-        if !self.validation_tracker.has_ledger(&ledger_hash) {
+        if val_is_full
+            && self.validation_tracker.is_effective_trusted(&val_node_id)
+            && !self.conflicts_with_validated(ledger_hash, ledger_seq)
+            && !self.validation_tracker.has_ledger(&ledger_hash)
+        {
             actions.push(ConsensusAction::AcquireLedger {
                 ledger_hash,
                 ledger_seq: Some(ledger_seq),
@@ -2122,6 +2174,7 @@ impl ConsensusEngine {
             position: position.clone(),
             disputes: BTreeMap::new(),
             compares: BTreeSet::new(),
+            disputes_added_by_peer: BTreeMap::new(),
             round_time,
             state: ConsensusState::No,
             consensus_fail: false,
@@ -2142,10 +2195,10 @@ impl ConsensusEngine {
 
         let mut missing_sets = BTreeSet::new();
         let mut peer_sets = Vec::new();
-        for pp in self.curr_peer_positions.values() {
+        for (&node_id, pp) in &self.curr_peer_positions {
             let pos = pp.proposal.position;
             if let Some(set) = self.acquired.get(&pos).cloned() {
-                peer_sets.push(set);
+                peer_sets.push((node_id, set));
             } else if !pos.is_zero() && self.requested_tx_sets.insert(pos) {
                 missing_sets.insert(pos);
             }
@@ -2153,8 +2206,8 @@ impl ConsensusEngine {
         for pos in missing_sets {
             actions.push(ConsensusAction::AcquireTxSet(pos));
         }
-        for set in peer_sets {
-            self.create_disputes(&set, actions);
+        for (node_id, set) in peer_sets {
+            self.create_disputes(node_id, &set, actions);
         }
     }
 
@@ -2574,24 +2627,55 @@ impl ConsensusEngine {
         }
     }
 
-    fn create_disputes(&mut self, other: &TxSet, actions: &mut Vec<ConsensusAction>) {
+    fn create_disputes(
+        &mut self,
+        proposer_id: [u8; 20],
+        other: &TxSet,
+        actions: &mut Vec<ConsensusAction>,
+    ) {
+        let max_disputes = if self.parms().is_subsecond() {
+            16_384
+        } else {
+            MAX_DISPUTES_PER_ROUND
+        };
+        // Persistent per-validator budget across the entire round (non-resetting across retries or
+        // position changes) so a single Byzantine validator can use at most 25% of `round.disputes`
+        // for external (`!in_ours`) transactions, always leaving headroom for honest TxSets.
+        let per_validator_ext_cap = (max_disputes / 4).max(1);
+
         let Some(round) = self.phase_state.round_mut() else {
             return;
         };
-        if !round.compares.insert(other.id()) {
+        if round.compares.contains(&other.id()) {
             return;
         }
         if round.txns.id() == other.id() {
+            round.compares.insert(other.id());
             return;
         }
 
         let Ok(differences) = round.txns.compare(other) else {
+            round.compares.insert(other.id());
             return;
         };
+
+        let mut peer_used = *round.disputes_added_by_peer.get(&proposer_id).unwrap_or(&0);
+        let mut peer_capped = false;
+        let mut cap_hit = false;
 
         for (tx_id, in_ours) in differences {
             if round.disputes.contains_key(&tx_id) {
                 continue;
+            }
+            // Always allow `in_ours` disputes (bounded by our own set) so honest nodes can drop an
+            // extra transaction they hold; enforce per-validator cap on external (`!in_ours`) txs.
+            if !in_ours && peer_used >= per_validator_ext_cap {
+                peer_capped = true;
+                continue;
+            }
+            if round.disputes.len() >= max_disputes {
+                cap_hit = true;
+                break;
             }
             let raw_opt = if in_ours {
                 round.txns.get(&tx_id).map(|s| s.to_vec())
@@ -2603,18 +2687,28 @@ impl ConsensusEngine {
             };
 
             let mut dispute = DisputedTx::new(tx_id, raw_tx.clone(), in_ours);
+            let mut changed = false;
             for (&node_id, peer_pos) in &self.curr_peer_positions {
                 if let Some(peer_set) = self.acquired.get(&peer_pos.proposal.position) {
                     if dispute.set_vote(node_id, peer_set.exists(&tx_id)) {
-                        self.peer_unchanged_counter = 0;
+                        changed = true;
                     }
                 }
             }
-            if round.disputes.len() >= MAX_DISPUTES_PER_ROUND {
-                break;
+            if changed {
+                self.peer_unchanged_counter = 0;
             }
             actions.push(ConsensusAction::ShareDisputedTx { tx_id, raw_tx });
             round.disputes.insert(tx_id, dispute);
+            if !in_ours {
+                peer_used += 1;
+            }
+        }
+        round.disputes_added_by_peer.insert(proposer_id, peer_used);
+        // Mark `other.id()` compared unless the global cap was hit (not merely one proposer's cap)
+        // so a single capped proposer cannot trigger repeated O(N) compare() loops on retries.
+        if !cap_hit || peer_capped {
+            round.compares.insert(other.id());
         }
     }
 
@@ -2629,7 +2723,7 @@ impl ConsensusEngine {
             .round()
             .is_some_and(|r| !r.compares.contains(&other.id()));
         if needs_create {
-            self.create_disputes(other, actions);
+            self.create_disputes(node_id, other, actions);
         }
 
         let Some(round) = self.phase_state.round_mut() else {

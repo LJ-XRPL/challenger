@@ -814,6 +814,8 @@ impl ValidatorNode {
             overlay_rx_counts: seeded_overlay_counters(),
             overlay_tx_counts: seeded_overlay_counters(),
             event_loop_max_stall_ms: 0,
+            compaction_window_max_stall_ms: 0,
+            compaction_consecutive_deferrals: 0,
             event_loop_stalls: BTreeMap::new(),
             last_close_ledger_ms: 0,
             wrong_ledger_switches_total: 0,
@@ -1082,6 +1084,8 @@ pub(crate) struct NodeRuntime {
     overlay_rx_counts: BTreeMap<String, u64>,
     overlay_tx_counts: BTreeMap<String, u64>,
     event_loop_max_stall_ms: u64,
+    compaction_window_max_stall_ms: u64,
+    compaction_consecutive_deferrals: u8,
     event_loop_stalls: BTreeMap<String, u64>,
     last_close_ledger_ms: u64,
     wrong_ledger_switches_total: u64,
@@ -1702,6 +1706,9 @@ impl NodeRuntime {
         if elapsed_ms > self.event_loop_max_stall_ms {
             self.event_loop_max_stall_ms = elapsed_ms;
         }
+        if elapsed_ms > self.compaction_window_max_stall_ms {
+            self.compaction_window_max_stall_ms = elapsed_ms;
+        }
         if elapsed_ms >= 50 {
             *self
                 .event_loop_stalls
@@ -1999,12 +2006,23 @@ impl NodeRuntime {
         {
             let (lcl_seq, _) = self.ledger_mgr.lcl();
             let (pending_ledgers, pending_tx_sets) = self.sync.pending_counts();
-            if !self.decider.should_defer_compaction(
-                matches!(self.engine.phase(), ConsensusPhase::Establish),
-                256 - (lcl_seq % 256),
-                self.event_loop_max_stall_ms,
-                pending_ledgers + pending_tx_sets,
-            ) {
+            // Use the per-window stall max (resetting each check) and cap consecutive deferrals
+            // at 3 so a single historical event-loop stall can never permanently disable compaction.
+            let window_stall_ms = std::mem::take(&mut self.compaction_window_max_stall_ms);
+            let defer = self.compaction_consecutive_deferrals < 3
+                && self.decider.should_defer_compaction(
+                    matches!(self.engine.phase(), ConsensusPhase::Establish),
+                    256 - (lcl_seq % 256),
+                    window_stall_ms,
+                    pending_ledgers + pending_tx_sets,
+                );
+            if defer {
+                self.compaction_consecutive_deferrals =
+                    self.compaction_consecutive_deferrals.saturating_add(1);
+                self.last_compaction_check = Instant::now();
+                self.compaction_check_interval = Duration::from_secs(10);
+            } else {
+                self.compaction_consecutive_deferrals = 0;
                 self.last_compaction_check = Instant::now();
                 self.compaction_check_interval = next_compaction_check_interval(
                     self.cfg.resolved_node_db_path.to_string_lossy().as_bytes(),
@@ -5828,6 +5846,8 @@ mod tests {
             overlay_rx_counts: seeded_overlay_counters(),
             overlay_tx_counts: seeded_overlay_counters(),
             event_loop_max_stall_ms: 0,
+            compaction_window_max_stall_ms: 0,
+            compaction_consecutive_deferrals: 0,
             event_loop_stalls: BTreeMap::new(),
             last_close_ledger_ms: 0,
             wrong_ledger_switches_total: 0,

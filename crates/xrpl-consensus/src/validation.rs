@@ -514,6 +514,8 @@ pub struct ValidationTracker {
     by_ledger_last_access: HashMap<Hash256, u32>,
     by_seq: HashMap<u32, HashMap<[u8; 20], SignedValidation>>,
     by_seq_last_access: HashMap<u32, u32>,
+    /// Per-validator `(signing_time_s, accepted_count)` rate cap in sub-second mode.
+    per_sec_counts: HashMap<[u8; 20], (u32, u32)>,
     seq_enforcers: HashMap<[u8; 20], SeqEnforcer>,
     local_seq_enforcer: SeqEnforcer,
     trie: LedgerTrie,
@@ -540,6 +542,7 @@ impl ValidationTracker {
             by_ledger_last_access: HashMap::new(),
             by_seq: HashMap::new(),
             by_seq_last_access: HashMap::new(),
+            per_sec_counts: HashMap::new(),
             seq_enforcers: HashMap::new(),
             local_seq_enforcer: SeqEnforcer::default(),
             trie: LedgerTrie::new(),
@@ -801,6 +804,42 @@ impl ValidationTracker {
             return status;
         }
 
+        // In sub-second mode where signing_time can repeat within the same second, enforce a
+        // per-validator per-local-second validation cap (keyed on local `now_s`, not sender-
+        // controlled `signing_time`) so a compromised UNL key cannot flood by_seq/by_ledger.
+        if self.parms.allow_subsecond_validation_signing_time {
+            let min_close_ms = self.parms.ledger_min_close_ms.max(100);
+            let max_per_sec = ((1_000 / min_close_ms) as u32).saturating_add(4).max(6);
+            let entry = self.per_sec_counts.entry(node_id).or_insert((now_s, 0));
+            if entry.0 == now_s {
+                if entry.1 >= max_per_sec {
+                    return ValStatus::Stale;
+                }
+                entry.1 = entry.1.saturating_add(1);
+            } else {
+                *entry = (now_s, 1);
+            }
+        }
+
+        const MAX_VALIDATION_BUCKETS: usize = 4_096;
+        if !self.by_seq.contains_key(&seq) && self.by_seq.len() >= MAX_VALIDATION_BUCKETS {
+            // Protect buckets holding current validator tips or multi-validator votes; prefer
+            // evicting the oldest single-validator non-tip bucket.
+            let live_seqs: HashSet<u32> = self.current.values().map(|v| v.ledger_seq).collect();
+            let victim = self
+                .by_seq_last_access
+                .iter()
+                .filter(|&(&s, _)| !live_seqs.contains(&s))
+                .min_by_key(|&(&s, &t)| {
+                    let count = self.by_seq.get(&s).map_or(0, HashMap::len);
+                    (count > 1, t, s)
+                })
+                .map(|(&s, _)| s);
+            if let Some(oldest_seq) = victim {
+                self.by_seq.remove(&oldest_seq);
+                self.by_seq_last_access.remove(&oldest_seq);
+            }
+        }
         let seq_map = self.by_seq.entry(seq).or_default();
         self.by_seq_last_access.insert(seq, now_s);
         seq_map.insert(node_id, val.clone());
@@ -808,6 +847,25 @@ impl ValidationTracker {
         let enforcer = self.seq_enforcers.entry(node_id).or_default();
         let _ = enforcer.try_advance(now_s, seq, self.parms.validation_set_expires_s);
 
+        if !self.by_ledger.contains_key(&ledger_hash)
+            && self.by_ledger.len() >= MAX_VALIDATION_BUCKETS
+        {
+            let live_hashes: HashSet<Hash256> =
+                self.current.values().map(|v| v.ledger_hash).collect();
+            let victim = self
+                .by_ledger_last_access
+                .iter()
+                .filter(|&(&h, _)| !live_hashes.contains(&h))
+                .min_by_key(|&(&h, &t)| {
+                    let count = self.by_ledger.get(&h).map_or(0, HashMap::len);
+                    (count > 1, t, h)
+                })
+                .map(|(&h, _)| h);
+            if let Some(oldest_hash) = victim {
+                self.by_ledger.remove(&oldest_hash);
+                self.by_ledger_last_access.remove(&oldest_hash);
+            }
+        }
         self.by_ledger
             .entry(ledger_hash)
             .or_default()
@@ -961,6 +1019,10 @@ impl ValidationTracker {
             .retain(|node_id, _| self.current.contains_key(node_id));
         self.seq_enforcers.retain(|node_id, _| {
             self.current.contains_key(node_id) || self.trusted_unl.contains_key(node_id)
+        });
+        self.per_sec_counts.retain(|node_id, (ts, _)| {
+            now_s.saturating_sub(*ts) <= ttl
+                && (self.current.contains_key(node_id) || self.trusted_unl.contains_key(node_id))
         });
     }
 
