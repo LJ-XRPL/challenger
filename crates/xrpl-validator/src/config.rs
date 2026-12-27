@@ -681,6 +681,15 @@ pub struct ValidatorConfig {
     /// When `true`, disables outbound peer discovery / endpoint gossip advertisement and restricts
     /// inbound peers to `[ips_fixed]` IPs.
     pub peer_private: bool,
+    /// Optional public operator domain (`[server_domain]`) advertised in `Server-Domain`
+    /// handshakes and `GET /crawl`.
+    pub server_domain: Option<String>,
+    /// Whether `GET /crawl` is enabled on the peer port (`[crawl]`, default `true`).
+    pub crawl_enabled: bool,
+    /// Whether `GET /crawl` includes the `overlay` section (default `true`).
+    pub crawl_overlay: bool,
+    /// Whether `GET /crawl` includes the `server` section (default `true`).
+    pub crawl_server: bool,
     /// Optional configured validator keys (`[validation_seed]` or `[validator_token]`).
     pub validator_keys: Option<ValidatorKeysConfig>,
     /// Ephemeral or derived Secp256k1 overlay node identity keypair.
@@ -788,6 +797,10 @@ impl ValidatorConfig {
             peers_max: 64,
             peers_max_inbound: None,
             peer_private: false,
+            server_domain: None,
+            crawl_enabled: true,
+            crawl_overlay: true,
+            crawl_server: true,
             validator_keys: Some(ValidatorKeysConfig {
                 public_key: node_public_key,
                 private_key: node_private_key.clone(),
@@ -914,6 +927,25 @@ impl ValidatorConfig {
         } else {
             false
         };
+
+        let server_domain = if let Some(lines) = sections.get("server_domain") {
+            let val = parse_single_line("server_domain", lines)?.trim();
+            if !is_valid_server_domain(val) {
+                return Err(ValidatorError::Config(format!(
+                    "invalid [server_domain] `{val}`"
+                )));
+            }
+            Some(val.to_owned())
+        } else {
+            None
+        };
+
+        let (crawl_enabled, crawl_overlay, crawl_server) =
+            if let Some(lines) = sections.get("crawl") {
+                parse_crawl_section(lines)?
+            } else {
+                (true, true, true)
+            };
 
         let peer_addr =
             peer_addr.unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
@@ -1140,6 +1172,10 @@ impl ValidatorConfig {
             peers_max,
             peers_max_inbound,
             peer_private,
+            server_domain,
+            crawl_enabled,
+            crawl_overlay,
+            crawl_server,
             validator_keys,
             node_public_key,
             node_private_key,
@@ -1352,6 +1388,70 @@ fn parse_ini_sections(contents: &str) -> Result<BTreeMap<String, Vec<String>>, V
     }
 
     Ok(map)
+}
+
+fn is_valid_server_domain(domain: &str) -> bool {
+    // Match `rippled`'s `isProperlyFormedDomain` (`StringUtilities.cpp:145-169`):
+    // length 4..=128, dot-separated labels of 1..=63 ASCII alnum/hyphen chars,
+    // no leading/trailing hyphen, at least 2 labels, alphabetic TLD of >= 2 chars.
+    if !(4..=128).contains(&domain.len()) || !domain.is_ascii() {
+        return false;
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+    }
+    let tld = labels[labels.len() - 1];
+    tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+fn parse_crawl_section(lines: &[String]) -> Result<(bool, bool, bool), ValidatorError> {
+    if lines.is_empty() {
+        return Ok((true, true, true));
+    }
+    if lines.len() == 1 && !lines[0].contains('=') {
+        let enabled = parse_bool_flag(&lines[0], "crawl")?;
+        return Ok((enabled, enabled, enabled));
+    }
+    let mut overlay = true;
+    let mut server = true;
+    for line in lines {
+        let (k, v) = line.split_once('=').ok_or_else(|| {
+            ValidatorError::Config(format!("invalid [crawl] entry `{line}` (expected key=0|1)"))
+        })?;
+        let key = k.trim();
+        let val = parse_bool_flag(v.trim(), "crawl")?;
+        match key {
+            "overlay" => overlay = val,
+            "server" => server = val,
+            "unl" => {}
+            "counts" if !val => {}
+            "counts" => {
+                return Err(ValidatorError::Config(
+                    "[crawl] counts=1 is not supported".to_owned(),
+                ));
+            }
+            other => {
+                return Err(ValidatorError::Config(format!(
+                    "unknown [crawl] option `{other}`"
+                )));
+            }
+        }
+    }
+    let enabled = overlay || server;
+    Ok((enabled, overlay, server))
 }
 
 fn parse_single_line<'a>(section: &str, lines: &'a [String]) -> Result<&'a str, ValidatorError> {
@@ -2928,5 +3028,42 @@ protocol = ws
             ValidatorConfig::from_ini_str(same_addr_different_nonempty_admin, Path::new("."))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn parses_server_domain_and_crawl_sections() {
+        let cfg = ValidatorConfig::from_ini_str(
+            "[server_domain]\nhub.challenger.sh\n[crawl]\n0\n",
+            Path::new("."),
+        )
+        .unwrap();
+        assert_eq!(cfg.server_domain.as_deref(), Some("hub.challenger.sh"));
+        assert!(!cfg.crawl_enabled);
+        assert!(!cfg.crawl_overlay);
+        assert!(!cfg.crawl_server);
+
+        let partial =
+            ValidatorConfig::from_ini_str("[crawl]\noverlay=0\nserver=1\n", Path::new("."))
+                .unwrap();
+        assert!(partial.crawl_enabled);
+        assert!(!partial.crawl_overlay);
+        assert!(partial.crawl_server);
+
+        assert!(ValidatorConfig::from_ini_str("[crawl]\ncounts=1\n", Path::new(".")).is_err());
+        assert!(ValidatorConfig::from_ini_str("[crawl]\nunknown=1\n", Path::new(".")).is_err());
+        for bad_domain in [
+            "a.b",
+            "localhost",
+            "-bad.example.com",
+            "bad-.example.com",
+            "127.0.0.1",
+            "hub.challenger.sh/path",
+        ] {
+            let ini = format!("[server_domain]\n{bad_domain}\n");
+            assert!(
+                ValidatorConfig::from_ini_str(&ini, Path::new(".")).is_err(),
+                "expected invalid domain `{bad_domain}` to be rejected"
+            );
+        }
     }
 }

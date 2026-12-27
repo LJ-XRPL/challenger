@@ -1894,6 +1894,8 @@ impl BulkWriteSender {
 pub(crate) struct PeerHandle {
     info: Arc<RwLock<PeerInfo>>,
     direction: PeerDirection,
+    crawl_public: bool,
+    connected_at: Instant,
     priority_write_tx: mpsc::Sender<Bytes>,
     bulk_write_tx: BulkWriteSender,
     tx_batch_tx: mpsc::Sender<OutboundTxFrame>,
@@ -1908,6 +1910,14 @@ impl PeerHandle {
 
     pub(crate) fn direction(&self) -> PeerDirection {
         self.direction
+    }
+
+    pub(crate) fn crawl_public(&self) -> bool {
+        self.crawl_public
+    }
+
+    pub(crate) fn uptime_secs(&self) -> u64 {
+        self.connected_at.elapsed().as_secs()
     }
 
     pub(crate) fn latency(&self) -> Option<Duration> {
@@ -2614,6 +2624,8 @@ where
     let handle = PeerHandle {
         info: Arc::clone(&info),
         direction: args.direction,
+        crawl_public: args.handshake.crawl_public,
+        connected_at: Instant::now(),
         priority_write_tx: priority_write_tx.clone(),
         bulk_write_tx: bulk_write_tx.clone(),
         tx_batch_tx,
@@ -7830,6 +7842,8 @@ mod tests {
                 PeerHandle {
                     info: Arc::clone(&info),
                     direction: PeerDirection::Outbound,
+                    crawl_public: false,
+                    connected_at: Instant::now(),
                     priority_write_tx: pw_tx,
                     bulk_write_tx: bw_tx,
                     tx_batch_tx: tb_tx,
@@ -8609,6 +8623,8 @@ mod tests {
                 let handle = PeerHandle {
                     info: test_peer_info(PeerId(id), pk),
                     direction: PeerDirection::Outbound,
+                    crawl_public: false,
+                    connected_at: Instant::now(),
                     priority_write_tx: pw_tx,
                     bulk_write_tx: bw_tx,
                     tx_batch_tx: tb_tx,

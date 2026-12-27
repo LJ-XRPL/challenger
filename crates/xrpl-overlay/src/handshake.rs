@@ -407,6 +407,10 @@ pub struct HandshakeConfig {
     pub instance_cookie: u64,
     /// Whether to advertise and negotiate `txrr2=1` in `X-Protocol-Ctl` (default `true`).
     pub txrr2_enabled: bool,
+    /// Whether to advertise `Crawl: public` (`true`) or `Crawl: private` (`false`, when `peer_private` is set).
+    pub crawl_public: bool,
+    /// Optional configured `[server_domain]` advertised in the `Server-Domain` handshake header.
+    pub server_domain: Option<String>,
 }
 
 impl HandshakeConfig {
@@ -427,6 +431,8 @@ impl HandshakeConfig {
             max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
             instance_cookie: 1,
             txrr2_enabled: true,
+            crawl_public: true,
+            server_domain: None,
         }
     }
 }
@@ -456,6 +462,8 @@ pub struct PeerHandshakeInfo {
     pub txrr2_enabled: bool,
     /// Whether both peers negotiated `txzstd=1` (zstd-compressed `TMTransactions` field 2).
     pub txzstd_enabled: bool,
+    /// Whether the peer explicitly advertised `Crawl: public` in its handshake headers.
+    pub crawl_public: bool,
 }
 
 /// Parses an `X-Protocol-Ctl` header value and returns `true` if `txrr2=1` is advertised.
@@ -596,12 +604,41 @@ where
     Ok(HandshakeOutcome { peer, leftover })
 }
 
-pub(crate) async fn read_inbound_handshake_request<S>(
+/// Parsed inbound HTTP request on the peer port: either a peer `Upgrade` handshake
+/// or a read-only `GET /crawl` topology inspection request.
+pub(crate) enum InboundRequest {
+    Upgrade {
+        negotiated: ProtocolVersion,
+        outcome: Box<HandshakeOutcome>,
+    },
+    Crawl,
+}
+
+/// Returns `true` if `request_line` is a strict `GET /crawl HTTP/1.1` or `GET /crawl HTTP/1.0`
+/// request line separated by single ASCII spaces (GET-only hardening vs `xrpld`).
+pub(crate) fn is_crawl_request_line(request_line: &str) -> bool {
+    matches!(request_line, "GET /crawl HTTP/1.1" | "GET /crawl HTTP/1.0")
+}
+
+/// Reads an HTTP request head from `stream` and returns `true` if it is a `GET /crawl` request.
+pub(crate) async fn peek_is_crawl_request<S>(
+    stream: &mut S,
+    max_header_bytes: usize,
+) -> Result<bool, OverlayError>
+where
+    S: AsyncRead + Unpin,
+{
+    let (head_bytes, _leftover) = read_http_head(stream, max_header_bytes).await?;
+    let (request_line, _headers) = parse_http_head(&head_bytes)?;
+    Ok(is_crawl_request_line(&request_line))
+}
+
+pub(crate) async fn read_inbound_request<S>(
     stream: &mut S,
     local_addr: SocketAddr,
     peer_addr: SocketAddr,
     config: &HandshakeConfig,
-) -> Result<(ProtocolVersion, HandshakeOutcome), OverlayError>
+) -> Result<InboundRequest, OverlayError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -616,6 +653,10 @@ where
             return Err(e);
         }
     };
+
+    if is_crawl_request_line(&request_line) {
+        return Ok(InboundRequest::Crawl);
+    }
 
     let result: Result<(ProtocolVersion, PeerHandshakeInfo), OverlayError> = (|| {
         verify_request_line(&request_line)?;
@@ -645,7 +686,57 @@ where
         }
     };
 
-    Ok((negotiated, HandshakeOutcome { peer, leftover }))
+    Ok(InboundRequest::Upgrade {
+        negotiated,
+        outcome: Box::new(HandshakeOutcome { peer, leftover }),
+    })
+}
+
+pub(crate) async fn read_inbound_handshake_request<S>(
+    stream: &mut S,
+    local_addr: SocketAddr,
+    peer_addr: SocketAddr,
+    config: &HandshakeConfig,
+) -> Result<(ProtocolVersion, HandshakeOutcome), OverlayError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    match read_inbound_request(stream, local_addr, peer_addr, config).await? {
+        InboundRequest::Upgrade {
+            negotiated,
+            outcome,
+        } => Ok((negotiated, *outcome)),
+        InboundRequest::Crawl => {
+            let err =
+                OverlayError::Handshake("unexpected /crawl request during upgrade".to_owned());
+            let _ = write_error_response(stream, 400, "Bad Request", &err.to_string()).await;
+            Err(err)
+        }
+    }
+}
+
+/// Writes an HTTP/1.1 response for a `GET /crawl` request and closes the connection.
+pub(crate) async fn write_crawl_response<S>(
+    stream: &mut S,
+    status_line: &str,
+    json_body: Option<&str>,
+) -> Result<(), OverlayError>
+where
+    S: AsyncWrite + Unpin,
+{
+    let resp = match json_body {
+        Some(body) => format!(
+            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        ),
+        None => format!(
+            "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    };
+    stream.write_all(resp.as_bytes()).await?;
+    stream.flush().await?;
+    Ok(())
 }
 
 pub(crate) async fn write_inbound_upgrade_response<S>(
@@ -778,7 +869,11 @@ fn format_upgrade_request(
     out.push_str(&format!("Upgrade: {upgrade_list}\r\n"));
     out.push_str("Connection: Upgrade\r\n");
     out.push_str("Connect-As: Peer\r\n");
-    out.push_str("Crawl: private\r\n");
+    if config.crawl_public {
+        out.push_str("Crawl: public\r\n");
+    } else {
+        out.push_str("Crawl: private\r\n");
+    }
     if config.txrr2_enabled {
         out.push_str("X-Protocol-Ctl: txrr2=1;txzstd=1\r\n");
     } else {
@@ -790,6 +885,10 @@ fn format_upgrade_request(
     out.push_str(&format!("Network-Time: {net_time}\r\n"));
     out.push_str(&format!("Public-Key: {}\r\n", config.local_public_key));
     out.push_str(&format!("Session-Signature: {sig_b64}\r\n"));
+    if let Some(domain) = &config.server_domain {
+        validate_header_value_no_breaks(domain, "Server-Domain")?;
+        out.push_str(&format!("Server-Domain: {domain}\r\n"));
+    }
     out.push_str(&format!("Instance-Cookie: {}\r\n", config.instance_cookie));
     append_ledger_headers(&mut out, config);
     out.push_str("\r\n");
@@ -811,7 +910,11 @@ fn format_upgrade_response(
     out.push_str(&format!("Upgrade: {negotiated}\r\n"));
     out.push_str("Connect-As: Peer\r\n");
     out.push_str(&format!("Server: {}\r\n", config.user_agent));
-    out.push_str("Crawl: private\r\n");
+    if config.crawl_public {
+        out.push_str("Crawl: public\r\n");
+    } else {
+        out.push_str("Crawl: private\r\n");
+    }
     if config.txrr2_enabled {
         out.push_str("X-Protocol-Ctl: txrr2=1;txzstd=1\r\n");
     } else {
@@ -823,6 +926,10 @@ fn format_upgrade_response(
     out.push_str(&format!("Network-Time: {net_time}\r\n"));
     out.push_str(&format!("Public-Key: {}\r\n", config.local_public_key));
     out.push_str(&format!("Session-Signature: {sig_b64}\r\n"));
+    if let Some(domain) = &config.server_domain {
+        validate_header_value_no_breaks(domain, "Server-Domain")?;
+        out.push_str(&format!("Server-Domain: {domain}\r\n"));
+    }
     out.push_str(&format!("Instance-Cookie: {}\r\n", config.instance_cookie));
     append_ledger_headers(&mut out, config);
     out.push_str("\r\n");
@@ -1158,6 +1265,8 @@ fn verify_peer_headers(
         && get_header(headers, "x-protocol-ctl").is_some_and(parse_protocol_ctl_txrr2);
     let txzstd_enabled =
         get_header(headers, "x-protocol-ctl").is_some_and(parse_protocol_ctl_txzstd);
+    let crawl_public =
+        get_header(headers, "crawl").is_some_and(|v| v.trim().eq_ignore_ascii_case("public"));
 
     Ok(PeerHandshakeInfo {
         public_key,
@@ -1171,6 +1280,7 @@ fn verify_peer_headers(
         shared_cookie,
         txrr2_enabled,
         txzstd_enabled,
+        crawl_public,
     })
 }
 

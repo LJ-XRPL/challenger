@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use tokio::io::AsyncWriteExt;
@@ -16,8 +16,9 @@ use xrpl_crypto::{Hash256, KeyType, NodePrivateKey, NodePublicKey};
 
 use crate::error::OverlayError;
 use crate::handshake::{
-    perform_outbound_handshake, read_inbound_handshake_request, write_inbound_upgrade_response,
-    write_service_unavailable, HandshakeConfig, ProtocolVersion, DEFAULT_MAX_CLOCK_SKEW_SECS,
+    encode_base64, peek_is_crawl_request, perform_outbound_handshake, read_inbound_request,
+    write_crawl_response, write_inbound_upgrade_response, write_service_unavailable,
+    HandshakeConfig, InboundRequest, ProtocolVersion, DEFAULT_MAX_CLOCK_SKEW_SECS,
     DEFAULT_MAX_HEADER_BYTES,
 };
 use crate::messages::{
@@ -162,6 +163,39 @@ pub struct OverlayConfig {
     /// reserve (default `false` for Mainnet parity). Note that the 50% shared inbound bulk
     /// write cap (`inbound_bulk_write_sem`) is always active in both modes.
     pub subsecond_bulk_isolation: bool,
+    /// Private peer mode (`[peer_private]`, default `false`).
+    ///
+    /// When `true`, advertises `Crawl: private` in peer handshakes, omits peer addresses from
+    /// 503 redirects/gossip, and rejects `GET /crawl` requests with `403 Forbidden`.
+    pub peer_private: bool,
+    /// Whether `GET /crawl` is enabled on the peer port (`[crawl]`, default `true`).
+    /// Separate from `peer_private` (which controls the `Crawl:` handshake header).
+    pub crawl_enabled: bool,
+    /// Whether `GET /crawl` includes the `overlay` section (default `true`).
+    pub crawl_overlay: bool,
+    /// Whether `GET /crawl` includes the `server` section (default `true`).
+    pub crawl_server: bool,
+    /// Optional operator domain from `[server_domain]` exposed in `Server-Domain` handshakes
+    /// and `GET /crawl` server metadata.
+    pub server_domain: Option<String>,
+}
+
+/// Live server metadata exposed in the `server` object of `GET /crawl`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CrawlServerInfo {
+    /// Human-readable build version (e.g. `"challenger/0.1.0"`).
+    pub build_version: String,
+    /// Contiguous validated ledger range string (e.g. `"109269464-109271464"` or `"empty"`).
+    pub complete_ledgers: String,
+    /// Optional operator domain from `[server_domain]` (e.g. `"hub.challenger.sh"`).
+    pub server_domain: Option<String>,
+    /// Current public server state string (e.g. `"full"`, `"connected"`, `"syncing"`).
+    /// Active validator states (`"validating"`, `"proposing"`) must be redacted to `"full"`.
+    pub server_state: String,
+    /// Latest validated ledger sequence, if any.
+    pub validated_seq: Option<u32>,
+    /// Latest validated ledger hash (uppercase hex), if any.
+    pub validated_hash: Option<String>,
 }
 
 impl OverlayConfig {
@@ -204,6 +238,11 @@ impl OverlayConfig {
             txrr2_enabled: true,
             max_tx_admit_per_sec: crate::peer::DEFAULT_MAX_TX_ADMIT_PER_SEC,
             subsecond_bulk_isolation: false,
+            peer_private: false,
+            crawl_enabled: true,
+            crawl_overlay: true,
+            crawl_server: true,
+            server_domain: None,
         }
     }
 
@@ -239,6 +278,8 @@ impl OverlayConfig {
             max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
             instance_cookie: 1,
             txrr2_enabled: self.txrr2_enabled,
+            crawl_public: !self.peer_private,
+            server_domain: self.server_domain.clone(),
         }
     }
 }
@@ -403,12 +444,294 @@ fn relay_tx_to_txrr2_peers<H: std::borrow::Borrow<PeerHandle>>(
     (eager_sent, announced)
 }
 
+const CRAWL_GLOBAL_MAX_PER_SEC: u32 = 64;
+const CRAWL_PER_IP_MAX_PER_SEC: u32 = 4;
+const CRAWL_MAX_ACTIVE_PEERS: usize = 1024;
+const CRAWL_CACHE_TTL: Duration = Duration::from_secs(1);
+
+#[derive(Debug)]
+struct CrawlRateLimiter {
+    window_start: Instant,
+    global_count: u32,
+    per_ip: HashMap<IpAddr, u32>,
+}
+
+impl CrawlRateLimiter {
+    fn new() -> Self {
+        Self {
+            window_start: Instant::now(),
+            global_count: 0,
+            per_ip: HashMap::new(),
+        }
+    }
+
+    fn allow(&mut self, ip: IpAddr, now: Instant) -> bool {
+        if now.duration_since(self.window_start) >= Duration::from_secs(1) {
+            self.window_start = now;
+            self.global_count = 0;
+            self.per_ip.clear();
+        }
+        if self.global_count >= CRAWL_GLOBAL_MAX_PER_SEC {
+            return false;
+        }
+        let bucket = normalize_inbound_ip_bucket(ip);
+        if !bucket.is_loopback() {
+            let count = self.per_ip.entry(bucket).or_insert(0);
+            if *count >= CRAWL_PER_IP_MAX_PER_SEC {
+                return false;
+            }
+            *count += 1;
+        }
+        self.global_count += 1;
+        true
+    }
+}
+
+fn is_public_crawl_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            if v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+            {
+                return false;
+            }
+            // Reject 0.0.0.0/8, CGNAT 100.64.0.0/10, IETF protocol 192.0.0.0/24,
+            // benchmark 198.18.0.0/15, and reserved 240.0.0.0/4.
+            !(a == 0
+                || (a == 100 && (b & 0xC0) == 64)
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (b & 0xFE) == 18)
+                || a >= 240)
+        }
+        IpAddr::V6(v6) => {
+            // Only allow global unicast 2000::/3, excluding documentation (2001:db8::/32),
+            // Teredo (2001::/32), and 6to4 (2002::/16). This automatically rejects loopback,
+            // unspecified, multicast, ULA fc00::/7, link-local fe80::/10, deprecated site-local
+            // fec0::/10, NAT64 64:ff9b::/96 & 64:ff9b:1::/48, and IPv4-compatible ::/96.
+            let segs = v6.segments();
+            (segs[0] & 0xE000) == 0x2000
+                && !(segs[0] == 0x2001 && segs[1] == 0x0DB8)
+                && !(segs[0] == 0x2001 && segs[1] == 0x0000)
+                && segs[0] != 0x2002
+        }
+    }
+}
+
+struct CrawlPeerSample {
+    public_key: NodePublicKey,
+    direction: PeerDirection,
+    uptime_secs: u64,
+    public_addr: Option<SocketAddr>,
+    user_agent: Option<String>,
+}
+
+fn build_crawl_json(inner: &OverlayInner) -> Arc<str> {
+    let now = Instant::now();
+    if let Ok(guard) = inner.crawl_cache.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if now.duration_since(ts) < CRAWL_CACHE_TTL {
+                return Arc::clone(cached);
+            }
+        }
+    }
+
+    // Hold `inner.table.read()` only long enough to copy lightweight peer metadata;
+    // perform base64 encoding and JSON serialization outside the lock.
+    let (samples, total_peers) = {
+        let tbl = inner.table.read().expect("peer table lock poisoned");
+        let total = tbl.by_id.len();
+        if !inner.config.crawl_overlay {
+            (Vec::new(), total)
+        } else {
+            let cap = inner.config.max_peers.min(CRAWL_MAX_ACTIVE_PEERS);
+            let mut out = Vec::with_capacity(total.min(cap));
+            for handle in tbl.by_id.values().take(cap) {
+                let snap = handle.snapshot();
+                let public_addr = (handle.crawl_public() && is_public_crawl_ip(snap.addr.ip()))
+                    .then_some(snap.addr);
+                let user_agent = snap
+                    .user_agent
+                    .as_deref()
+                    .map(|ua| ua.chars().take(128).collect());
+                out.push(CrawlPeerSample {
+                    public_key: snap.public_key,
+                    direction: snap.direction,
+                    uptime_secs: handle.uptime_secs(),
+                    public_addr,
+                    user_agent,
+                });
+            }
+            (out, total)
+        }
+    };
+
+    let mut root = serde_json::Map::new();
+
+    if inner.config.crawl_overlay {
+        let mut active_peers = Vec::with_capacity(samples.len());
+        for s in samples {
+            let mut obj = serde_json::Map::new();
+            obj.insert(
+                "public_key".to_owned(),
+                serde_json::Value::String(encode_base64(s.public_key.as_bytes())),
+            );
+            obj.insert(
+                "type".to_owned(),
+                serde_json::Value::String(match s.direction {
+                    PeerDirection::Inbound => "in".to_owned(),
+                    PeerDirection::Outbound => "out".to_owned(),
+                }),
+            );
+            obj.insert("uptime".to_owned(), serde_json::Value::from(s.uptime_secs));
+            if let Some(addr) = s.public_addr {
+                obj.insert(
+                    "ip".to_owned(),
+                    serde_json::Value::String(addr.ip().to_canonical().to_string()),
+                );
+                if s.direction == PeerDirection::Outbound {
+                    obj.insert("port".to_owned(), serde_json::Value::from(addr.port()));
+                }
+            }
+            if let Some(ua) = s.user_agent {
+                obj.insert("version".to_owned(), serde_json::Value::String(ua));
+            }
+            active_peers.push(serde_json::Value::Object(obj));
+        }
+        root.insert(
+            "overlay".to_owned(),
+            serde_json::json!({ "active": active_peers }),
+        );
+    }
+
+    if inner.config.crawl_server {
+        let crawl_info = inner
+            .crawl_info
+            .read()
+            .expect("crawl_info lock poisoned")
+            .clone();
+        let mut server = serde_json::Map::new();
+        server.insert(
+            "build_version".to_owned(),
+            serde_json::Value::String(if crawl_info.build_version.is_empty() {
+                inner.config.user_agent.clone()
+            } else {
+                crawl_info.build_version
+            }),
+        );
+        server.insert(
+            "complete_ledgers".to_owned(),
+            serde_json::Value::String(if crawl_info.complete_ledgers.is_empty() {
+                "empty".to_owned()
+            } else {
+                crawl_info.complete_ledgers
+            }),
+        );
+        server.insert("load_base".to_owned(), serde_json::Value::from(256u32));
+        server.insert("load_factor".to_owned(), serde_json::Value::from(256u32));
+        server.insert(
+            "load_factor_server".to_owned(),
+            serde_json::Value::from(256u32),
+        );
+        if let Some(net_id) = inner.config.network_id {
+            server.insert("network_id".to_owned(), serde_json::Value::from(net_id));
+        }
+        server.insert("peers".to_owned(), serde_json::Value::from(total_peers));
+        server.insert(
+            "ports".to_owned(),
+            serde_json::json!([
+                {
+                    "port": inner.local_addr.port().to_string(),
+                    "protocol": ["peer"]
+                }
+            ]),
+        );
+        server.insert(
+            "pubkey_node".to_owned(),
+            serde_json::Value::String(inner.config.node_public_key.to_base58()),
+        );
+        if let Some(domain) = crawl_info
+            .server_domain
+            .or_else(|| inner.config.server_domain.clone())
+        {
+            if !domain.is_empty() {
+                server.insert(
+                    "server_domain".to_owned(),
+                    serde_json::Value::String(domain),
+                );
+            }
+        }
+        server.insert(
+            "server_state".to_owned(),
+            serde_json::Value::String(if crawl_info.server_state.is_empty() {
+                "disconnected".to_owned()
+            } else {
+                crawl_info.server_state
+            }),
+        );
+        server.insert(
+            "uptime".to_owned(),
+            serde_json::Value::from(inner.started_at.elapsed().as_secs()),
+        );
+        if let (Some(seq), Some(hash)) = (crawl_info.validated_seq, crawl_info.validated_hash) {
+            server.insert(
+                "validated_ledger".to_owned(),
+                serde_json::json!({
+                    "seq": seq,
+                    "hash": hash,
+                }),
+            );
+        }
+        root.insert("server".to_owned(), serde_json::Value::Object(server));
+    }
+
+    root.insert("version".to_owned(), serde_json::Value::from(2u32));
+    let serialized: Arc<str> = Arc::from(serde_json::Value::Object(root).to_string());
+    if let Ok(mut guard) = inner.crawl_cache.lock() {
+        *guard = Some((now, Arc::clone(&serialized)));
+    }
+    serialized
+}
+
+async fn serve_crawl_request<S>(inner: &OverlayInner, stream: &mut S, peer_addr: SocketAddr)
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    if inner.config.peer_private || !inner.config.crawl_enabled {
+        let _ = write_crawl_response(stream, "403 Forbidden", None).await;
+        let _ = stream.shutdown().await;
+        return;
+    }
+    let allowed = inner
+        .crawl_limiter
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .allow(peer_addr.ip(), Instant::now());
+    if !allowed {
+        let _ = write_crawl_response(stream, "429 Too Many Requests", None).await;
+        let _ = stream.shutdown().await;
+        return;
+    }
+    let body = build_crawl_json(inner);
+    let _ = write_crawl_response(stream, "200 OK", Some(&body)).await;
+    let _ = stream.shutdown().await;
+}
+
 #[derive(Debug)]
 struct OverlayInner {
     config: OverlayConfig,
     local_addr: SocketAddr,
+    started_at: Instant,
     tls: Option<TlsMaterial>,
     table: Arc<RwLock<PeerTable>>,
+    crawl_info: Arc<RwLock<CrawlServerInfo>>,
+    crawl_cache: StdMutex<Option<(Instant, Arc<str>)>>,
+    crawl_limiter: StdMutex<CrawlRateLimiter>,
     pings_sent: Arc<AtomicU64>,
     gossip_stats: Arc<GossipStats>,
     inbound_sem: Arc<Semaphore>,
@@ -481,11 +804,23 @@ impl OverlayManager {
         } else {
             None
         };
+        let initial_crawl_info = CrawlServerInfo {
+            build_version: config.user_agent.clone(),
+            complete_ledgers: "empty".to_owned(),
+            server_domain: config.server_domain.clone(),
+            server_state: "disconnected".to_owned(),
+            validated_seq: None,
+            validated_hash: None,
+        };
         let inner = Arc::new(OverlayInner {
             config,
             local_addr,
+            started_at: Instant::now(),
             tls,
             table,
+            crawl_info: Arc::new(RwLock::new(initial_crawl_info)),
+            crawl_cache: StdMutex::new(None),
+            crawl_limiter: StdMutex::new(CrawlRateLimiter::new()),
             pings_sent: Arc::new(AtomicU64::new(0)),
             gossip_stats: Arc::new(GossipStats::default()),
             inbound_sem: Arc::new(Semaphore::new(max_pending_inbound)),
@@ -520,6 +855,38 @@ impl OverlayHandle {
     #[must_use]
     pub fn local_addr(&self) -> SocketAddr {
         self.inner.local_addr
+    }
+
+    /// Updates live server metadata served in `GET /crawl` responses on the peer port.
+    pub fn update_crawl_info(&self, info: CrawlServerInfo) {
+        if let Ok(mut guard) = self.inner.crawl_info.write() {
+            *guard = info;
+        }
+    }
+
+    /// Returns up to `max` active outbound peers eligible for `TMEndpoints` gossip:
+    /// requires `Crawl: public`, non-zero port, and a public routable IP (and returns
+    /// empty when the local node is configured with `peer_private`).
+    #[must_use]
+    pub fn gossip_eligible_peers(&self, max: usize) -> Vec<SocketAddr> {
+        if self.inner.config.peer_private || max == 0 {
+            return Vec::new();
+        }
+        let tbl = self.inner.table.read().expect("peer table lock poisoned");
+        tbl.by_id
+            .values()
+            .filter_map(|h| {
+                if h.direction() != PeerDirection::Outbound || !h.crawl_public() {
+                    return None;
+                }
+                let snap = h.snapshot();
+                (snap.state == crate::peer::PeerState::Active
+                    && snap.addr.port() != 0
+                    && is_public_crawl_ip(snap.addr.ip()))
+                .then_some(snap.addr)
+            })
+            .take(max)
+            .collect()
     }
 
     /// Returns the local node's Secp256k1 [`NodePublicKey`].
@@ -1340,37 +1707,19 @@ fn try_acquire_pending_ip(inner: &OverlayInner, peer_ip: IpAddr) -> Option<Pendi
     })
 }
 
-fn is_public_redirect_ip(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => {
-            !v4.is_private()
-                && !v4.is_loopback()
-                && !v4.is_link_local()
-                && !v4.is_broadcast()
-                && !v4.is_unspecified()
-                && !v4.is_multicast()
-                && !v4.is_documentation()
-                && !(v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 0x40) // CGNAT / Tailscale
-        }
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            !v6.is_loopback()
-                && !v6.is_unspecified()
-                && !v6.is_multicast()
-                && (s[0] & 0xfe00) != 0xfc00 // ULA
-                && (s[0] & 0xffc0) != 0xfe80 // link-local
-        }
+fn redirect_addrs(table: &Arc<RwLock<PeerTable>>, peer_private: bool) -> Vec<SocketAddr> {
+    if peer_private {
+        return Vec::new();
     }
-}
-
-fn redirect_addrs(table: &Arc<RwLock<PeerTable>>) -> Vec<SocketAddr> {
     let tbl = table.read().expect("peer table lock poisoned");
     tbl.by_id
         .values()
         .filter_map(|h| {
+            if h.direction() != PeerDirection::Outbound || !h.crawl_public() {
+                return None;
+            }
             let snap = h.snapshot();
-            (snap.direction == PeerDirection::Outbound && is_public_redirect_ip(snap.addr.ip()))
-                .then_some(snap.addr)
+            is_public_crawl_ip(snap.addr.ip()).then_some(snap.addr)
         })
         .take(8)
         .collect()
@@ -1433,8 +1782,10 @@ async fn handle_inbound_owned(
         return;
     }
     if slot_full {
-        let addrs = redirect_addrs(&inner.table);
+        let addrs = redirect_addrs(&inner.table, inner.config.peer_private);
         let reject_timeout = inner.config.handshake_timeout.min(Duration::from_secs(5));
+        let crawl_peek_timeout = Duration::from_secs(2).min(reject_timeout);
+        let crawl_allowed = !inner.config.peer_private && inner.config.crawl_enabled;
         tokio::select! {
             biased;
             _ = shutdown_rx.changed() => {}
@@ -1453,10 +1804,34 @@ async fn handle_inbound_owned(
                 if use_tls {
                     if let Some(tls) = &inner.tls {
                         if let Ok((mut tls_stream, _)) = accept_tls(&tls.context, stream).await {
-                            let _ = write_service_unavailable(&mut tls_stream, &addrs).await;
-                            let _ = tls_stream.shutdown().await;
+                            if crawl_allowed
+                                && tokio::time::timeout(
+                                    crawl_peek_timeout,
+                                    peek_is_crawl_request(&mut tls_stream, DEFAULT_MAX_HEADER_BYTES),
+                                )
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                                .unwrap_or(false)
+                            {
+                                serve_crawl_request(&inner, &mut tls_stream, peer_addr).await;
+                            } else {
+                                let _ = write_service_unavailable(&mut tls_stream, &addrs).await;
+                                let _ = tls_stream.shutdown().await;
+                            }
                         }
                     }
+                } else if crawl_allowed
+                    && tokio::time::timeout(
+                        crawl_peek_timeout,
+                        peek_is_crawl_request(&mut stream, DEFAULT_MAX_HEADER_BYTES),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(false)
+                {
+                    serve_crawl_request(&inner, &mut stream, peer_addr).await;
                 } else {
                     let _ = write_service_unavailable(&mut stream, &addrs).await;
                 }
@@ -1469,7 +1844,7 @@ async fn handle_inbound_owned(
         return;
     };
     let mut hs_cfg = current_handshake_config(&inner);
-    let (mut peer_stream, tls_version, negotiated, outcome) = tokio::select! {
+    let (mut peer_stream, tls_version, inbound_req) = tokio::select! {
         biased;
         changed = shutdown_rx.changed() => {
             if changed.is_err() || *shutdown_rx.borrow() {
@@ -1501,13 +1876,12 @@ async fn handle_inbound_owned(
             } else {
                 PeerStream::Plain(stream)
             };
-            let (negotiated, outcome) =
-                read_inbound_handshake_request(&mut peer_stream, local_addr, peer_addr, &hs_cfg)
-                    .await?;
-            Ok::<_, OverlayError>((peer_stream, tls_version, negotiated, outcome))
+            let inbound_req =
+                read_inbound_request(&mut peer_stream, local_addr, peer_addr, &hs_cfg).await?;
+            Ok::<_, OverlayError>((peer_stream, tls_version, inbound_req))
         }) => {
             match res {
-                Ok(Ok(quad)) => quad,
+                Ok(Ok(triple)) => triple,
                 Ok(Err(e)) => {
                     tracing::debug!("inbound handshake failed from {peer_addr}: {e}");
                     return;
@@ -1520,6 +1894,22 @@ async fn handle_inbound_owned(
         }
     };
 
+    let (negotiated, outcome) = match inbound_req {
+        InboundRequest::Crawl => {
+            let crawl_timeout = inner.config.handshake_timeout.min(Duration::from_secs(5));
+            let _ = tokio::time::timeout(
+                crawl_timeout,
+                serve_crawl_request(&inner, &mut peer_stream, peer_addr),
+            )
+            .await;
+            return;
+        }
+        InboundRequest::Upgrade {
+            negotiated,
+            outcome,
+        } => (negotiated, *outcome),
+    };
+
     let Some(reservation) = AcceptingReservation::try_acquire(
         &inner.table,
         inner.config.max_peers,
@@ -1527,7 +1917,7 @@ async fn handle_inbound_owned(
         peer_addr.ip(),
         inner.config.max_inbound_per_ip,
     ) else {
-        let addrs = redirect_addrs(&inner.table);
+        let addrs = redirect_addrs(&inner.table, inner.config.peer_private);
         let reject_timeout = inner.config.handshake_timeout.min(Duration::from_secs(5));
         let _ = tokio::time::timeout(reject_timeout, async {
             let _ = write_service_unavailable(&mut peer_stream, &addrs).await;
@@ -3167,6 +3557,7 @@ mod tests {
             instance_cookie: None,
             txrr2_enabled: false,
             txzstd_enabled: false,
+            crawl_public: false,
             shared_cookie: Hash256([0x11; 32]),
         };
 
@@ -4301,5 +4692,208 @@ mod tests {
 
         node_a.shutdown().await;
         node_b.shutdown().await;
+    }
+
+    #[test]
+    fn is_public_crawl_ip_filters_private_and_special_ranges() {
+        assert!(is_public_crawl_ip("5.75.134.50".parse().unwrap()));
+        assert!(is_public_crawl_ip("2606:4700:4700::1111".parse().unwrap()));
+        assert!(is_public_crawl_ip("::ffff:5.75.134.50".parse().unwrap()));
+
+        for private in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.1.1",
+            "100.64.0.1",
+            "192.0.0.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "0.0.0.0",
+            "::1",
+            "::",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "2001:db8::1",
+            "2001::1",
+            "2002:0a00:0001::1",
+            "64:ff9b::a00:1",
+            "64:ff9b:1::1",
+            "fec0::1",
+            "ff02::1",
+            "::ffff:10.0.0.1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(
+                !is_public_crawl_ip(private.parse().unwrap()),
+                "{private} must not be treated as public crawl IP"
+            );
+        }
+    }
+
+    #[test]
+    fn crawl_rate_limiter_enforces_per_ip_and_global_caps_deterministically() {
+        let mut limiter = CrawlRateLimiter::new();
+        let t0 = Instant::now();
+        let ip1: IpAddr = "5.75.134.50".parse().unwrap();
+        let ip2: IpAddr = "2001:4860:4860::1".parse().unwrap();
+        let ip2_same_48: IpAddr = "2001:4860:4860:ffff::2".parse().unwrap();
+
+        for _ in 0..CRAWL_PER_IP_MAX_PER_SEC {
+            assert!(limiter.allow(ip1, t0));
+        }
+        assert!(!limiter.allow(ip1, t0), "per-IP cap must reject excess");
+
+        // IPv6 /48 bucketing shares per-IP quota.
+        for _ in 0..CRAWL_PER_IP_MAX_PER_SEC {
+            assert!(limiter.allow(ip2, t0));
+        }
+        assert!(
+            !limiter.allow(ip2_same_48, t0),
+            "same IPv6 /48 must share per-IP crawl budget"
+        );
+
+        // Window rollover resets counts.
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(limiter.allow(ip1, t1));
+        for _ in 1..CRAWL_GLOBAL_MAX_PER_SEC {
+            assert!(limiter.allow("127.0.0.1".parse().unwrap(), t1));
+        }
+        assert!(
+            !limiter.allow("127.0.0.1".parse().unwrap(), t1),
+            "global cap must reject excess"
+        );
+    }
+
+    async fn fetch_crawl_over_tls(addr: SocketAddr) -> String {
+        use tokio::io::AsyncReadExt;
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let tls = TlsMaterial::generate_ephemeral().unwrap();
+        let (mut stream, _) = connect_tls(&tls.context, tcp).await.unwrap();
+        stream
+            .write_all(b"GET /crawl HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+
+    #[tokio::test]
+    async fn crawl_endpoint_serves_rippled_json_over_tls_and_respects_peer_private() {
+        let (pk_a, sk_a) = Seed::from_passphrase("crawl-node-a")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (pk_b, sk_b) = Seed::from_passphrase("crawl-node-b")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+
+        let mut cfg_a = OverlayConfig::new(pk_a, sk_a, "127.0.0.1:0".parse().unwrap());
+        cfg_a.transport_mode = TransportMode::Tls;
+        cfg_a.server_domain = Some("hub.challenger.sh".to_owned());
+        cfg_a.max_peers = 4;
+        let (node_a, _rx_a) = OverlayManager::start(cfg_a).await.unwrap();
+        node_a.update_crawl_info(CrawlServerInfo {
+            build_version: "challenger/0.1.0".to_owned(),
+            complete_ledgers: "100-200".to_owned(),
+            server_domain: Some("hub.challenger.sh".to_owned()),
+            server_state: "full".to_owned(),
+            validated_seq: Some(200),
+            validated_hash: Some("AA".repeat(32)),
+        });
+
+        let mut cfg_b = OverlayConfig::new(pk_b, sk_b, "127.0.0.1:0".parse().unwrap());
+        cfg_b.transport_mode = TransportMode::Tls;
+        let (node_b, _rx_b) = OverlayManager::start(cfg_b).await.unwrap();
+
+        // Connect a normal peer over TLS first to ensure /crawl does not break handshakes.
+        node_b.connect(node_a.local_addr()).await.unwrap();
+        assert_eq!(node_a.peer_count().await, 1);
+
+        let raw = fetch_crawl_over_tls(node_a.local_addr()).await;
+        assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"), "got: {raw}");
+        let body = raw.split_once("\r\n\r\n").unwrap().1;
+        let json: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(json["version"], 2);
+        assert_eq!(json["server"]["server_domain"], "hub.challenger.sh");
+        assert_eq!(json["server"]["server_state"], "full");
+        assert_eq!(json["server"]["complete_ledgers"], "100-200");
+        assert_eq!(json["server"]["peers"], 1);
+        assert_eq!(json["server"]["pubkey_node"], pk_a.to_base58());
+        assert_eq!(json["server"]["validated_ledger"]["seq"], 200);
+        let active = json["overlay"]["active"].as_array().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0]["public_key"], encode_base64(pk_b.as_bytes()));
+        assert_eq!(active[0]["type"], "in");
+        // Loopback peer IP must never be leaked in /crawl.
+        assert!(active[0].get("ip").is_none());
+        // /crawl must not consume peer slots.
+        assert_eq!(node_a.peer_count().await, 1);
+
+        // Now test peer_private == true returns 403 Forbidden.
+        let (pk_p, sk_p) = Seed::from_passphrase("crawl-node-private")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let mut cfg_p = OverlayConfig::new(pk_p, sk_p, "127.0.0.1:0".parse().unwrap());
+        cfg_p.transport_mode = TransportMode::Tls;
+        cfg_p.peer_private = true;
+        let (node_p, _rx_p) = OverlayManager::start(cfg_p).await.unwrap();
+        let raw_priv = fetch_crawl_over_tls(node_p.local_addr()).await;
+        assert!(
+            raw_priv.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "got: {raw_priv}"
+        );
+
+        node_p.shutdown().await;
+        node_b.shutdown().await;
+        node_a.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn crawl_endpoint_serves_when_slots_full_and_rate_limits() {
+        let (pk_a, sk_a) = Seed::from_passphrase("crawl-full-a")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (pk_b, sk_b) = Seed::from_passphrase("crawl-full-b")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+
+        let mut cfg_a = OverlayConfig::new(pk_a, sk_a, "127.0.0.1:0".parse().unwrap());
+        cfg_a.transport_mode = TransportMode::Tls;
+        cfg_a.max_peers = 1;
+        let (node_a, _rx_a) = OverlayManager::start(cfg_a).await.unwrap();
+
+        let mut cfg_b = OverlayConfig::new(pk_b, sk_b, "127.0.0.1:0".parse().unwrap());
+        cfg_b.transport_mode = TransportMode::Tls;
+        let (node_b, _rx_b) = OverlayManager::start(cfg_b).await.unwrap();
+
+        node_b.connect(node_a.local_addr()).await.unwrap();
+        assert_eq!(node_a.peer_count().await, 1);
+
+        // Even with 1/1 slots full, GET /crawl must still return 200 OK.
+        let raw = fetch_crawl_over_tls(node_a.local_addr()).await;
+        assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"), "got: {raw}");
+
+        // Disabled `[crawl] 0` must return 403 Forbidden even when peer_private == false.
+        let (pk_c, sk_c) = Seed::from_passphrase("crawl-disabled")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let mut cfg_c = OverlayConfig::new(pk_c, sk_c, "127.0.0.1:0".parse().unwrap());
+        cfg_c.transport_mode = TransportMode::Tls;
+        cfg_c.crawl_enabled = false;
+        let (node_c, _rx_c) = OverlayManager::start(cfg_c).await.unwrap();
+        let raw_dis = fetch_crawl_over_tls(node_c.local_addr()).await;
+        assert!(
+            raw_dis.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "got: {raw_dis}"
+        );
+
+        node_c.shutdown().await;
+        node_b.shutdown().await;
+        node_a.shutdown().await;
     }
 }

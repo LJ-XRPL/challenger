@@ -23,8 +23,8 @@ use xrpl_overlay::messages::{
     TMProposeSet, TMStatusChange, TMTransaction, TMValidation, TransactionStatus, TxSetStatus,
 };
 use xrpl_overlay::{
-    OverlayConfig, OverlayEvent, OverlayEventReceiver, OverlayHandle, OverlayManager,
-    PeerDirection, PeerId, PeerState, TrackingState,
+    CrawlServerInfo, OverlayConfig, OverlayEvent, OverlayEventReceiver, OverlayHandle,
+    OverlayManager, PeerDirection, PeerId, PeerState, TrackingState,
 };
 use xrpl_shamap::{LedgerHeader, SHAMapKind};
 use xrpl_tx_engine::{
@@ -443,6 +443,11 @@ impl ValidatorNode {
         } else {
             cfg.peers_max_inbound
         };
+        overlay_cfg.peer_private = cfg.peer_private;
+        overlay_cfg.crawl_enabled = cfg.crawl_enabled;
+        overlay_cfg.crawl_overlay = cfg.crawl_overlay;
+        overlay_cfg.crawl_server = cfg.crawl_server;
+        overlay_cfg.server_domain = cfg.server_domain.clone();
         overlay_cfg.tx_relay_fanout = 0;
         // On sub-second consensus networks (<1s target block time), disable `txrr2=1`
         // short-ID pull gossip and use direct eager push (`try_send_tx` with 2ms
@@ -1951,6 +1956,7 @@ impl NodeRuntime {
     }
 
     async fn publish_telemetry_cache(&mut self) {
+        self.last_telemetry_publish = Instant::now();
         if self.telemetry_tx.receiver_count() == 0 {
             return;
         }
@@ -1964,7 +1970,6 @@ impl NodeRuntime {
             json_bytes,
             prometheus_bytes,
         })));
-        self.last_telemetry_publish = Instant::now();
     }
 
     async fn on_tick(&mut self) {
@@ -1989,6 +1994,27 @@ impl NodeRuntime {
         if self.last_telemetry_publish.elapsed()
             >= Duration::from_millis(TELEMETRY_PUBLISH_INTERVAL_MS)
         {
+            if !self.cfg.peer_private {
+                let peer_count = self.overlay.peer_count().await;
+                let (val_seq, val_hash) = self.ledger_mgr.validated();
+                let (validated_seq, validated_hash) = if val_seq > 0 {
+                    (Some(val_seq), Some(hex::encode_upper(val_hash.as_bytes())))
+                } else {
+                    (None, None)
+                };
+                let public_state = match self.server_state_str(peer_count, val_seq) {
+                    "validating" | "proposing" => "full",
+                    s => s,
+                };
+                self.overlay.update_crawl_info(CrawlServerInfo {
+                    build_version: format!("challenger/{}", env!("CARGO_PKG_VERSION")),
+                    complete_ledgers: self.ledger_mgr.complete_ledgers(),
+                    server_domain: self.cfg.server_domain.clone(),
+                    server_state: public_state.to_owned(),
+                    validated_seq,
+                    validated_hash,
+                });
+            }
             self.publish_telemetry_cache().await;
         }
         if self.engine.parms().tx_cutover_before_close_ms > 0
@@ -2295,13 +2321,11 @@ impl NodeRuntime {
             endpoint: format!("0.0.0.0:{listen_port}"),
             hops: 0,
         });
-        for peer in self.overlay.peers().await.into_iter().take(8) {
-            if peer.state == PeerState::Active && peer.addr.port() != 0 {
-                endpoints_v2.push(TMEndpointV2 {
-                    endpoint: peer.addr.to_string(),
-                    hops: 1,
-                });
-            }
+        for addr in self.overlay.gossip_eligible_peers(8) {
+            endpoints_v2.push(TMEndpointV2 {
+                endpoint: addr.to_string(),
+                hops: 1,
+            });
         }
         Some(TMEndpoints {
             version: 2,
@@ -2326,13 +2350,11 @@ impl NodeRuntime {
                 endpoint: format!("0.0.0.0:{listen_port}"),
                 hops: 0,
             });
-            for peer in overlay.peers().await.into_iter().take(8) {
-                if peer.state == PeerState::Active && peer.addr.port() != 0 {
-                    endpoints_v2.push(TMEndpointV2 {
-                        endpoint: peer.addr.to_string(),
-                        hops: 1,
-                    });
-                }
+            for addr in overlay.gossip_eligible_peers(8) {
+                endpoints_v2.push(TMEndpointV2 {
+                    endpoint: addr.to_string(),
+                    hops: 1,
+                });
             }
             let msg = TMEndpoints {
                 version: 2,

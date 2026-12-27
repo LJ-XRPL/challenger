@@ -29,7 +29,9 @@ pub use handshake::{
     PeerHandshakeInfo, ProtocolVersion, DEFAULT_MAX_CLOCK_SKEW_SECS, DEFAULT_MAX_HEADER_BYTES,
     RIPPLE_EPOCH_UNIX_OFFSET,
 };
-pub use manager::{OverlayConfig, OverlayHandle, OverlayManager, DEFAULT_TX_RELAY_FANOUT};
+pub use manager::{
+    CrawlServerInfo, OverlayConfig, OverlayHandle, OverlayManager, DEFAULT_TX_RELAY_FANOUT,
+};
 pub use messages::{
     DecodedBaseLedger, NodeEvent, NodeStatus, ObjectType, PeerMessage, PingType, ProtoMessage,
     TMCluster, TMClusterNode, TMEndpointV2, TMEndpoints, TMGetLedger, TMGetObjectByHash,
