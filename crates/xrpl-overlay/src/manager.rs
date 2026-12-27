@@ -175,6 +175,8 @@ pub struct OverlayConfig {
     pub crawl_overlay: bool,
     /// Whether `GET /crawl` includes the `server` section (default `true`).
     pub crawl_server: bool,
+    /// Whether `GET /crawl` includes the `unl` section (default `true`).
+    pub crawl_unl: bool,
     /// Optional operator domain from `[server_domain]` exposed in `Server-Domain` handshakes
     /// and `GET /crawl` server metadata.
     pub server_domain: Option<String>,
@@ -196,6 +198,10 @@ pub struct CrawlServerInfo {
     pub validated_seq: Option<u32>,
     /// Latest validated ledger hash (uppercase hex), if any.
     pub validated_hash: Option<String>,
+    /// Latest validated ledger close time (Ripple epoch seconds), if any.
+    pub validated_close_time: Option<u32>,
+    /// Configured UNL validator list publisher site URLs (e.g. `https://vl.ripple.com`).
+    pub unl_sites: Vec<String>,
 }
 
 impl OverlayConfig {
@@ -242,6 +248,7 @@ impl OverlayConfig {
             crawl_enabled: true,
             crawl_overlay: true,
             crawl_server: true,
+            crawl_unl: true,
             server_domain: None,
         }
     }
@@ -529,6 +536,28 @@ struct CrawlPeerSample {
     uptime_secs: u64,
     public_addr: Option<SocketAddr>,
     user_agent: Option<String>,
+    complete_ledgers: Option<(u32, u32)>,
+}
+
+fn sanitize_crawl_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https://", r)
+    } else {
+        ("http://", trimmed.strip_prefix("http://")?)
+    };
+    // Strip query string and fragment to avoid exposing embedded tokens.
+    let no_qf = rest.split(['?', '#']).next().unwrap_or("");
+    let (authority, path) = match no_qf.find('/') {
+        Some(idx) => (&no_qf[..idx], &no_qf[idx..]),
+        None => (no_qf, ""),
+    };
+    // Strip any userinfo (`user:pass@`) before the host.
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    if host_port.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}{host_port}{path}"))
 }
 
 fn build_crawl_json(inner: &OverlayInner) -> Arc<str> {
@@ -565,6 +594,7 @@ fn build_crawl_json(inner: &OverlayInner) -> Arc<str> {
                     uptime_secs: handle.uptime_secs(),
                     public_addr,
                     user_agent,
+                    complete_ledgers: handle.complete_ledgers(),
                 });
             }
             (out, total)
@@ -597,6 +627,12 @@ fn build_crawl_json(inner: &OverlayInner) -> Arc<str> {
                 if s.direction == PeerDirection::Outbound {
                     obj.insert("port".to_owned(), serde_json::Value::from(addr.port()));
                 }
+            }
+            if let Some((first, last)) = s.complete_ledgers {
+                obj.insert(
+                    "complete_ledgers".to_owned(),
+                    serde_json::Value::String(format!("{first}-{last}")),
+                );
             }
             if let Some(ua) = s.user_agent {
                 obj.insert("version".to_owned(), serde_json::Value::String(ua));
@@ -679,15 +715,35 @@ fn build_crawl_json(inner: &OverlayInner) -> Arc<str> {
             serde_json::Value::from(inner.started_at.elapsed().as_secs()),
         );
         if let (Some(seq), Some(hash)) = (crawl_info.validated_seq, crawl_info.validated_hash) {
-            server.insert(
-                "validated_ledger".to_owned(),
+            let mut vl = serde_json::Map::new();
+            if let Some(ct) = crawl_info.validated_close_time {
+                vl.insert("close_time".to_owned(), serde_json::Value::from(ct));
+            }
+            vl.insert("hash".to_owned(), serde_json::Value::String(hash));
+            vl.insert("seq".to_owned(), serde_json::Value::from(seq));
+            server.insert("validated_ledger".to_owned(), serde_json::Value::Object(vl));
+        }
+        root.insert("server".to_owned(), serde_json::Value::Object(server));
+    }
+
+    if inner.config.crawl_unl {
+        let unl_sites: Vec<serde_json::Value> = inner
+            .crawl_info
+            .read()
+            .expect("crawl_info lock poisoned")
+            .unl_sites
+            .iter()
+            .filter_map(|raw| sanitize_crawl_url(raw))
+            .map(|uri| serde_json::json!({ "uri": uri }))
+            .collect();
+        if !unl_sites.is_empty() {
+            root.insert(
+                "unl".to_owned(),
                 serde_json::json!({
-                    "seq": seq,
-                    "hash": hash,
+                    "validator_sites": unl_sites,
                 }),
             );
         }
-        root.insert("server".to_owned(), serde_json::Value::Object(server));
     }
 
     root.insert("version".to_owned(), serde_json::Value::from(2u32));
@@ -811,6 +867,8 @@ impl OverlayManager {
             server_state: "disconnected".to_owned(),
             validated_seq: None,
             validated_hash: None,
+            validated_close_time: None,
+            unl_sites: Vec::new(),
         };
         let inner = Arc::new(OverlayInner {
             config,
@@ -4804,6 +4862,8 @@ mod tests {
             server_state: "full".to_owned(),
             validated_seq: Some(200),
             validated_hash: Some("AA".repeat(32)),
+            validated_close_time: Some(851_689_000),
+            unl_sites: vec!["https://vl.ripple.com".to_owned()],
         });
 
         let mut cfg_b = OverlayConfig::new(pk_b, sk_b, "127.0.0.1:0".parse().unwrap());
@@ -4825,6 +4885,28 @@ mod tests {
         assert_eq!(json["server"]["peers"], 1);
         assert_eq!(json["server"]["pubkey_node"], pk_a.to_base58());
         assert_eq!(json["server"]["validated_ledger"]["seq"], 200);
+        assert_eq!(
+            json["server"]["validated_ledger"]["close_time"],
+            851_689_000
+        );
+        assert_eq!(
+            json["unl"]["validator_sites"][0]["uri"],
+            "https://vl.ripple.com"
+        );
+        assert_eq!(
+            sanitize_crawl_url("https://user:secret@vl.example.com/list?token=abc#frag").as_deref(),
+            Some("https://vl.example.com/list")
+        );
+
+        // Verify per-peer complete_ledgers updates and resets on invalid ranges.
+        {
+            let tbl = node_a.inner.table.read().unwrap();
+            let handle = tbl.by_id.values().next().unwrap();
+            handle.set_complete_ledgers(100, 200);
+            assert_eq!(handle.complete_ledgers(), Some((100, 200)));
+            handle.set_complete_ledgers(200, 100);
+            assert_eq!(handle.complete_ledgers(), None);
+        }
         let active = json["overlay"]["active"].as_array().unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0]["public_key"], encode_base64(pk_b.as_bytes()));

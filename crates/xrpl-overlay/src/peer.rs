@@ -1896,6 +1896,7 @@ pub(crate) struct PeerHandle {
     direction: PeerDirection,
     crawl_public: bool,
     connected_at: Instant,
+    complete_ledgers_packed: Arc<AtomicU64>,
     priority_write_tx: mpsc::Sender<Bytes>,
     bulk_write_tx: BulkWriteSender,
     tx_batch_tx: mpsc::Sender<OutboundTxFrame>,
@@ -1918,6 +1919,23 @@ impl PeerHandle {
 
     pub(crate) fn uptime_secs(&self) -> u64 {
         self.connected_at.elapsed().as_secs()
+    }
+
+    pub(crate) fn complete_ledgers(&self) -> Option<(u32, u32)> {
+        let packed = self.complete_ledgers_packed.load(Ordering::Relaxed);
+        let first = (packed >> 32) as u32;
+        let last = packed as u32;
+        (first > 0 && first <= last).then_some((first, last))
+    }
+
+    pub(crate) fn set_complete_ledgers(&self, first: u32, last: u32) {
+        let packed = if first > 0 && first <= last {
+            (u64::from(first) << 32) | u64::from(last)
+        } else {
+            0
+        };
+        self.complete_ledgers_packed
+            .store(packed, Ordering::Relaxed);
     }
 
     pub(crate) fn latency(&self) -> Option<Duration> {
@@ -2626,6 +2644,7 @@ where
         direction: args.direction,
         crawl_public: args.handshake.crawl_public,
         connected_at: Instant::now(),
+        complete_ledgers_packed: Arc::new(AtomicU64::new(0)),
         priority_write_tx: priority_write_tx.clone(),
         bulk_write_tx: bulk_write_tx.clone(),
         tx_batch_tx,
@@ -4135,7 +4154,16 @@ async fn process_buffered_frames_with_dedup(
                 }
             },
             PeerMessage::StatusChange(status) => {
-                let local_seq = table.read().ok().and_then(|t| t.local_ledger_seq);
+                let local_seq = if let Ok(tbl) = table.read() {
+                    if let (Some(first), Some(last)) = (status.first_seq, status.last_seq) {
+                        if let Some(handle) = tbl.by_id.get(&peer_id) {
+                            handle.set_complete_ledgers(first, last);
+                        }
+                    }
+                    tbl.local_ledger_seq
+                } else {
+                    None
+                };
                 if let Ok(mut guard) = info.write() {
                     if let Some(ns) = status.new_status {
                         guard.node_status = Some(ns);
@@ -7844,6 +7872,7 @@ mod tests {
                     direction: PeerDirection::Outbound,
                     crawl_public: false,
                     connected_at: Instant::now(),
+                    complete_ledgers_packed: Arc::new(AtomicU64::new(0)),
                     priority_write_tx: pw_tx,
                     bulk_write_tx: bw_tx,
                     tx_batch_tx: tb_tx,
@@ -8625,6 +8654,7 @@ mod tests {
                     direction: PeerDirection::Outbound,
                     crawl_public: false,
                     connected_at: Instant::now(),
+                    complete_ledgers_packed: Arc::new(AtomicU64::new(0)),
                     priority_write_tx: pw_tx,
                     bulk_write_tx: bw_tx,
                     tx_batch_tx: tb_tx,

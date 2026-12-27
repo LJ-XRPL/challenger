@@ -447,6 +447,7 @@ impl ValidatorNode {
         overlay_cfg.crawl_enabled = cfg.crawl_enabled;
         overlay_cfg.crawl_overlay = cfg.crawl_overlay;
         overlay_cfg.crawl_server = cfg.crawl_server;
+        overlay_cfg.crawl_unl = cfg.crawl_unl;
         overlay_cfg.server_domain = cfg.server_domain.clone();
         overlay_cfg.tx_relay_fanout = 0;
         // On sub-second consensus networks (<1s target block time), disable `txrr2=1`
@@ -1997,11 +1998,21 @@ impl NodeRuntime {
             if !self.cfg.peer_private {
                 let peer_count = self.overlay.peer_count().await;
                 let (val_seq, val_hash) = self.ledger_mgr.validated();
-                let (validated_seq, validated_hash) = if val_seq > 0 {
-                    (Some(val_seq), Some(hex::encode_upper(val_hash.as_bytes())))
+                let (validated_seq, validated_hash, validated_close_time) = if val_seq > 0 {
+                    (
+                        Some(val_seq),
+                        Some(hex::encode_upper(val_hash.as_bytes())),
+                        self.ledger_mgr.get_header(&val_hash).map(|h| h.close_time),
+                    )
                 } else {
-                    (None, None)
+                    (None, None, None)
                 };
+                let unl_sites = self
+                    .cfg
+                    .validator_list
+                    .as_ref()
+                    .map(|(url, _)| vec![url.clone()])
+                    .unwrap_or_default();
                 let public_state = match self.server_state_str(peer_count, val_seq) {
                     "validating" | "proposing" => "full",
                     s => s,
@@ -2013,6 +2024,8 @@ impl NodeRuntime {
                     server_state: public_state.to_owned(),
                     validated_seq,
                     validated_hash,
+                    validated_close_time,
+                    unl_sites,
                 });
             }
             self.publish_telemetry_cache().await;

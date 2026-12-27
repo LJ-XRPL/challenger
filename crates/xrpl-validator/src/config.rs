@@ -690,6 +690,8 @@ pub struct ValidatorConfig {
     pub crawl_overlay: bool,
     /// Whether `GET /crawl` includes the `server` section (default `true`).
     pub crawl_server: bool,
+    /// Whether `GET /crawl` includes the `unl` section (default `true`).
+    pub crawl_unl: bool,
     /// Optional configured validator keys (`[validation_seed]` or `[validator_token]`).
     pub validator_keys: Option<ValidatorKeysConfig>,
     /// Ephemeral or derived Secp256k1 overlay node identity keypair.
@@ -801,6 +803,7 @@ impl ValidatorConfig {
             crawl_enabled: true,
             crawl_overlay: true,
             crawl_server: true,
+            crawl_unl: true,
             validator_keys: Some(ValidatorKeysConfig {
                 public_key: node_public_key,
                 private_key: node_private_key.clone(),
@@ -940,11 +943,11 @@ impl ValidatorConfig {
             None
         };
 
-        let (crawl_enabled, crawl_overlay, crawl_server) =
+        let (crawl_enabled, crawl_overlay, crawl_server, crawl_unl) =
             if let Some(lines) = sections.get("crawl") {
                 parse_crawl_section(lines)?
             } else {
-                (true, true, true)
+                (true, true, true, true)
             };
 
         let peer_addr =
@@ -1176,6 +1179,7 @@ impl ValidatorConfig {
             crawl_enabled,
             crawl_overlay,
             crawl_server,
+            crawl_unl,
             validator_keys,
             node_public_key,
             node_private_key,
@@ -1417,16 +1421,17 @@ fn is_valid_server_domain(domain: &str) -> bool {
     tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
-fn parse_crawl_section(lines: &[String]) -> Result<(bool, bool, bool), ValidatorError> {
+fn parse_crawl_section(lines: &[String]) -> Result<(bool, bool, bool, bool), ValidatorError> {
     if lines.is_empty() {
-        return Ok((true, true, true));
+        return Ok((true, true, true, true));
     }
     if lines.len() == 1 && !lines[0].contains('=') {
         let enabled = parse_bool_flag(&lines[0], "crawl")?;
-        return Ok((enabled, enabled, enabled));
+        return Ok((enabled, enabled, enabled, enabled));
     }
     let mut overlay = true;
     let mut server = true;
+    let mut unl = true;
     for line in lines {
         let (k, v) = line.split_once('=').ok_or_else(|| {
             ValidatorError::Config(format!("invalid [crawl] entry `{line}` (expected key=0|1)"))
@@ -1436,7 +1441,7 @@ fn parse_crawl_section(lines: &[String]) -> Result<(bool, bool, bool), Validator
         match key {
             "overlay" => overlay = val,
             "server" => server = val,
-            "unl" => {}
+            "unl" => unl = val,
             "counts" if !val => {}
             "counts" => {
                 return Err(ValidatorError::Config(
@@ -1450,8 +1455,8 @@ fn parse_crawl_section(lines: &[String]) -> Result<(bool, bool, bool), Validator
             }
         }
     }
-    let enabled = overlay || server;
-    Ok((enabled, overlay, server))
+    let enabled = overlay || server || unl;
+    Ok((enabled, overlay, server, unl))
 }
 
 fn parse_single_line<'a>(section: &str, lines: &'a [String]) -> Result<&'a str, ValidatorError> {
@@ -3043,11 +3048,18 @@ protocol = ws
         assert!(!cfg.crawl_server);
 
         let partial =
-            ValidatorConfig::from_ini_str("[crawl]\noverlay=0\nserver=1\n", Path::new("."))
+            ValidatorConfig::from_ini_str("[crawl]\noverlay=0\nserver=0\nunl=1\n", Path::new("."))
                 .unwrap();
         assert!(partial.crawl_enabled);
         assert!(!partial.crawl_overlay);
-        assert!(partial.crawl_server);
+        assert!(!partial.crawl_server);
+        assert!(partial.crawl_unl);
+
+        let no_unl = ValidatorConfig::from_ini_str("[crawl]\nunl=0\n", Path::new(".")).unwrap();
+        assert!(no_unl.crawl_enabled);
+        assert!(no_unl.crawl_overlay);
+        assert!(no_unl.crawl_server);
+        assert!(!no_unl.crawl_unl);
 
         assert!(ValidatorConfig::from_ini_str("[crawl]\ncounts=1\n", Path::new(".")).is_err());
         assert!(ValidatorConfig::from_ini_str("[crawl]\nunknown=1\n", Path::new(".")).is_err());
