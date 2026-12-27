@@ -2089,6 +2089,7 @@ enum PeerProofFailure {
     Verification(xrpl_light_core::LightError),
 }
 
+#[cfg(test)]
 async fn try_peers_with_verifier<P, Fut, T, F>(
     verifier: &RwLock<LightVerifier>,
     peer_ids: &[P],

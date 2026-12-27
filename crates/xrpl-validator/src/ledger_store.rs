@@ -512,7 +512,7 @@ fn diff_flat_seq_to_shamap(
 
     fn set_nibble(path: &mut [u8; 32], depth: usize, branch: u8) {
         let byte = &mut path[depth / 2];
-        if depth % 2 == 0 {
+        if depth.is_multiple_of(2) {
             *byte = (*byte & 0x0F) | (branch << 4);
         } else {
             *byte = (*byte & 0xF0) | branch;
