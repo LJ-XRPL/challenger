@@ -99,9 +99,9 @@ pub(crate) const MAX_HELD_TXS_PER_ACCOUNT: usize = 32;
 /// Keeps a single-node burst (e.g. 100x 3.8 KiB ML-DSA-44 PQ transactions) bounded per
 /// round so transcontinental validators do not split a closing tx_set over multi-RTT WAN
 /// propagation delays.
-pub(crate) const SUBSECOND_OPEN_ROUND_LOCAL_RPC_MAX_BYTES: usize = 64 * 1024;
+pub(crate) const SUBSECOND_OPEN_ROUND_LOCAL_RPC_MAX_BYTES: usize = 40 * 1024;
 /// Maximum aggregate bytes of unbroadcast paced local-RPC transactions allowed in
-/// `deferred_txs` at once (512 KiB, well inside the 15-round drain capacity of the 2x
+/// `deferred_txs` at once (512 KiB, well inside the 23-round drain capacity of the 3x
 /// deferred TTL window with packing headroom so accepted transactions never silently
 /// expire before their initial broadcast).
 pub(crate) const SUBSECOND_MAX_PACED_BACKLOG_BYTES: usize = 512 * 1024;
@@ -1489,6 +1489,7 @@ pub(crate) struct DeferredTxEntry {
     pub(crate) seq_proxy: SeqProxy,
     pub(crate) admitted_epoch: u32,
     pub(crate) rebroadcasted: bool,
+    pub(crate) is_local_rpc: bool,
     pub(crate) needs_initial_broadcast: bool,
 }
 
@@ -3449,7 +3450,7 @@ impl NodeRuntime {
         acct: AccountId,
         seq_proxy: SeqProxy,
     ) -> bool {
-        self.insert_deferred_tx_with_pacing(tx_id, raw_tx, acct, seq_proxy, false)
+        self.insert_deferred_tx_with_origin(tx_id, raw_tx, acct, seq_proxy, false, false)
     }
 
     pub(crate) fn insert_deferred_tx_with_pacing(
@@ -3458,6 +3459,25 @@ impl NodeRuntime {
         raw_tx: Vec<u8>,
         acct: AccountId,
         seq_proxy: SeqProxy,
+        needs_initial_broadcast: bool,
+    ) -> bool {
+        self.insert_deferred_tx_with_origin(
+            tx_id,
+            raw_tx,
+            acct,
+            seq_proxy,
+            true,
+            needs_initial_broadcast,
+        )
+    }
+
+    fn insert_deferred_tx_with_origin(
+        &mut self,
+        tx_id: Hash256,
+        raw_tx: Vec<u8>,
+        acct: AccountId,
+        seq_proxy: SeqProxy,
+        is_local_rpc: bool,
         needs_initial_broadcast: bool,
     ) -> bool {
         if self.last_open_view_seq.is_none() {
@@ -3473,6 +3493,7 @@ impl NodeRuntime {
                 seq_proxy,
                 admitted_epoch,
                 rebroadcasted,
+                is_local_rpc,
                 needs_initial_broadcast,
             },
         )
@@ -4459,7 +4480,7 @@ impl NodeRuntime {
             // never drop fresh transactions and expired IDs are unblocked in seen_txs/overlay.
             pending.retain(|tx_id, entry| {
                 let ttl = if entry.needs_initial_broadcast {
-                    DEFERRED_TX_TTL_LEDGERS.saturating_mul(2)
+                    DEFERRED_TX_TTL_LEDGERS.saturating_mul(3)
                 } else {
                     DEFERRED_TX_TTL_LEDGERS
                 };
@@ -4476,10 +4497,11 @@ impl NodeRuntime {
             let held = self.take_held_txs();
 
             struct CandidateTx {
-                // Replay deferred transactions (`false`) strictly before held `ter`-retry
-                // transactions (`true`) so a flood of future-sequence held txs from a
-                // low-sorting account can never starve honest deferred arrivals.
-                sort_key: (bool, [u8; 20], SeqProxy, Hash256),
+                // Replay carried-over deferred txs (`false, false`) before newly-paced
+                // deferred txs (`false, true`) and held `ter`-retry txs (`true, false`) so
+                // carried-over local-RPC bytes are charged against the round budget before
+                // newly-paced txs are admitted, while preserving per-account sequence order.
+                sort_key: (bool, bool, [u8; 20], SeqProxy, Hash256),
                 tx_id: Hash256,
                 raw_tx: Vec<u8>,
                 acct: AccountId,
@@ -4488,6 +4510,7 @@ impl NodeRuntime {
                 held_ttl: Option<u8>,
                 admitted_epoch: u32,
                 rebroadcasted: bool,
+                is_local_rpc: bool,
                 needs_initial_broadcast: bool,
             }
 
@@ -4499,7 +4522,13 @@ impl NodeRuntime {
                         .into_par_iter()
                         .filter_map(|(tx_id, entry)| {
                             let tx_obj = deserialize(&entry.raw_tx).ok()?;
-                            let sort_key = (false, entry.acct.0, entry.seq_proxy, tx_id);
+                            let sort_key = (
+                                false,
+                                entry.needs_initial_broadcast,
+                                entry.acct.0,
+                                entry.seq_proxy,
+                                tx_id,
+                            );
                             Some(CandidateTx {
                                 sort_key,
                                 tx_id,
@@ -4510,6 +4539,7 @@ impl NodeRuntime {
                                 held_ttl: None,
                                 admitted_epoch: entry.admitted_epoch,
                                 rebroadcasted: entry.rebroadcasted,
+                                is_local_rpc: entry.is_local_rpc,
                                 needs_initial_broadcast: entry.needs_initial_broadcast,
                             })
                         })
@@ -4519,7 +4549,7 @@ impl NodeRuntime {
                         .filter_map(|(tx_id, (raw_tx, ttl))| {
                             let tx_obj = deserialize(&raw_tx).ok()?;
                             let (acct, seq_proxy) = tx_account_seq(&tx_obj);
-                            let sort_key = (true, acct.0, seq_proxy, tx_id);
+                            let sort_key = (true, false, acct.0, seq_proxy, tx_id);
                             Some(CandidateTx {
                                 sort_key,
                                 tx_id,
@@ -4530,6 +4560,7 @@ impl NodeRuntime {
                                 held_ttl: Some(ttl),
                                 admitted_epoch: current_epoch,
                                 rebroadcasted: false,
+                                is_local_rpc: false,
                                 needs_initial_broadcast: false,
                             })
                         })
@@ -4541,7 +4572,13 @@ impl NodeRuntime {
                 let mut out = Vec::with_capacity(total_cands);
                 for (tx_id, entry) in pending {
                     if let Ok(tx_obj) = deserialize(&entry.raw_tx) {
-                        let sort_key = (false, entry.acct.0, entry.seq_proxy, tx_id);
+                        let sort_key = (
+                            false,
+                            entry.needs_initial_broadcast,
+                            entry.acct.0,
+                            entry.seq_proxy,
+                            tx_id,
+                        );
                         out.push(CandidateTx {
                             sort_key,
                             tx_id,
@@ -4552,6 +4589,7 @@ impl NodeRuntime {
                             held_ttl: None,
                             admitted_epoch: entry.admitted_epoch,
                             rebroadcasted: entry.rebroadcasted,
+                            is_local_rpc: entry.is_local_rpc,
                             needs_initial_broadcast: entry.needs_initial_broadcast,
                         });
                     }
@@ -4559,7 +4597,7 @@ impl NodeRuntime {
                 for (tx_id, (raw_tx, ttl)) in held {
                     if let Ok(tx_obj) = deserialize(&raw_tx) {
                         let (acct, seq_proxy) = tx_account_seq(&tx_obj);
-                        let sort_key = (true, acct.0, seq_proxy, tx_id);
+                        let sort_key = (true, false, acct.0, seq_proxy, tx_id);
                         out.push(CandidateTx {
                             sort_key,
                             tx_id,
@@ -4570,6 +4608,7 @@ impl NodeRuntime {
                             held_ttl: Some(ttl),
                             admitted_epoch: current_epoch,
                             rebroadcasted: false,
+                            is_local_rpc: false,
                             needs_initial_broadcast: false,
                         });
                     }
@@ -4607,6 +4646,7 @@ impl NodeRuntime {
                                     seq_proxy: cand.seq_proxy,
                                     admitted_epoch: cand.admitted_epoch,
                                     rebroadcasted: cand.rebroadcasted,
+                                    is_local_rpc: cand.is_local_rpc,
                                     needs_initial_broadcast: cand.needs_initial_broadcast,
                                 },
                             ) {
@@ -4640,6 +4680,7 @@ impl NodeRuntime {
                                         seq_proxy: rest.seq_proxy,
                                         admitted_epoch: rest.admitted_epoch,
                                         rebroadcasted: rest.rebroadcasted,
+                                        is_local_rpc: rest.is_local_rpc,
                                         needs_initial_broadcast: rest.needs_initial_broadcast,
                                     },
                                 ) {
@@ -4701,6 +4742,7 @@ impl NodeRuntime {
                             seq_proxy: cand.seq_proxy,
                             admitted_epoch: cand.admitted_epoch,
                             rebroadcasted: cand.rebroadcasted,
+                            is_local_rpc: cand.is_local_rpc,
                             needs_initial_broadcast: true,
                         },
                     ) {
@@ -4749,6 +4791,16 @@ impl NodeRuntime {
                     if res.applied {
                         let newly_seen = self.seen_txs.insert(cand.tx_id);
                         let _ = self.engine.submit_open_tx(cand.raw_tx.clone());
+                        if cand.is_local_rpc && !cand.needs_initial_broadcast && self.is_subsecond()
+                        {
+                            // Charge carried-over local-RPC txs against this round's byte
+                            // budget so newly-paced txs cannot double-stuff a round after a
+                            // prior round closed before including them (P2P-relayed txs are
+                            // never charged so peer traffic cannot starve local RPC).
+                            self.open_round_local_rpc_admitted_bytes = self
+                                .open_round_local_rpc_admitted_bytes
+                                .saturating_add(cand.raw_tx.len());
+                        }
                         let rebroadcasted =
                             cand.rebroadcasted || self.rebroadcasted_txs.contains(&cand.tx_id);
                         let age = current_epoch.saturating_sub(cand.admitted_epoch);
@@ -4787,6 +4839,7 @@ impl NodeRuntime {
                                 seq_proxy: cand.seq_proxy,
                                 admitted_epoch: promoted_epoch,
                                 rebroadcasted,
+                                is_local_rpc: cand.is_local_rpc,
                                 needs_initial_broadcast: false,
                             },
                         ) {
@@ -9690,7 +9743,7 @@ mod tests {
         // Advancing/syncing the open view resets the per-round byte counter.
         let _ = rt.sync_open_view_to_engine();
         assert_eq!(rt.open_round_local_rpc_admitted_bytes, 0);
-        // An oversized single transaction (> 64 KiB) still makes progress when the round
+        // An oversized single transaction (> round cap) still makes progress when the round
         // budget is empty, and latches closed for any subsequent transaction in that round.
         assert!(rt.try_consume_open_round_local_rpc_budget(
             true,
