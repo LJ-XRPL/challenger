@@ -2119,8 +2119,11 @@ impl NodeRuntime {
                 if let Some(evict_id) = evict_id {
                     let _ = self.overlay.disconnect(evict_id).await;
                 }
-                for addr in redial_addrs {
-                    let _ = self.overlay.connect(addr).await;
+                for addr in redial_addrs.into_iter().take(4) {
+                    let overlay = self.overlay.clone();
+                    tokio::spawn(async move {
+                        let _ = overlay.connect(addr).await;
+                    });
                 }
             }
         }
