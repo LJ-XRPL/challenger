@@ -2,7 +2,7 @@
 
 This guide is for running a **local** single node or a **local** cluster of the `xrpl-validator` binary in this repository.
 
-Verified against unit tests, `rippled`-derived vectors, multi-validator clusters, live XRPL Devnet, and live XRPL Mainnet peering & differential execution (`xrpl-pitwall`). No external security audit has been performed yet; see [STATUS.md](STATUS.md) before using production validator keys.
+Verified against unit tests, `xrpld`-derived vectors, multi-validator clusters, live XRPL Devnet, and live XRPL Mainnet peering & differential execution (`xrpl-pitwall`). No external security audit has been performed yet; see [STATUS.md](STATUS.md) before using production validator keys.
 
 The HTTP port serves JSON-RPC and WebSocket (`/` and `/ws`) and does not authenticate clients. See [Security](#security). To follow the public test network, see [ALPHANET.md](ALPHANET.md).
 
@@ -445,7 +445,7 @@ Challenger ships an integrated 3-tier operator CLI under `crates/xrpl-validator/
 | `challenger doctor` | Pre-flight & live host audit (CPU, RAM, `ulimit -n`, NTP sync, TCP BBR, disk, hub P2P, live RPC) | `challenger doctor --rpc http://127.0.0.1:5005` |
 | `challenger keys` | Offline master keygen, ephemeral `[validator_token]` rotation, `MNF\0` inspection, `xrp-ledger.toml` domain attestation, `0xFFFFFFFF` revocation | `challenger keys create --out val.json` / `challenger keys token --keyfile val.json` |
 | `challenger watch` | Standalone webhook alerting watchdog (Slack/Discord/generic JSON) for RPC outages, ledger stalls, low peers, and state drops | `challenger watch --rpc http://127.0.0.1:5005 --webhook <URL>` |
-| `challenger shadow` | Side-by-side live parity monitor comparing Challenger's `ledger_hash`, `account_hash`, and `transaction_hash` against `rippled` | `challenger shadow --challenger-rpc http://127.0.0.1:5005 --rippled-rpc https://xrplcluster.com` |
+| `challenger shadow` | Side-by-side live parity monitor comparing Challenger's `ledger_hash`, `account_hash`, and `transaction_hash` against `xrpld` | `challenger shadow --challenger-rpc http://127.0.0.1:5005 --rippled-rpc https://xrplcluster.com` |
 | `challenger amendments` | Live amendment table with flag-ledger countdown plus one-command `veto` / `unveto` | `challenger amendments --rpc http://127.0.0.1:5005` |
 | `challenger snapshot` | Cryptographically verified Bonneville state snapshots (`CHSNAP01`, recomputing full 16-way SHAMap `account_hash` and `LWR\0`) | `challenger snapshot export --db <DIR> --out tip.chsnap` / `verify` / `import` |
 | `challenger init --topology shielded-validator` | Generates a production 3-node shielded-validator bundle (`hub-1`, `hub-2`, private validator, `docker-compose.yml`, `ufw-hardening.sh`) | `challenger init --topology shielded-validator --dir ./prod` |

@@ -1,9 +1,9 @@
 # Spec 03: `xrpl-shamap` (`crates/xrpl-shamap`)
 
 ## Objective
-Implement `rippled`'s 16-way radix Merkle tree (`SHAMap`) used for both the Ledger State Tree (`AccountHash`) and the Ledger Transaction Tree (`TransactionHash`), producing bit-for-bit identical 256-bit Merkle root hashes to C++ `xrpld`.
+Implement `xrpld`'s 16-way radix Merkle tree (`SHAMap`) used for both the Ledger State Tree (`AccountHash`) and the Ledger Transaction Tree (`TransactionHash`), producing bit-for-bit identical 256-bit Merkle root hashes to C++ `xrpld`.
 
-## Reference C++ `rippled` Files
+## Reference C++ `xrpld` Files
 - `include/xrpl/shamap/SHAMap.h`
 - `src/libxrpl/shamap/SHAMapInnerNode.cpp`
 - `src/libxrpl/shamap/SHAMapLeafNode.cpp`

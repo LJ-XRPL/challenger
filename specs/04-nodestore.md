@@ -1,9 +1,9 @@
 # Spec 04: `xrpl-nodestore` (`crates/xrpl-nodestore`)
 
 ## Objective
-Provide content-addressable persistence for XRPL `NodeObject` blobs (keyed by 256-bit SHA-512Half digest) compatible with `rippled`'s 9-byte NodeObject header layout, supporting both in-memory caching and disk-backed database storage.
+Provide content-addressable persistence for XRPL `NodeObject` blobs (keyed by 256-bit SHA-512Half digest) compatible with `xrpld`'s 9-byte NodeObject header layout, supporting both in-memory caching and disk-backed database storage.
 
-## Reference C++ `rippled` Files
+## Reference C++ `xrpld` Files
 - `include/xrpl/nodestore/NodeObject.h`
 - `src/xrpld/nodestore/backend/NuDBFactory.cpp` & `RocksDBFactory.cpp`
 
@@ -15,7 +15,7 @@ Provide content-addressable persistence for XRPL `NodeObject` blobs (keyed by 25
    - `HotAccountNode = 3` (`hotACCOUNT_NODE`)
    - `HotTransactionNode = 4` (`hotTRANSACTION_NODE`)
 2. **Canonical 9-Byte Prefix Wire/Disk Format**:
-   - `rippled` prepends 9 bytes to every `NodeObject` payload before storing in NuDB/RocksDB:
+   - `xrpld` prepends 9 bytes to every `NodeObject` payload before storing in NuDB/RocksDB:
      - Bytes `0..8`: `0x00` (8 zero bytes, legacy unused ledger seq slot)
      - Byte `8`: `NodeObjectType as u8`
      - Bytes `9..`: raw node payload bytes.

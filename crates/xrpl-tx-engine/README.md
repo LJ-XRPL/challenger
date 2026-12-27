@@ -4,7 +4,7 @@ Deterministic XRPL transaction engine: `OpenView` / `ApplyView` / `Sandbox`, can
 
 It sits on layer 3. `Cargo.toml` depends only on `xrpl-crypto`, `xrpl-codec`, and `xrpl-shamap`. It does not depend on `xrpl-consensus`. Consensus asks a `LedgerExecutor` to close a ledger; the validator implements that trait by calling this crate. Do not add a dependency from `xrpl-consensus` to `xrpl-tx-engine`.
 
-Status: verified against unit tests, `rippled` vectors, live XRPL Devnet, and live XRPL Mainnet differential replay (`xrpl-pitwall`: 2,185/2,185 exact byte-for-byte `TER`, `TxMeta`, and post-state SLE parity across 50 consecutive Mainnet ledgers). Not yet externally audited.
+Status: verified against unit tests, `xrpld` vectors, live XRPL Devnet, and live XRPL Mainnet differential replay (`xrpl-pitwall`: 2,185/2,185 exact byte-for-byte `TER`, `TxMeta`, and post-state SLE parity across 50 consecutive Mainnet ledgers). Not yet externally audited.
 
 The full dispatch table, invariant list, and the steps to add a transactor are in `docs/TRANSACTIONS.md`.
 
@@ -51,7 +51,7 @@ assert_eq!(result.ter, TER::TesSuccess);
 
 ### Pipeline
 
-`apply_with_transactor_with_batch` runs four stages, matching the rippled split of preflight, preclaim, doApply, and invariants:
+`apply_with_transactor_with_batch` runs four stages, matching the xrpld split of preflight, preclaim, doApply, and invariants:
 
 1. Preflight (stateless): `check_extra_features`, flag mask, `preflight`, signature (`check_sign`), `preflight_sig_validated`. A missing or unknown type never gets here; dispatch already returned `TemUnknown` or `TemDisabled`.
 2. Preclaim (read-only view): sequence or ticket (`check_seq_proxy`), last-ledger sequence, fee (`check_fee`, including load escalation when a `LoadFeeTrack` is set), then `preclaim`.
@@ -95,7 +95,7 @@ After a successful or fee-claiming apply, `enforce_invariants` runs the checks i
 
 ## Known limits
 
-- 60 types are dispatched. Still unwired, so they apply as `TemDisabled`: `VaultWithdraw`, `VaultClawback`, every lending type except `LoanBrokerSet`, `SponsorshipTransfer`, `ConfidentialMPTConvert`, `ConfidentialMPTConvertBack`, `ConfidentialMPTSend`, `ConfidentialMPTClawback`, plus XChain and the hook/nickname placeholders. Wired does not mean a public-ledger follow is safe. Withdraw, clawback, and the lending math types were left unwired because a partial apply would disagree with `rippled`. `VaultDeposit` is wired and locally verified for a first XRP deposit into an empty public vault; a FixedPrecision cash credit still returns `tecPATH_DRY`.
-- Amendment gates are whatever `check_extra_features` / `preflight` return. Several long-enabled families (escrow, payment channels, checks, NFToken mint/burn/offer, account delete) have no type-level `TemDisabled` gate in this crate. Whether that matches current rippled for retired amendments was not re-checked here.
+- 60 types are dispatched. Still unwired, so they apply as `TemDisabled`: `VaultWithdraw`, `VaultClawback`, every lending type except `LoanBrokerSet`, `SponsorshipTransfer`, `ConfidentialMPTConvert`, `ConfidentialMPTConvertBack`, `ConfidentialMPTSend`, `ConfidentialMPTClawback`, plus XChain and the hook/nickname placeholders. Wired does not mean a public-ledger follow is safe. Withdraw, clawback, and the lending math types were left unwired because a partial apply would disagree with `xrpld`. `VaultDeposit` is wired and locally verified for a first XRP deposit into an empty public vault; a FixedPrecision cash credit still returns `tecPATH_DRY`.
+- Amendment gates are whatever `check_extra_features` / `preflight` return. Several long-enabled families (escrow, payment channels, checks, NFToken mint/burn/offer, account delete) have no type-level `TemDisabled` gate in this crate. Whether that matches current xrpld for retired amendments was not re-checked here.
 - `InvariantScope`'s doc comment says 11 protocol invariants; `enforce_invariants` runs 25 checks.
 - Live Devnet & Mainnet differential parity is continuously checked via `tools/xrpl-pitwall`; see `docs/STATUS.md`.

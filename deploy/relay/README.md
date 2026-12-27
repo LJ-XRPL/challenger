@@ -21,7 +21,7 @@ Verify health:
 curl -s http://127.0.0.1:8080/health
 ```
 
-## Pairing With Your Own Validator (`challenger` or `rippled`)
+## Pairing With Your Own Validator (`challenger` or `xrpld`)
 
 Add `--peer <YOUR_NODE_IP>:51235` to `command:` in `docker-compose.yml` so your relay dials your own validator/hub directly over `XRPL/2.3` TLS instead of public hubs.
 

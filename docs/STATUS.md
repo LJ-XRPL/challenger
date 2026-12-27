@@ -8,9 +8,9 @@ Offline verification reproducible directly from a clean checkout:
 - End-to-end black-box suite (`python3 e2e/run_e2e.py --tier all --bin target/debug/challenger`): 22 harness self-tests + 114 live local-cluster tests (136 total).
 
 Live-network verification running continuously in production:
-- **Live XRPL Mainnet hubs & Pitwall differential replay:** Multi-week live Mainnet shadowing and Pitwall byte-exact replay against `rippled` across EU, US-East, and GCC hubs.
+- **Live XRPL Mainnet hubs & Pitwall differential replay:** Multi-week live Mainnet shadowing and Pitwall byte-exact replay against `xrpld` across EU, US-East, and GCC hubs.
 - **Global 5-region Mainnet Light Mesh (`wss://mesh.lukejudges.com`):** Verified at 131,000+ cheap RPC/s per relay path (0 errors across 4.1M requests), 3,420 heavy RPC/s sustained (4,500 burst), and 100,000/100,000 zero-error cold-state replay.
-- **5-city mixed-client Challenger Alphanet (`NetworkID: 21339`, currently paused — capacity reallocated to dedicated XRPL Mainnet hubs at `hub.challenger.sh:51235`):** Previously ran 4 Challenger Rust validators (DE, FI, US-East, US-West) in 4/5 BFT consensus with 1 C++ `rippled` validator (Singapore), verified at 100% Rust/C++ state-hash parity across live payments, flag-ledger boundaries, and high-TPS write bursts.
+- **5-city mixed-client Challenger Alphanet (`NetworkID: 21339`, currently paused — capacity reallocated to dedicated XRPL Mainnet hubs at `hub.challenger.sh:51235`):** Previously ran 4 Challenger Rust validators (DE, FI, US-East, US-West) in 4/5 BFT consensus with 1 C++ `xrpld` validator (Singapore), verified at 100% Rust/C++ state-hash parity across live payments, flag-ledger boundaries, and high-TPS write bursts.
 
 **Measured local benchmark (release, 8 vCPU AMD EPYC Genoa, 1,000 Ed25519 Payment txs):** `29.48 ms` hot-path `close_only` (**33,921 TPS**) / `32.05 ms` including NodeStore persist (**31,202 TPS**), bit-for-bit identical ledger, state, and transaction hashes against serial execution.
 
@@ -32,11 +32,11 @@ Canonical binary codec, `SField` registry, variable-length prefixes, `STAmount` 
 
 ### `xrpl-nodestore`
 
-Content-addressed `NodeObject` values with a 9-byte header the crate documents as matching `rippled`'s type codes `0..=4` (`crates/xrpl-nodestore/src/lib.rs`, `src/object.rs`). Two backends: `MemoryNodeStore` and `FileNodeStore`. The file backend is an append-only log plus index (`nodes.log` magic `XRPLNSL1`, `nodes.idx` magic `XRPLNSI1`, format version 1) with a CRC-32 per record and an LRU cache (`crates/xrpl-nodestore/src/file.rs`). Ledger snapshot save/load sits on top (`src/ledger.rs`). This is not a NuDB or RocksDB database.
+Content-addressed `NodeObject` values with a 9-byte header the crate documents as matching `xrpld`'s type codes `0..=4` (`crates/xrpl-nodestore/src/lib.rs`, `src/object.rs`). Two backends: `MemoryNodeStore` and `FileNodeStore`. The file backend is an append-only log plus index (`nodes.log` magic `XRPLNSL1`, `nodes.idx` magic `XRPLNSI1`, format version 1) with a CRC-32 per record and an LRU cache (`crates/xrpl-nodestore/src/file.rs`). Ledger snapshot save/load sits on top (`src/ledger.rs`). This is not a NuDB or RocksDB database.
 
 ### `xrpl-overlay`
 
-6-byte big-endian framing, a pure-Rust Protobuf codec (no `protoc`), HTTP/1.1 `Upgrade: XRPL/2.2` and `XRPL/2.3`, `Session-Signature` over a 32-byte shared cookie, and a Tokio `OverlayManager` (`crates/xrpl-overlay/src/lib.rs`). Message types include transaction, proposal, validation, status, get-ledger, ledger-data, ping, and also manifests, endpoints, and validator-list collection (`src/framing.rs`, `src/messages.rs`). Compressed (LZ4) frames are parsed as headers and then rejected (`OverlayError::UnsupportedCompression` in `src/framing.rs`). TLS is optional (`TransportMode::Plain`, `Tls`, `Auto`) and uses OpenSSL through the `openssl` crate (built from source by its `vendored` feature), configured like `rippled`'s peer context: TLS 1.2 minimum, `rippled`'s default cipher list, renegotiation off, an ephemeral self-signed RSA-2048 certificate, and no peer-certificate verification. On a TLS connection the session cookie is derived from the TLS Finished messages, as `rippled` does (`src/tls.rs`).
+6-byte big-endian framing, a pure-Rust Protobuf codec (no `protoc`), HTTP/1.1 `Upgrade: XRPL/2.2` and `XRPL/2.3`, `Session-Signature` over a 32-byte shared cookie, and a Tokio `OverlayManager` (`crates/xrpl-overlay/src/lib.rs`). Message types include transaction, proposal, validation, status, get-ledger, ledger-data, ping, and also manifests, endpoints, and validator-list collection (`src/framing.rs`, `src/messages.rs`). Compressed (LZ4) frames are parsed as headers and then rejected (`OverlayError::UnsupportedCompression` in `src/framing.rs`). TLS is optional (`TransportMode::Plain`, `Tls`, `Auto`) and uses OpenSSL through the `openssl` crate (built from source by its `vendored` feature), configured like `xrpld`'s peer context: TLS 1.2 minimum, `xrpld`'s default cipher list, renegotiation off, an ephemeral self-signed RSA-2048 certificate, and no peer-certificate verification. On a TLS connection the session cookie is derived from the TLS Finished messages, as `xrpld` does (`src/tls.rs`).
 
 ### `xrpl-consensus`
 
@@ -48,7 +48,7 @@ The trusted UNL is a set of keys passed in by the caller. This crate does not fe
 
 Ledger views (`ReadView`, `OpenView`, `ApplyView`, `Sandbox`, `PaymentSandbox`), keylets, directory pages, a 4-stage transactor pipeline (preflight, preclaim, apply, invariants), `TER` codes, fee settings, and a `LoadFeeTrack` type (`crates/xrpl-tx-engine/src/lib.rs`, `src/transactor.rs`, `src/fees.rs`).
 
-`AMENDMENTS_96` in `crates/xrpl-tx-engine/src/amendments.rs` lists 96 amendments, all with `supported: true`, aligned with `fixtures/mainnet-features.txt`. `EXTRA_KNOWN_AMENDMENTS` lists 18 further names from `rippled`'s feature table. Five of those are `supported: false` (listed under gap (h)).
+`AMENDMENTS_96` in `crates/xrpl-tx-engine/src/amendments.rs` lists 96 amendments, all with `supported: true`, aligned with `fixtures/mainnet-features.txt`. `EXTRA_KNOWN_AMENDMENTS` lists 18 further names from `xrpld`'s feature table. Five of those are `supported: false` (listed under gap (h)).
 
 `transactor_for` in `crates/xrpl-tx-engine/src/tx/mod.rs` wires all supported XRPL transaction types including `Vault*`, `Loan*`, `Sponsorship*`, `TransactionProposal*`, `AMM*`, `MPToken*`, `ConfidentialMPT*`, `TokenEscrow`, `PermissionedDomain*`, `Credential*`, `DelegateSet`, and `Batch`.
 
@@ -61,7 +61,7 @@ Depends on `xrpl-crypto`, `xrpl-codec`, and `xrpl-shamap` only.
 The node process (`crates/xrpl-validator/src/main.rs`, `src/node.rs`):
 
 - CLI (`--conf`, `--standalone`, `--start`, `--quorum`, `--peer-tls`, `init`, `peer-probe`, and the other flags in `CliArgs::help_text`) and an `xrpld.cfg` INI parser (`src/config.rs`).
-- Genesis ledger 1 with the standard genesis account, or reload of an existing store (`src/ledger_store.rs`, `open_or_init`). `type=` must be `bonneville`. Any other type is refused. State-object diffs for each validated close go to `xrpl-bonneville`. The transaction tree stays in the file log (`nodes.log`). A rippled NuDB or RocksDB directory is not opened.
+- Genesis ledger 1 with the standard genesis account, or reload of an existing store (`src/ledger_store.rs`, `open_or_init`). `type=` must be `bonneville`. Any other type is refused. State-object diffs for each validated close go to `xrpl-bonneville`. The transaction tree stays in the file log (`nodes.log`). An xrpld NuDB or RocksDB directory is not opened.
 - Overlay plus consensus loop, signed validations, flag-ledger amendment voting, and a sync engine that can fetch a ledger or tx-set by hash from already-connected peers and backfill missing ancestors (`src/sync.rs`).
 - JSON-RPC (HTTP `POST /`) and RFC 6455 WebSocket RPC (`GET /ws` & `GET /` with `Upgrade: websocket`) on `[port_rpc_admin_local]` plus a dedicated plaintext WebSocket listener on `[port_ws_admin_local]` / `[port_ws_public]` (`ws` / `ws2`, with independent `admin` allowlist; TLS `https`/`wss`/`wss2`/`ssl`/`tls`/`tls=tls|auto` ports are skipped with a startup warning rather than bound in plaintext). WebSocket `subscribe`/`unsubscribe` supports `ledger`, `validations`, `transactions`, `accounts`, `transactions_proposed`, `accounts_proposed`, `consensus`, `server`, `manifests`, and `books`, alongside streaming WebSocket `path_find`. Read/write RPCs include `manifest` (UNL/peer/local), `book_changes`, `server_definitions`, and admin-gated `sign`, `sign_for`, and `wallet_propose` alongside the core/history/DeFi/NFT/pathfinding/simulate methods (`ValidatorHandle::call_rpc` in `src/handle.rs`, `src/rpc/`). `ledger_data` refuses an open ledger.
 - On that same HTTP port: `GET /` and `GET /dashboard` (HTML), `GET /api/telemetry`, `GET /api/events` (real-time SSE stream), `GET /metrics` (`src/rpc.rs`).
@@ -72,25 +72,25 @@ Outbound peers are the addresses in `[ips]` and `[ips_fixed]`, redialed by `run_
 
 ## How it has been verified
 
-The following matrix combines workspace tests, `rippled` vectors, live Devnet & Mainnet peering, and live Mainnet differential execution (`xrpl-pitwall`).
+The following matrix combines workspace tests, `xrpld` vectors, live Devnet & Mainnet peering, and live Mainnet differential execution (`xrpl-pitwall`).
 
 | Check | What it covers |
 |---|---|
 | `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --locked`, `cargo doc --workspace --no-deps` | Workspace quality gate (enforced in `.github/workflows/ci.yml`). |
 | `cargo run --locked -p xrpl-pitwall -- verify tools/xrpl-pitwall/fixtures` | Offline golden conformance corpus: 62 committed fixtures (10 Mainnet). |
-| `crates/xrpl-crypto/tests/rippled_vectors.rs`, `crates/xrpl-codec/tests/rippled_vectors.rs`, `crates/xrpl-shamap/tests/rippled_vectors.rs` | Vectors the test files attribute to `rippled` unit tests (hashes, keys, canonical DER, SHAMap cumulative hashes, ledger header). Not a live `rippled` process. |
+| `crates/xrpl-crypto/tests/rippled_vectors.rs`, `crates/xrpl-codec/tests/rippled_vectors.rs`, `crates/xrpl-shamap/tests/rippled_vectors.rs` | Vectors the test files attribute to `xrpld` unit tests (hashes, keys, canonical DER, SHAMap cumulative hashes, ledger header). Not a live `xrpld` process. |
 | `crates/xrpl-tx-engine/tests/foundation_vectors.rs` | The 96 amendment names and `sha512_half` ids match `fixtures/mainnet-features.txt` and `fixtures/xrpld.cfg`. |
 | `crates/xrpl-consensus/tests/multi_validator.rs` | In-process multi-validator RCPA, including avalanche and wrong-ledger recovery signals. |
 | `crates/xrpl-overlay/tests/tls_overlay.rs` | The OpenSSL transport against peers written with the `openssl` crate directly: TLS 1.0 and 1.1 refused, TLS 1.2 and 1.3 accepted, plaintext refused in `Tls` mode, and `Session-Signature` rejected when it covers anything but the Finished-message cookie of that session (inbound, outbound, and through a TLS-terminating proxy). |
 | `crates/xrpl-validator/tests/validator_cluster.rs` | Several processes of this binary: standalone submit, five-node agreement, restart, fork recovery, flag-ledger votes, TLS between these nodes. |
 | `python3 e2e/run_e2e.py --tier all --bin target/debug/challenger` | 22 harness self-tests plus 114 live tests (tiers 1–4) against `target/debug/challenger`. Opaque-box only. Roughly 12 minutes. |
-| `challenger peer-probe`, verified live against testnet and devnet on 2026-11-28 | One outbound TLS peer connection per network to a public `rippled` hub, 200 seconds each. Handshake, keepalive, decoding of relayed traffic, and signature checks on it. Details and limits under gap (a). |
+| `challenger peer-probe`, verified live against testnet and devnet on 2026-11-28 | One outbound TLS peer connection per network to a public `xrpld` hub, 200 seconds each. Handshake, keepalive, decoding of relayed traffic, and signature checks on it. Details and limits under gap (a). |
 
 ## What has not been verified
 
 - Multi-day/multi-month Mainnet validator operation and Mainnet network partitions/disputes (reproducible offline Pitwall coverage is currently the 62 committed golden fixtures, 10 Mainnet; multi-ledger live Mainnet runs are not yet packaged in the repository).
-- TLS 1.2 against `rippled` (live outbound & inbound sessions negotiated TLS 1.3) and LZ4-compressed overlay frames from `rippled`.
-- Opening a `rippled` NuDB or RocksDB directory (Challenger uses `xrpl-bonneville` for state objects and `FileNodeStore` for the transaction tree).
+- TLS 1.2 against `xrpld` (live outbound & inbound sessions negotiated TLS 1.3) and LZ4-compressed overlay frames from `xrpld`.
+- Opening an `xrpld` NuDB or RocksDB directory (Challenger uses `xrpl-bonneville` for state objects and `FileNodeStore` for the transaction tree).
 - Live fee-queue escalation under extreme Mainnet congestion spikes (`fee` RPC metrics and quadratic escalation parameters `reference_level=256`, `median_level=128000` match live Mainnet `fee` snapshots).
 - HTTP Basic/Bearer authentication (read/write timeouts, 448 public + 64 admin connection caps per listener, and IP/CIDR admin allowlist are implemented and unit-tested; loopback-only by default).
 - An external security audit. There has not been one. See [SECURITY.md](../SECURITY.md).
@@ -99,15 +99,15 @@ The following matrix combines workspace tests, `rippled` vectors, live Devnet & 
 
 Verdicts are against the source as it is, not against a roadmap. "Partial" means some of the mechanism exists and the rest does not.
 
-### (a) Peer TLS and session cookie — outbound to `rippled` verified live, inbound from `rippled` untested
+### (a) Peer TLS and session cookie — outbound to `xrpld` verified live, inbound from `xrpld` untested
 
-`rippled` derives the shared value from the TLS Finished messages (`makeSharedValue` in `src/xrpld/overlay/detail/Handshake.cpp`): SHA-512 of `SSL_get_finished`, SHA-512 of `SSL_get_peer_finished`, XOR, reject all-zero, `sha512Half`. This tree now does the same on every TLS connection, inbound and outbound.
+`xrpld` derives the shared value from the TLS Finished messages (`makeSharedValue` in `src/xrpld/overlay/detail/Handshake.cpp`): SHA-512 of `SSL_get_finished`, SHA-512 of `SSL_get_peer_finished`, XOR, reject all-zero, `sha512Half`. This tree now does the same on every TLS connection, inbound and outbound.
 
 | Piece | Where | Used on the wire? |
 |---|---|---|
-| OpenSSL context shaped like `rippled`'s `makeSslContext` | `crates/xrpl-overlay/src/tls.rs` | Yes. TLS 1.2 minimum (SSLv2, SSLv3, TLS 1.0, TLS 1.1 disabled), cipher list `TLSv1.2:!CBC:!DSS:!PSK:!eNULL:!aNULL`, `SSL_OP_NO_RENEGOTIATION`, `rippled`'s default DH parameters, an ephemeral self-signed RSA-2048 certificate generated once per process, `SSL_VERIFY_NONE`. rustls, tokio-rustls, and rcgen are no longer dependencies: rustls does not expose the Finished messages. |
+| OpenSSL context shaped like `xrpld`'s `makeSslContext` | `crates/xrpl-overlay/src/tls.rs` | Yes. TLS 1.2 minimum (SSLv2, SSLv3, TLS 1.0, TLS 1.1 disabled), cipher list `TLSv1.2:!CBC:!DSS:!PSK:!eNULL:!aNULL`, `SSL_OP_NO_RENEGOTIATION`, `xrpld`'s default DH parameters, an ephemeral self-signed RSA-2048 certificate generated once per process, `SSL_VERIFY_NONE`. rustls, tokio-rustls, and rcgen are no longer dependencies: rustls does not expose the Finished messages. |
 | `tls_finished_session_cookie`, which calls `make_shared_value_from_tls_finished` | `src/tls.rs`, `src/handshake.rs` | Yes. `accept_tls` and `connect_tls` return the cookie, and `src/manager.rs` sets `HandshakeConfig::shared_cookie` to it before the HTTP upgrade in both directions. The peer's `Session-Signature` is verified against its `Public-Key` and that cookie. The RFC 5705 exporter cookie (`EXPORTER-XRPL-SESSION-COOKIE`) has been removed. |
-| Plain-TCP cookie | `crates/xrpl-validator/src/node.rs` (`sha512_half` of the ASCII bytes `XRPL-PLAIN-TCP`) and `derive_tcp_session_cookie` in `handshake.rs` | Plain connections only. It is never used on a TLS connection, and a TLS peer that signs it is rejected (`tests/tls_overlay.rs`). This is not a `rippled` cookie. |
+| Plain-TCP cookie | `crates/xrpl-validator/src/node.rs` (`sha512_half` of the ASCII bytes `XRPL-PLAIN-TCP`) and `derive_tcp_session_cookie` in `handshake.rs` | Plain connections only. It is never used on a TLS connection, and a TLS peer that signs it is rejected (`tests/tls_overlay.rs`). This is not an `xrpld` cookie. |
 
 #### Live evidence
 
@@ -130,19 +130,19 @@ Verified live against testnet and devnet on 2026-11-28 with `xrpl-validator peer
 
 What this shows:
 
-- A `rippled` 3.5.0-rc6 peer accepted this node's `Session-Signature`, so both sides derived the same cookie from the Finished messages, and this node verified the peer's signature the same way.
-- The connection outlived `rippled`'s ping timeout. `rippled` pings every 60 seconds and drops a peer whose pong is still outstanding at the next tick, so a connection alive after 120 seconds has had a pong accepted.
+- An `xrpld` 3.5.0-rc6 peer accepted this node's `Session-Signature`, so both sides derived the same cookie from the Finished messages, and this node verified the peer's signature the same way.
+- The connection outlived `xrpld`'s ping timeout. `xrpld` pings every 60 seconds and drops a peer whose pong is still outstanding at the next tick, so a connection alive after 120 seconds has had a pong accepted.
 - Every frame those two peers sent in the window decoded with the overlay's protobuf codec, and every `STValidation`, proposal, single-signed transaction, and manifest that `xrpl-codec` decoded also verified with `xrpl-crypto`. All of those except one manifest re-serialized to the exact bytes received.
 
 What has been verified since (Dec 2026):
 
 - **Long-running Mainnet peering & UNL following:** Live Mainnet shadow validator (`state=validating`, 32 peers, **154,701+ consecutive validated ledgers**, 6.8+ days continuous uptime) and regional Mainnet hubs (`eu-hub`, `us-east`, `gcc`) pulling live UNL manifests from `vl.ripple.com`, verifying 80% quorum validations, and serving the 5-region Light Mesh (`wss://mesh.lukejudges.com`, 131k+ cheap RPC/s).
-- **Bidirectional Rust <-> C++ `rippled` peering & consensus:** Verified on the 5-city **Challenger Alphanet** (`NetworkID: 21339`, currently paused while compute is reallocated to dedicated Mainnet P2P hubs at `hub.challenger.sh`) running 4 Challenger Rust validators alongside a C++ `rippled` validator (both inbound and outbound TLS P2P connections) in 4/5 BFT consensus with 100% state-hash parity across live payments, high-TPS bursts, and flag-ledger boundaries.
-- **Still open on the overlay:** `TLS 1.2` against `rippled` (live peers negotiate TLS 1.3) and `X-Protocol-Ctl: compr=lz4` compressed frames (Challenger does not advertise `compr=lz4`).
+- **Bidirectional Rust <-> C++ `xrpld` peering & consensus:** Verified on the 5-city **Challenger Alphanet** (`NetworkID: 21339`, currently paused while compute is reallocated to dedicated Mainnet P2P hubs at `hub.challenger.sh`) running 4 Challenger Rust validators alongside a C++ `xrpld` validator (both inbound and outbound TLS P2P connections) in 4/5 BFT consensus with 100% state-hash parity across live payments, high-TPS bursts, and flag-ledger boundaries.
+- **Still open on the overlay:** `TLS 1.2` against `xrpld` (live peers negotiate TLS 1.3) and `X-Protocol-Ctl: compr=lz4` compressed frames (Challenger does not advertise `compr=lz4`).
 
 Two things the live runs turned up:
 
-- One of the 95 devnet manifests is serialized with its fields out of canonical order. `rippled` enforces canonical order only where the caller asks for it: it does for a validation received from a peer (`PeerImp.cpp`, `requireCanonicalOrder = true`) and does not for a manifest (`deserializeManifest`) or a transaction (`STTx(SerialIter&)`). `xrpl_codec::deserialize` always enforces it (`NonCanonicalFieldOrder`) unless enforcement is switched off with `deserialize_with_options`, which the probe does for that case; the manifest's signatures then verified. The validator parses a transaction from a peer with the strict `deserialize`, so a transaction serialized that way would be dropped by this node and accepted by `rippled`. None appeared in either run.
+- One of the 95 devnet manifests is serialized with its fields out of canonical order. `xrpld` enforces canonical order only where the caller asks for it: it does for a validation received from a peer (`PeerImp.cpp`, `requireCanonicalOrder = true`) and does not for a manifest (`deserializeManifest`) or a transaction (`STTx(SerialIter&)`). `xrpl_codec::deserialize` always enforces it (`NonCanonicalFieldOrder`) unless enforcement is switched off with `deserialize_with_options`, which the probe does for that case; the manifest's signatures then verified. The validator parses a transaction from a peer with the strict `deserialize`, so a transaction serialized that way would be dropped by this node and accepted by `xrpld`. None appeared in either run.
 - The devnet peer relayed validations whose signed `LedgerSequence` values range from 61062 to 108624720, from 79 signing keys, 57 of which are named by a manifest the peer sent. The probe counts every validation it is sent, whichever ledger it is for.
 
 To repeat the run:
@@ -184,7 +184,7 @@ When the node is not standalone, `handle_peer_message` accepts `mtENDPOINTS` ver
 
 ### (f) Storage backend — Bonneville for state, file log for the transaction tree
 
-`open_or_init` refuses any `[node_db] type` other than `bonneville` (`src/ledger_store.rs`). `init` writes `type=bonneville`. State-object diffs for a validated close go to `xrpl-bonneville` (`commit_flat`). The transaction tree still lives in the file log (`nodes.log` / `nodes.idx`, magics `XRPLNSL1` / `XRPLNSI1`). A rippled NuDB or RocksDB directory will not open. The directory path is still `db/nudb`. That name is not the engine.
+`open_or_init` refuses any `[node_db] type` other than `bonneville` (`src/ledger_store.rs`). `init` writes `type=bonneville`. State-object diffs for a validated close go to `xrpl-bonneville` (`commit_flat`). The transaction tree still lives in the file log (`nodes.log` / `nodes.idx`, magics `XRPLNSL1` / `XRPLNSI1`). An xrpld NuDB or RocksDB directory will not open. The directory path is still `db/nudb`. That name is not the engine.
 
 ### (g) Transaction queue, path-finding RPCs, history — implemented
 

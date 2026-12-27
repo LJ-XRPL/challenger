@@ -90,7 +90,7 @@ An empty state leaf is not a stored node. Its hash is the zero hash, and parents
 
 ## Tests
 
-`tests/rippled_vectors.rs` checks `Send + Sync`, cumulative key hashes against `rippled` insert/delete sequences, the three leaf-hash formulas and `insert_tx`, ledger-header codecs, collapse-only-when-a-single-leaf, depth-64 fan-out and proofs, copy-on-write isolation, proof forgeries and exclusion proofs, syncing reconstruction from wire and prefixed bytes, compressed versus full inner encoding and the v2 hash, and cached-hash invalidation. `src/ledger_header.rs` also has a genesis-header unit test for the empty-tree header (sequence 1, `10^17` drops, resolution 10).
+`tests/rippled_vectors.rs` checks `Send + Sync`, cumulative key hashes against `xrpld` insert/delete sequences, the three leaf-hash formulas and `insert_tx`, ledger-header codecs, collapse-only-when-a-single-leaf, depth-64 fan-out and proofs, copy-on-write isolation, proof forgeries and exclusion proofs, syncing reconstruction from wire and prefixed bytes, compressed versus full inner encoding and the v2 hash, and cached-hash invalidation. `src/ledger_header.rs` also has a genesis-header unit test for the empty-tree header (sequence 1, `10^17` drops, resolution 10).
 
 ## Limits
 

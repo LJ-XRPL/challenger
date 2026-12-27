@@ -12,8 +12,8 @@ No full node. No database. No trusting a JSON-RPC server for balances.
 
 | Skeptical question | The real answer |
 |---|---|
-| **"Browsers can't open `XRPL/2.3` TLS peer sockets."** | Correct. [`xrpl-light-relay`](../crates/xrpl-light-relay) is a stateless, **untrusted** byte pipe that dials `rippled` hubs and streams raw binary frames over `wss://`. Your phone's Web Worker runs [`xrpl-light-wasm`](../crates/xrpl-light-wasm) (`xrpl-crypto` + `xrpl-codec` + `xrpl-shamap`) and rejects any tampered byte. |
-| **"Public `rippled` hubs ignore `mtPROOF_PATH_REQ`."** | Correct—we don't rely on it. Instead, we derive the 12 ancestor `SHAMapNodeID`s (`depth 0..=11`) for the target 32-byte keylet and send **one** universal `TMGetLedger(LiAsNode)` packet. Every `rippled` hub on Mainnet, Testnet, and Devnet answers in **1 RTT (~30–50 ms)** with the exact `XRPL/2.3` inner + leaf nodes needed to verify the 16-way Merkle path. |
+| **"Browsers can't open `XRPL/2.3` TLS peer sockets."** | Correct. [`xrpl-light-relay`](../crates/xrpl-light-relay) is a stateless, **untrusted** byte pipe that dials `xrpld` hubs and streams raw binary frames over `wss://`. Your phone's Web Worker runs [`xrpl-light-wasm`](../crates/xrpl-light-wasm) (`xrpl-crypto` + `xrpl-codec` + `xrpl-shamap`) and rejects any tampered byte. |
+| **"Public `xrpld` hubs ignore `mtPROOF_PATH_REQ`."** | Correct—we don't rely on it. Instead, we derive the 12 ancestor `SHAMapNodeID`s (`depth 0..=11`) for the target 32-byte keylet and send **one** universal `TMGetLedger(LiAsNode)` packet. Every `xrpld` hub on Mainnet, Testnet, and Devnet answers in **1 RTT (~30–50 ms)** with the exact `XRPL/2.3` inner + leaf nodes needed to verify the 16-way Merkle path. |
 | **"What if the relay lies about a balance or ledger?"** | **Mathematically rejected.** Your device pins the UNL publisher master key, verifies `MNF\0` manifests, verifies `VAL\0` validator signatures until ≥80% quorum (`ceil(4N/5)`), recomputes the `LWR\0` ledger header hash, and runs `xrpl_shamap::SHAMapProof::verify` from the `AccountRoot` leaf up to `header.account_hash`. Flip 1 bit → instant verification failure. |
 | **"Can I run it with zero relay at all?"** | **Yes.** [`challenger-light`](../crates/xrpl-light-client) dials `r.ripple.com:51235` directly over `XRPL/2.3` TLS on your laptop and serves a real `http://127.0.0.1:5005` JSON-RPC endpoint—zero relay, zero disk state. |
 
@@ -64,7 +64,7 @@ Actual verified output from live XRPL Mainnet (`#108,654,989`, 1-RTT `TMGetLedge
 ```
 
 > **Status: experimental.**
-> Verified live against XRPL Mainnet and Testnet `rippled` hubs (`xrpld-3.4.x` / `3.5.0-rc6`) and local unit tests. No external security audit has been performed yet.
+> Verified live against XRPL Mainnet and Testnet `xrpld` hubs (`xrpld-3.4.x` / `3.5.0-rc6`) and local unit tests. No external security audit has been performed yet.
 
 ---
 

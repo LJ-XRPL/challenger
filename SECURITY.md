@@ -35,7 +35,7 @@ The HTTP server does not authenticate clients and does not apply the `admin` all
 
 ## Out of scope
 
-- `rippled` itself, XRPL mainnet, or testnet operations
+- `xrpld` itself, XRPL mainnet, or testnet operations
 - Third-party crates, except where this repository uses them incorrectly
 - Denial of service against a deployment that ignored the warning above and joined a public network
 - Social engineering, and reports that require a secret or a mainnet key to demonstrate

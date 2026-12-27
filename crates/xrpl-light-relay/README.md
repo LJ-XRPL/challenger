@@ -29,7 +29,7 @@ docker run --rm -p 8080:8080 challenger-light-relay --network mainnet --static-d
 | Path | Purpose |
 |---|---|
 | `GET /ws` | WebSocket stream of raw `TMValidation`, `TMManifest`, `LedgerHeader`, and on-demand `proof_req` / `proof_res` |
-| `GET /rpc` | Rippled-compatible JSON-RPC WebSocket (`subscribe: ["ledger"]`, `account_info`, `fee`, `server_info`, `ledger_closed`, `ledger_current`, `submit`, `ping`) |
+| `GET /rpc` | xrpld-compatible JSON-RPC WebSocket (`subscribe: ["ledger"]`, `account_info`, `fee`, `server_info`, `ledger_closed`, `ledger_current`, `submit`, `ping`) |
 | `GET /unl` | Cached raw signed UNL JSON from the network publisher (avoids browser CORS; verified in WASM) |
 | `GET /health` | JSON telemetry (`peers`, `clients`, `validations_relayed`, `proofs_served`, `proof_cache_hits`, `proof_coalesced`, `proof_hedged`, `proof_peer_timeouts`, `submit_preflight_rejected`, `submit_hub_forwarded`, `rpc_telemetry`, `latest_ledger_seq`) |
 | `GET /*` | Optional static Challenger Light PWA files when `--static-dir` is set |
@@ -45,7 +45,7 @@ docker run --rm -p 8080:8080 challenger-light-relay --network mainnet --static-d
 - `--listen <ADDR>` — HTTP/WS bind address (default `0.0.0.0:8080`)
 - `--network <mainnet|testnet|devnet>` — selects default hubs, network ID, and UNL publisher (default `testnet`)
 - `--peer <HOST:PORT>` — custom XRPL hub(s) to dial (repeatable; local/configured hubs prioritized for proofs)
-- `--submit-rpc <URL>` — optional local Challenger/rippled HTTP JSON-RPC URL for `submit` pre-flight fast-path (falls back to P2P broadcast if unreachable)
+- `--submit-rpc <URL>` — optional local Challenger/xrpld HTTP JSON-RPC URL for `submit` pre-flight fast-path (falls back to P2P broadcast if unreachable)
 - `--unl-url <URL>` / `--publisher-key <HEX>` — override UNL publisher
 - `--static-dir <DIR>` — serve the Challenger Light PWA alongside `/ws`
 - `--max-clients <N>` — concurrent WebSocket client cap (default `256`)

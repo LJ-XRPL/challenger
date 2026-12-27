@@ -3,7 +3,7 @@
 ## Objective
 Implement the XRPL peer-to-peer overlay protocol: HTTP Upgrade handshake with `Session-Signature`, 6-byte big-endian message framing, Protobuf-compatible wire encoding/decoding for core peer messages, and an async Tokio peer manager.
 
-## Reference C++ `rippled` Files
+## Reference C++ `xrpld` Files
 - `src/xrpld/overlay/detail/ProtocolMessage.h`
 - `src/xrpld/overlay/detail/PeerImp.cpp`
 - `src/xrpld/proto/ripple.proto`

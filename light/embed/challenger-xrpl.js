@@ -404,7 +404,7 @@ function timeoutSignal() {
 }
 
 /**
- * Rippled-compatible WebSocket transport talking to `challenger-light --wallet-ws`
+ * xrpld-compatible WebSocket transport talking to `challenger-light --wallet-ws`
  * (`ws://127.0.0.1:6006` locally or `wss://<node>.ts.net` over Tailscale Serve).
  * Supports live `ledgerClosed` stream subscriptions (`on("ledgerClosed", fn)`).
  */

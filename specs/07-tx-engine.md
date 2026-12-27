@@ -3,7 +3,7 @@
 ## Objective
 Implement the XRPL deterministic ledger execution engine (`OpenView` / `ApplyView`), canonical `Keylet` derivation, `TER` transaction result codes, invariant checks, and core transaction processors (`Transactor`s) so the validator can apply consensus transaction sets and produce bit-exact `AccountHash` and `TransactionHash` roots.
 
-## Reference C++ `rippled` Files
+## Reference C++ `xrpld` Files
 - `include/xrpl/protocol/Indexes.h` & `src/libxrpl/protocol/Indexes.cpp`
 - `include/xrpl/protocol/TER.h`
 - `src/xrpld/app/tx/detail/Transactor.cpp`

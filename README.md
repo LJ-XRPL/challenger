@@ -2,7 +2,7 @@
 
 ![Challenger](docs/assets/challenger-hero.jpg)
 
-A Rust XRP Ledger stack built against [`rippled`](https://github.com/XRPLF/rippled): validator node and Bonneville flat-state engine, trustless browser/mobile/native light clients and Mesh relays, Lakehouse full-history R2 archive, ephemeral Mainnet-fork MCP sandboxes, and formal verification.
+A Rust XRP Ledger stack built against [`xrpld`](https://github.com/XRPLF/xrpld): validator node and Bonneville flat-state engine, trustless browser/mobile/native light clients and Mesh relays, Lakehouse full-history R2 archive, ephemeral Mainnet-fork MCP sandboxes, and formal verification.
 
 **Public beta** · No external security audit yet · [Security](SECURITY.md) · [Verification status](docs/STATUS.md)
 
@@ -148,13 +148,13 @@ The [status report](docs/STATUS.md) distinguishes reproducible tests from live o
 
 | Environment | Evidence |
 |---|---|
-| Clean checkout | Workspace tests and `rippled` crypto, codec, and SHAMap vectors. **136** E2E suite tests and **62** Pitwall fixtures, including **10** from Mainnet. |
+| Clean checkout | Workspace tests and `xrpld` crypto, codec, and SHAMap vectors. **136** E2E suite tests and **62** Pitwall fixtures, including **10** from Mainnet. |
 | Mainnet shadow node | **154,701+ consecutive validated ledgers**, 32 peers, 6.8+ days of uptime. Regional hubs in Europe, US East, and the Gulf followed signed validator lists and checked 80% quorum. Pitwall replayed **100,000+ transactions** byte for byte over multi-week monitoring. |
 | Five-region Mainnet Light Mesh | **131,000+ lightweight RPC/s** per relay path with zero errors across 4.1 million requests. Heavy RPCs sustained **3,420/s** and peaked at **4,500/s**. Cold-state replay succeeded **100,000/100,000** times. |
 | Testnet and Devnet | Two 200-second outbound probes against `xrpld-3.5.0-rc6` negotiated XRPL/2.3 over TLS 1.3. They decoded 1,614 and 4,415 messages respectively with zero decode errors. [Probe details and signature coverage](docs/STATUS.md#live-evidence) |
 | [Alphanet](docs/ALPHANET.md) · **paused** | Network ID `21339` ran four Rust validators in Falkenstein, Helsinki, Ashburn, and Hillsboro alongside C++ `rippled 3.3.0` in Singapore. Bidirectional TLS and 4/5 BFT quorum produced **100% state-hash parity** across payments, flag ledgers, and write bursts. Capacity moved to dedicated non-AWS Mainnet P2P hubs at `hub.challenger.sh:51235`. |
 
-**Open questions.** Shadowing leaves long-term Mainnet validator behavior, partitions, disputes, and extreme fee-queue congestion unverified. The repository includes selected fixtures only. Live peers negotiated TLS 1.3, so interoperability with `rippled` over TLS 1.2 remains open. The overlay rejects LZ4 frames. Amendment and RPC gaps are detailed below.
+**Open questions.** Shadowing leaves long-term Mainnet validator behavior, partitions, disputes, and extreme fee-queue congestion unverified. The repository includes selected fixtures only. Live peers negotiated TLS 1.3, so interoperability with `xrpld` over TLS 1.2 remains open. The overlay rejects LZ4 frames. Amendment and RPC gaps are detailed below.
 
 ### Measured performance
 
@@ -274,7 +274,7 @@ flowchart LR
 1. **Connect and sync.** The overlay upgrades HTTP to XRPL/2.2 or XRPL/2.3. On TLS connections, peers sign a cookie derived from both TLS Finished messages. The validator fetches ledgers and transaction sets by hash and backfills missing ancestors. It can learn up to 32 addresses per v2 `mtENDPOINTS` message. It has no full peerfinder or outbound endpoint advertisement.
 2. **Agree on a set.** The validator supplies trusted keys from the Unique Node List (UNL). Consensus tracks proposals, avalanche votes on disputed transactions, rounded close times, and signed validations. A ledger ancestry trie helps detect a wrong branch and request the preferred ledger.
 3. **Execute.** TxEngine runs preflight, preclaim, application, and invariant checks against ledger views. It handles payments and paths, AMMs, NFTs, vaults, lending, credentials, MPTs, and batches. The codec serializes XRP, IOU, and MPT amounts. SHAMap commits the resulting state and transactions to separate roots.
-4. **Persist.** Bonneville writes changed objects once to an append-only log. Its compact in-memory SHAMap doubles as the index. The transaction tree uses `FileNodeStore` with `nodes.log`, `nodes.idx`, and per-record CRC-32. Only `[node_db]` with `type=bonneville` opens, even for a directory named `db/nudb`. Existing `rippled` NuDB and RocksDB directories are incompatible. `online_delete` and `[ledger_history]` control retention.
+4. **Persist.** Bonneville writes changed objects once to an append-only log. Its compact in-memory SHAMap doubles as the index. The transaction tree uses `FileNodeStore` with `nodes.log`, `nodes.idx`, and per-record CRC-32. Only `[node_db]` with `type=bonneville` opens, even for a directory named `db/nudb`. Existing `xrpld` NuDB and RocksDB directories are incompatible. `online_delete` and `[ledger_history]` control retention.
 
 **Protocol limits.** The [amendment table](crates/xrpl-tx-engine/src/amendments.rs) marks all 96 baseline amendments supported. Of 18 additional names, five are disabled: `ConfidentialMPTKeyRotation`, `Cosign`, `LendingProtocolV1_2`, `MPTokensV2`, and `SmartEscrow`. Check [transaction dispatch](crates/xrpl-tx-engine/src/tx/mod.rs) separately. XChain coverage, confidential MPT lifecycle parity, and escrow conditions beyond preimage SHA-256 remain limited. A support flag alone cannot establish that a node will follow a network after activation.
 
@@ -319,7 +319,7 @@ flowchart LR
 | Interface | How it gets data |
 |---|---|
 | [Installable PWA](light/) | A Web Worker runs the Rust/WASM verifier on phones, tablets, and desktops. Relays forward frames, with multi-relay failover and broadcast fan-out to resist censorship. |
-| [Native client](crates/xrpl-light-client) | Peers directly with `rippled` hubs. One `TMGetLedger(LiAsNode)` request retrieves a proof path in one round trip. |
+| [Native client](crates/xrpl-light-client) | Peers directly with `xrpld` hubs. One `TMGetLedger(LiAsNode)` request retrieves a proof path in one round trip. |
 | [`xrpl.js` adapter](sdk/challenger-light-xrpl/README.md), [Mesh JS/TS router](sdk/challenger-mesh/README.md), and [mobile bindings](crates/xrpl-light-ffi) | Integrate verification into JavaScript, Swift, or Kotlin apps, with multi-relay routing in JS/TS. |
 
 The [core README](crates/xrpl-light-core/README.md) and [Light guide](docs/LIGHT.md) report 290 KB and 295 KB WASM builds respectively. The [checked-in module](light/pkg/xrpl_light_wasm_bg.wasm) is 517,021 bytes before compression.
@@ -387,7 +387,7 @@ The `setup_relay` prompt guides an agent through relay setup without opening inb
 
 ![Pitwall differential execution oracle](docs/assets/pitwall-hero.jpg)
 
-**[Pitwall](tools/xrpl-pitwall/README.md)** fetches only the state a transaction touches, executes it through TxEngine, and compares the result code, canonical binary metadata, and final ledger entries against `rippled`. A mismatch produces a field-level diff and a minimized, self-contained JSON reproducer, typically 2–10 KB. Replay it offline with the same `verify` command used for the golden corpus.
+**[Pitwall](tools/xrpl-pitwall/README.md)** fetches only the state a transaction touches, executes it through TxEngine, and compares the result code, canonical binary metadata, and final ledger entries against `xrpld`. A mismatch produces a field-level diff and a minimized, self-contained JSON reproducer, typically 2–10 KB. Replay it offline with the same `verify` command used for the golden corpus.
 
 **[`xrpl-formal`](crates/xrpl-formal/README.md)** builds separately from the validator. Its [proof ledger](crates/xrpl-formal/PROOFS.md) records the properties, models, and bounds each check covers.
 

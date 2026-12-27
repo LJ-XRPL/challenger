@@ -10,10 +10,10 @@ All numbers below distinguish **controlled single-machine runs** from **live pro
 |---|---|---|---|
 | [`bench/compare`](compare/README.md) ([full report](compare/REPORT.md)) | Head-to-head multi-node RPC scaling, Peak RSS, restart, and architectural matrix | `xrpld 3.4.1`, `xahaud`, Clio 2.8.0 | `python3 bench/compare/rpc_matrix.py --target challenger=<url> --target xrpld=<url> --target xahaud=<url> --target clio=<url>` |
 | [`bench/suite`](suite/REPORT.md) ([`results.json`](suite/results.json)) | Differentiated 45-benchmark subsystem suite: decomposed `fsync` ledger close, 10/50/100-offer CLOB sweeps, XLS-30 AMM swaps, 35-UNL consensus & disputes, concurrent reader p99 during `fsync`, Light Client E2E, adversarial rejection, crypto, codec, SHAMap, and Bonneville | Reproducible single-command Rust harness | `cargo run --release --manifest-path bench/suite/Cargo.toml -- --json bench/suite/results.json` |
-| [`bench/storebench`](storebench/README.md) ([full report](storebench/REPORT.md)) | Storage engine (W1-W6: bulk load, Mainnet ledger replay, cold/warm reads, `succ` scans, node-by-ID/hash, cold restart, write amp, disk, RSS) | `rippled` NuDB, RocksDB (linked via C++ shims) | `bash bench/storebench/scripts/run_bench.sh <data-dir> <work-dir>` |
+| [`bench/storebench`](storebench/README.md) ([full report](storebench/REPORT.md)) | Storage engine (W1-W6: bulk load, Mainnet ledger replay, cold/warm reads, `succ` scans, node-by-ID/hash, cold restart, write amp, disk, RSS) | `xrpld` NuDB, RocksDB (linked via C++ shims) | `bash bench/storebench/scripts/run_bench.sh <data-dir> <work-dir>` |
 | [`bench/node`](node/README.md) | 6-stage whole-node baseline (peer sync, Pitwall replay, mixed RPC, consensus, graceful/SIGKILL restart-to-RPC, compaction) | `xrpld` (NuDB & RocksDB) | `XRPLD_BIN=/path/to/xrpld bash bench/node/run-baselines.sh` |
 | [`deploy/grafana/k6-mesh-global-bench.js`](../deploy/grafana/k6-mesh-global-bench.js) | Global Light Mesh relay throughput, cold-state replay, and tail latency | Multi-region relay paths | `k6 run deploy/grafana/k6-mesh-global-bench.js` |
-| [`tools/xrpl-pitwall`](../tools/xrpl-pitwall/README.md) | Byte-for-byte execution parity against `rippled` (offline corpus + live Mainnet follower) | Live `rippled` Mainnet | `cargo run --locked -p xrpl-pitwall -- verify tools/xrpl-pitwall/fixtures` |
+| [`tools/xrpl-pitwall`](../tools/xrpl-pitwall/README.md) | Byte-for-byte execution parity against `xrpld` (offline corpus + live Mainnet follower) | Live `xrpld` Mainnet | `cargo run --locked -p xrpl-pitwall -- verify tools/xrpl-pitwall/fixtures` |
 
 ---
 
@@ -21,7 +21,7 @@ All numbers below distinguish **controlled single-machine runs** from **live pro
 
 Measured on real XRPL Mainnet state objects on one cloud VM with a virtual SSD. Full tables, command logs, and methodology live in [`bench/storebench/REPORT.md`](storebench/REPORT.md).
 
-| Workload | Bonneville (flat) | `rippled` NuDB | RocksDB | Bonneville vs. NuDB | Bonneville vs. RocksDB |
+| Workload | Bonneville (flat) | `xrpld` NuDB | RocksDB | Bonneville vs. NuDB | Bonneville vs. RocksDB |
 |---|---:|---:|---:|---:|---:|
 | **W1** Bulk load (objects/s) | **795,156** | 18,854 | 121,545 | **42.17x** | **6.54x** |
 | **W2** Mainnet ledger replay p50 (ms) | **7.57** | 72.70 | 56.57 | **9.61x faster** | **7.48x faster** |

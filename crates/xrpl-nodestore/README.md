@@ -1,6 +1,6 @@
 # xrpl-nodestore
 
-`xrpl-nodestore` stores content-addressed XRPL node objects and can save or load a closed ledger (header plus state tree plus transaction-with-metadata tree). The 9-byte object prefix matches `rippled`'s `NodeObject` header. The disk backend is an append-only log with a CRC-32 index, not a NuDB or RocksDB volume.
+`xrpl-nodestore` stores content-addressed XRPL node objects and can save or load a closed ledger (header plus state tree plus transaction-with-metadata tree). The 9-byte object prefix matches `xrpld`'s `NodeObject` header. The disk backend is an append-only log with a CRC-32 index, not a NuDB or RocksDB volume.
 
 It is a layer-3 crate. It depends on `xrpl-crypto` and `xrpl-shamap` (`crates/xrpl-nodestore/Cargo.toml`). It does not depend on `xrpl-codec` directly, and it does not depend on overlay, consensus, or the transaction engine. `xrpl-validator` is the crate that calls `save_ledger_with_base` on close.
 
@@ -77,8 +77,8 @@ A later `HotLedger` for the same sequence updates the sequence index (`seq_index
 
 ## Limits
 
-- Not a NuDB or RocksDB backend. A directory named `db/nudb` in the validator still contains `nodes.log` and `nodes.idx` in this format. Do not point `rippled` at it or the reverse.
-- Type `2` (`HotTransaction`) round-trips here. Current `rippled` rejects that discriminant. Nothing in `save_ledger` writes it.
+- Not a NuDB or RocksDB backend. A directory named `db/nudb` in the validator still contains `nodes.log` and `nodes.idx` in this format. Do not point `xrpld` at it or the reverse.
+- Type `2` (`HotTransaction`) round-trips here. Current `xrpld` rejects that discriminant. Nothing in `save_ledger` writes it.
 - `NodeObject` will store a key that is not the hash of `data`. Ledger load checks hashes; a raw `store` call does not.
 - First write wins. A second `store` of the same key does not replace the payload. Sequence-index updates are separate and can move a sequence to a different header hash.
 - `cache_capacity: 0` disables the read cache. `sync_on_write: false` skips `sync_data` after each append; crash recovery still truncates a torn tail, but a crash can drop the last unsynced records.

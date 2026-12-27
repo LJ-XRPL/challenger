@@ -2,7 +2,7 @@
 
 `xrpl-rs` is a Rust reimplementation of an XRP Ledger server, organised as an eight-crate Cargo workspace (`Cargo.toml`, edition 2021, package version `0.1.0`, MIT licensed). The binary is `xrpl-validator` (`crates/xrpl-validator/src/main.rs`). Lower crates do not talk to the network. The validator is the only crate that wires them together.
 
-Verified with workspace unit tests, `rippled`-derived vectors, multi-validator clusters (`crates/xrpl-validator/tests/validator_cluster.rs`, `crates/xrpl-consensus/tests/multi_validator.rs`, `e2e/`), live XRPL Devnet following, and live XRPL Mainnet peering & differential execution (`xrpl-pitwall`). See [STATUS.md](STATUS.md) for current scope and audit status.
+Verified with workspace unit tests, `xrpld`-derived vectors, multi-validator clusters (`crates/xrpl-validator/tests/validator_cluster.rs`, `crates/xrpl-consensus/tests/multi_validator.rs`, `e2e/`), live XRPL Devnet following, and live XRPL Mainnet peering & differential execution (`xrpl-pitwall`). See [STATUS.md](STATUS.md) for current scope and audit status.
 
 ## Crate graph
 
@@ -78,7 +78,7 @@ ASCII fallback (direct edges only; layer-3 crates are siblings):
 
 **`xrpl-shamap`** (`crates/xrpl-shamap/src/lib.rs`). The ledger's Merkle trees and the 118-byte header that commits to them. A `SHAMap` is copy-on-write: clone and snapshot share `Arc` nodes and copy only the path that a write touches (`crates/xrpl-shamap/src/map.rs`). It does not persist nodes and it does not decide which transactions belong in a ledger.
 
-**`xrpl-nodestore`** (`crates/xrpl-nodestore/src/lib.rs`). Content-addressed blobs plus helpers that save and load a closed ledger. The 9-byte object prefix matches `rippled`'s `NodeObject` header. The on-disk log (`nodes.log` / `nodes.idx`) is this crate's own format, not NuDB or RocksDB (`crates/xrpl-nodestore/src/file.rs`).
+**`xrpl-nodestore`** (`crates/xrpl-nodestore/src/lib.rs`). Content-addressed blobs plus helpers that save and load a closed ledger. The 9-byte object prefix matches `xrpld`'s `NodeObject` header. The on-disk log (`nodes.log` / `nodes.idx`) is this crate's own format, not NuDB or RocksDB (`crates/xrpl-nodestore/src/file.rs`).
 
 **`xrpl-overlay`** (`crates/xrpl-overlay/src/lib.rs`). Peer transport. Frames are 6 bytes, uncompressed, or 10 bytes when LZ4-compressed (`crates/xrpl-overlay/src/framing.rs`). The handshake is HTTP/1.1 `Upgrade: XRPL/2.2` or `XRPL/2.3` with a session signature (`crates/xrpl-overlay/src/handshake.rs`). Message bodies are encoded by a small protobuf codec in `crates/xrpl-overlay/src/wire.rs` (no `protoc`). `OverlayManager` broadcasts and tracks peers; it does not close ledgers.
 
@@ -86,7 +86,7 @@ ASCII fallback (direct edges only; layer-3 crates are siblings):
 
 **`xrpl-tx-engine`** (`crates/xrpl-tx-engine/src/lib.rs`). Deterministic transaction execution against an `OpenView` (a parent header plus mutable state and transaction SHAMaps). `TransactionEngine::apply` dispatches on `sfTransactionType` (`crates/xrpl-tx-engine/src/tx/mod.rs`). Amendments, fees, directories, and invariant checks live here. It does not speak to peers and it does not write the node store.
 
-**`xrpl-validator`** (`crates/xrpl-validator/src/lib.rs`). The process. `ValidatorNode` owns the consensus engine, the open view, the overlay handle, the sync engine, and the ledger manager (`crates/xrpl-validator/src/node.rs`). `LedgerManager` is the `LedgerExecutor` / `ConsensusAdaptor` (`crates/xrpl-validator/src/ledger_store.rs`). JSON-RPC is `crates/xrpl-validator/src/rpc.rs`. Configuration is a `rippled`-style INI plus CLI (`crates/xrpl-validator/src/config.rs`); the checked-in sample is `fixtures/xrpld.cfg`.
+**`xrpl-validator`** (`crates/xrpl-validator/src/lib.rs`). The process. `ValidatorNode` owns the consensus engine, the open view, the overlay handle, the sync engine, and the ledger manager (`crates/xrpl-validator/src/node.rs`). `LedgerManager` is the `LedgerExecutor` / `ConsensusAdaptor` (`crates/xrpl-validator/src/ledger_store.rs`). JSON-RPC is `crates/xrpl-validator/src/rpc.rs`. Configuration is an `xrpld`-style INI plus CLI (`crates/xrpl-validator/src/config.rs`); the checked-in sample is `fixtures/xrpld.cfg`.
 
 ## Types that cross crate boundaries
 
@@ -240,10 +240,10 @@ The stored blob is 8 zero bytes, the type byte, then the payload. The lookup key
 - Torn tails are truncated on open. First write of a key wins. Default read cache is 16_384 entries; `sync_on_write` defaults to true.
 - Compaction rewrites the unique live set. The validator does not compact on the close path (`ledger_store.rs`).
 
-The validator opens this store under the configured node-db directory. `init` names that directory `db/nudb` (`crates/xrpl-validator/src/config.rs`). The name matches a `rippled` layout; the bytes inside are `XRPLNSL1`, not a NuDB volume. A side file `validated.dat` records the validated tip (`VALIDATED_TIP_FILENAME` in `ledger_store.rs`). Shutdown calls `LedgerManager::sync_on_shutdown`.
+The validator opens this store under the configured node-db directory. `init` names that directory `db/nudb` (`crates/xrpl-validator/src/config.rs`). The name matches an `xrpld` layout; the bytes inside are `XRPLNSL1`, not a NuDB volume. A side file `validated.dat` records the validated tip (`VALIDATED_TIP_FILENAME` in `ledger_store.rs`). Shutdown calls `LedgerManager::sync_on_shutdown`.
 
 `MemoryNodeStore` is the same trait with a map. Tests and `LedgerManager::new_in_memory_genesis` use it. Genesis construction (`init_genesis_with_store`) inserts the genesis account (`rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh`, balance `K_MAX_NATIVE_N` drops), the fee ledger object, and the amendments object, then saves ledger 1.
 
 ## What is not claimed
 
-Local tests and local clusters are the verification that exists in this repository. Nothing here is evidence of agreement with a live XRPL network. The file store is not a drop-in replacement for a `rippled` NuDB or RocksDB directory. `HotTransaction` (type 2) is not written by ledger save and is rejected by current `rippled` decoders; see `crates/xrpl-nodestore/src/object.rs`.
+Local tests and local clusters are the verification that exists in this repository. Nothing here is evidence of agreement with a live XRPL network. The file store is not a drop-in replacement for an `xrpld` NuDB or RocksDB directory. `HotTransaction` (type 2) is not written by ledger save and is rejected by current `xrpld` decoders; see `crates/xrpl-nodestore/src/object.rs`.

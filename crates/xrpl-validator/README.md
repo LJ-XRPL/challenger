@@ -1,6 +1,6 @@
 # xrpl-validator
 
-Layer-4 node: a library plus the `xrpl-validator` binary. It parses a rippled-style `xrpld.cfg`, opens a `LedgerManager` that writes state objects to `xrpl-bonneville` and the transaction tree to the local file log, runs the overlay, drives `xrpl-consensus` through a `LedgerExecutor` implemented in this crate, applies transactions with `xrpl-tx-engine`, and serves a small JSON-RPC admin API, a telemetry snapshot, a Prometheus text endpoint, and a self-contained HTML dashboard.
+Layer-4 node: a library plus the `xrpl-validator` binary. It parses an xrpld-style `xrpld.cfg`, opens a `LedgerManager` that writes state objects to `xrpl-bonneville` and the transaction tree to the local file log, runs the overlay, drives `xrpl-consensus` through a `LedgerExecutor` implemented in this crate, applies transactions with `xrpl-tx-engine`, and serves a small JSON-RPC admin API, a telemetry snapshot, a Prometheus text endpoint, and a self-contained HTML dashboard.
 
 Workspace dependencies include the lower crates: `xrpl-crypto`, `xrpl-codec`, `xrpl-shamap`, `xrpl-nodestore`, `xrpl-overlay`, `xrpl-consensus`, `xrpl-tx-engine`, and `xrpl-bonneville`. Consensus still does not depend on the transaction engine. This crate is the trait boundary: `LedgerManager` implements `ConsensusAdaptor` (`close_ledger` / `close_ledger_with_outcome`, `get_ledger`, `get_tx_set`).
 
@@ -61,7 +61,7 @@ let summary = run_init(&InitArgs {
 
 ## Config parsing
 
-`ValidatorConfig::from_ini_str` reads a rippled-style INI file. Sections it honors:
+`ValidatorConfig::from_ini_str` reads an xrpld-style INI file. Sections it honors:
 
 | Section | Effect |
 | --- | --- |
@@ -104,7 +104,7 @@ Shutdown syncs the node store (`LedgerManager::sync_on_shutdown`).
 
 ## JSON-RPC
 
-POST any path with a body `{"method":"...","params":[{...}]}`. The HTTP status of a handled RPC call is 200; errors are in the JSON envelope (`commandMissing`, `unknownCmd`, and the rippled-style codes on `RpcError`). Only GET and POST are accepted.
+POST any path with a body `{"method":"...","params":[{...}]}`. The HTTP status of a handled RPC call is 200; errors are in the JSON envelope (`commandMissing`, `unknownCmd`, and the xrpld-style codes on `RpcError`). Only GET and POST are accepted.
 
 Implemented methods (`ValidatorHandle::call_rpc`):
 
@@ -171,6 +171,6 @@ A single node writes `xrpld.cfg` and `db/nudb` directly under `--dir`. The direc
 
 - JSON-RPC is the eight methods in [docs/API.md](../../docs/API.md). WebSocket is parsed and not served.
 - `server_info` reports `io_latency_ms: 0`.
-- The production overlay’s outbound peer handshake was verified live against `rippled` on testnet and devnet. This does not establish public-network consensus or inbound peering from `rippled`. See [the live results](../../docs/STATUS.md).
-- A non-standalone idle interval is 15 seconds, with the resolution floor on, matching `rippled`. Standalone closes a quiet ledger after 2 seconds.
+- The production overlay’s outbound peer handshake was verified live against `xrpld` on testnet and devnet. This does not establish public-network consensus or inbound peering from `xrpld`. See [the live results](../../docs/STATUS.md).
+- A non-standalone idle interval is 15 seconds, with the resolution floor on, matching `xrpld`. Standalone closes a quiet ledger after 2 seconds.
 - Not yet externally audited (see `SECURITY.md`).

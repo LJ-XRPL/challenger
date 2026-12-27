@@ -1,9 +1,9 @@
 # Spec 01: `xrpl-crypto` (`crates/xrpl-crypto`)
 
 ## Objective
-Provide bit-for-bit `rippled`-compatible cryptographic primitives: SHA-512Half, `HashPrefix` 4-byte tags, XRPL Base58Check encoding/decoding, `AccountId` (20-byte RIPEMD160(SHA256(pubkey))), and secp256k1 + Ed25519 keypairs (`Seed`, `NodePublicKey`, `NodePrivateKey`, `AccountPublicKey`) with canonical signature generation and verification.
+Provide bit-for-bit `xrpld`-compatible cryptographic primitives: SHA-512Half, `HashPrefix` 4-byte tags, XRPL Base58Check encoding/decoding, `AccountId` (20-byte RIPEMD160(SHA256(pubkey))), and secp256k1 + Ed25519 keypairs (`Seed`, `NodePublicKey`, `NodePrivateKey`, `AccountPublicKey`) with canonical signature generation and verification.
 
-## Reference C++ `rippled` Files
+## Reference C++ `xrpld` Files
 - `include/xrpl/protocol/HashPrefix.h`
 - `include/xrpl/protocol/tokens.h` & `src/libxrpl/protocol/tokens.cpp`
 - `src/libxrpl/protocol/SecretKey.cpp` & `PublicKey.cpp`
@@ -35,7 +35,7 @@ Provide bit-for-bit `rippled`-compatible cryptographic primitives: SHA-512Half, 
      - `AccountPublic` (`0x23`, 33 bytes -> starts with `a`)
      - `FamilySeed` (`0x21`, 16 bytes -> starts with `s`)
 4. **Key Derivation & Signatures**:
-   - **Ed25519**: 33-byte public key prefixed with `0xED` (`[0xED, ..32 bytes..]`). Signs the raw message (`prefix || serialized_bytes`) directly with Ed25519 (note: `rippled` passes the raw prefixed bytes to Ed25519, whereas secp256k1 signs `sha512_half(prefix || serialized_bytes)`!).
+   - **Ed25519**: 33-byte public key prefixed with `0xED` (`[0xED, ..32 bytes..]`). Signs the raw message (`prefix || serialized_bytes`) directly with Ed25519 (note: `xrpld` passes the raw prefixed bytes to Ed25519, whereas secp256k1 signs `sha512_half(prefix || serialized_bytes)`!).
    - **secp256k1**: 33-byte compressed SEC1 public key (`0x02` or `0x03`). Signs the 32-byte `sha512_half` digest using deterministic RFC 6979 low-S canonical DER ECDSA signature (`RequireFullyCanonicalSig`).
    - **AccountId**: `RIPEMD160(SHA256(33_byte_public_key))`.
 5. **Verification**:

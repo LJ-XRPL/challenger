@@ -21,7 +21,7 @@ Quorum is 4 of 5 validators (80% BFT threshold), tolerating 1 offline or slow va
 
 ## Key Engineering Highlights
 
-1. **Zero wire-format breaking changes:** Keeps the standard 118-byte `LedgerHeader` (`close_time: u32`, `parent_close_time: u32`) and full `rippled` binary serialization compatibility. Sub-second consensus pacing runs on monotonic millisecond timers while preserving strictly monotonic `close_time` resolution.
+1. **Zero wire-format breaking changes:** Keeps the standard 118-byte `LedgerHeader` (`close_time: u32`, `parent_close_time: u32`) and full `xrpld` binary serialization compatibility. Sub-second consensus pacing runs on monotonic millisecond timers while preserving strictly monotonic `close_time` resolution.
 2. **Adaptive quorum-RTT tx cutover (`tx_cutover_before_close_ms`):** Defers late-arriving transactions right before ledger close into the next open round so 80% of validators enter `Establish` with identical transaction sets, avoiding avalanche disputes. The cutover adapts automatically to the 80% BFT quorum peer RTT (ignoring slow outliers, preserving at least 45 ms of live open admission runway, and latching strictly on `Open` round entry).
 3. **High-TPS sub-second overlay (`txzstd=1`, direct eager push):** Uses 2 ms micro-batched zstd-compressed eager push (`txrr2_enabled = false`, `tx_relay_fanout = 0`), targeting approximately 0.5 RTT propagation to eligible peers (plus batching, queueing, and transport overhead) without 1.5-RTT short-ID pull delays. Traditional 3.5s Mainnet keeps `txrr2=1` enabled for bandwidth savings across 50+ peers.
 4. **Parallel Block-STM execution & async persistence:** Multi-threaded optimistic parallel transaction execution with off-loop Bonneville flat-state persistence and jittered background compaction (`300s + jitter(0..120s)`).
@@ -63,7 +63,7 @@ When `[consensus]` specifies a sub-second target close window (`min(ledger_idle_
 - `5 s` peer RTT ping interval for adaptive quorum-RTT cutover tuning
 - `16,384 tx/s` per-peer admission budget and `32,768`-entry TxSet SHAMap node cache
 
-When `[consensus]` is omitted (Mainnet, Testnet, Devnet), all standard `rippled`-compatible 3.5s consensus timings and default overlay limits remain unchanged.
+When `[consensus]` is omitted (Mainnet, Testnet, Devnet), all standard `xrpld`-compatible 3.5s consensus timings and default overlay limits remain unchanged.
 
 ## Running a Local 5-Validator Cluster
 

@@ -6,14 +6,14 @@ as the index. Design: [`docs/design/FLAT_STATE.md`](../../docs/design/FLAT_STATE
 Diagram: [`docs/design/xrpl-bonneville-architecture.html`](../../docs/design/xrpl-bonneville-architecture.html).
 
 **Status: active alpha — running live on XRPL Devnet and Mainnet, not yet externally audited.** Roots are checked
-against `xrpl-shamap` (which mirrors `rippled`'s `SHAMap`) by property tests,
+against `xrpl-shamap` (which mirrors `xrpld`'s `SHAMap`) by property tests,
 and against real mainnet `account_hash` values by an opt-in replay test (see
 [Mainnet check](#mainnet-check)). It has not been run inside a validator and
 must not hold anything of value.
 
 ## What it does
 
-`rippled` stores every SHAMap node, inner and leaf, in a content-addressed
+`xrpld` stores every SHAMap node, inner and leaf, in a content-addressed
 node store and walks the tree by hash to read one object. This crate keeps the
 same tree, hashes and wire formats, but changes where things live:
 
@@ -34,7 +34,7 @@ same tree, hashes and wire formats, but changes where things live:
   `sha512Half(MIN\0 || 16 child hashes)`, zero for empty branches, via
   `xrpl_shamap::compute_leaf_hash` / `compute_inner_hash`. Only the paths a
   ledger touched are rehashed, in parallel per tree level.
-- **Shape**: exactly `rippled`'s canonical shape: an inner node exists at a
+- **Shape**: exactly `xrpld`'s canonical shape: an inner node exists at a
   nibble prefix if and only if at least two keys share it (the root always
   exists). Updates are applied as one sorted batch, which yields the same tree
   `addGiveItem` / `delItem` reach incrementally.
@@ -42,7 +42,7 @@ same tree, hashes and wire formats, but changes where things live:
   copying). The last `retention` ledgers stay readable; nodes only an expired
   ledger referenced are freed, and their log records become dead.
 - **Peer protocol**: nodes are served by `SHAMapNodeID` or by hash in
-  `rippled`'s wire format (compressed / full inner nodes, `blob || key || 0x01`
+  `xrpld`'s wire format (compressed / full inner nodes, `blob || key || 0x01`
   leaves).
 
 Keys are not kept in RAM. The tree path identifies a leaf's prefix; the full
@@ -77,7 +77,7 @@ drop(store);
 let store = FlatState::open(cfg)?;                            // restart; roots re-verified
 ```
 
-When the header passed to `bulk_load` / `apply_ledger` is a raw `rippled`
+When the header passed to `bulk_load` / `apply_ledger` is a raw `xrpld`
 ledger header (118 bytes, or 150 with the hash) its `account_hash` must equal
 the computed root; otherwise `FlatStateError::RootMismatch` is returned and
 nothing is committed. Other header lengths are stored without being checked.

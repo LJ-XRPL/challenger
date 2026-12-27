@@ -22,7 +22,7 @@ e2e/
 └── tests/
     ├── __init__.py
     ├── _base.py                            # Shared live base helpers (assert_ledger_lwr_hash, wait_for_close_time, etc.)
-    ├── test_harness_selftest.py            # 22 zero-binary self-tests against canonical rippled vectors & runner/cluster checks
+    ├── test_harness_selftest.py            # 22 zero-binary self-tests against canonical xrpld vectors & runner/cluster checks
     ├── test_tier1_fa1_boot_cfg.py          # Tier 1 FA-1 (5 tests)
     ├── test_tier1_fa2_crypto_auth.py       # Tier 1 FA-2 (5 tests)
     ├── test_tier1_fa3_codec_queries.py     # Tier 1 FA-3 (5 tests)

@@ -1,6 +1,6 @@
 # xrpl-codec
 
-`xrpl-codec` is the binary and JSON codec for XRPL objects: field IDs, variable-length prefixes, `STAmount`, paths, and the bytes that get signed. It is compatible with `rippled` field order and amount canonicalization. It does not apply transactions or check ledger state.
+`xrpl-codec` is the binary and JSON codec for XRPL objects: field IDs, variable-length prefixes, `STAmount`, paths, and the bytes that get signed. It is compatible with `xrpld` field order and amount canonicalization. It does not apply transactions or check ledger state.
 
 It sits on layer 1. Its only in-workspace dependency is `xrpl-crypto`. `xrpl-shamap`, `xrpl-overlay`, `xrpl-consensus`, `xrpl-tx-engine`, and `xrpl-validator` depend on it. `xrpl-nodestore` does not name it directly; it reaches serialized nodes through SHAMap.
 
@@ -75,7 +75,7 @@ Other signing entry points in `src/sign.rs`: `multisign_bytes` / `multisign_tran
 
 ## Tests
 
-`tests/rippled_vectors.rs` is a differential suite against `rippled` vectors. It covers single-sign and Ed25519 `AccountSet` signing (`vector_1_*`), an `STValidation` payload (`vector_2_*`), account sentinels, amount rate and underflow, `STIssue` XRP/IOU/MPT, malformed payloads, all 19 `STType`s, nesting depth 10 versus 11, JSON round-trips, extreme exponents, the 61-bit XRP wire bound, directed rounding, and MPT header rejection. `src/field.rs` unit-tests the 343-field registry, the seven non-signing names, and header bytes such as `sfTransactionType` to `0x12`.
+`tests/rippled_vectors.rs` is a differential suite against `xrpld` vectors. It covers single-sign and Ed25519 `AccountSet` signing (`vector_1_*`), an `STValidation` payload (`vector_2_*`), account sentinels, amount rate and underflow, `STIssue` XRP/IOU/MPT, malformed payloads, all 19 `STType`s, nesting depth 10 versus 11, JSON round-trips, extreme exponents, the 61-bit XRP wire bound, directed rounding, and MPT header rejection. `src/field.rs` unit-tests the 343-field registry, the seven non-signing names, and header bytes such as `sfTransactionType` to `0x12`.
 
 ## Limits
 

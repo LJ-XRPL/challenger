@@ -77,7 +77,7 @@ Run with `make kani-fast` (70/70 verified, 0 failures) and `make kani-extended` 
 | `src/kani_archive.rs` | `proof_archive_decode_footer_arbitrary_no_panic` | `challenger_archive::pack::decode_footer` never panics on arbitrary bytes | **VERIFIED** |
 | `src/kani_archive.rs` | `proof_archive_read_ledger_corrupt_slot_no_panic` | `read_ledger_from_pack_with_dict` never panics or OOB-indexes on corrupt slot offsets/lengths | **VERIFIED** |
 | `src/kani_archive.rs` | `proof_archive_bloom_index_in_bounds` | `CHALBLOOM` bit/byte indexing stays strictly within allocated filter bounds | **VERIFIED** |
-| `src/kani_consensus.rs` | `proof_should_close_ledger_rippled_parity` | Production `should_close_ledger` matches `XRPLF/rippled` `Consensus.cpp:47-84` across all symbolic timing/proposer inputs | **VERIFIED** |
+| `src/kani_consensus.rs` | `proof_should_close_ledger_rippled_parity` | Production `should_close_ledger` matches `XRPLF/xrpld` `Consensus.cpp:47-84` across all symbolic timing/proposer inputs | **VERIFIED** |
 | `src/kani_consensus.rs` | `proof_validation_tracker_mismatched_seq_bad_seq_no_mutation` | Production `check_validation_pre_mutation` + `SeqEnforcer`: mismatched seq returns `ValStatus::BadSeq` with zero mutation and preserves subsequent valid advance | **VERIFIED** |
 | `src/kani_consensus.rs` | `proof_consensus_timing_resolution_and_timer_monotonic` | Production close-time resolution & consensus timer monotonicity | **VERIFIED** |
 | `src/kani_consensus.rs` | `proof_check_consensus_bounds_and_monotonic_convergence` | Production `check_consensus` classification (`Yes`/`MovedOn`/`Expired`/`No`), zero-proposer & solo-UNL bounds without artificial `finished <= proposers` coupling | **VERIFIED** |

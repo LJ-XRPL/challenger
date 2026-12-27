@@ -79,7 +79,7 @@ Base58 alphabet (`XRPL_ALPHABET`): `rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jk
 | `AccountSecret` | `0x22` | 32 | `p...` |
 | `AccountPublic` | `0x23` | 33 | `a...` |
 
-Public keys are 33 bytes: `0xED || 32` for Ed25519, or compressed SEC1 `0x02` / `0x03` for secp256k1. secp256k1 signatures must be strict minimal DER with `0 < r < n` and `0 < s < n`. `ecdsa_canonicality` returns `FullyCanonical` when `s <= n/2` and `Canonical` for high-S. Verification helpers that take `must_be_fully_canonical: true` reject high-S. Ed25519 signatures must be 64 bytes with little-endian `S < L` (`ed25519_canonical` in `src/keys.rs`); `vk.verify` is used (rather than `verify_strict`) for `rippled` parity.
+Public keys are 33 bytes: `0xED || 32` for Ed25519, or compressed SEC1 `0x02` / `0x03` for secp256k1. secp256k1 signatures must be strict minimal DER with `0 < r < n` and `0 < s < n`. `ecdsa_canonicality` returns `FullyCanonical` when `s <= n/2` and `Canonical` for high-S. Verification helpers that take `must_be_fully_canonical: true` reject high-S. Ed25519 signatures must be 64 bytes with little-endian `S < L` (`ed25519_canonical` in `src/keys.rs`); `vk.verify` is used (rather than `verify_strict`) for `xrpld` parity.
 
 Account and node IDs are the same 20-byte `RIPEMD160(SHA256(pubkey))`. The wrappers differ only in the Base58 version byte.
 

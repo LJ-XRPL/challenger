@@ -1,9 +1,9 @@
 # Spec 02: `xrpl-codec` (`crates/xrpl-codec`)
 
 ## Objective
-Implement the canonical XRPL binary serialization format (`STObject`, `STArray`, `STAmount`, integer and hash fields) bit-for-bit identical to `rippled`'s `Serializer` and `STAmount`.
+Implement the canonical XRPL binary serialization format (`STObject`, `STArray`, `STAmount`, integer and hash fields) bit-for-bit identical to `xrpld`'s `Serializer` and `STAmount`.
 
-## Reference C++ `rippled` Files
+## Reference C++ `xrpld` Files
 - `include/xrpl/protocol/SField.h` & `src/libxrpl/protocol/SField.cpp`
 - `include/xrpl/protocol/STAmount.h` & `src/libxrpl/protocol/STAmount.cpp`
 - `include/xrpl/protocol/Serializer.h`

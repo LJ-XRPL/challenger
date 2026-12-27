@@ -4,7 +4,7 @@ Peer-to-peer overlay for an XRPL node: 6-byte big-endian framing, a hand-written
 
 It sits on layer 3 of the workspace. `Cargo.toml` depends only on `xrpl-crypto`, `xrpl-codec`, and `xrpl-shamap` (plus Tokio, vendored OpenSSL, and tokio-openssl). It does not depend on `xrpl-nodestore`, `xrpl-consensus`, `xrpl-tx-engine`, or `xrpl-validator`. The validator crate is the layer-4 binary that drives `OverlayManager` and consumes `OverlayEvent`.
 
-Outbound and inbound `XRPL/2.3` TLS 1.3 peering (`tls_finished_verified`) are verified live against `rippled` on Devnet, Testnet, and Mainnet. See [docs/STATUS.md](../../docs/STATUS.md) and [Known limits](#known-limits).
+Outbound and inbound `XRPL/2.3` TLS 1.3 peering (`tls_finished_verified`) are verified live against `xrpld` on Devnet, Testnet, and Mainnet. See [docs/STATUS.md](../../docs/STATUS.md) and [Known limits](#known-limits).
 
 ## Module map
 
@@ -79,9 +79,9 @@ When the peer table is full (`max_peers`, default 21, counting connected peers p
 
 Two derivations exist. Only one is used on a live TLS socket.
 
-Plaintext TCP, when `HandshakeConfig::shared_cookie` is `None`: `derive_tcp_session_cookie` sorts the two socket addresses (address family byte, address bytes, big-endian port) and returns `sha512Half("XRPL/TCP-SESSION" || first || second)`. Both sides compute the same value, so two xrpl-rs nodes on plain TCP can authenticate each other. This is not rippled's cookie.
+Plaintext TCP, when `HandshakeConfig::shared_cookie` is `None`: `derive_tcp_session_cookie` sorts the two socket addresses (address family byte, address bytes, big-endian port) and returns `sha512Half("XRPL/TCP-SESSION" || first || second)`. Both sides compute the same value, so two xrpl-rs nodes on plain TCP can authenticate each other. This is not xrpld's cookie.
 
-On TLS, `accept_tls` and `connect_tls` read the local and peer Finished messages from the negotiated OpenSSL session. `make_shared_value_from_tls_finished` follows `rippled`: reject messages shorter than 12 bytes, XOR their SHA-512 digests, reject an all-zero XOR, then take `sha512Half` of the result. This cookie replaces any configured static cookie before the HTTP Upgrade. The peer must sign it with the key identified by its `Public-Key` header.
+On TLS, `accept_tls` and `connect_tls` read the local and peer Finished messages from the negotiated OpenSSL session. `make_shared_value_from_tls_finished` follows `xrpld`: reject messages shorter than 12 bytes, XOR their SHA-512 digests, reject an all-zero XOR, then take `sha512Half` of the result. This cookie replaces any configured static cookie before the HTTP Upgrade. The peer must sign it with the key identified by its `Public-Key` header.
 
 ### Peer manager and transport
 
@@ -91,7 +91,7 @@ On TLS, `accept_tls` and `connect_tls` read the local and peer Finished messages
 - `Tls`: mandatory TLS before the HTTP Upgrade (minimum TLS 1.2). Plaintext and older TLS are rejected.
 - `Auto`: inbound peeks 1–2 bytes and treats `0x16 0x03` as a TLS ClientHello, otherwise as plain HTTP. Outbound always uses TLS. Both directions use the Finished-message cookie on TLS connections.
 
-OpenSSL generates an ephemeral self-signed RSA-2048 certificate once per process. As in `rippled`, `SSL_VERIFY_NONE` disables certificate-chain verification, not peer authentication: the HTTP Upgrade verifies the signature over this TLS session’s cookie.
+OpenSSL generates an ephemeral self-signed RSA-2048 certificate once per process. As in `xrpld`, `SSL_VERIFY_NONE` disables certificate-chain verification, not peer authentication: the HTTP Upgrade verifies the signature over this TLS session’s cookie.
 
 After the handshake the peer is `PeerState::Active`. The session loop frames messages, answers `PtPing` with `PtPong`, and disconnects if a pong does not arrive within `ping_timeout` (default 60s). Pings are sent every `ping_interval` (default 60s). `TrackingState` is `Converged` when the peer's ledger sequence is within 24 of the local sequence, and `Diverged` when the difference is greater than 128. `OverlayEvent` is `PeerConnected`, `PeerDisconnected`, or `Message`.
 
@@ -106,8 +106,8 @@ After the handshake the peer is `PeerState::Active`. The session loop frames mes
 
 ## Known limits
 
-- The live probes cover outbound peering, not inbound from `rippled`, mainnet, peer discovery, or consensus with public validators. Both public peers negotiated TLS 1.3; TLS 1.2 is locally verified only.
-- Plaintext cookies are derived from the socket-address pair, which rippled does not do.
+- The live probes cover outbound peering, not inbound from `xrpld`, mainnet, peer discovery, or consensus with public validators. Both public peers negotiated TLS 1.3; TLS 1.2 is locally verified only.
+- Plaintext cookies are derived from the socket-address pair, which xrpld does not do.
 - Compressed (LZ4) frames are recognized and then rejected (`UnsupportedCompression`). This crate never emits them.
 - Certificates are ephemeral and not authenticated. A peer is authenticated only by the node key and the session cookie both sides happened to derive.
 - Default `max_peers` is 21. Handshake timeout default is 15 seconds.

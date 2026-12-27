@@ -2,9 +2,9 @@
 
 # `xrpl-pitwall`
 
-**Pitwall** is Challenger's differential execution oracle and auto-minimized reproducer harness against [`rippled`](https://github.com/XRPLF/rippled).
+**Pitwall** is Challenger's differential execution oracle and auto-minimized reproducer harness against [`xrpld`](https://github.com/XRPLF/xrpld).
 
-Instead of syncing a full node and chasing `wrongLedger` hashes after the fact, Pitwall streams real validated ledgers from any `rippled` JSON-RPC endpoint (Mainnet, Testnet, or Devnet), executes every transaction through `xrpl-tx-engine`, and asserts **exact byte-for-byte equality** on:
+Instead of syncing a full node and chasing `wrongLedger` hashes after the fact, Pitwall streams real validated ledgers from any `xrpld` JSON-RPC endpoint (Mainnet, Testnet, or Devnet), executes every transaction through `xrpl-tx-engine`, and asserts **exact byte-for-byte equality** on:
 
 1. the `TER` result code (`tesSUCCESS`, `tec*`),
 2. the canonical binary `TransactionMetaData` (`SND\0`), and
@@ -98,7 +98,7 @@ cargo test -p xrpl-pitwall --offline
 
 | Flag | Commands | Description |
 |---|---|---|
-| `--rpc <URL>` | `replay`, `follow` | `rippled` JSON-RPC endpoint (`http://` or `https://`). Required. |
+| `--rpc <URL>` | `replay`, `follow` | `xrpld` JSON-RPC endpoint (`http://` or `https://`). Required. |
 | `--start <SEQ>` | `replay`, `follow` | First ledger sequence to replay (defaults to latest validated tip). |
 | `--count <N>` | `replay` | Number of consecutive ledgers to replay (default: `10`). |
 | `--poll-ms <MS>` | `follow` | Polling interval in milliseconds when waiting for new validated ledgers (default: `2500`). |
@@ -112,7 +112,7 @@ cargo test -p xrpl-pitwall --offline
 | `--markdown` | `matrix` | Emit a GitHub-flavored Markdown compatibility matrix table. |
 
 Exit codes for `replay`, `verify`, and `matrix`:
-- `0`: all transactions/fixtures matched `rippled` byte-for-byte across all clients.
+- `0`: all transactions/fixtures matched `xrpld` byte-for-byte across all clients.
 - `2` (`replay`, `matrix`) / `1` (`verify`): one or more divergences detected.
 
 ---
@@ -164,11 +164,11 @@ Example `fixture-v1` payload (abbreviated hex):
 ```
 
 ### 2. Execution semantics checklist (for adapter authors)
-To match `rippled` byte-for-byte on every `fixture-v1` vector, an external client adapter **must**:
+To match `xrpld` byte-for-byte on every `fixture-v1` vector, an external client adapter **must**:
 
-1. **Closing-view `close_time`**: Initialize the closing view's `close_time` to `parent_close_time + close_time_resolution` (matching `rippled`'s `Ledger::Ledger(open_ledger_t, prevLedger)`). Leaving `close_time = 0` will diverge on time-stamping transactors such as `LoanSet.StartDate`.
-2. **Retired amendments**: Union `enabled_amendments` with all permanently-active `XRPL_RETIRE` amendments (e.g., `SortedDirectories`). Modern `rippled` omits retired amendments from Devnet/Testnet genesis `Amendments` SLEs.
-3. **`TransactionIndex`**: Set the view's transaction counter to `tx_index` so `sfTransactionIndex` in `TransactionMetaData` matches `rippled`'s exact binary metadata.
+1. **Closing-view `close_time`**: Initialize the closing view's `close_time` to `parent_close_time + close_time_resolution` (matching `xrpld`'s `Ledger::Ledger(open_ledger_t, prevLedger)`). Leaving `close_time = 0` will diverge on time-stamping transactors such as `LoanSet.StartDate`.
+2. **Retired amendments**: Union `enabled_amendments` with all permanently-active `XRPL_RETIRE` amendments (e.g., `SortedDirectories`). Modern `xrpld` omits retired amendments from Devnet/Testnet genesis `Amendments` SLEs.
+3. **`TransactionIndex`**: Set the view's transaction counter to `tx_index` so `sfTransactionIndex` in `TransactionMetaData` matches `xrpld`'s exact binary metadata.
 4. **`ApplyFlags` & `NetworkID`**: Apply `apply_flags` (default `0` = `tapNONE`) and enforce `network_id` replay protection when `network_id` is non-null.
 5. **`post_state` response**: Return every key present in the input fixture's `expected_post_state` mapped to its post-execution canonical SLE hex, or `null` if the entry was deleted. Any diagnostic logging should go to `stderr` so `stdout` remains pure JSON; exit non-zero on internal errors.
 
@@ -203,7 +203,7 @@ Verify your client directly against Pitwall's harvested fixtures:
 Challenger ships its own reference adapter via `xrpl-pitwall eval` (reads `fixture-v1` on `stdin`, writes `exec-response-v1` on `stdout`).
 
 ### 4. N-way differential compatibility matrix (`matrix`)
-Compare `rippled` (reference) against Challenger and any number of third-party clients in a single pass:
+Compare `xrpld` (reference) against Challenger and any number of third-party clients in a single pass:
 
 ```bash
 ./target/release/xrpl-pitwall matrix tools/xrpl-pitwall/fixtures \
@@ -230,7 +230,7 @@ Run [`scripts/package-corpus.sh`](scripts/package-corpus.sh) (or copy the ready-
 ## Known limitations & troubleshooting
 
 - **`--network-id` values**: Pass `--network-id 2` for Devnet, `--network-id 1` for Testnet, and **omit** `--network-id` for Mainnet (`NetworkID` is only required on networks with ID > 1024 or when explicitly checked).
-- **Public RPC rate limits**: Public endpoints (`s.devnet.rippletest.net`, `xrplcluster.com`) may throttle large `--count` sweeps when `--check-post-state` is enabled. For continuous 24/7 `follow` runs, point `--rpc` at a private or local `rippled` node.
+- **Public RPC rate limits**: Public endpoints (`s.devnet.rippletest.net`, `xrplcluster.com`) may throttle large `--count` sweeps when `--check-post-state` is enabled. For continuous 24/7 `follow` runs, point `--rpc` at a private or local `xrpld` node.
 - **Orderbook range scans (`OfferCreate` / pathfinding)**: `OpenView`'s read tracker captures point lookups (`read`/`exists`), not `SHAMap::succ` range scans across arbitrary orderbook quality pages. `OfferCreate` transactions that cross resting offers outside their `AffectedNodes` may require pre-seeding the resting `BookDirectory` root in `pre_state`.
 
 ---

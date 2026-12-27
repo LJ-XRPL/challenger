@@ -28,20 +28,20 @@ python3 e2e/run_e2e.py --tier all -v
 
 ## Rust tests
 
-Library crates use `#![warn(missing_docs)]` and `#![deny(unsafe_op_in_unsafe_fn)]`. Tests live in `crates/<crate>/tests/*.rs` (integration) and in `mod tests` inside source files (unit). Integration files are the ones that claim parity with `rippled` or exercise more than one module.
+Library crates use `#![warn(missing_docs)]` and `#![deny(unsafe_op_in_unsafe_fn)]`. Tests live in `crates/<crate>/tests/*.rs` (integration) and in `mod tests` inside source files (unit). Integration files are the ones that claim parity with `xrpld` or exercise more than one module.
 
 ### Integration test files
 
 | File | What it verifies | Where the vectors come from |
 |---|---|---|
-| `crates/xrpl-crypto/tests/rippled_vectors.rs` | `HashPrefix` tags, SHA-512Half (including amendment-name ids), Base58Check, passphrase seeds, genesis / `masterpassphrase` secp256k1 and Ed25519 keys, canonical low-S DER, Ed25519 `s < L` rejection, redacted `Debug` | In-file vectors. Names and comments cite `rippled` keypair and canonical-DER cases (`test_rippled_secp256k1_keypair_vectors`, `test_rippled_ed25519_keypair_vectors`, `test_secp256k1_high_s_rejection_and_rippled_canonical_der_vectors`). |
-| `crates/xrpl-codec/tests/rippled_vectors.rs` | Bit-exact binary and JSON parity: single-sign and multi-sign transactions, `STValidation`, `STAmount` rates and bounds, `STIssue`, malformed payloads, nesting depth, MPT wire bounds | File header: differential suite against `rippled` C++ unit-test vectors. Includes the `masterpassphrase` `AccountSet` signing vector. |
-| `crates/xrpl-shamap/tests/rippled_vectors.rs` | 16-way insert/delete cumulative hashes, leaf and inner hashes, `LedgerHeader` (`LWR\0`), collapse, depth-64 proofs, copy-on-write, forged proofs, sync wire formats, compressed vs full inner nodes | File header: `rippled` differential parity. `int_to_vuc` is documented as matching `rippled` `SHAMap_test.cpp`. Key hex strings are in the file. |
+| `crates/xrpl-crypto/tests/rippled_vectors.rs` | `HashPrefix` tags, SHA-512Half (including amendment-name ids), Base58Check, passphrase seeds, genesis / `masterpassphrase` secp256k1 and Ed25519 keys, canonical low-S DER, Ed25519 `s < L` rejection, redacted `Debug` | In-file vectors. Names and comments cite `xrpld` keypair and canonical-DER cases (`test_rippled_secp256k1_keypair_vectors`, `test_rippled_ed25519_keypair_vectors`, `test_secp256k1_high_s_rejection_and_rippled_canonical_der_vectors`). |
+| `crates/xrpl-codec/tests/rippled_vectors.rs` | Bit-exact binary and JSON parity: single-sign and multi-sign transactions, `STValidation`, `STAmount` rates and bounds, `STIssue`, malformed payloads, nesting depth, MPT wire bounds | File header: differential suite against `xrpld` C++ unit-test vectors. Includes the `masterpassphrase` `AccountSet` signing vector. |
+| `crates/xrpl-shamap/tests/rippled_vectors.rs` | 16-way insert/delete cumulative hashes, leaf and inner hashes, `LedgerHeader` (`LWR\0`), collapse, depth-64 proofs, copy-on-write, forged proofs, sync wire formats, compressed vs full inner nodes | File header: `xrpld` differential parity. `int_to_vuc` is documented as matching `xrpld` `SHAMap_test.cpp`. Key hex strings are in the file. |
 | `crates/xrpl-nodestore/tests/nodestore_integration.rs` | Memory and file stores agree; reopen, LRU, torn-tail and corrupt-index recovery, CRC bit-flip detection, compaction, five-ledger incremental snapshots, same-sequence fork switch | Constructed in the test. Not a captured NuDB or RocksDB database. |
-| `crates/xrpl-overlay/tests/wire_vectors.rs` | 6-byte framing, every `MessageType` id, hand-computed Protobuf payloads, proposal / validation / transaction signature round-trips, SHAMap sync over `TMLedgerData`, handshake accept and reject cases, `make_shared_value_from_tls_finished` | Hand-computed in the file (`hand_computed_protobuf_wire_vectors`). Not a captured `rippled` packet log. |
+| `crates/xrpl-overlay/tests/wire_vectors.rs` | 6-byte framing, every `MessageType` id, hand-computed Protobuf payloads, proposal / validation / transaction signature round-trips, SHAMap sync over `TMLedgerData`, handshake accept and reject cases, `make_shared_value_from_tls_finished` | Hand-computed in the file (`hand_computed_protobuf_wire_vectors`). Not a captured `xrpld` packet log. |
 | `crates/xrpl-overlay/tests/overlay_tcp.rs` | Localhost plain-TCP `OverlayManager`: 2- and 3-node handshake, self and duplicate rejection, broadcast, ping/pong, SHAMap sync, `max_peers`, shutdown under churn | Live sockets. No external vector file. |
 | `crates/xrpl-overlay/tests/tls_overlay.rs` | TLS 1.2/1.3 handshakes, broadcast, and sync; rejection of plaintext, TLS 1.0/1.1, and a static cookie on TLS; `TransportMode::Auto`; `max_peers` 503; stalled-handshake shutdown | Local OpenSSL sessions. Checks the Finished-message binding and the peer’s session signature. |
-| `crates/xrpl-consensus/tests/multi_validator.rs` | Five-validator happy path, disputed-transaction avalanche, close-time disagreement, minority wrong-ledger recovery, Byzantine validations, slow peer, async acquire that must not bow out | In-process engines and a deterministic `LedgerExecutor`. No `rippled` process. |
+| `crates/xrpl-consensus/tests/multi_validator.rs` | Five-validator happy path, disputed-transaction avalanche, close-time disagreement, minority wrong-ledger recovery, Byzantine validations, slow peer, async acquire that must not bow out | In-process engines and a deterministic `LedgerExecutor`. No `xrpld` process. |
 | `crates/xrpl-tx-engine/tests/foundation_vectors.rs` | `TER` table, the 96-amendment matrix against the fixture files, keylets, sandbox and `PaymentSandbox`, directories, 11 invariants, transactor auth / sequence / ticket / multisign, amendment voting | Amendment names and ids are checked against `fixtures/mainnet-features.txt` and `fixtures/xrpld.cfg` (`include_str!`). Other cases are constructed. |
 | `crates/xrpl-tx-engine/tests/group_a_transactors.rs` | `AccountSet`, `SetRegularKey`, `SignerListSet`, `TicketCreate`, `EscrowCreate` / `Finish` / `Cancel`, including preimage-SHA-256 conditions and `TransactionEngine` dispatch | Constructed ledgers. Escrow DER cases live next to the parser in `src/tx/escrow.rs`. |
 | `crates/xrpl-tx-engine/tests/group_b_transactors.rs` | `TrustSet`, `OfferCreate` / `OfferCancel` (including crossing, tick size, transfer rate), `Payment` and `flow` | Constructed ledgers. |
@@ -70,7 +70,7 @@ These are not a full inventory. They are the modules whose tests define a contra
 
 ## Fixtures
 
-`fixtures/mainnet-features.txt` is 96 amendment names, one per line. `fixtures/xrpld.cfg` is a `rippled`-shaped config whose `[amendments]` section is `sha512_half(name)` plus the name. Rust tests load them with `include_str!` from the crate manifest (`crates/xrpl-tx-engine/tests/foundation_vectors.rs`, `crates/xrpl-validator/tests/validator_cluster.rs`, `crates/xrpl-validator/src/config.rs`, `crates/xrpl-validator/src/ledger_store.rs`).
+`fixtures/mainnet-features.txt` is 96 amendment names, one per line. `fixtures/xrpld.cfg` is an `xrpld`-shaped config whose `[amendments]` section is `sha512_half(name)` plus the name. Rust tests load them with `include_str!` from the crate manifest (`crates/xrpl-tx-engine/tests/foundation_vectors.rs`, `crates/xrpl-validator/tests/validator_cluster.rs`, `crates/xrpl-validator/src/config.rs`, `crates/xrpl-validator/src/ledger_store.rs`).
 
 The end-to-end harness reads the same two files: `e2e/run_e2e.py` (`LOCAL_CFG_DIR`, `MAINNET_FEATURES_PATH`, `XRPLD_CFG_PATH`) and `e2e/harness/cluster.py` (`LOCAL_XRPLD_CFG`, `LOCAL_MAINNET_FEATURES`) resolve them relative to the repository root. Live tests call `load_mainnet_amendments()`, which fails if either file is missing.
 
@@ -165,7 +165,7 @@ Rust, in the crate that owns the behaviour:
 
 1. Prefer a unit test next to the function when the contract is local (a hash, a `TER`, a parse error).
 2. Prefer `crates/<crate>/tests/*.rs` when the test needs several modules or a vector file.
-3. If the claim is "`rippled` does X", put the vector in the test and name the `rippled` source in a comment. Do not change a hash, wire byte, or `TER` code without a failing test that states the expected value.
+3. If the claim is "`xrpld` does X", put the vector in the test and name the `xrpld` source in a comment. Do not change a hash, wire byte, or `TER` code without a failing test that states the expected value.
 4. Amendment-list changes must update both `fixtures/mainnet-features.txt` and `fixtures/xrpld.cfg`.
 
 End-to-end:
@@ -177,11 +177,11 @@ End-to-end:
 
 ## What is not tested
 
-- Any `rippled` process. Clusters are this binary talking to itself.
+- Any `xrpld` process. Clusters are this binary talking to itself.
 - XRPL mainnet, testnet, or a published ledger hash as the starting chain.
-- TLS `Session-Signature` agreement with `rippled` (the live cookie is not the Finished-message value; see [STATUS.md](STATUS.md)).
+- TLS `Session-Signature` agreement with `xrpld` (the live cookie is not the Finished-message value; see [STATUS.md](STATUS.md)).
 - `mtMANIFESTS`, `mtVALIDATORLIST` / publisher-site fetch, and `mtENDPOINTS` / peerfinder. The messages can be decoded; the node drops them.
-- WebSocket, `[port_ws_admin_local]` actually listening, and almost all `rippled` JSON-RPC methods.
+- WebSocket, `[port_ws_admin_local]` actually listening, and almost all `xrpld` JSON-RPC methods.
 - Opening a NuDB or RocksDB `node_db`. The file store is a different format.
 - Transaction-queue fee escalation on the running node, path-finding RPCs, and `online_delete`.
 - HTTP authentication, admin allow-lists, and read timeouts.

@@ -115,7 +115,7 @@ Sections the parser looks up by name. Anything else is ignored after a successfu
 
 ### `[server]`
 
-List of port-section names, one per line. Each name must exist as its own section. This is how rippled-style configs declare listeners. `[port_*]` sections that are **not** listed here are still parsed, so a bad port value still fails startup.
+List of port-section names, one per line. Each name must exist as its own section. This is how xrpld-style configs declare listeners. `[port_*]` sections that are **not** listed here are still parsed, so a bad port value still fails startup.
 
 ### `[port_*]` (any section whose name starts with `port_`)
 
