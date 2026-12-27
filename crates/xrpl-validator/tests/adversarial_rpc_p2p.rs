@@ -794,9 +794,11 @@ async fn probe_3_simulate_state_isolation_concurrent() {
         json!({}),
     ];
 
-    // Fire 30 concurrent adversarial `simulate` requests (3 rounds x 10 vectors) via HTTP POST.
-    let mut tasks = Vec::new();
+    // Fire 30 adversarial `simulate` requests across 3 sequential rounds of 10 concurrent
+    // vectors (10 <= MAX_CONCURRENT_SIMULATES=16) so state isolation is exercised under
+    // concurrency without deterministically tripping the 16-slot `tooBusy` DoS shedder.
     for round in 0..3usize {
+        let mut tasks = Vec::new();
         for (idx, params) in sim_payloads.iter().enumerate() {
             let p = params.clone();
             tasks.push(tokio::spawn(async move {
@@ -828,9 +830,9 @@ async fn probe_3_simulate_state_isolation_concurrent() {
                 }
             }));
         }
-    }
-    for t in tasks {
-        t.await.unwrap();
+        for t in tasks {
+            t.await.unwrap();
+        }
     }
 
     // Verify ledger 1 hashes are bit-for-bit unchanged.
