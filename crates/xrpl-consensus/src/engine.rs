@@ -1805,8 +1805,15 @@ impl ConsensusEngine {
         // Only relax from strict majority to scaled plurality (`> effective_unl / 3`) when
         // we have affirmative evidence of a live split across at least `quorum` fresh trusted
         // proposers while validation quorum has been absent past `max_unvalidated_gap`.
+        // In sub-second mode, also break total 1-1-1-1-1 fragmentation (e.g. after an
+        // uncoordinated rolling restart across distinct LCLs) via deterministic highest-hash
+        // selection once at least `quorum` trusted proposers are actively proposing.
         let min_required = if tiebreak_active && total_fresh_votes >= quorum {
-            plurality_min
+            if self.config.parms.is_subsecond() {
+                1
+            } else {
+                plurality_min
+            }
         } else {
             majority
         };
@@ -1856,8 +1863,12 @@ impl ConsensusEngine {
         } else {
             self.prev_ledger_id
         };
-        let preferred =
-            raw_preferred.filter(|&(seq, hash)| !self.conflicts_with_validated(hash, seq));
+        let preferred = raw_preferred.filter(|&(seq, hash)| {
+            !self.conflicts_with_validated(hash, seq)
+                && (!self.config.parms.is_subsecond()
+                    || seq >= self.prev_ledger.ledger_seq
+                    || self.validation_tracker.is_quorum_met(&hash))
+        });
         let mut net_lgr = preferred.map_or(fallback_lgr, |(_, h)| h);
         let mut net_seq = preferred.map(|(s, _)| s);
 

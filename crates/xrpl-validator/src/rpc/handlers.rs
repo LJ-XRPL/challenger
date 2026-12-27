@@ -2247,9 +2247,13 @@ impl NodeRuntime {
         } = submit;
 
         let (acct, seq_proxy) = tx_account_seq(&tx_obj);
+        let admit_current_round = self.should_admit_into_current_open_round();
         let slot_blocked = self.engine.phase() != xrpl_consensus::ConsensusPhase::Open
             && self.has_deferred_slot(acct, seq_proxy);
-        if !self.can_insert_deferred_tx(&tx_id, raw_tx.len()) || slot_blocked {
+        if !self.can_insert_deferred_tx(&tx_id, raw_tx.len())
+            || slot_blocked
+            || self.subsecond_paced_backlog_full(admit_current_round, raw_tx.len())
+        {
             let (val_seq, _) = self.ledger_mgr.validated();
             let fee_metrics = self.tx_queue.metrics(&self.open_view);
             let acct_seq_avail = tx_obj
@@ -2293,7 +2297,6 @@ impl NodeRuntime {
             apply_flags |= ApplyFlags::PREVERIFIED_SIG;
         }
 
-        let admit_current_round = self.should_admit_into_current_open_round();
         let apply_res = self
             .admit_transaction(tx_id, &raw_tx, &tx_obj, apply_flags)
             .map_err(|e| RpcError::invalid_transaction(format!("Execution error: {e}")))?;
@@ -2308,24 +2311,35 @@ impl NodeRuntime {
             self.seen_txs.insert(tx_id);
             self.remove_held_tx(&tx_id);
             let (acct, seq_proxy) = tx_account_seq(&tx_obj);
-            if self.insert_deferred_tx(tx_id, raw_tx.clone(), acct, seq_proxy) {
+            let admitted_now = admit_current_round
+                && self.try_consume_open_round_local_rpc_budget(true, raw_tx.len());
+            let needs_initial_broadcast = !admitted_now && self.is_subsecond();
+            if self.insert_deferred_tx_with_pacing(
+                tx_id,
+                raw_tx.clone(),
+                acct,
+                seq_proxy,
+                needs_initial_broadcast,
+            ) {
                 self.emit_proposed_tx_event(tx_id, &tx_obj, acct, apply_res.ter.token());
             }
-            if admit_current_round {
+            if admitted_now {
                 let _ = self.engine.submit_open_tx(raw_tx.clone());
             }
             kept = true;
-            let sent = self
-                .overlay
-                .broadcast_transaction(TMTransaction {
-                    raw_transaction: raw_tx.clone(),
-                    status: TransactionStatus::TsNew,
-                    receive_timestamp: Some(u64::from(self.now_s())),
-                    deferred: Some(false),
-                })
-                .await;
-            self.inc_tx("mtTRANSACTION", sent as u64);
-            broadcast = sent > 0;
+            if !needs_initial_broadcast {
+                let sent = self
+                    .overlay
+                    .broadcast_transaction(TMTransaction {
+                        raw_transaction: raw_tx.clone(),
+                        status: TransactionStatus::TsNew,
+                        receive_timestamp: Some(u64::from(self.now_s())),
+                        deferred: Some(false),
+                    })
+                    .await;
+                self.inc_tx("mtTRANSACTION", sent as u64);
+                broadcast = sent > 0;
+            }
         } else if !fail_hard && !kept && apply_res.ter.is_ter_retry() {
             self.insert_held_tx_if_absent(tx_id, raw_tx.clone(), 6);
             kept = self.held_txs.contains_key(&tx_id);
@@ -2411,7 +2425,10 @@ impl NodeRuntime {
             let (acct, seq_proxy) = tx_account_seq(&tx_obj);
             let slot_blocked = self.engine.phase() != xrpl_consensus::ConsensusPhase::Open
                 && self.has_deferred_slot(acct, seq_proxy);
-            if !self.can_insert_deferred_tx(&tx_id, raw_tx.len()) || slot_blocked {
+            if !self.can_insert_deferred_tx(&tx_id, raw_tx.len())
+                || slot_blocked
+                || self.subsecond_paced_backlog_full(admit_current_round, raw_tx.len())
+            {
                 let ter = if slot_blocked {
                     TER::TefPastSeq
                 } else {
@@ -2460,19 +2477,30 @@ impl NodeRuntime {
                 self.remove_held_tx(&tx_id);
                 self.ledger_mgr.cache_tx_leaf(tx_id, &raw_tx);
                 let (acct, seq_proxy) = tx_account_seq(&tx_obj);
-                if self.insert_deferred_tx(tx_id, raw_tx.clone(), acct, seq_proxy) {
+                let admitted_now = admit_current_round
+                    && self.try_consume_open_round_local_rpc_budget(true, raw_tx.len());
+                let needs_initial_broadcast = !admitted_now && self.is_subsecond();
+                if self.insert_deferred_tx_with_pacing(
+                    tx_id,
+                    raw_tx.clone(),
+                    acct,
+                    seq_proxy,
+                    needs_initial_broadcast,
+                ) {
                     self.emit_proposed_tx_event(tx_id, &tx_obj, acct, apply_res.ter.token());
                 }
-                if admit_current_round {
+                if admitted_now {
                     let _ = self.engine.submit_open_tx(raw_tx.clone());
                 }
                 kept = true;
-                to_broadcast.push(TMTransaction {
-                    raw_transaction: raw_tx,
-                    status: TransactionStatus::TsNew,
-                    receive_timestamp: Some(now_s),
-                    deferred: Some(false),
-                });
+                if !needs_initial_broadcast {
+                    to_broadcast.push(TMTransaction {
+                        raw_transaction: raw_tx,
+                        status: TransactionStatus::TsNew,
+                        receive_timestamp: Some(now_s),
+                        deferred: Some(false),
+                    });
+                }
             } else if !fail_hard && !kept && apply_res.ter.is_ter_retry() {
                 self.insert_held_tx_if_absent(tx_id, raw_tx, 6);
                 kept = self.held_txs.contains_key(&tx_id);

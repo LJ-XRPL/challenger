@@ -93,6 +93,19 @@ pub(crate) fn apply_subsecond_overlay_tuning(overlay_cfg: &mut OverlayConfig) {
 /// cannot flood `held_txs` with future-sequence transactions and starve open-ledger replay.
 pub(crate) const MAX_HELD_TXS_PER_ACCOUNT: usize = 32;
 
+/// Max bytes of newly-submitted local RPC transactions admitted directly into a single
+/// sub-second open round before pacing remaining burst transactions across subsequent
+/// rounds via `deferred_txs` (broadcasting each paced batch when admitted to its round).
+/// Keeps a single-node burst (e.g. 100x 3.8 KiB ML-DSA-44 PQ transactions) bounded per
+/// round so transcontinental validators do not split a closing tx_set over multi-RTT WAN
+/// propagation delays.
+pub(crate) const SUBSECOND_OPEN_ROUND_LOCAL_RPC_MAX_BYTES: usize = 64 * 1024;
+/// Maximum aggregate bytes of unbroadcast paced local-RPC transactions allowed in
+/// `deferred_txs` at once (512 KiB, well inside the 15-round drain capacity of the 2x
+/// deferred TTL window with packing headroom so accepted transactions never silently
+/// expire before their initial broadcast).
+pub(crate) const SUBSECOND_MAX_PACED_BACKLOG_BYTES: usize = 512 * 1024;
+
 /// Work item delivered to the off-loop WebSocket proposed-transaction broadcaster.
 pub(crate) struct WsProposedTxWorkItem {
     tx_id: Hash256,
@@ -760,6 +773,8 @@ impl ValidatorNode {
             effective_tx_cutover_ms,
             pending_tx_cutover_ms: effective_tx_cutover_ms,
             last_cutover_refresh: Instant::now(),
+            open_round_local_rpc_admitted_bytes: 0,
+            paced_deferred_txs_bytes: 0,
             overlay,
             overlay_rx,
             consensus_overlay_queue: BoundedEventQueue::new(
@@ -1037,6 +1052,8 @@ pub(crate) struct NodeRuntime {
     effective_tx_cutover_ms: u64,
     pending_tx_cutover_ms: u64,
     last_cutover_refresh: Instant,
+    open_round_local_rpc_admitted_bytes: usize,
+    paced_deferred_txs_bytes: usize,
     pub(crate) overlay: OverlayHandle,
     overlay_rx: OverlayEventReceiver,
     consensus_overlay_queue: BoundedEventQueue,
@@ -1472,6 +1489,7 @@ pub(crate) struct DeferredTxEntry {
     pub(crate) seq_proxy: SeqProxy,
     pub(crate) admitted_epoch: u32,
     pub(crate) rebroadcasted: bool,
+    pub(crate) needs_initial_broadcast: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3286,7 +3304,10 @@ impl NodeRuntime {
             return;
         }
         self.emit_proposed_tx_event(tx_id, &tx_obj, acct, applied_ter.token());
-        if self.should_admit_into_current_open_round() {
+        let raw_len = tx_msg.raw_transaction.len();
+        if self.should_admit_into_current_open_round()
+            && self.try_consume_open_round_local_rpc_budget(from_peer.is_none(), raw_len)
+        {
             let _ = self.engine.submit_open_tx(tx_msg.raw_transaction.clone());
         }
 
@@ -3374,12 +3395,70 @@ impl NodeRuntime {
             .should_admit_open_tx_with_cutover(self.now_mono_ms(), self.effective_tx_cutover_ms)
     }
 
+    /// Returns `true` in sub-second mode when a local-RPC submission would need to be paced
+    /// into `deferred_txs` AND adding it would exceed `SUBSECOND_MAX_PACED_BACKLOG_BYTES`
+    /// (the bounded drain capacity within the paced TTL window), so RPC callers receive a
+    /// retryable `telLOCAL_ERROR` rather than silent expiration.
+    pub(crate) fn subsecond_paced_backlog_full(
+        &self,
+        admit_current_round: bool,
+        raw_len: usize,
+    ) -> bool {
+        if !self.is_subsecond() {
+            return false;
+        }
+        let used = self.open_round_local_rpc_admitted_bytes;
+        let would_pace = !admit_current_round
+            || (used != 0
+                && used.saturating_add(raw_len) > SUBSECOND_OPEN_ROUND_LOCAL_RPC_MAX_BYTES);
+        would_pace
+            && self.paced_deferred_txs_bytes.saturating_add(raw_len)
+                > SUBSECOND_MAX_PACED_BACKLOG_BYTES
+    }
+
+    /// In sub-second mode, caps local RPC-originated bytes admitted into a single open round
+    /// (`SUBSECOND_OPEN_ROUND_LOCAL_RPC_MAX_BYTES`) so large bursts (such as 3.8 KiB ML-DSA-44
+    /// PQ transactions) are paced across consecutive open rounds and broadcast as each batch is
+    /// admitted instead of triggering tx-set disputes. Always admits the first transaction of an
+    /// empty round so oversized single transactions still make progress. Traditional Mainnet
+    /// (`!is_subsecond()`) and P2P-relayed txs are unaffected.
+    pub(crate) fn try_consume_open_round_local_rpc_budget(
+        &mut self,
+        is_local_rpc: bool,
+        raw_len: usize,
+    ) -> bool {
+        if !is_local_rpc || !self.is_subsecond() {
+            return true;
+        }
+        let used = self.open_round_local_rpc_admitted_bytes;
+        let next = used.saturating_add(raw_len);
+        if used != 0 && next > SUBSECOND_OPEN_ROUND_LOCAL_RPC_MAX_BYTES {
+            // Latch closed for the remainder of this open round so smaller subsequent
+            // transactions cannot overtake an earlier deferred transaction.
+            self.open_round_local_rpc_admitted_bytes = usize::MAX;
+            return false;
+        }
+        self.open_round_local_rpc_admitted_bytes = next;
+        true
+    }
+
     pub(crate) fn insert_deferred_tx(
         &mut self,
         tx_id: Hash256,
         raw_tx: Vec<u8>,
         acct: AccountId,
         seq_proxy: SeqProxy,
+    ) -> bool {
+        self.insert_deferred_tx_with_pacing(tx_id, raw_tx, acct, seq_proxy, false)
+    }
+
+    pub(crate) fn insert_deferred_tx_with_pacing(
+        &mut self,
+        tx_id: Hash256,
+        raw_tx: Vec<u8>,
+        acct: AccountId,
+        seq_proxy: SeqProxy,
+        needs_initial_broadcast: bool,
     ) -> bool {
         if self.last_open_view_seq.is_none() {
             self.last_open_view_seq = Some(self.ledger_mgr.lcl().0);
@@ -3394,6 +3473,7 @@ impl NodeRuntime {
                 seq_proxy,
                 admitted_epoch,
                 rebroadcasted,
+                needs_initial_broadcast,
             },
         )
     }
@@ -3404,11 +3484,22 @@ impl NodeRuntime {
             return false;
         }
         let (acct, seq_proxy) = (entry.acct, entry.seq_proxy);
+        let new_paced_len = if entry.needs_initial_broadcast {
+            new_len
+        } else {
+            0
+        };
         if let Some(old) = self.deferred_txs.insert(tx_id, entry) {
             self.deferred_txs_bytes = self.deferred_txs_bytes.saturating_sub(old.raw_tx.len());
+            if old.needs_initial_broadcast {
+                self.paced_deferred_txs_bytes = self
+                    .paced_deferred_txs_bytes
+                    .saturating_sub(old.raw_tx.len());
+            }
             self.dec_deferred_slot(old.acct, old.seq_proxy);
         }
         self.deferred_txs_bytes = self.deferred_txs_bytes.saturating_add(new_len);
+        self.paced_deferred_txs_bytes = self.paced_deferred_txs_bytes.saturating_add(new_paced_len);
         *self.deferred_slots.entry((acct, seq_proxy)).or_insert(0) += 1;
         true
     }
@@ -3416,6 +3507,11 @@ impl NodeRuntime {
     pub(crate) fn remove_deferred_tx(&mut self, tx_id: &Hash256) -> Option<DeferredTxEntry> {
         let removed = self.deferred_txs.remove(tx_id)?;
         self.deferred_txs_bytes = self.deferred_txs_bytes.saturating_sub(removed.raw_tx.len());
+        if removed.needs_initial_broadcast {
+            self.paced_deferred_txs_bytes = self
+                .paced_deferred_txs_bytes
+                .saturating_sub(removed.raw_tx.len());
+        }
         self.dec_deferred_slot(removed.acct, removed.seq_proxy);
         Some(removed)
     }
@@ -3424,11 +3520,13 @@ impl NodeRuntime {
     pub(crate) fn clear_deferred_txs(&mut self) {
         self.deferred_txs.clear();
         self.deferred_txs_bytes = 0;
+        self.paced_deferred_txs_bytes = 0;
         self.deferred_slots.clear();
     }
 
     fn take_deferred_txs(&mut self) -> BTreeMap<Hash256, DeferredTxEntry> {
         self.deferred_txs_bytes = 0;
+        self.paced_deferred_txs_bytes = 0;
         self.deferred_slots.clear();
         std::mem::take(&mut self.deferred_txs)
     }
@@ -4311,6 +4409,7 @@ impl NodeRuntime {
         {
             return promoted;
         }
+        self.open_round_local_rpc_admitted_bytes = 0;
         match self.last_open_view_seq {
             None => self.last_open_view_seq = Some(prev.ledger_seq),
             Some(last_seq) if prev.ledger_seq > last_seq => {
@@ -4359,8 +4458,12 @@ impl NodeRuntime {
             // replay-budget loop) based on distinct observed LCL advances so catch-up jumps
             // never drop fresh transactions and expired IDs are unblocked in seen_txs/overlay.
             pending.retain(|tx_id, entry| {
-                let keep =
-                    current_epoch.saturating_sub(entry.admitted_epoch) < DEFERRED_TX_TTL_LEDGERS;
+                let ttl = if entry.needs_initial_broadcast {
+                    DEFERRED_TX_TTL_LEDGERS.saturating_mul(2)
+                } else {
+                    DEFERRED_TX_TTL_LEDGERS
+                };
+                let keep = current_epoch.saturating_sub(entry.admitted_epoch) < ttl;
                 if !keep {
                     self.seen_txs.remove(tx_id);
                     self.rebroadcasted_txs.remove(tx_id);
@@ -4385,6 +4488,7 @@ impl NodeRuntime {
                 held_ttl: Option<u8>,
                 admitted_epoch: u32,
                 rebroadcasted: bool,
+                needs_initial_broadcast: bool,
             }
 
             let total_cands = pending.len() + held.len();
@@ -4406,6 +4510,7 @@ impl NodeRuntime {
                                 held_ttl: None,
                                 admitted_epoch: entry.admitted_epoch,
                                 rebroadcasted: entry.rebroadcasted,
+                                needs_initial_broadcast: entry.needs_initial_broadcast,
                             })
                         })
                         .collect();
@@ -4425,6 +4530,7 @@ impl NodeRuntime {
                                 held_ttl: Some(ttl),
                                 admitted_epoch: current_epoch,
                                 rebroadcasted: false,
+                                needs_initial_broadcast: false,
                             })
                         })
                         .collect();
@@ -4446,6 +4552,7 @@ impl NodeRuntime {
                             held_ttl: None,
                             admitted_epoch: entry.admitted_epoch,
                             rebroadcasted: entry.rebroadcasted,
+                            needs_initial_broadcast: entry.needs_initial_broadcast,
                         });
                     }
                 }
@@ -4463,6 +4570,7 @@ impl NodeRuntime {
                             held_ttl: Some(ttl),
                             admitted_epoch: current_epoch,
                             rebroadcasted: false,
+                            needs_initial_broadcast: false,
                         });
                     }
                 }
@@ -4499,6 +4607,7 @@ impl NodeRuntime {
                                     seq_proxy: cand.seq_proxy,
                                     admitted_epoch: cand.admitted_epoch,
                                     rebroadcasted: cand.rebroadcasted,
+                                    needs_initial_broadcast: cand.needs_initial_broadcast,
                                 },
                             ) {
                                 self.seen_txs.remove(&tx_id);
@@ -4531,6 +4640,7 @@ impl NodeRuntime {
                                         seq_proxy: rest.seq_proxy,
                                         admitted_epoch: rest.admitted_epoch,
                                         rebroadcasted: rest.rebroadcasted,
+                                        needs_initial_broadcast: rest.needs_initial_broadcast,
                                     },
                                 ) {
                                     self.seen_txs.remove(&tx_id);
@@ -4579,7 +4689,31 @@ impl NodeRuntime {
                     }
                     continue;
                 }
+                if cand.needs_initial_broadcast
+                    && !self.try_consume_open_round_local_rpc_budget(true, cand.raw_tx.len())
+                {
+                    let tx_id = cand.tx_id;
+                    if !self.insert_deferred_tx_entry(
+                        tx_id,
+                        DeferredTxEntry {
+                            raw_tx: cand.raw_tx,
+                            acct: cand.acct,
+                            seq_proxy: cand.seq_proxy,
+                            admitted_epoch: cand.admitted_epoch,
+                            rebroadcasted: cand.rebroadcasted,
+                            needs_initial_broadcast: true,
+                        },
+                    ) {
+                        self.seen_txs.remove(&tx_id);
+                        self.overlay.unmark_tx_seen(tx_id.0);
+                    }
+                    continue;
+                }
                 if self.tx_queue.escalated(&self.open_view, &cand.tx_obj) {
+                    if cand.needs_initial_broadcast {
+                        // Ensure subsequent tx_queue promotion broadcasts this tx to peers.
+                        self.seen_txs.remove(&cand.tx_id);
+                    }
                     let (ter, evicted) = self.tx_queue.enqueue_with_evicted(
                         &self.open_view,
                         cand.tx_id,
@@ -4618,7 +4752,9 @@ impl NodeRuntime {
                         let rebroadcasted =
                             cand.rebroadcasted || self.rebroadcasted_txs.contains(&cand.tx_id);
                         let age = current_epoch.saturating_sub(cand.admitted_epoch);
-                        if cand.held_ttl.is_some() && newly_seen && !rebroadcasted {
+                        if cand.needs_initial_broadcast
+                            || (cand.held_ttl.is_some() && newly_seen && !rebroadcasted)
+                        {
                             promoted.push(PromotedTx {
                                 tx_id: cand.tx_id,
                                 raw_tx: cand.raw_tx.clone(),
@@ -4638,20 +4774,30 @@ impl NodeRuntime {
                             self.deferred_rebroadcast_budget.1 += 1;
                         }
                         let tx_id = cand.tx_id;
+                        let promoted_epoch = if cand.needs_initial_broadcast {
+                            current_epoch
+                        } else {
+                            cand.admitted_epoch
+                        };
                         if !self.insert_deferred_tx_entry(
                             tx_id,
                             DeferredTxEntry {
                                 raw_tx: cand.raw_tx,
                                 acct: cand.acct,
                                 seq_proxy: cand.seq_proxy,
-                                admitted_epoch: cand.admitted_epoch,
+                                admitted_epoch: promoted_epoch,
                                 rebroadcasted,
+                                needs_initial_broadcast: false,
                             },
                         ) {
                             self.seen_txs.remove(&tx_id);
                             self.overlay.unmark_tx_seen(tx_id.0);
                         }
                     } else if res.ter.is_ter_retry() {
+                        if cand.needs_initial_broadcast {
+                            // Preserve initial broadcast eligibility when later promoted from held_txs.
+                            self.seen_txs.remove(&cand.tx_id);
+                        }
                         match cand.held_ttl {
                             None => {
                                 if !self.insert_held_tx_for_account(
@@ -5788,6 +5934,8 @@ mod tests {
             effective_tx_cutover_ms,
             pending_tx_cutover_ms: effective_tx_cutover_ms,
             last_cutover_refresh: Instant::now(),
+            open_round_local_rpc_admitted_bytes: 0,
+            paced_deferred_txs_bytes: 0,
             overlay,
             overlay_rx,
             consensus_overlay_queue: BoundedEventQueue::new(
@@ -9489,6 +9637,73 @@ mod tests {
             weak.upgrade().is_none(),
             "sync_open_view_to_engine must drop cached Arc<OpenView>"
         );
+
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn subsecond_local_rpc_open_round_byte_budget_bounds_burst_and_exempts_mainnet_and_p2p() {
+        let mut rt = build_test_runtime(false).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+
+        // Mainnet mode (!is_subsecond) must never cap local RPC admission.
+        assert!(!rt.is_subsecond());
+        for _ in 0..20 {
+            assert!(rt.try_consume_open_round_local_rpc_budget(true, 4_096));
+        }
+
+        // Sub-second mode caps local RPC admission to SUBSECOND_OPEN_ROUND_LOCAL_RPC_MAX_BYTES
+        // while still exempting P2P-relayed txs (`is_local_rpc = false`).
+        let parms = ConsensusParms {
+            ledger_idle_interval_ms: 190,
+            ledger_min_close_ms: 190,
+            ledger_min_consensus_ms: 200,
+            ..ConsensusParms::default()
+        };
+        let lcl_header = rt.ledger_mgr.lcl_snapshot().unwrap().header;
+        rt.engine = ConsensusEngine::new(
+            ConsensusConfig {
+                validator_keys: Some((rt.cfg.node_public_key, rt.cfg.node_private_key.clone())),
+                parms,
+                trusted_unl: vec![rt.cfg.node_public_key],
+                proposing: true,
+                ..ConsensusConfig::default()
+            },
+            lcl_header,
+            rt.now_s(),
+            0,
+        );
+        assert!(rt.is_subsecond());
+        let mut admitted = 0usize;
+        for _ in 0..30 {
+            if rt.try_consume_open_round_local_rpc_budget(true, 4_000) {
+                admitted += 1;
+            }
+        }
+        assert_eq!(admitted, SUBSECOND_OPEN_ROUND_LOCAL_RPC_MAX_BYTES / 4_000);
+        // Once overflowed, the budget latches closed for the round so smaller txs cannot
+        // overtake an earlier deferred large tx.
+        assert!(!rt.try_consume_open_round_local_rpc_budget(true, 100));
+        assert!(rt.try_consume_open_round_local_rpc_budget(false, 64 * 1024));
+
+        // Advancing/syncing the open view resets the per-round byte counter.
+        let _ = rt.sync_open_view_to_engine();
+        assert_eq!(rt.open_round_local_rpc_admitted_bytes, 0);
+        // An oversized single transaction (> 64 KiB) still makes progress when the round
+        // budget is empty, and latches closed for any subsequent transaction in that round.
+        assert!(rt.try_consume_open_round_local_rpc_budget(
+            true,
+            SUBSECOND_OPEN_ROUND_LOCAL_RPC_MAX_BYTES + 4_096
+        ));
+        assert!(!rt.try_consume_open_round_local_rpc_budget(true, 100));
+
+        // Paced backlog cap rejects overflow once unbroadcast paced bytes would exceed
+        // SUBSECOND_MAX_PACED_BACKLOG_BYTES.
+        rt.paced_deferred_txs_bytes = SUBSECOND_MAX_PACED_BACKLOG_BYTES;
+        assert!(rt.subsecond_paced_backlog_full(true, 100));
+        rt.paced_deferred_txs_bytes = 0;
+        assert!(!rt.subsecond_paced_backlog_full(true, 100));
 
         rt.overlay.shutdown().await;
         let _ = std::fs::remove_dir_all(db_dir);
