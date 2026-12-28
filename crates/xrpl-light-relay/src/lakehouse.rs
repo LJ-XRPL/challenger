@@ -89,9 +89,26 @@ impl CacheBytes for Vec<u8> {
     }
 }
 
+fn json_value_heap_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => std::mem::size_of::<Value>(),
+        Value::String(s) => std::mem::size_of::<Value>() + s.len(),
+        Value::Array(arr) => {
+            std::mem::size_of::<Value>() + arr.iter().map(json_value_heap_bytes).sum::<usize>()
+        }
+        Value::Object(map) => {
+            std::mem::size_of::<Value>()
+                + map
+                    .iter()
+                    .map(|(k, val)| k.len() + 32 + json_value_heap_bytes(val))
+                    .sum::<usize>()
+        }
+    }
+}
+
 impl CacheBytes for Value {
     fn cache_bytes(&self) -> usize {
-        0
+        json_value_heap_bytes(self)
     }
 }
 
@@ -113,6 +130,7 @@ pub(crate) struct BoundedLru<K, V> {
 }
 
 impl<K: Eq + std::hash::Hash + Clone, V: Clone + CacheBytes> BoundedLru<K, V> {
+    #[cfg(test)]
     fn new(cap: usize) -> Self {
         Self {
             cap: cap.max(1),
@@ -437,7 +455,11 @@ impl LakehouseReader {
                 ledger_max_bytes,
                 DEFAULT_CACHE_MAX_ENTRY_BYTES,
             )),
-            tx_cache: RwLock::new(BoundedLru::new(tx_cap)),
+            tx_cache: RwLock::new(BoundedLru::with_byte_budget(
+                tx_cap,
+                64 * 1024 * 1024,
+                512 * 1024,
+            )),
             state_manifest_cache: RwLock::new(None),
             state_index_cache: RwLock::new(HashMap::new()),
             state_block_cache: RwLock::new(BoundedLru::with_byte_budget(
@@ -4314,27 +4336,85 @@ impl LakehouseReader {
             return Ok(None);
         }
         let hotwallet_set: HashSet<&str> = hotwallets.iter().map(String::as_str).collect();
-        let mut obligations: HashMap<String, f64> = HashMap::new();
+        let mut obligations: HashMap<String, xrpl_codec::STAmount> = HashMap::new();
+        let mut locked: HashMap<String, xrpl_codec::STAmount> = HashMap::new();
         let mut balances: HashMap<String, Vec<Value>> = HashMap::new();
         let mut assets: HashMap<String, Vec<Value>> = HashMap::new();
         let mut frozen_balances: HashMap<String, Vec<Value>> = HashMap::new();
+        let mut precision_error = false;
         let visited = self
             .visit_owner_directory_objects_complete(cp_seq, *acct.as_bytes(), 128, 4_096, |obj| {
-                if obj.get("LedgerEntryType").and_then(|v| v.as_str()) != Some("RippleState") {
+                if precision_error {
                     return;
                 }
-                let cur = obj
+                let entry_type = obj
+                    .get("LedgerEntryType")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if entry_type == "Escrow" {
+                    if let Some(amt_obj) = obj.get("Amount").and_then(|v| v.as_object()) {
+                        let cur_str = amt_obj
+                            .get("currency")
+                            .and_then(|c| c.as_str())
+                            .unwrap_or("");
+                        let val_str = amt_obj.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                        let iss_str = amt_obj.get("issuer").and_then(|v| v.as_str()).unwrap_or("");
+                        if iss_str == account_str && !cur_str.is_empty() && !val_str.is_empty() {
+                            let parsed_cur = parse_currency_str_lh(cur_str);
+                            if let Some(cur) = parsed_cur {
+                                match xrpl_codec::STAmount::parse_iou_str(val_str, cur, acct) {
+                                    Ok(amt) if !amt.is_zero() => {
+                                        let entry =
+                                            locked.entry(cur_str.to_owned()).or_insert_with(|| {
+                                                xrpl_codec::STAmount::zero_iou(cur, acct)
+                                                    .unwrap_or(amt)
+                                            });
+                                        match entry.add(&amt) {
+                                            Ok(sum) => *entry = sum,
+                                            Err(_) => precision_error = true,
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    Err(_) => precision_error = true,
+                                }
+                            } else {
+                                precision_error = true;
+                            }
+                        } else {
+                            // Non-issuer IOU or MPT escrow: fail closed to hub for exact parity.
+                            precision_error = true;
+                        }
+                    } else {
+                        // XRP drops escrow: fail closed to hub so `locked` never omits XRP escrows.
+                        precision_error = true;
+                    }
+                    return;
+                }
+                if entry_type != "RippleState" {
+                    return;
+                }
+                let cur_str = obj
                     .get("Balance")
                     .and_then(|b| b.get("currency"))
                     .and_then(|c| c.as_str())
                     .unwrap_or("");
-                let bal_f: f64 = obj
+                let val_str = obj
                     .get("Balance")
                     .and_then(|b| b.get("value"))
                     .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0.0);
-                if cur.is_empty() || bal_f == 0.0 {
+                    .unwrap_or("");
+                if cur_str.is_empty() || val_str.is_empty() {
+                    return;
+                }
+                let Some(cur) = parse_currency_str_lh(cur_str) else {
+                    precision_error = true;
+                    return;
+                };
+                let Ok(bal_amt) = xrpl_codec::STAmount::parse_iou_str(val_str, cur, acct) else {
+                    precision_error = true;
+                    return;
+                };
+                if bal_amt.is_zero() {
                     return;
                 }
                 let low_acc = obj
@@ -4350,7 +4430,8 @@ impl LakehouseReader {
                 let flags = obj.get("Flags").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                 let is_low = low_acc == account_str;
                 let peer = if is_low { high_acc } else { low_acc };
-                let my_bal = if is_low { bal_f } else { -bal_f };
+                let my_bal = if is_low { bal_amt } else { bal_amt.neg() };
+                let neg_my_bal = my_bal.neg();
                 let frozen = if is_low {
                     (flags & 0x0040_0000) != 0
                 } else {
@@ -4360,28 +4441,40 @@ impl LakehouseReader {
                     balances
                         .entry(peer.to_owned())
                         .or_default()
-                        .push(json!({ "currency": cur, "value": format!("{}", -my_bal) }));
-                } else if my_bal > 0.0 {
+                        .push(json!({ "currency": cur_str, "value": neg_my_bal.value_text() }));
+                } else if !my_bal.is_negative() {
                     assets
                         .entry(peer.to_owned())
                         .or_default()
-                        .push(json!({ "currency": cur, "value": format!("{my_bal}") }));
+                        .push(json!({ "currency": cur_str, "value": my_bal.value_text() }));
                 } else if frozen {
                     frozen_balances
                         .entry(peer.to_owned())
                         .or_default()
-                        .push(json!({ "currency": cur, "value": format!("{}", -my_bal) }));
-                } else if my_bal < 0.0 {
-                    *obligations.entry(cur.to_owned()).or_insert(0.0) += -my_bal;
+                        .push(json!({ "currency": cur_str, "value": neg_my_bal.value_text() }));
+                } else {
+                    let entry = obligations.entry(cur_str.to_owned()).or_insert_with(|| {
+                        xrpl_codec::STAmount::zero_iou(cur, acct).unwrap_or(neg_my_bal)
+                    });
+                    match entry.add(&neg_my_bal) {
+                        Ok(sum) => *entry = sum,
+                        Err(_) => precision_error = true,
+                    }
                 }
             })
             .await;
-        if visited.is_none() {
+        if visited.is_none() || precision_error {
             return Ok(None);
         }
         let ob_json: serde_json::Map<String, Value> = obligations
             .into_iter()
-            .map(|(k, v)| (k, json!(format!("{v}"))))
+            .filter(|(_, v)| !v.is_zero())
+            .map(|(k, v)| (k, json!(v.value_text())))
+            .collect();
+        let locked_json: serde_json::Map<String, Value> = locked
+            .into_iter()
+            .filter(|(_, v)| !v.is_zero())
+            .map(|(k, v)| (k, json!(v.value_text())))
             .collect();
         let ledger_hash = self.fetch_ledger_hash_hex(hi).await;
         let mut resp = json!({
@@ -4397,6 +4490,9 @@ impl LakehouseReader {
         }
         if !ob_json.is_empty() {
             resp["obligations"] = Value::Object(ob_json);
+        }
+        if !locked_json.is_empty() {
+            resp["locked"] = Value::Object(locked_json);
         }
         if !balances.is_empty() {
             resp["balances"] = json!(balances);

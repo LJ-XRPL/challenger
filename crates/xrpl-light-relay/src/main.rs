@@ -4874,21 +4874,78 @@ fn has_unsafe_path_component(rel: &Path) -> bool {
 }
 
 const MAX_CONCURRENT_STATIC_RESPONSES: usize = 64;
+const MAX_PER_IP_STATIC_RESPONSES: usize = 8;
 const STATIC_STREAM_CHUNK_BYTES: usize = 16 * 1024;
 static STATIC_RESPONSE_SEM: std::sync::LazyLock<Arc<Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_STATIC_RESPONSES)));
+static STATIC_PER_IP_INFLIGHT: std::sync::LazyLock<std::sync::Mutex<HashMap<IpAddr, usize>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
-async fn static_handler(uri: Uri, State(state): State<Arc<AppState>>) -> Response {
-    static_handler_with_sem(uri, state, Arc::clone(&STATIC_RESPONSE_SEM)).await
+struct StaticIpPermit(IpAddr);
+
+impl Drop for StaticIpPermit {
+    fn drop(&mut self) {
+        let mut map = STATIC_PER_IP_INFLIGHT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cnt) = map.get_mut(&self.0) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                map.remove(&self.0);
+            }
+        }
+    }
 }
 
-async fn static_handler_with_sem(uri: Uri, state: Arc<AppState>, sem: Arc<Semaphore>) -> Response {
+fn try_acquire_static_ip_permit(ip: IpAddr) -> Option<StaticIpPermit> {
+    let mut map = STATIC_PER_IP_INFLIGHT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !map.contains_key(&ip) && map.len() >= MAX_RATE_LIMIT_IPS {
+        return None;
+    }
+    let cnt = map.entry(ip).or_insert(0);
+    if *cnt >= MAX_PER_IP_STATIC_RESPONSES {
+        return None;
+    }
+    *cnt += 1;
+    Some(StaticIpPermit(ip))
+}
+
+async fn static_handler(
+    uri: Uri,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let (client_ip, _) = extract_client_ip_with_edge(
+        &headers,
+        remote_addr.ip(),
+        state.config.trust_cf_headers,
+        state.config.edge_secret.as_deref(),
+    );
+    static_handler_with_sem(uri, client_ip, state, Arc::clone(&STATIC_RESPONSE_SEM)).await
+}
+
+async fn static_handler_with_sem(
+    uri: Uri,
+    client_ip: IpAddr,
+    state: Arc<AppState>,
+    sem: Arc<Semaphore>,
+) -> Response {
     let Some(root) = &state.config.static_dir else {
         return (
             StatusCode::NOT_FOUND,
             "xrpl-light-relay: connect via WebSocket at /ws, health at /health, UNL at /unl",
         )
             .into_response();
+    };
+
+    if state.is_ip_banned(client_ip).await {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let Some(ip_permit) = try_acquire_static_ip_permit(client_ip) else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
 
     let Ok(permit) = sem.try_acquire_owned() else {
@@ -4960,18 +5017,26 @@ async fn static_handler_with_sem(uri: Uri, state: Arc<AppState>, sem: Arc<Semaph
         HeaderValue::from_static(STATIC_CSP),
     );
     let limited = tokio::io::AsyncReadExt::take(file, file_len);
-    let stream = futures_util::stream::unfold(Some((limited, permit)), |state| async move {
-        let (mut reader, permit) = state?;
-        let mut buf = vec![0u8; STATIC_STREAM_CHUNK_BYTES];
-        match tokio::io::AsyncReadExt::read(&mut reader, &mut buf).await {
-            Ok(0) => None,
-            Ok(n) => {
-                buf.truncate(n);
-                Some((Ok::<Vec<u8>, std::io::Error>(buf), Some((reader, permit))))
+    let stream_state = Arc::clone(&state);
+    let stream = futures_util::stream::unfold(
+        Some((limited, permit, ip_permit, stream_state)),
+        |st| async move {
+            let (mut reader, permit, ip_permit, app_state) = st?;
+            let mut buf = vec![0u8; STATIC_STREAM_CHUNK_BYTES];
+            match tokio::io::AsyncReadExt::read(&mut reader, &mut buf).await {
+                Ok(0) => None,
+                Ok(n) => {
+                    buf.truncate(n);
+                    app_state.consume_bandwidth(n).await;
+                    Some((
+                        Ok::<Vec<u8>, std::io::Error>(buf),
+                        Some((reader, permit, ip_permit, app_state)),
+                    ))
+                }
+                Err(e) => Some((Err(e), None)),
             }
-            Err(e) => Some((Err(e), None)),
-        }
-    });
+        },
+    );
     (StatusCode::OK, headers, Body::from_stream(stream)).into_response()
 }
 
@@ -6413,9 +6478,10 @@ mod tests {
         let sem = Arc::new(Semaphore::new(1));
         let uri: Uri = "/app.wasm".parse().unwrap();
 
+        let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
         // First response acquires the sole permit and holds it until body is drained/dropped.
         let resp1 =
-            static_handler_with_sem(uri.clone(), Arc::clone(&state), Arc::clone(&sem)).await;
+            static_handler_with_sem(uri.clone(), ip, Arc::clone(&state), Arc::clone(&sem)).await;
         assert_eq!(resp1.status(), StatusCode::OK);
         assert_eq!(
             resp1.headers().get(header::CONTENT_LENGTH).unwrap(),
@@ -6425,7 +6491,7 @@ mod tests {
 
         // Concurrent request while resp1 stream is still open must get 503 Service Unavailable.
         let resp2 =
-            static_handler_with_sem(uri.clone(), Arc::clone(&state), Arc::clone(&sem)).await;
+            static_handler_with_sem(uri.clone(), ip, Arc::clone(&state), Arc::clone(&sem)).await;
         assert_eq!(resp2.status(), StatusCode::SERVICE_UNAVAILABLE);
 
         // Drain resp1 body and verify exact streamed bytes and permit release.
@@ -6436,7 +6502,7 @@ mod tests {
         assert_eq!(sem.available_permits(), 1);
 
         // Subsequent request succeeds once permit is released.
-        let resp3 = static_handler_with_sem(uri, state, sem).await;
+        let resp3 = static_handler_with_sem(uri, ip, state, sem).await;
         assert_eq!(resp3.status(), StatusCode::OK);
 
         let _ = std::fs::remove_dir_all(&dir);

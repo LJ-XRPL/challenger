@@ -2247,6 +2247,7 @@ fn maybe_prefetch_next_account_lines_page(
 ) {
     if tip_seq == 0
         || state.config.rpc_fallbacks.is_empty()
+        || is_heavy_hub_rpc("account_lines", ws_req)
         || !is_valid_account_lines_marker(marker)
     {
         return;
@@ -2375,18 +2376,35 @@ async fn fetch_account_lines_raw_to_cache(
             };
         }
         // Validate metadata before inserting into the shared validated-tip cache (M-2).
+        let explicit_numeric_seq = param_obj
+            .get("ledger_index")
+            .and_then(|li| {
+                li.as_u64()
+                    .or_else(|| li.as_str().and_then(|s| s.parse::<u64>().ok()))
+            })
+            .and_then(|n| u32::try_from(n).ok());
+        let ledger_matches = match (explicit_numeric_seq, meta.ledger_index) {
+            (Some(req_seq), Some(actual_seq)) => actual_seq == req_seq,
+            (None, Some(actual_seq)) => {
+                actual_seq <= tip_seq.saturating_add(1) && actual_seq >= tip_seq.saturating_sub(2)
+            }
+            _ => false,
+        };
         let valid_meta = meta.status.as_deref() == Some("success")
             && meta.validated == Some(true)
             && meta.lines.is_some()
             && expected_account.is_some_and(|acct| meta.account.as_deref() == Some(acct))
-            && meta.ledger_index.is_some_and(|seq| {
-                seq <= tip_seq.saturating_add(1) && seq >= tip_seq.saturating_sub(2)
-            });
+            && ledger_matches;
         if !valid_meta {
             continue;
         }
         let raw = Arc::new(raw_str.to_owned());
-        store_hub_read_cache_raw(state, key, tip_seq, RpcBackend::Hub, Arc::clone(&raw)).await;
+        // Only cache under the `tip_seq` key when the hub returned the exact `tip_seq` ledger;
+        // off-tip replies (tip-2..tip+1) are still returned to the caller without poisoning
+        // or wasting a mismatched cache slot.
+        if meta.ledger_index == Some(tip_seq) {
+            store_hub_read_cache_raw(state, key, tip_seq, RpcBackend::Hub, Arc::clone(&raw)).await;
+        }
         return RawAccountLinesOutcome::Hit(raw, RpcBackend::Hub);
     }
     RawAccountLinesOutcome::Miss
@@ -2529,10 +2547,11 @@ pub(super) async fn try_fast_ws_rpc_cache(
     }
     // Zero-parse hub fast path for validated-tip `account_lines`: bypasses full DOM parse +
     // double re-serialization and immediately prefetches page N+1 if a marker is returned.
-    // Only invoke when `ledger_index` explicitly requests `"validated"` or `tip_seq` so
-    // omitted/unvalidated requests do not double-query all fallback hubs and fall through.
+    // Skip when `is_heavy_hub_rpc` is true (e.g. peer-filtered numeric queries) so heavy
+    // requests always go through `heavy_hub_sem`.
     if cmd == "account_lines"
         && !key.starts_with("hist:")
+        && !is_heavy_hub_rpc(cmd, ws_req)
         && is_explicit_validated_tip_ledger_index(&param_obj, tip_seq)
         && !state.config.rpc_fallbacks.is_empty()
     {
@@ -3982,13 +4001,41 @@ async fn proxy_rippled_rpc_inner(
                                 lo < open_pack_base && lo <= hi
                             });
                         if !empty_acct_tx || state.lakehouse.is_none() || !overlaps_archived_packs {
+                            // For point-in-time RPCs with an explicit numeric ledger_index, verify
+                            // the upstream hub returned that exact ledger when it reports one.
+                            let is_point_in_time = !matches!(
+                                cmd,
+                                "account_tx" | "tx" | "nft_history" | "transaction_entry"
+                            );
+                            let req_numeric_seq = if is_point_in_time {
+                                parse_numeric_ledger_index(ws_req)
+                            } else {
+                                None
+                            };
+                            let resp_ledger_seq = result
+                                .get("ledger_index")
+                                .and_then(|v| v.as_u64())
+                                .and_then(|n| u32::try_from(n).ok());
+                            if let (Some(req_seq), Some(actual_seq)) =
+                                (req_numeric_seq, resp_ledger_seq)
+                            {
+                                if actual_seq != req_seq {
+                                    last_err = format!(
+                                        "upstream hub returned mismatched ledger_index {actual_seq} (expected {req_seq})"
+                                    );
+                                    continue;
+                                }
+                            }
                             if is_singleflight_leader {
                                 if let Some(ref key) = hub_cache_key {
-                                    if is_cacheable_hub_result(cmd, result) {
+                                    let seq_ok_for_cache = !is_point_in_time
+                                        || key.starts_with("hist:")
+                                        || resp_ledger_seq.is_none_or(|s| s == tip_seq);
+                                    if seq_ok_for_cache && is_cacheable_hub_result(cmd, result) {
                                         store_hub_read_cache(
                                             state,
                                             key,
-                                            tip_seq,
+                                            resp_ledger_seq.unwrap_or(tip_seq),
                                             RpcBackend::Hub,
                                             result,
                                         )
