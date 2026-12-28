@@ -449,17 +449,10 @@ impl FlatState {
             .unwrap_or(u32::MAX)
             .min(oldest);
 
-        let mut live: Vec<(Loc, u32)> = Vec::new();
-        {
-            let arena = &self.arena;
-            arena.for_each_leaf(|l| {
-                let loc = arena.leaf_loc(l);
-                if source_set.contains(&loc.seg()) {
-                    live.push((loc, l));
-                }
-            });
-        }
-        live.sort_unstable();
+        // Capture an O(chunks) CoW arena snapshot + compact leaf free bitmap so the
+        // full-arena leaf scan and sort run completely off-lock in `CompactionJob::execute`.
+        let arena = self.arena.snapshot();
+        let leaf_free_bits = self.arena.leaves.free_bits_clone();
 
         // Reserve enough contiguous segment IDs so background output never collides with
         // concurrent `apply_ledger` segment rolls.
@@ -483,7 +476,8 @@ impl FlatState {
             segments_examined,
             log_bytes_before,
             sources,
-            live,
+            arena,
+            leaf_free_bits,
         }))
     }
 
@@ -602,9 +596,10 @@ impl FlatState {
         let checkpoint_seq = self.latest_seq();
         let checkpoint_epoch = self.commit_epoch;
         let checkpoint_root = self.root_hash();
-        self.arena.materialize_free_lists();
         let meta = checkpoint::encode_meta(self, Some(&source_set));
         let arena = self.arena.snapshot();
+        let dirty_free_bits = self.arena.dirty_free_bits();
+        let slab_metas = self.arena.checkpoint_slab_metas();
         let checkpoint_bytes = checkpoint::serialized_size(meta.len(), &arena);
 
         self.compaction_commit_in_flight
@@ -620,6 +615,8 @@ impl FlatState {
             checkpoint_bytes,
             meta,
             arena,
+            dirty_free_bits,
+            slab_metas,
             source_ids: std::mem::take(&mut output.source_ids),
             stats: output.stats,
             log_bytes_before: before,
@@ -724,6 +721,8 @@ pub struct PendingCompactionCommit {
     checkpoint_bytes: u64,
     meta: Vec<u8>,
     arena: ArenaSnapshot,
+    dirty_free_bits: [Option<Vec<u64>>; 17],
+    slab_metas: [crate::arena::SlabMeta; 17],
     source_ids: Vec<u32>,
     stats: CompactStats,
     log_bytes_before: u64,
@@ -737,8 +736,16 @@ impl PendingCompactionCommit {
     /// Writes and `sync_data()`s `checkpoint.tmp` from the snapshotted copy-on-write arena
     /// and checkpoint metadata.
     pub fn write_checkpoint_tmp(&self) -> Result<(), FlatStateError> {
-        match checkpoint::write_tmp_from_snapshot(&self.dir, &self.meta, &self.arena, self.durable)
-        {
+        match checkpoint::write_tmp_from_snapshot_with_free_bits(
+            &self.dir,
+            &self.meta,
+            &self.arena,
+            Some(checkpoint::DirtyFreeLists {
+                bits: &self.dirty_free_bits,
+                metas: &self.slab_metas,
+            }),
+            self.durable,
+        ) {
             Ok(written) => {
                 debug_assert_eq!(written, self.checkpoint_bytes);
                 Ok(())
@@ -778,7 +785,8 @@ pub struct CompactionJob {
     segments_examined: u32,
     log_bytes_before: u64,
     sources: Vec<(u32, Arc<SegmentHandle>, u64)>,
-    live: Vec<(Loc, u32)>,
+    arena: ArenaSnapshot,
+    leaf_free_bits: Vec<u64>,
 }
 
 struct PreparedSegment {
@@ -812,17 +820,54 @@ impl CompactionJob {
     /// Executes segment rewriting off-lock on a background thread, emitting standard
     /// crash-format `objects-NNNNNN.log` segments.
     pub fn execute(self) -> Result<CompactionOutput, FlatStateError> {
+        let Self {
+            generation,
+            dir,
+            segment_bytes,
+            durable,
+            clean_seq,
+            drop_tombstones_upto,
+            first_out_id,
+            max_out_ids,
+            segments_examined,
+            log_bytes_before,
+            sources,
+            arena,
+            leaf_free_bits,
+        } = self;
+
+        // Scan the immutable CoW leaf slab snapshot and sort live locations completely
+        // off-lock, then drop the snapshot immediately so shared chunk refcounts release
+        // before segment rewriting begins.
+        let source_set: HashSet<u32> = sources.iter().map(|(id, _, _)| *id).collect();
+        let mut live: Vec<(Loc, u32)> = Vec::new();
+        for l in 0..arena.leaves.len() {
+            let is_free = leaf_free_bits
+                .get((l >> 6) as usize)
+                .is_some_and(|w| (w & (1u64 << (l & 63))) != 0);
+            if !is_free {
+                let loc = arena.leaf_loc(l);
+                if source_set.contains(&loc.seg()) {
+                    live.push((loc, l));
+                }
+            }
+        }
+        live.sort_unstable();
+        drop(arena);
+        drop(leaf_free_bits);
+        drop(source_set);
+
         let mut stats = CompactStats {
-            segments_examined: self.segments_examined,
-            log_bytes_before: self.log_bytes_before,
-            log_bytes_after: self.log_bytes_before,
+            segments_examined,
+            log_bytes_before,
+            log_bytes_after: log_bytes_before,
             ..CompactStats::default()
         };
         let mut next_out_offset = 0u32;
         let mut new_segments: Vec<PreparedSegment> = Vec::new();
         let mut buf: Vec<u8> = Vec::with_capacity(OUT_BUF + (1 << 16));
         let mut buf_start = 0u64;
-        let mut leaf_relocations: Vec<(u32, Loc, Loc, u64)> = Vec::with_capacity(self.live.len());
+        let mut leaf_relocations: Vec<(u32, Loc, Loc, u64)> = Vec::with_capacity(live.len());
 
         let flush_active = |new_segments: &mut Vec<PreparedSegment>,
                             buf: &mut Vec<u8>,
@@ -840,7 +885,7 @@ impl CompactionJob {
 
         let mut cursor = 0usize;
         let result: Result<(), FlatStateError> = (|| {
-            for (id, handle, len) in &self.sources {
+            for (id, handle, len) in &sources {
                 let end = scan_records(&handle.file, SEG_HEADER_LEN, *len, |off, r| {
                     let mut append = |flags: u8,
                                       key: &crate::Key,
@@ -852,19 +897,19 @@ impl CompactionJob {
                         let need_roll = match new_segments.last() {
                             None => true,
                             Some(cur) => {
-                                cur.len + n as u64 > self.segment_bytes && cur.len > SEG_HEADER_LEN
+                                cur.len + n as u64 > segment_bytes && cur.len > SEG_HEADER_LEN
                             }
                         };
                         if need_roll {
                             flush_active(&mut new_segments, &mut buf, &mut buf_start)?;
-                            if next_out_offset >= self.max_out_ids {
+                            if next_out_offset >= max_out_ids {
                                 return Err(FlatStateError::Limit(
                                     "background compaction exceeded reserved segment IDs".into(),
                                 ));
                             }
-                            let seg_id = self.first_out_id + next_out_offset;
+                            let seg_id = first_out_id + next_out_offset;
                             next_out_offset += 1;
-                            let path = compact_tmp_path(&self.dir, seg_id);
+                            let path = compact_tmp_path(&dir, seg_id);
                             let file = OpenOptions::new()
                                 .read(true)
                                 .write(true)
@@ -876,13 +921,13 @@ impl CompactionJob {
                                 path,
                                 file,
                                 len: SEG_HEADER_LEN,
-                                clean_seq: self.clean_seq,
+                                clean_seq,
                                 live_bytes: 0,
                                 tomb_bytes: 0,
                             });
                             let seg = new_segments.last().expect("just pushed");
                             seg.file
-                                .write_all_at(&encode_segment_header(seg_id, self.clean_seq), 0)?;
+                                .write_all_at(&encode_segment_header(seg_id, clean_seq), 0)?;
                             buf_start = SEG_HEADER_LEN;
                         }
                         let cur = new_segments.last_mut().ok_or_else(|| {
@@ -903,25 +948,20 @@ impl CompactionJob {
                     };
 
                     if r.is_tombstone() {
-                        if r.seq < self.drop_tombstones_upto {
+                        if r.seq < drop_tombstones_upto {
                             stats.tombstones_dropped += 1;
                         } else {
                             append(r.flags, &r.key, r.seq, r.blob, true)?;
                             stats.tombstones_kept += 1;
                         }
-                    } else if cursor < self.live.len()
-                        && self.live[cursor].0.seg() == *id
-                        && self.live[cursor].0.off() == off
+                    } else if cursor < live.len()
+                        && live[cursor].0.seg() == *id
+                        && live[cursor].0.off() == off
                     {
-                        let old = self.live[cursor].0;
+                        let old = live[cursor].0;
                         let new = append(r.flags, &r.key, r.seq, r.blob, false)?;
-                        while cursor < self.live.len() && self.live[cursor].0 == old {
-                            leaf_relocations.push((
-                                self.live[cursor].1,
-                                old,
-                                new,
-                                r.padded_len as u64,
-                            ));
+                        while cursor < live.len() && live[cursor].0 == old {
+                            leaf_relocations.push((live[cursor].1, old, new, r.padded_len as u64));
                             cursor += 1;
                         }
                         stats.records_moved += 1;
@@ -929,7 +969,7 @@ impl CompactionJob {
                     }
                     Ok(())
                 })?;
-                let missed = cursor < self.live.len() && self.live[cursor].0.seg() == *id;
+                let missed = cursor < live.len() && live[cursor].0.seg() == *id;
                 if end != ScanEnd::Clean || missed {
                     return Err(FlatStateError::corrupt(format!(
                         "segment {id} could not be read in full during background compaction"
@@ -937,12 +977,12 @@ impl CompactionJob {
                 }
             }
             flush_active(&mut new_segments, &mut buf, &mut buf_start)?;
-            if self.durable {
+            if durable {
                 for seg in &new_segments {
                     seg.file.sync_data()?;
                 }
                 if !new_segments.is_empty() {
-                    crate::journal::sync_dir(&self.dir)?;
+                    crate::journal::sync_dir(&dir)?;
                 }
             }
             Ok(())
@@ -956,8 +996,8 @@ impl CompactionJob {
         }
 
         Ok(CompactionOutput {
-            generation: self.generation,
-            source_ids: self.sources.into_iter().map(|(id, _, _)| id).collect(),
+            generation,
+            source_ids: sources.into_iter().map(|(id, _, _)| id).collect(),
             new_segments,
             leaf_relocations,
             stats,
@@ -1229,5 +1269,90 @@ mod tests {
 
         let reopened = FlatState::open(c).unwrap();
         reopened.verify_all().unwrap();
+    }
+
+    #[test]
+    fn off_lock_free_list_checkpoint_matches_in_place_materialization_byte_for_byte() {
+        let dir = TestDir::new("off_lock_freelist_parity");
+        let mut c = cfg(&dir.0, 2);
+        c.segment_bytes = 64 * 1024;
+        let mut st = FlatState::create(c.clone()).unwrap();
+
+        // Populate >1,200 leaves across multiple leaf chunks (1,024 leaves/chunk) with
+        // inserts, updates, and deletes so both leaf and inner slabs have dirty out-of-band
+        // free lists spanning multiple chunks.
+        let mut seq = 1u32;
+        let mut initial = Vec::new();
+        for i in 0u32..1400 {
+            let mut k = [0u8; 32];
+            k[..4].copy_from_slice(&i.to_be_bytes());
+            k[31] = (i & 0xff) as u8;
+            initial.push((k, Some(vec![0xABu8; 96])));
+        }
+        st.apply_ledger(seq, &[], &initial).unwrap();
+        seq += 1;
+
+        for round in 0u32..8 {
+            let mut diff = Vec::new();
+            for i in (round * 140)..(round * 140 + 180) {
+                let mut k = [0u8; 32];
+                k[..4].copy_from_slice(&i.to_be_bytes());
+                k[31] = (i & 0xff) as u8;
+                if i % 3 == 0 {
+                    diff.push((k, None));
+                } else {
+                    diff.push((k, Some(vec![(round as u8).wrapping_add(1); 112])));
+                }
+            }
+            st.apply_ledger(seq, &[], &diff).unwrap();
+            seq += 1;
+        }
+
+        // Hold a live snapshot to ensure CoW chunks are shared when capturing dirty_free_bits.
+        let _live_snap = st.snapshot().unwrap();
+        let meta_off_lock = crate::checkpoint::encode_meta(&st, None);
+        let snap_off_lock = st.arena.snapshot();
+        let dirty_bits = st.arena.dirty_free_bits();
+        let slab_metas = st.arena.checkpoint_slab_metas();
+        assert!(
+            dirty_bits[0].is_some(),
+            "test setup must produce dirty leaf free list across multiple chunks"
+        );
+        assert!(
+            dirty_bits[1..].iter().any(Option::is_some),
+            "test setup must produce dirty inner free list"
+        );
+        assert!(
+            snap_off_lock.leaves.chunk_count() >= 2,
+            "test setup must span at least 2 leaf chunks"
+        );
+        let off_lock_path = dir.0.join("ckpt_off_lock.tmp");
+        crate::checkpoint::write_tmp_from_snapshot_with_free_bits(
+            &dir.0,
+            &meta_off_lock,
+            &snap_off_lock,
+            Some(crate::checkpoint::DirtyFreeLists {
+                bits: &dirty_bits,
+                metas: &slab_metas,
+            }),
+            false,
+        )
+        .unwrap();
+        std::fs::rename(dir.0.join(CHECKPOINT_TMP), &off_lock_path).unwrap();
+        let bytes_off_lock = std::fs::read(&off_lock_path).unwrap();
+
+        // Now materialize in-place and write with the standard snapshot path.
+        st.arena.materialize_free_lists();
+        let meta_in_place = crate::checkpoint::encode_meta(&st, None);
+        let snap_in_place = st.arena.snapshot();
+        assert_eq!(meta_off_lock, meta_in_place);
+        crate::checkpoint::write_tmp_from_snapshot(&dir.0, &meta_in_place, &snap_in_place, false)
+            .unwrap();
+        let bytes_in_place = std::fs::read(dir.0.join(CHECKPOINT_TMP)).unwrap();
+
+        assert_eq!(
+            bytes_off_lock, bytes_in_place,
+            "off-lock free-list materialization must produce byte-for-byte identical checkpoint"
+        );
     }
 }

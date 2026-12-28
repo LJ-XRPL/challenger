@@ -1739,6 +1739,9 @@ impl NodeRuntime {
                 .event_loop_stalls
                 .entry(handler.to_owned())
                 .or_insert(0) += 1;
+            if elapsed_ms >= 250 {
+                warn!(handler, elapsed_ms, "event loop handler stall");
+            }
         }
     }
 
@@ -2091,6 +2094,7 @@ impl NodeRuntime {
                     tokio::task::spawn_blocking(move || {
                         let res =
                             (|| -> Result<Option<xrpl_bonneville::CompactStats>, ValidatorError> {
+                                let t_begin = Instant::now();
                                 let job = {
                                     let mut guard = flat_lock.lock().map_err(|_| {
                                         ValidatorError::Database(
@@ -2107,12 +2111,16 @@ impl NodeRuntime {
                                         })
                                         .map_err(|e| ValidatorError::Database(e.to_string()))?
                                 };
+                                let begin_ms = t_begin.elapsed().as_millis();
                                 let Some(job) = job else {
                                     return Ok(None);
                                 };
+                                let t_exec = Instant::now();
                                 let output = job
                                     .execute()
                                     .map_err(|e| ValidatorError::Database(e.to_string()))?;
+                                let execute_ms = t_exec.elapsed().as_millis();
+                                let t_prep = Instant::now();
                                 let pending = {
                                     let mut guard = flat_lock.lock().map_err(|_| {
                                         ValidatorError::Database(
@@ -2123,9 +2131,13 @@ impl NodeRuntime {
                                         .prepare_compaction_commit(output)
                                         .map_err(|e| ValidatorError::Database(e.to_string()))?
                                 };
+                                let prepare_ms = t_prep.elapsed().as_millis();
+                                let t_write = Instant::now();
                                 pending
                                     .write_checkpoint_tmp()
                                     .map_err(|e| ValidatorError::Database(e.to_string()))?;
+                                let write_tmp_ms = t_write.elapsed().as_millis();
+                                let t_fin = Instant::now();
                                 let stats = {
                                     let mut guard = flat_lock.lock().map_err(|_| {
                                         ValidatorError::Database(
@@ -2136,6 +2148,17 @@ impl NodeRuntime {
                                         .finalize_compaction_commit(pending)
                                         .map_err(|e| ValidatorError::Database(e.to_string()))?
                                 };
+                                let finalize_ms = t_fin.elapsed().as_millis();
+                                info!(
+                                    begin_ms,
+                                    execute_ms,
+                                    prepare_ms,
+                                    write_tmp_ms,
+                                    finalize_ms,
+                                    segments = stats.segments_compacted,
+                                    bytes_reclaimed = stats.bytes_reclaimed,
+                                    "Bonneville background compaction phases"
+                                );
                                 Ok(Some(stats))
                             })();
                         let _ = tx.blocking_send(res);

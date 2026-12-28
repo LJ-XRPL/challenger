@@ -30,7 +30,7 @@ pub(crate) const LEAF_ENTRY: usize = 40;
 /// Bytes of an inner node before its child array.
 const INNER_HEADER: usize = 36;
 /// Byte offset of the free marker word (zero = free) shared by leaf and inner layouts.
-const MARK_OFF: usize = 32;
+pub(crate) const MARK_OFF: usize = 32;
 
 /// 1,024 leaves per chunk (~40 KiB) and 256 inner nodes per chunk (~9-25 KiB) keep
 /// CoW `Arc::make_mut` copies small when `StateSnapshot` shares chunks with live commits.
@@ -95,8 +95,23 @@ pub(crate) struct SlabSnapshot {
 
 impl SlabSnapshot {
     #[inline]
-    fn chunk_entries(&self) -> usize {
+    pub(crate) fn chunk_entries(&self) -> usize {
         1usize << self.shift
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> u32 {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) fn shift(&self) -> u32 {
+        self.shift
+    }
+
+    #[inline]
+    pub(crate) fn entry(&self) -> usize {
+        self.entry
     }
 
     #[inline]
@@ -360,6 +375,7 @@ impl Slab {
 
     /// Writes the intrusive on-disk free list (`free_head` + zero marker word) into slab
     /// chunks before checkpoint serialization so `checkpoint.bin` stays 100% compatible.
+    #[cfg(test)]
     pub(crate) fn materialize_free_list(&mut self) {
         if !self.free_list_dirty {
             return;
@@ -410,6 +426,49 @@ impl Slab {
             free_head: self.free_head,
             free_count: self.free_count,
         }
+    }
+
+    /// Returns the checkpoint [`SlabMeta`] that `materialize_free_list()` would produce
+    /// without mutating any copy-on-write slab chunks.
+    pub(crate) fn checkpoint_meta(&self) -> SlabMeta {
+        let free_head = if !self.free_list_dirty {
+            self.free_head
+        } else {
+            self.free_bits
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(w_idx, &w)| {
+                    if w != 0 {
+                        let bit = 63 - w.leading_zeros();
+                        Some((w_idx as u32).saturating_mul(64).saturating_add(bit))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(NIL)
+        };
+        SlabMeta {
+            entry: self.entry as u32,
+            len: self.len,
+            free_head,
+            free_count: self.free_count,
+        }
+    }
+
+    /// Clones the compact out-of-band free-slot bitmap (`1 bit/slot`) if the intrusive
+    /// free list has not been materialized into chunks yet.
+    pub(crate) fn dirty_free_bits(&self) -> Option<Vec<u64>> {
+        if self.free_list_dirty && self.free_count > 0 {
+            Some(self.free_bits.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Clones the free-slot bitmap (`1 bit/slot`) for off-lock leaf iteration.
+    pub(crate) fn free_bits_clone(&self) -> Vec<u64> {
+        self.free_bits.clone()
     }
 
     fn used_in_chunk(&self, i: usize, len: u32) -> usize {
@@ -800,11 +859,37 @@ impl Arena {
     }
 
     /// Materializes intrusive on-disk free lists across all slabs prior to checkpointing.
+    #[cfg(test)]
     pub(crate) fn materialize_free_lists(&mut self) {
         self.leaves.materialize_free_list();
         for s in &mut self.inner {
             s.materialize_free_list();
         }
+    }
+
+    /// Captures dirty free-slot bitmaps for all 17 slabs (`[leaves, inner[0..16]]`) so
+    /// checkpoint serialization can materialize intrusive free lists off-lock without
+    /// triggering CoW `Arc::make_mut` chunk copies under `FlatState`'s mutex.
+    pub(crate) fn dirty_free_bits(&self) -> [Option<Vec<u64>>; 17] {
+        std::array::from_fn(|i| {
+            if i == 0 {
+                self.leaves.dirty_free_bits()
+            } else {
+                self.inner[i - 1].dirty_free_bits()
+            }
+        })
+    }
+
+    /// Returns the checkpoint [`SlabMeta`] for all 17 slabs (`[leaves, inner[0..16]]`)
+    /// matching `encode_meta`, used to cross-check off-lock free-list materialization.
+    pub(crate) fn checkpoint_slab_metas(&self) -> [SlabMeta; 17] {
+        std::array::from_fn(|i| {
+            if i == 0 {
+                self.leaves.checkpoint_meta()
+            } else {
+                self.inner[i - 1].checkpoint_meta()
+            }
+        })
     }
 
     pub(crate) fn clear(&mut self) {

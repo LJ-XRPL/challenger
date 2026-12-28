@@ -105,9 +105,9 @@ pub(crate) fn encode_meta(st: &FlatState, exclude_segs: Option<&HashSet<u32>>) -
         e.u32(m.free_head);
         e.u32(m.free_count);
     };
-    slab(st.arena.leaves.meta());
+    slab(st.arena.leaves.checkpoint_meta());
     for s in &st.arena.inner {
-        slab(s.meta());
+        slab(s.checkpoint_meta());
     }
     let active = if exclude_segs.is_some_and(|ex| ex.contains(&st.log.active)) {
         0
@@ -671,21 +671,47 @@ pub(crate) fn serialized_size(meta_len: usize, arena: &ArenaSnapshot) -> u64 {
 
 /// Writes and optionally `sync_data()`s `checkpoint.tmp` from a CoW [`ArenaSnapshot`]
 /// and pre-encoded checkpoint metadata. Safe to run completely off-lock.
+#[cfg(test)]
 pub(crate) fn write_tmp_from_snapshot(
     dir: &Path,
     meta: &[u8],
     arena: &ArenaSnapshot,
     durable: bool,
 ) -> Result<u64, FlatStateError> {
-    write_tmp_from_snapshot_to(&dir.join(CHECKPOINT_TMP), meta, arena, durable)
+    write_tmp_from_snapshot_to_with_free_bits(&dir.join(CHECKPOINT_TMP), meta, arena, None, durable)
 }
 
-/// Writes and optionally `sync_data()`s `tmp` from a CoW [`ArenaSnapshot`]
-/// and pre-encoded checkpoint metadata. Safe to run completely off-lock.
-pub(crate) fn write_tmp_from_snapshot_to(
+/// Borrowed pair of dirty free-slot bitmaps and expected slab metadata captured together
+/// under `FlatState`'s mutex for verified off-lock free-list materialization.
+pub(crate) struct DirtyFreeLists<'a> {
+    pub(crate) bits: &'a [Option<Vec<u64>>; 17],
+    pub(crate) metas: &'a [SlabMeta; 17],
+}
+
+/// Writes and optionally `sync_data()`s `checkpoint.tmp` from a CoW [`ArenaSnapshot`],
+/// materializing any dirty intrusive free lists off-lock into a reusable chunk scratch
+/// buffer so `FlatState`'s mutex never triggers CoW `Arc::make_mut` chunk copies.
+pub(crate) fn write_tmp_from_snapshot_with_free_bits(
+    dir: &Path,
+    meta: &[u8],
+    arena: &ArenaSnapshot,
+    dirty_free_lists: Option<DirtyFreeLists<'_>>,
+    durable: bool,
+) -> Result<u64, FlatStateError> {
+    write_tmp_from_snapshot_to_with_free_bits(
+        &dir.join(CHECKPOINT_TMP),
+        meta,
+        arena,
+        dirty_free_lists,
+        durable,
+    )
+}
+
+fn write_tmp_from_snapshot_to_with_free_bits(
     tmp: &Path,
     meta: &[u8],
     arena: &ArenaSnapshot,
+    dirty_free_lists: Option<DirtyFreeLists<'_>>,
     durable: bool,
 ) -> Result<u64, FlatStateError> {
     let file = OpenOptions::new()
@@ -713,27 +739,119 @@ pub(crate) fn write_tmp_from_snapshot_to(
         &arena.inner[14],
         &arena.inner[15],
     ];
-    // Precompute all chunk CRC32C checksums in parallel across all cores.
-    let chunk_crcs: Vec<Vec<u32>> = slabs
-        .par_iter()
-        .map(|slab| {
-            (0..slab.chunk_count())
-                .into_par_iter()
-                .map(|i| crc32c::crc32c(slab.used_chunk(i)))
-                .collect()
-        })
-        .collect();
+    let has_dirty = dirty_free_lists
+        .as_ref()
+        .is_some_and(|d| d.bits.iter().any(Option::is_some));
     w.write_all(MAGIC)?;
     w.write_all(&(meta.len() as u64).to_le_bytes())?;
     w.write_all(meta)?;
     w.write_all(&crc32c::crc32c(meta).to_le_bytes())?;
     let mut total = 16 + meta.len() as u64 + 4;
-    for (slab, crcs) in slabs.iter().zip(&chunk_crcs) {
-        for (i, &crc) in crcs.iter().enumerate() {
-            let chunk = slab.used_chunk(i);
-            w.write_all(chunk)?;
-            w.write_all(&crc.to_le_bytes())?;
-            total += chunk.len() as u64 + 4;
+    if !has_dirty {
+        // Precompute all chunk CRC32C checksums in parallel across all cores.
+        let chunk_crcs: Vec<Vec<u32>> = slabs
+            .par_iter()
+            .map(|slab| {
+                (0..slab.chunk_count())
+                    .into_par_iter()
+                    .map(|i| crc32c::crc32c(slab.used_chunk(i)))
+                    .collect()
+            })
+            .collect();
+        for (slab, crcs) in slabs.iter().zip(&chunk_crcs) {
+            for (i, &crc) in crcs.iter().enumerate() {
+                let chunk = slab.used_chunk(i);
+                w.write_all(chunk)?;
+                w.write_all(&crc.to_le_bytes())?;
+                total += chunk.len() as u64 + 4;
+            }
+        }
+    } else {
+        let DirtyFreeLists {
+            bits: dirty,
+            metas: expected_metas,
+        } = dirty_free_lists.expect("has_dirty implies Some");
+        let mut scratch: Vec<u8> = Vec::new();
+        for (slab_idx, slab) in slabs.iter().enumerate() {
+            let entry_size = slab.entry();
+            let chunk_entries = slab.chunk_entries();
+            let entry_mask = chunk_entries - 1;
+            if let Some(bits) = dirty[slab_idx].as_deref() {
+                debug_assert!(slab.shift() >= 6, "chunk size must be a multiple of 64");
+                let slab_len = slab.len();
+                let shift = slab.shift();
+                let mut head = crate::arena::NIL;
+                let mut patched_count = 0u32;
+                for i in 0..slab.chunk_count() {
+                    let chunk = slab.used_chunk(i);
+                    let chunk_start = (i as u32) << shift;
+                    let chunk_end = chunk_start
+                        .saturating_add(chunk_entries as u32)
+                        .min(slab_len);
+                    let first_word = (chunk_start >> 6) as usize;
+                    let end_word = (chunk_end as usize).div_ceil(64).min(bits.len());
+                    let has_free = first_word < end_word
+                        && bits[first_word..end_word].iter().any(|&word| word != 0);
+                    if has_free {
+                        scratch.clear();
+                        scratch.extend_from_slice(chunk);
+                        for (rel_w, &word_val) in bits[first_word..end_word].iter().enumerate() {
+                            let word_idx = first_word + rel_w;
+                            let mut mask = word_val;
+                            while mask != 0 {
+                                let bit = mask.trailing_zeros();
+                                mask &= mask - 1;
+                                let idx = (word_idx as u32).saturating_mul(64).saturating_add(bit);
+                                if idx >= slab_len {
+                                    return Err(FlatStateError::corrupt(
+                                        "free bit beyond slab length during checkpoint write",
+                                    ));
+                                }
+                                let off = (idx as usize & entry_mask) * entry_size;
+                                scratch[off..off + 4].copy_from_slice(&head.to_le_bytes());
+                                scratch[off + crate::arena::MARK_OFF
+                                    ..off + crate::arena::MARK_OFF + 4]
+                                    .fill(0);
+                                head = idx;
+                                patched_count = patched_count.saturating_add(1);
+                            }
+                        }
+                        let crc = crc32c::crc32c(&scratch);
+                        w.write_all(&scratch)?;
+                        w.write_all(&crc.to_le_bytes())?;
+                        total += scratch.len() as u64 + 4;
+                    } else {
+                        let crc = crc32c::crc32c(chunk);
+                        w.write_all(chunk)?;
+                        w.write_all(&crc.to_le_bytes())?;
+                        total += chunk.len() as u64 + 4;
+                    }
+                }
+                let valid_words = (slab_len as usize).div_ceil(64);
+                if bits
+                    .get(valid_words..)
+                    .is_some_and(|tail| tail.iter().any(|&word| word != 0))
+                {
+                    return Err(FlatStateError::corrupt(
+                        "trailing free bit beyond slab length during checkpoint write",
+                    ));
+                }
+                let expected = expected_metas[slab_idx];
+                if patched_count != expected.free_count || head != expected.free_head {
+                    return Err(FlatStateError::corrupt(format!(
+                        "free-list metadata/bitmap mismatch on slab {slab_idx}: patched={patched_count} expected={} head={head} expected_head={}",
+                        expected.free_count, expected.free_head
+                    )));
+                }
+            } else {
+                for i in 0..slab.chunk_count() {
+                    let chunk = slab.used_chunk(i);
+                    let crc = crc32c::crc32c(chunk);
+                    w.write_all(chunk)?;
+                    w.write_all(&crc.to_le_bytes())?;
+                    total += chunk.len() as u64 + 4;
+                }
+            }
         }
     }
     w.write_all(END)?;
@@ -798,11 +916,21 @@ impl FlatState {
             self.sync()?;
         }
         let dir = self.cfg.dir.clone();
-        self.arena.materialize_free_lists();
         let meta = encode_meta(self, exclude_segs);
         let snap = self.arena.snapshot();
+        let dirty_free_bits = self.arena.dirty_free_bits();
+        let slab_metas = self.arena.checkpoint_slab_metas();
         let tmp_path = dir.join(state_checkpoint_tmp_name(self.compaction_gen));
-        let total = match write_tmp_from_snapshot_to(&tmp_path, &meta, &snap, durable) {
+        let total = match write_tmp_from_snapshot_to_with_free_bits(
+            &tmp_path,
+            &meta,
+            &snap,
+            Some(DirtyFreeLists {
+                bits: &dirty_free_bits,
+                metas: &slab_metas,
+            }),
+            durable,
+        ) {
             Ok(total) => total,
             Err(err) => {
                 let _ = crate::util::remove_if_exists(&tmp_path);
