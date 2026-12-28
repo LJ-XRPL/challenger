@@ -64,12 +64,23 @@ function haversineKm(lat1, lon1, lat2, lon2) {
   return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
+function canonicalOriginKey(url) {
+  if (typeof url !== "string" || !url.startsWith("https://")) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:") return null;
+    return parsed.origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
 function nodeCoords(node) {
   if (typeof node.lat === "number" && typeof node.lon === "number" && Number.isFinite(node.lat) && Number.isFinite(node.lon)) {
     return [node.lat, node.lon];
   }
   const reg = String(node.region || "").toLowerCase();
-  if (REGION_COORDS[reg]) return REGION_COORDS[reg];
+  if (Object.hasOwn(REGION_COORDS, reg)) return REGION_COORDS[reg];
   for (const [k, coords] of Object.entries(REGION_COORDS)) {
     if (reg.startsWith(k)) return coords;
   }
@@ -105,7 +116,7 @@ const COLO_COORDS = {
 
 function clientCoords(cf) {
   const colo = String(cf?.colo || "").toUpperCase();
-  if (colo && COLO_COORDS[colo]) {
+  if (colo && Object.hasOwn(COLO_COORDS, colo)) {
     return COLO_COORDS[colo];
   }
   const lat = Number(cf?.latitude);
@@ -122,7 +133,11 @@ function clientCoords(cf) {
 }
 
 function getOrInitStats(node, geoKm) {
-  let st = relayStats.get(node.id);
+  const key = canonicalOriginKey(node?.url);
+  if (!key) {
+    return { obs: 0, rttEwmaMs: 2000, errEwma: 1.0, badReplies: 99, lastErrAt: Date.now() };
+  }
+  let st = relayStats.get(key);
   if (!st) {
     // Seed initial RTT from geo-distance (~12ms per 1000km fiber) + reported telemetry.
     const reportedP50 = Number(node.rpc_telemetry?.p50_ms || node.probe_ms || 0);
@@ -137,7 +152,7 @@ function getOrInitStats(node, geoKm) {
     if (relayStats.size >= RELAY_STATS_MAX) {
       relayStats.delete(relayStats.keys().next().value);
     }
-    relayStats.set(node.id, st);
+    relayStats.set(key, st);
   }
   return st;
 }
@@ -202,8 +217,13 @@ function scoreNode(x, st) {
   return exploit + explore - penalty;
 }
 
-function updateBandit(nodeId, x, reward, rttMs, ok) {
-  const st = relayStats.get(nodeId);
+function updateBandit(nodeOrUrl, x, reward, rttMs, ok) {
+  const key =
+    typeof nodeOrUrl === "string"
+      ? canonicalOriginKey(nodeOrUrl)
+      : canonicalOriginKey(nodeOrUrl?.url);
+  if (!key) return;
+  const st = relayStats.get(key);
   if (!st) return;
   st.obs += 1;
   if (ok) {
@@ -236,7 +256,7 @@ async function refreshManifest() {
     if (!resp.ok) return;
     const data = await resp.json();
     if (Array.isArray(data?.nodes) && data.nodes.length > 0) {
-      cachedNodes = data.nodes.filter((n) => typeof n.url === "string" && n.url.startsWith("https://"));
+      cachedNodes = data.nodes.filter((n) => n && canonicalOriginKey(n.url) !== null);
       cachedAt = Date.now();
     }
   } catch {
@@ -276,21 +296,27 @@ function rankCandidates(nodes, cf) {
 
   const eligible = [];
   for (const node of nodes) {
-    const [nLat, nLon] = nodeCoords(node);
-    const geoKm = haversineKm(cLat, cLon, nLat, nLon);
-    const st = getOrInitStats(node, geoKm);
-    if (!isEfficient(node, tipSeq, st, now)) continue;
-    const x = buildFeatures(node, geoKm, tipSeq, st);
-    const score = scoreNode(x, st);
-    eligible.push({ node, geoKm, x, score, st });
+    try {
+      if (!node || canonicalOriginKey(node.url) === null) continue;
+      const [nLat, nLon] = nodeCoords(node);
+      const geoKm = haversineKm(cLat, cLon, nLat, nLon);
+      const st = getOrInitStats(node, geoKm);
+      if (!isEfficient(node, tipSeq, st, now)) continue;
+      const x = buildFeatures(node, geoKm, tipSeq, st);
+      const score = scoreNode(x, st);
+      eligible.push({ node, geoKm, x, score, st });
+    } catch {
+      continue;
+    }
   }
 
   eligible.sort((a, b) => b.score - a.score);
 
   // Append any healthy fallback core relays at the tail as guaranteed failover.
-  const seen = new Set(eligible.map((e) => e.node.url.replace(/\/$/, "")));
+  const seen = new Set(eligible.map((e) => canonicalOriginKey(e.node.url)).filter(Boolean));
   for (const fb of FALLBACK_NODES) {
-    if (!seen.has(fb.url)) {
+    const fbOrigin = canonicalOriginKey(fb.url);
+    if (fbOrigin && !seen.has(fbOrigin)) {
       const [nLat, nLon] = nodeCoords(fb);
       const geoKm = haversineKm(cLat, cLon, nLat, nLon);
       const st = getOrInitStats(fb, geoKm);
@@ -304,15 +330,18 @@ function rankCandidates(nodes, cf) {
 function buildBoundedFailoverCandidates(ranked, { coreOnly = false, maxCommunity = 3 } = {}) {
   const out = [];
   const seenCoreOrigins = new Set();
+  const seenCommunityOrigins = new Set();
   let communityCount = 0;
   for (const cand of ranked) {
+    const origin = canonicalOriginKey(cand.node.url);
+    if (!origin) continue;
     if (isTrustedCoreOrigin(cand.node.url)) {
-      const origin = new URL(cand.node.url).origin.toLowerCase();
       if (!seenCoreOrigins.has(origin) && seenCoreOrigins.size < TRUSTED_CORE_HOSTS.size) {
         seenCoreOrigins.add(origin);
         out.push(cand);
       }
-    } else if (!coreOnly && communityCount < maxCommunity) {
+    } else if (!coreOnly && communityCount < maxCommunity && !seenCommunityOrigins.has(origin)) {
+      seenCommunityOrigins.add(origin);
       out.push(cand);
       communityCount++;
     }
@@ -1335,12 +1364,12 @@ function sanitizeWsErrorResponse(resp) {
           const rtt = Date.now() - t0;
           if (resp.status === 101 && Boolean(resp.webSocket)) {
             const reward = clamp(1.0 - rtt / 1000, 0.05, 1.0);
-            updateBandit(cand.node.id, cand.x, reward, rtt, true);
+            updateBandit(cand.node.url, cand.x, reward, rtt, true);
             return trustedCore ? resp : sanitizeWsUpgradeResponse(resp, request);
           }
           if (resp.status >= 300 && resp.status < 400) {
             try { await resp.body?.cancel(); } catch {}
-            updateBandit(cand.node.id, cand.x, -1.0, rtt, false);
+            updateBandit(cand.node.url, cand.x, -1.0, rtt, false);
             continue;
           }
           if (resp.status >= 400 && resp.status < 500) {
@@ -1348,7 +1377,7 @@ function sanitizeWsErrorResponse(resp) {
             // penalize the bandit and fail over to the next candidate (ultimately trusted core).
             if (!trustedCore) {
               try { await resp.body?.cancel(); } catch {}
-              updateBandit(cand.node.id, cand.x, -1.0, rtt, false);
+              updateBandit(cand.node.url, cand.x, -1.0, rtt, false);
               continue;
             }
             // Never penalize the bandit or fail over on trusted-core client-induced 4xx,
@@ -1356,9 +1385,9 @@ function sanitizeWsErrorResponse(resp) {
             return sanitizeWsErrorResponse(resp);
           }
           try { await resp.body?.cancel(); } catch {}
-          updateBandit(cand.node.id, cand.x, -1.0, rtt, false);
+          updateBandit(cand.node.url, cand.x, -1.0, rtt, false);
         } catch {
-          updateBandit(cand.node.id, cand.x, -1.0, Date.now() - t0, false);
+          updateBandit(cand.node.url, cand.x, -1.0, Date.now() - t0, false);
         }
       }
       return new Response("All Challenger Mesh relays unreachable", { status: 503 });
@@ -1529,18 +1558,18 @@ function sanitizeWsErrorResponse(resp) {
         const rtt = Date.now() - t0;
         if (resp.status >= 300 && resp.status < 400) {
           try { await resp.body?.cancel(); } catch {}
-          updateBandit(cand.node.id, cand.x, -1.0, rtt, false);
+          updateBandit(cand.node.url, cand.x, -1.0, rtt, false);
           continue;
         }
         if (resp.status >= 400 && resp.status < 500 && !trustedCore) {
           try { await resp.body?.cancel(); } catch {}
-          updateBandit(cand.node.id, cand.x, -1.0, rtt, false);
+          updateBandit(cand.node.url, cand.x, -1.0, rtt, false);
           continue;
         }
         if (resp.ok || resp.status < 500) {
           if (!isJsonContentType(resp.headers.get("Content-Type"))) {
             try { await resp.body?.cancel(); } catch {}
-            updateBandit(cand.node.id, cand.x, -1.0, rtt, false);
+            updateBandit(cand.node.url, cand.x, -1.0, rtt, false);
             if (!trustedCore) {
               continue;
             }
@@ -1560,7 +1589,7 @@ function sanitizeWsErrorResponse(resp) {
           }
           if (resp.ok) {
             const reward = clamp(1.0 - rtt / 1000, 0.05, 1.0);
-            updateBandit(cand.node.id, cand.x, reward, rtt, true);
+            updateBandit(cand.node.url, cand.x, reward, rtt, true);
           }
           let outHeaders;
           if (trustedCore) {
@@ -1624,9 +1653,9 @@ function sanitizeWsErrorResponse(resp) {
           return out;
         }
         try { await resp.body?.cancel(); } catch {}
-        updateBandit(cand.node.id, cand.x, -1.0, rtt, false);
+        updateBandit(cand.node.url, cand.x, -1.0, rtt, false);
       } catch {
-        updateBandit(cand.node.id, cand.x, -1.0, Date.now() - t0, false);
+        updateBandit(cand.node.url, cand.x, -1.0, Date.now() - t0, false);
       }
     }
 

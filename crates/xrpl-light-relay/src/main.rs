@@ -105,7 +105,20 @@ const WS_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const WS_MAX_MESSAGE_BYTES: usize = 64 * 1024;
 const WS_MAX_FRAME_BYTES: usize = 64 * 1024;
 const WS_WRITE_BUFFER_BYTES: usize = 8 * 1024;
-const WS_MAX_WRITE_BUFFER_BYTES: usize = 512 * 1024;
+/// Must exceed the largest permitted upstream RPC reply (`MAX_UPSTREAM_RPC_BODY_BYTES` = 8 MiB)
+/// plus JSON envelope overhead so valid large replies (`ledger` expanded, `account_tx`) never
+/// trigger `WriteBufferFull` and drop WebSocket subscriptions.
+const WS_MAX_WRITE_BUFFER_BYTES: usize = 9 * 1024 * 1024;
+const HTTP_GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const FETCH_CLOSED_TXS_CONCURRENCY: usize = 4;
+const HOT_PREWARM_CONCURRENCY: usize = 4;
+const MAX_PENDING_CLOSED_LEDGERS: usize = 64;
+
+type PendingClosedLedgerEntry = (Arc<Vec<u8>>, Option<Option<Arc<ValidatedLedgerTxs>>>);
+type PendingClosedLedgerQueue = (
+    u32,
+    std::collections::BTreeMap<u32, PendingClosedLedgerEntry>,
+);
 const MAX_STATIC_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 const STATIC_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; manifest-src 'self'; connect-src 'self' https: wss: https://challenger.lukejudges.com https://livenet.xrpl.org https://testnet.xrpl.org; img-src 'self' data: blob: https://light.lukejudges.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'self'";
@@ -1845,6 +1858,9 @@ struct AppState {
     proof_cache: RwLock<HashMap<ProofKey, (Instant, TMProofPathResponse)>>,
     proof_neg_cache: RwLock<HashMap<ProofKey, (Instant, String)>>,
     hot_state_keys: std::sync::Mutex<HashMap<String, (Instant, u32)>>,
+    fetch_closed_txs_sem: Arc<Semaphore>,
+    hot_prewarm_sem: Arc<Semaphore>,
+    pending_closed_ledgers: std::sync::Mutex<PendingClosedLedgerQueue>,
     hot_hub_rpcs: std::sync::Mutex<HashMap<String, (Instant, u32, String, serde_json::Value)>>,
     recent_tx_hashes: Mutex<HashMap<Hash256, Instant>>,
     banned_ips: Mutex<HashMap<IpAddr, Instant>>,
@@ -2273,35 +2289,32 @@ impl AppState {
                 .as_ref()
                 .is_some_and(|hdr| hdr.tx_hash == [0u8; 32]);
             let has_stream_subs = self.rpc_stream_subscribers.load(Ordering::Relaxed) > 0;
-            if !has_stream_subs || empty_tx_tree || self.config.rpc_fallbacks.is_empty() {
-                let _ = self.broadcast_tx.send(BroadcastItem::QuorumLedgerClosed {
-                    frame: Arc::clone(&frame),
-                    txn_count: 0,
-                });
-            } else {
-                let st_stream = Arc::clone(self);
-                let frame_stream = Arc::clone(&frame);
-                let ledger_hash_upper = hex::encode_upper(hash.as_bytes());
-                let close_time = decoded_hdr.map(|hdr| hdr.close_time).unwrap_or(0);
-                tokio::spawn(async move {
-                    let fetched =
-                        fetch_closed_ledger_txs(&st_stream, seq, &ledger_hash_upper, close_time)
-                            .await;
-                    let txn_count = fetched.as_ref().map_or(0, |v| v.txs.len() as u64);
-                    let _ = st_stream
-                        .broadcast_tx
-                        .send(BroadcastItem::QuorumLedgerClosed {
-                            frame: frame_stream,
-                            txn_count,
-                        });
-                    if let Some(vlt) = fetched {
-                        if !vlt.txs.is_empty() {
-                            let _ = st_stream
-                                .broadcast_tx
-                                .send(BroadcastItem::ValidatedLedgerTxs(Arc::new(vlt)));
-                        }
-                    }
-                });
+            // Reserve a sequence slot in ascending order so a fast empty ledger N+1 never
+            // overtakes a non-empty ledger N still fetching its closed transactions.
+            let queued = self.reserve_closed_ledger_slot(seq, Arc::clone(&frame));
+            if queued {
+                if !has_stream_subs || empty_tx_tree || self.config.rpc_fallbacks.is_empty() {
+                    self.complete_and_drain_closed_ledger(seq, None);
+                } else {
+                    let st_stream = Arc::clone(self);
+                    let ledger_hash_upper = hex::encode_upper(hash.as_bytes());
+                    let close_time = decoded_hdr.map(|hdr| hdr.close_time).unwrap_or(0);
+                    tokio::spawn(async move {
+                        let fetched = tokio::time::timeout(Duration::from_secs(3), async {
+                            let _permit = Arc::clone(&st_stream.fetch_closed_txs_sem)
+                                .acquire_owned()
+                                .await
+                                .ok()?;
+                            fetch_closed_ledger_txs(&st_stream, seq, &ledger_hash_upper, close_time)
+                                .await
+                                .map(Arc::new)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        st_stream.complete_and_drain_closed_ledger(seq, fetched);
+                    });
+                }
             }
         }
         // Proactively pre-warm FeeSettings + top-16 hot recently-queried accounts once per new
@@ -2343,19 +2356,39 @@ impl AppState {
                 }
             }
             tokio::spawn(async move {
+                // Use dedicated internal pre-warm IP (not 127.0.0.1) so pre-warming never
+                // saturates local loopback clients' per-IP inflight proof cap, prioritize
+                // FeeSettings first, bound concurrency with `hot_prewarm_sem`, and cancel
+                // superseded ledger pre-warms under rapid 350ms Alphanet closes.
+                let prewarm_ip = IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2));
                 for (i, k) in keys_to_warm.into_iter().enumerate() {
+                    let is_fee = k == FEE_SETTINGS_KEYLET_HEX;
+                    if st.latest_ledger_seq.load(Ordering::Relaxed) > u64::from(seq) {
+                        break;
+                    }
+                    let Ok(Ok(permit)) = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        Arc::clone(&st.hot_prewarm_sem).acquire_owned(),
+                    )
+                    .await
+                    else {
+                        break;
+                    };
                     let st2 = Arc::clone(&st);
                     let lh2 = lh_hex.clone();
-                    let is_fee = k == FEE_SETTINGS_KEYLET_HEX;
                     let raw_hdr_for_fee = if is_fee {
                         Some(Arc::clone(&frame))
                     } else {
                         None
                     };
                     tokio::spawn(async move {
+                        let _permit = permit;
+                        if st2.latest_ledger_seq.load(Ordering::Relaxed) > u64::from(seq) {
+                            return;
+                        }
                         let pr = handle_proof_request(
                             &st2,
-                            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                            prewarm_ip,
                             format!("prewarm-{i}"),
                             lh2,
                             k,
@@ -2402,12 +2435,94 @@ impl AppState {
                     });
                 }
                 for (cmd, req) in hub_rpcs_to_warm {
+                    if st.latest_ledger_seq.load(Ordering::Relaxed) > u64::from(seq) {
+                        break;
+                    }
+                    let Ok(permit) = Arc::clone(&st.hot_prewarm_sem).acquire_owned().await else {
+                        break;
+                    };
                     let st2 = Arc::clone(&st);
                     tokio::spawn(async move {
+                        let _permit = permit;
+                        if st2.latest_ledger_seq.load(Ordering::Relaxed) > u64::from(seq) {
+                            return;
+                        }
                         let _ = proxy_rippled_rpc(&st2, &cmd, &req, &serde_json::Value::Null).await;
                     });
                 }
             });
+        }
+    }
+
+    fn emit_closed_ledger_locked(
+        &self,
+        frame: Arc<Vec<u8>>,
+        vlt_opt: Option<Arc<ValidatedLedgerTxs>>,
+    ) {
+        let txn_count = vlt_opt.as_ref().map_or(0, |v| v.txs.len() as u64);
+        let _ = self
+            .broadcast_tx
+            .send(BroadcastItem::QuorumLedgerClosed { frame, txn_count });
+        if let Some(vlt) = vlt_opt {
+            if !vlt.txs.is_empty() {
+                let _ = self
+                    .broadcast_tx
+                    .send(BroadcastItem::ValidatedLedgerTxs(vlt));
+            }
+        }
+    }
+
+    fn drain_ready_closed_ledgers_locked(&self, state: &mut PendingClosedLedgerQueue) {
+        let (last_emitted, q) = state;
+        while let Some((&first_seq, (_, ready_opt))) = q.iter().next() {
+            if ready_opt.is_some() {
+                if let Some((frame, Some(vlt_opt))) = q.remove(&first_seq) {
+                    if first_seq > *last_emitted {
+                        *last_emitted = first_seq;
+                        self.emit_closed_ledger_locked(frame, vlt_opt);
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn reserve_closed_ledger_slot(&self, seq: u32, frame: Arc<Vec<u8>>) -> bool {
+        let mut guard = self
+            .pending_closed_ledgers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if seq <= guard.0 || guard.1.contains_key(&seq) {
+            return false;
+        }
+        guard.1.insert(seq, (frame, None));
+        while guard.1.len() > MAX_PENDING_CLOSED_LEDGERS {
+            let Some(&oldest_seq) = guard.1.keys().next() else {
+                break;
+            };
+            if let Some((old_frame, old_ready)) = guard.1.remove(&oldest_seq) {
+                if oldest_seq > guard.0 {
+                    guard.0 = oldest_seq;
+                    self.emit_closed_ledger_locked(old_frame, old_ready.flatten());
+                }
+                self.drain_ready_closed_ledgers_locked(&mut guard);
+            }
+        }
+        true
+    }
+
+    fn complete_and_drain_closed_ledger(&self, seq: u32, fetched: Option<Arc<ValidatedLedgerTxs>>) {
+        let mut guard = self
+            .pending_closed_ledgers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if seq <= guard.0 {
+            return;
+        }
+        if let Some((_, ready_opt)) = guard.1.get_mut(&seq) {
+            *ready_opt = Some(fetched);
+            self.drain_ready_closed_ledgers_locked(&mut guard);
         }
     }
 
@@ -2635,6 +2750,9 @@ async fn main() {
         proof_cache: RwLock::new(HashMap::new()),
         proof_neg_cache: RwLock::new(HashMap::new()),
         hot_state_keys: std::sync::Mutex::new(HashMap::new()),
+        fetch_closed_txs_sem: Arc::new(Semaphore::new(FETCH_CLOSED_TXS_CONCURRENCY)),
+        hot_prewarm_sem: Arc::new(Semaphore::new(HOT_PREWARM_CONCURRENCY)),
+        pending_closed_ledgers: std::sync::Mutex::new((0, std::collections::BTreeMap::new())),
         hot_hub_rpcs: std::sync::Mutex::new(HashMap::new()),
         recent_tx_hashes: Mutex::new(HashMap::new()),
         banned_ips: Mutex::new(HashMap::new()),
@@ -2904,6 +3022,7 @@ async fn main() {
                 .max_buf_size(32 * 1024);
 
             let conn = builder.serve_connection(io, svc).with_upgrades();
+            tokio::pin!(conn);
             let upgrade_deadline = async move {
                 upgrade_started.notified().await;
                 tokio::time::sleep(HTTP_UPGRADE_TIMEOUT).await;
@@ -2911,12 +3030,16 @@ async fn main() {
             let conn_deadline = tokio::time::sleep(HTTP_CONN_TIMEOUT);
 
             tokio::select! {
-                _ = conn => {}
+                _ = &mut conn => {}
                 _ = upgrade_deadline => {
                     debug!(%remote_addr, "HTTP/WS upgrade handshake timed out after 10s");
                 }
                 _ = conn_deadline => {
-                    debug!(%remote_addr, "HTTP/1.1 connection timed out after 30s");
+                    // Gracefully close keep-alive connection so any in-flight request finishes
+                    // cleanly within a bounded drain period instead of aborting mid-response.
+                    conn.as_mut().graceful_shutdown();
+                    let _ = tokio::time::timeout(HTTP_GRACEFUL_DRAIN_TIMEOUT, &mut conn).await;
+                    debug!(%remote_addr, "HTTP/1.1 connection drained after 30s lifetime");
                 }
             }
         });
@@ -5290,6 +5413,9 @@ mod tests {
             proof_cache: RwLock::new(HashMap::new()),
             proof_neg_cache: RwLock::new(HashMap::new()),
             hot_state_keys: std::sync::Mutex::new(HashMap::new()),
+            fetch_closed_txs_sem: Arc::new(Semaphore::new(FETCH_CLOSED_TXS_CONCURRENCY)),
+            hot_prewarm_sem: Arc::new(Semaphore::new(HOT_PREWARM_CONCURRENCY)),
+            pending_closed_ledgers: std::sync::Mutex::new((0, std::collections::BTreeMap::new())),
             hot_hub_rpcs: std::sync::Mutex::new(HashMap::new()),
             recent_tx_hashes: Mutex::new(HashMap::new()),
             banned_ips: Mutex::new(HashMap::new()),
@@ -5544,6 +5670,9 @@ mod tests {
             proof_cache: RwLock::new(HashMap::new()),
             proof_neg_cache: RwLock::new(HashMap::new()),
             hot_state_keys: std::sync::Mutex::new(HashMap::new()),
+            fetch_closed_txs_sem: Arc::new(Semaphore::new(FETCH_CLOSED_TXS_CONCURRENCY)),
+            hot_prewarm_sem: Arc::new(Semaphore::new(HOT_PREWARM_CONCURRENCY)),
+            pending_closed_ledgers: std::sync::Mutex::new((0, std::collections::BTreeMap::new())),
             hot_hub_rpcs: std::sync::Mutex::new(HashMap::new()),
             recent_tx_hashes: Mutex::new(HashMap::new()),
             banned_ips: Mutex::new(HashMap::new()),
@@ -5714,6 +5843,9 @@ mod tests {
             proof_cache: RwLock::new(HashMap::new()),
             proof_neg_cache: RwLock::new(HashMap::new()),
             hot_state_keys: std::sync::Mutex::new(HashMap::new()),
+            fetch_closed_txs_sem: Arc::new(Semaphore::new(FETCH_CLOSED_TXS_CONCURRENCY)),
+            hot_prewarm_sem: Arc::new(Semaphore::new(HOT_PREWARM_CONCURRENCY)),
+            pending_closed_ledgers: std::sync::Mutex::new((0, std::collections::BTreeMap::new())),
             hot_hub_rpcs: std::sync::Mutex::new(HashMap::new()),
             recent_tx_hashes: Mutex::new(HashMap::new()),
             banned_ips: Mutex::new(HashMap::new()),
@@ -6019,6 +6151,9 @@ mod tests {
             proof_cache: RwLock::new(HashMap::new()),
             proof_neg_cache: RwLock::new(HashMap::new()),
             hot_state_keys: std::sync::Mutex::new(HashMap::new()),
+            fetch_closed_txs_sem: Arc::new(Semaphore::new(FETCH_CLOSED_TXS_CONCURRENCY)),
+            hot_prewarm_sem: Arc::new(Semaphore::new(HOT_PREWARM_CONCURRENCY)),
+            pending_closed_ledgers: std::sync::Mutex::new((0, std::collections::BTreeMap::new())),
             hot_hub_rpcs: std::sync::Mutex::new(HashMap::new()),
             recent_tx_hashes: Mutex::new(HashMap::new()),
             banned_ips: Mutex::new(HashMap::new()),

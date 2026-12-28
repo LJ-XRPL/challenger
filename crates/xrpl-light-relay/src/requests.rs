@@ -242,7 +242,7 @@ pub(super) async fn handle_proof_request(
     // 2. Coalesce onto an already-in-flight leader if one exists; otherwise acquire
     //    per-IP and global inflight permits BEFORE registering as singleflight leader
     //    so a saturated attacker cannot become leader and cancel victims' coalesced requests.
-    let (tx, mut rx) = oneshot::channel();
+    let (tx, rx) = oneshot::channel();
     let mut tx_opt = Some(tx);
     let coalesced = {
         let mut pending = state
@@ -275,16 +275,21 @@ pub(super) async fn handle_proof_request(
         };
     }
 
-    // 3. Acquire per-IP inflight and global inflight permits before registering as leader.
-    let Some(_per_ip_permit) = state.try_acquire_per_ip_inflight(client_ip) else {
+    // 3. Acquire per-IP inflight, global inflight, and global proof budget BEFORE registering
+    //    as singleflight leader so a budget-rejected caller never registers and cancels followers.
+    let Some(per_ip_permit) = state.try_acquire_per_ip_inflight(client_ip) else {
         state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
         return make_err("too many concurrent upstream proof requests from this IP".to_owned());
     };
-    let Ok(_global_permit) = Arc::clone(&state.inflight_upstream).try_acquire_owned() else {
+    let Ok(global_permit) = Arc::clone(&state.inflight_upstream).try_acquire_owned() else {
         state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
         return make_err("relay busy; try again shortly".to_owned());
     };
+    if !state.is_ip_allowlisted(client_ip) && !state.try_charge_global_proof_budget().await {
+        return make_err("rate limit exceeded".to_owned());
+    }
 
+    let (leader_tx, mut leader_rx) = oneshot::channel();
     let (is_first, generation) = {
         let mut pending = state
             .pending_proofs
@@ -299,12 +304,15 @@ pub(super) async fn handle_proof_request(
         if let Some(t) = tx_opt.take() {
             entry.1.push(t);
         }
+        if first {
+            entry.1.push(leader_tx);
+        }
         (first, gen_id)
     };
 
     if !is_first {
-        drop(_global_permit);
-        drop(_per_ip_permit);
+        drop(global_permit);
+        drop(per_ip_permit);
         state.proof_coalesced.fetch_add(1, Ordering::Relaxed);
         return match tokio::time::timeout(PROOF_TIMEOUT, rx).await {
             Ok(Ok(resp)) => {
@@ -316,295 +324,311 @@ pub(super) async fn handle_proof_request(
         };
     }
 
-    let mut inflight_guard = ProofInflightGuard {
-        state: Arc::clone(state),
-        proof_key,
-        generation,
-        cookie: None,
-        active: true,
-    };
-
-    if !state.is_ip_allowlisted(client_ip) && !state.try_charge_global_proof_budget().await {
-        return make_err("rate limit exceeded".to_owned());
-    }
-
-    // 3. Request depths 0..=63 along `key` in a single 1-RTT packet with unpredictable cookie.
-    let itype = match map_type {
-        TMLedgerMapType::LmAccountState => TMLedgerInfoType::LiAsNode,
-        TMLedgerMapType::LmTransaction => TMLedgerInfoType::LiTxNode,
-    };
-    let mut node_ids = Vec::with_capacity(64);
-    for depth in 0u8..=63 {
-        if let Ok(nid) = SHAMapNodeID::new(depth, *key.as_bytes()) {
-            node_ids.push(nid.to_bytes());
-        }
-    }
-    let cookie = {
-        let mut guard = state
-            .cookie_to_proof
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut c = state.next_unpredictable_cookie();
-        while guard.contains_key(&c) {
-            c = state.next_unpredictable_cookie();
-        }
-        guard.insert(
-            c,
-            CookieProofEntry {
-                proof_key,
-                generation,
-                queried_peers: HashMap::new(),
-                timed_out_peers: HashSet::new(),
-                fallback_pending: peers.len() > 1,
-                last_error_resp: None,
-                unverified_resp: None,
-            },
-        );
-        c
-    };
-    inflight_guard.cookie = Some(cookie);
-
-    let msg = PeerMessage::GetLedger(TMGetLedger {
-        itype,
-        ltype: Some(TMLedgerType::LtClosed),
-        ledger_hash: Some(ledger_hash),
-        ledger_seq: None,
-        node_ids,
-        request_cookie: Some(u64::from(cookie)),
-        query_type: None,
-        query_depth: Some(1),
-    });
-
-    let rr = state.proof_rr.fetch_add(1, Ordering::Relaxed);
-    let local_indices: Vec<usize> = peers
-        .iter()
-        .enumerate()
-        .filter_map(|(i, p)| is_local_peer_ip(p.addr.ip()).then_some(i))
-        .collect();
-    let (idx, secondary_idx, adaptive_first_ms, use_fast_hedge, dual_cast_now) =
-        if !local_indices.is_empty() {
-            (
-                local_indices[rr % local_indices.len()],
-                None,
-                PROOF_FIRST_TRY_TIMEOUT.as_millis() as u64,
-                false,
-                false,
-            )
-        } else {
-            let pm = state.peer_model.lock().ok();
-            let ctx = PeerContext {
-                overlay_rtt_ms: 120,
-                seq_lag: 0.0,
-                is_backfill: false,
-                stalled: false,
-            };
-            let mut ranked: Vec<(usize, f64)> = peers
-                .iter()
-                .enumerate()
-                .map(|(i, p)| (i, pm.as_ref().map_or(0.0, |m| m.score(p.id, ctx))))
-                .collect();
-            ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let best_i = ranked.first().map(|x| x.0).unwrap_or(0);
-            let second_i = ranked.get(1).map(|x| x.0);
-            let primary_rtt = pm
-                .as_ref()
-                .and_then(|m| m.peer_rtt_ms(peers[best_i].id))
-                .unwrap_or(100.0);
-            let first_ms = pm
-                .as_ref()
-                .map_or(PROOF_FIRST_TRY_TIMEOUT.as_millis() as u64, |m| {
-                    m.slot_timeout_ms(peers[best_i].id, PROOF_FIRST_TRY_TIMEOUT.as_millis() as u64)
-                });
-            // If best peer is >40ms away (e.g. APAC/GCC), dual-cast to top-2 peers immediately (0ms hedge)
-            let dual_now = second_i.is_some() && primary_rtt > 40.0;
-            (
-                best_i,
-                second_i,
-                first_ms,
-                second_i.is_some() && !dual_now,
-                dual_now,
-            )
+    // Run upstream P2P dispatch + ProofInflightGuard in a detached task so a disconnecting
+    // leader client never cancels coalesced followers or discards in-flight verified replies.
+    let task_state = Arc::clone(state);
+    tokio::spawn(async move {
+        let _per_ip_permit = per_ip_permit;
+        let _global_permit = global_permit;
+        let state = &task_state;
+        let mut inflight_guard = ProofInflightGuard {
+            state: Arc::clone(state),
+            proof_key,
+            generation,
+            cookie: None,
+            active: true,
         };
-    let primary = peers[idx].id;
 
-    let register_queried = |peer_id: PeerId| {
-        if let Some(entry) = state
-            .cookie_to_proof
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&cookie)
-        {
-            entry.queried_peers.insert(peer_id, Instant::now());
+        // 3. Request depths 0..=63 along `key` in a single 1-RTT packet with unpredictable cookie.
+        let itype = match map_type {
+            TMLedgerMapType::LmAccountState => TMLedgerInfoType::LiAsNode,
+            TMLedgerMapType::LmTransaction => TMLedgerInfoType::LiTxNode,
+        };
+        let mut node_ids = Vec::with_capacity(64);
+        for depth in 0u8..=63 {
+            if let Ok(nid) = SHAMapNodeID::new(depth, *key.as_bytes()) {
+                node_ids.push(nid.to_bytes());
+            }
         }
-    };
-    let unregister_queried = |peer_id: PeerId| {
-        if let Some(entry) = state
-            .cookie_to_proof
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&cookie)
-        {
-            entry.queried_peers.remove(&peer_id);
-        }
-        peers::maybe_complete_failed_cookie(state, cookie);
-    };
+        let cookie = {
+            let mut guard = state
+                .cookie_to_proof
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut c = state.next_unpredictable_cookie();
+            while guard.contains_key(&c) {
+                c = state.next_unpredictable_cookie();
+            }
+            guard.insert(
+                c,
+                CookieProofEntry {
+                    proof_key,
+                    generation,
+                    queried_peers: HashMap::new(),
+                    timed_out_peers: HashSet::new(),
+                    fallback_pending: peers.len() > 1,
+                    last_error_resp: None,
+                    unverified_resp: None,
+                },
+            );
+            c
+        };
+        inflight_guard.cookie = Some(cookie);
 
-    let outcome: Result<TMProofPathResponse, String> = async {
-        register_queried(primary);
-        let primary_ok = state.overlay.send_to(primary, &msg).await.is_ok();
-        if !primary_ok {
-            unregister_queried(primary);
-        }
-        let mut secondary_queried: Option<PeerId> = None;
-        if dual_cast_now {
-            let sec_ok = if let Some(sec_i) = secondary_idx {
-                let sec_id = peers[sec_i].id;
-                register_queried(sec_id);
-                let ok = state.overlay.send_to(sec_id, &msg).await.is_ok();
-                if ok {
-                    secondary_queried = Some(sec_id);
-                } else {
-                    unregister_queried(sec_id);
-                }
-                ok
+        let msg = PeerMessage::GetLedger(TMGetLedger {
+            itype,
+            ltype: Some(TMLedgerType::LtClosed),
+            ledger_hash: Some(ledger_hash),
+            ledger_seq: None,
+            node_ids,
+            request_cookie: Some(u64::from(cookie)),
+            query_type: None,
+            query_depth: Some(1),
+        });
+
+        let rr = state.proof_rr.fetch_add(1, Ordering::Relaxed);
+        let local_indices: Vec<usize> = peers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| is_local_peer_ip(p.addr.ip()).then_some(i))
+            .collect();
+        let (idx, secondary_idx, adaptive_first_ms, use_fast_hedge, dual_cast_now) =
+            if !local_indices.is_empty() {
+                (
+                    local_indices[rr % local_indices.len()],
+                    None,
+                    PROOF_FIRST_TRY_TIMEOUT.as_millis() as u64,
+                    false,
+                    false,
+                )
             } else {
-                false
+                let pm = state.peer_model.lock().ok();
+                let ctx = PeerContext {
+                    overlay_rtt_ms: 120,
+                    seq_lag: 0.0,
+                    is_backfill: false,
+                    stalled: false,
+                };
+                let mut ranked: Vec<(usize, f64)> = peers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (i, pm.as_ref().map_or(0.0, |m| m.score(p.id, ctx))))
+                    .collect();
+                ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let best_i = ranked.first().map(|x| x.0).unwrap_or(0);
+                let second_i = ranked.get(1).map(|x| x.0);
+                let primary_rtt = pm
+                    .as_ref()
+                    .and_then(|m| m.peer_rtt_ms(peers[best_i].id))
+                    .unwrap_or(100.0);
+                let first_ms =
+                    pm.as_ref()
+                        .map_or(PROOF_FIRST_TRY_TIMEOUT.as_millis() as u64, |m| {
+                            m.slot_timeout_ms(
+                                peers[best_i].id,
+                                PROOF_FIRST_TRY_TIMEOUT.as_millis() as u64,
+                            )
+                        });
+                // If best peer is >40ms away (e.g. APAC/GCC), dual-cast to top-2 peers immediately (0ms hedge)
+                let dual_now = second_i.is_some() && primary_rtt > 40.0;
+                (
+                    best_i,
+                    second_i,
+                    first_ms,
+                    second_i.is_some() && !dual_now,
+                    dual_now,
+                )
             };
-            if !primary_ok && !sec_ok {
-                return Err("failed to send proof request to peers".to_owned());
-            }
-        } else if !primary_ok {
-            if let Some(sec_i) = secondary_idx {
-                let sec_id = peers[sec_i].id;
-                register_queried(sec_id);
-                if state.overlay.send_to(sec_id, &msg).await.is_err() {
-                    unregister_queried(sec_id);
-                    return Err("failed to send proof request to peers".to_owned());
-                }
-                secondary_queried = Some(sec_id);
-            } else if peers.len() > 1 {
-                let fallback = peers[(idx + 1) % peers.len()].id;
-                register_queried(fallback);
-                if state.overlay.send_to(fallback, &msg).await.is_err() {
-                    unregister_queried(fallback);
-                    return Err("failed to send proof request to peers".to_owned());
-                }
-                secondary_queried = Some(fallback);
-            } else {
-                return Err("failed to send proof request to peer".to_owned());
-            }
-        }
+        let primary = peers[idx].id;
 
-        // Speculative 60ms hedge to 2nd-best peer for non-local relays (cuts APAC/GCC tail RTT in half).
-        let mut waited_ms: u64 = 0;
-        if use_fast_hedge && adaptive_first_ms > PROOF_HEDGE_DELAY.as_millis() as u64 {
-            match tokio::time::timeout(PROOF_HEDGE_DELAY, &mut rx).await {
-                Ok(Ok(resp)) => return Ok(resp),
-                Ok(Err(_)) => return Err("proof request cancelled".to_owned()),
-                Err(_) => {
-                    waited_ms = PROOF_HEDGE_DELAY.as_millis() as u64;
-                    if let Some(sec_i) = secondary_idx {
-                        let sec_id = peers[sec_i].id;
-                        register_queried(sec_id);
-                        if state.overlay.send_to(sec_id, &msg).await.is_ok() {
-                            secondary_queried = Some(sec_id);
-                        } else {
-                            unregister_queried(sec_id);
+        let register_queried = |peer_id: PeerId| {
+            if let Some(entry) = state
+                .cookie_to_proof
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&cookie)
+            {
+                entry.queried_peers.insert(peer_id, Instant::now());
+            }
+        };
+        let unregister_queried = |peer_id: PeerId| {
+            if let Some(entry) = state
+                .cookie_to_proof
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&cookie)
+            {
+                entry.queried_peers.remove(&peer_id);
+            }
+            peers::maybe_complete_failed_cookie(state, cookie);
+        };
+
+        let outcome: Result<TMProofPathResponse, String> = async {
+            register_queried(primary);
+            let primary_ok = state.overlay.send_to(primary, &msg).await.is_ok();
+            if !primary_ok {
+                unregister_queried(primary);
+            }
+            let mut secondary_queried: Option<PeerId> = None;
+            if dual_cast_now {
+                let sec_ok = if let Some(sec_i) = secondary_idx {
+                    let sec_id = peers[sec_i].id;
+                    register_queried(sec_id);
+                    let ok = state.overlay.send_to(sec_id, &msg).await.is_ok();
+                    if ok {
+                        secondary_queried = Some(sec_id);
+                    } else {
+                        unregister_queried(sec_id);
+                    }
+                    ok
+                } else {
+                    false
+                };
+                if !primary_ok && !sec_ok {
+                    return Err("failed to send proof request to peers".to_owned());
+                }
+            } else if !primary_ok {
+                if let Some(sec_i) = secondary_idx {
+                    let sec_id = peers[sec_i].id;
+                    register_queried(sec_id);
+                    if state.overlay.send_to(sec_id, &msg).await.is_err() {
+                        unregister_queried(sec_id);
+                        return Err("failed to send proof request to peers".to_owned());
+                    }
+                    secondary_queried = Some(sec_id);
+                } else if peers.len() > 1 {
+                    let fallback = peers[(idx + 1) % peers.len()].id;
+                    register_queried(fallback);
+                    if state.overlay.send_to(fallback, &msg).await.is_err() {
+                        unregister_queried(fallback);
+                        return Err("failed to send proof request to peers".to_owned());
+                    }
+                    secondary_queried = Some(fallback);
+                } else {
+                    return Err("failed to send proof request to peer".to_owned());
+                }
+            }
+
+            // Speculative 60ms hedge to 2nd-best peer for non-local relays (cuts APAC/GCC tail RTT in half).
+            let mut waited_ms: u64 = 0;
+            if use_fast_hedge && adaptive_first_ms > PROOF_HEDGE_DELAY.as_millis() as u64 {
+                match tokio::time::timeout(PROOF_HEDGE_DELAY, &mut leader_rx).await {
+                    Ok(Ok(resp)) => return Ok(resp),
+                    Ok(Err(_)) => return Err("proof request cancelled".to_owned()),
+                    Err(_) => {
+                        waited_ms = PROOF_HEDGE_DELAY.as_millis() as u64;
+                        if let Some(sec_i) = secondary_idx {
+                            let sec_id = peers[sec_i].id;
+                            register_queried(sec_id);
+                            if state.overlay.send_to(sec_id, &msg).await.is_ok() {
+                                secondary_queried = Some(sec_id);
+                            } else {
+                                unregister_queried(sec_id);
+                            }
                         }
                     }
                 }
             }
-        }
 
-        let first_wait = if peers.len() > 1 {
-            Duration::from_millis(adaptive_first_ms.saturating_sub(waited_ms).max(40))
-        } else {
-            PROOF_TIMEOUT
-        };
+            let first_wait = if peers.len() > 1 {
+                Duration::from_millis(adaptive_first_ms.saturating_sub(waited_ms).max(40))
+            } else {
+                PROOF_TIMEOUT
+            };
 
-        match tokio::time::timeout(first_wait, &mut rx).await {
-            Ok(Ok(resp)) => return Ok(resp),
-            Ok(Err(_)) => return Err("proof request cancelled".to_owned()),
-            Err(_) if peers.len() > 1 => {
-                let (prim_still_silent, sec_still_silent) = {
-                    let mut map = state
+            match tokio::time::timeout(first_wait, &mut leader_rx).await {
+                Ok(Ok(resp)) => return Ok(resp),
+                Ok(Err(_)) => return Err("proof request cancelled".to_owned()),
+                Err(_) if peers.len() > 1 => {
+                    let (prim_still_silent, sec_still_silent) = {
+                        let mut map = state
+                            .cookie_to_proof
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Some(entry) = map.get_mut(&cookie) {
+                            let p = entry.queried_peers.contains_key(&primary)
+                                && entry.timed_out_peers.insert(primary);
+                            let s = secondary_queried.filter(|sec_id| {
+                                entry.queried_peers.contains_key(sec_id)
+                                    && entry.timed_out_peers.insert(*sec_id)
+                            });
+                            (p, s)
+                        } else {
+                            (false, None)
+                        }
+                    };
+                    if let Ok(mut pm) = state.peer_model.lock() {
+                        if prim_still_silent {
+                            pm.record_timeout(primary, adaptive_first_ms);
+                        }
+                        if let Some(sec_id) = sec_still_silent {
+                            pm.record_timeout(sec_id, first_wait.as_millis() as u64);
+                        }
+                    }
+                    let fallback_targets: Vec<PeerId> = peers
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, p)| {
+                            *i != idx
+                                && Some(*i) != secondary_idx
+                                && Some(p.id) != secondary_queried
+                        })
+                        .map(|(_, p)| p.id)
+                        .collect();
+                    if let Some(entry) = state
                         .cookie_to_proof
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if let Some(entry) = map.get_mut(&cookie) {
-                        let p = entry.queried_peers.contains_key(&primary)
-                            && entry.timed_out_peers.insert(primary);
-                        let s = secondary_queried.filter(|sec_id| {
-                            entry.queried_peers.contains_key(sec_id)
-                                && entry.timed_out_peers.insert(*sec_id)
-                        });
-                        (p, s)
-                    } else {
-                        (false, None)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_mut(&cookie)
+                    {
+                        let now = Instant::now();
+                        for &pid in &fallback_targets {
+                            entry.queried_peers.insert(pid, now);
+                        }
+                        entry.fallback_pending = false;
                     }
-                };
-                if let Ok(mut pm) = state.peer_model.lock() {
-                    if prim_still_silent {
-                        pm.record_timeout(primary, adaptive_first_ms);
+                    for pid in fallback_targets {
+                        if state.overlay.send_to(pid, &msg).await.is_err() {
+                            unregister_queried(pid);
+                        }
                     }
-                    if let Some(sec_id) = sec_still_silent {
-                        pm.record_timeout(sec_id, first_wait.as_millis() as u64);
-                    }
+                    peers::maybe_complete_failed_cookie(state, cookie);
                 }
-                let fallback_targets: Vec<PeerId> = peers
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, p)| {
-                        *i != idx && Some(*i) != secondary_idx && Some(p.id) != secondary_queried
-                    })
-                    .map(|(_, p)| p.id)
-                    .collect();
-                if let Some(entry) = state
-                    .cookie_to_proof
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_mut(&cookie)
-                {
-                    let now = Instant::now();
-                    for &pid in &fallback_targets {
-                        entry.queried_peers.insert(pid, now);
-                    }
-                    entry.fallback_pending = false;
-                }
-                for pid in fallback_targets {
-                    if state.overlay.send_to(pid, &msg).await.is_err() {
-                        unregister_queried(pid);
-                    }
-                }
-                peers::maybe_complete_failed_cookie(state, cookie);
+                Err(_) => return Err("timed out waiting for peer proof response".to_owned()),
             }
-            Err(_) => return Err("timed out waiting for peer proof response".to_owned()),
-        }
 
-        let remaining = PROOF_TIMEOUT.saturating_sub(PROOF_FIRST_TRY_TIMEOUT);
-        match tokio::time::timeout(remaining, rx).await {
-            Ok(Ok(resp)) => Ok(resp),
-            Ok(Err(_)) => Err("proof request cancelled".to_owned()),
-            Err(_) => Err("timed out waiting for peer proof response".to_owned()),
+            let remaining = PROOF_TIMEOUT.saturating_sub(PROOF_FIRST_TRY_TIMEOUT);
+            match tokio::time::timeout(remaining, leader_rx).await {
+                Ok(Ok(resp)) => Ok(resp),
+                Ok(Err(_)) => Err("proof request cancelled".to_owned()),
+                Err(_) => Err("timed out waiting for peer proof response".to_owned()),
+            }
         }
-    }
-    .await;
+        .await;
 
-    match outcome {
-        Ok(resp) => {
-            inflight_guard.active = false;
-            drop(inflight_guard);
+        match outcome {
+            Ok(_) => {
+                inflight_guard.active = false;
+                drop(inflight_guard);
+            }
+            Err(err) => {
+                drop(inflight_guard);
+                if err != "proof request cancelled"
+                    && !err.starts_with("failed to send proof request")
+                {
+                    state.put_neg_cached_proof(proof_key, err).await;
+                }
+            }
+        }
+    });
+
+    match tokio::time::timeout(PROOF_TIMEOUT, rx).await {
+        Ok(Ok(resp)) => {
             state.proofs_served.fetch_add(1, Ordering::Relaxed);
             format_proof_res(id, ledger_hash_hex, key_hex, map_type_str, resp)
         }
-        Err(err) => {
-            drop(inflight_guard);
-            if err != "proof request cancelled" && !err.starts_with("failed to send proof request")
-            {
-                state.put_neg_cached_proof(proof_key, err.clone()).await;
-            }
-            make_err(err)
-        }
+        Ok(Err(_)) => make_err("proof request cancelled".to_owned()),
+        Err(_) => make_err("timed out waiting for peer proof response".to_owned()),
     }
 }
 

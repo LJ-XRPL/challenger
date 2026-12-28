@@ -530,7 +530,7 @@ impl LakehouseReader {
                     .ok_or_else(|| "dicts/xrpl-v1.zdict not found in R2".to_owned())?;
                 if let Some(ref dir) = self.disk_cache_dir {
                     let _ = tokio::fs::create_dir_all(dir).await;
-                    let _ = tokio::fs::write(dir.join("xrpl-v1.zdict"), &bytes).await;
+                    let _ = atomic_write_file(&dir.join("xrpl-v1.zdict"), &bytes).await;
                 }
                 Ok(bytes)
             })
@@ -765,7 +765,7 @@ impl LakehouseReader {
                 if let Some(parent) = p.parent() {
                     let _ = tokio::fs::create_dir_all(parent).await;
                 }
-                let _ = tokio::fs::write(p, &raw).await;
+                let _ = atomic_write_file(p, &raw).await;
             }
         }
         let _version = u32::from_le_bytes(
@@ -1094,7 +1094,7 @@ impl LakehouseReader {
                 if let Some(parent) = p.parent() {
                     let _ = tokio::fs::create_dir_all(parent).await;
                 }
-                let _ = tokio::fs::write(p, &raw).await;
+                let _ = atomic_write_file(p, &raw).await;
             }
         }
         let mut offsets = Vec::with_capacity(4097);
@@ -2298,7 +2298,7 @@ impl LakehouseReader {
                             if let Some(parent) = p.parent() {
                                 let _ = tokio::fs::create_dir_all(parent).await;
                             }
-                            let _ = tokio::fs::write(p, &b).await;
+                            let _ = atomic_write_file(p, &b).await;
                         }
                         Ok(Some(Arc::new(b)))
                     }
@@ -4454,26 +4454,75 @@ impl LakehouseReader {
         let cap = limit.clamp(1, 200);
         let (dir_pages, next_dir_marker) =
             self.scan_checkpoint_range(cp_seq, lo_k, hi_k, 16).await?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        const MAX_BOOK_DIR_PAGES_PER_LEVEL: usize = 32;
         let mut offer_keys: Vec<[u8; 32]> = Vec::new();
-        for (_k, raw) in dir_pages {
-            let obj = decode_stobject(&raw)
-                .map_err(|e| format!("corrupt BookDirectory in lakehouse: {e}"))?;
-            let j = stobject_to_json(&obj)
-                .map_err(|e| format!("serialize BookDirectory in lakehouse: {e}"))?;
-            if let Some(arr) = j.get("Indexes").and_then(|v| v.as_array()) {
-                for iv in arr {
-                    if offer_keys.len() >= cap {
-                        break;
-                    }
-                    let hs = iv
-                        .as_str()
-                        .ok_or_else(|| "corrupt BookDirectory index entry".to_owned())?;
-                    let b = hex::decode(hs)
-                        .map_err(|_| "corrupt BookDirectory index hex".to_owned())?;
-                    let k32 = <[u8; 32]>::try_from(b.as_slice())
-                        .map_err(|_| "corrupt BookDirectory index length".to_owned())?;
-                    offer_keys.push(k32);
+        for (root_key, raw) in dir_pages {
+            let mut cur_raw = raw;
+            let mut visited_pages: std::collections::HashSet<u64> =
+                std::collections::HashSet::new();
+            visited_pages.insert(0);
+            for _page_iter in 0..MAX_BOOK_DIR_PAGES_PER_LEVEL {
+                if tokio::time::Instant::now() >= deadline {
+                    return Ok(None);
                 }
+                let obj = decode_stobject(&cur_raw)
+                    .map_err(|e| format!("corrupt BookDirectory in lakehouse: {e}"))?;
+                let j = stobject_to_json(&obj)
+                    .map_err(|e| format!("serialize BookDirectory in lakehouse: {e}"))?;
+                if let Some(arr) = j.get("Indexes").and_then(|v| v.as_array()) {
+                    for iv in arr {
+                        if offer_keys.len() >= cap {
+                            break;
+                        }
+                        let hs = iv
+                            .as_str()
+                            .ok_or_else(|| "corrupt BookDirectory index entry".to_owned())?;
+                        let b = hex::decode(hs)
+                            .map_err(|_| "corrupt BookDirectory index hex".to_owned())?;
+                        let k32 = <[u8; 32]>::try_from(b.as_slice())
+                            .map_err(|_| "corrupt BookDirectory index length".to_owned())?;
+                        offer_keys.push(k32);
+                    }
+                }
+                if offer_keys.len() >= cap {
+                    break;
+                }
+                let next_page = match j.get("IndexNext") {
+                    None | Some(Value::Null) => 0u64,
+                    Some(Value::String(s)) => match u64::from_str_radix(s.trim(), 16) {
+                        Ok(n) => n,
+                        Err(_) => return Ok(None),
+                    },
+                    Some(Value::Number(n)) => match n.as_u64() {
+                        Some(v) => v,
+                        None => return Ok(None),
+                    },
+                    Some(_) => return Ok(None),
+                };
+                if next_page == 0 {
+                    break;
+                }
+                if !visited_pages.insert(next_page) {
+                    // Directory page cycle — fail closed.
+                    return Ok(None);
+                }
+                if visited_pages.len() > MAX_BOOK_DIR_PAGES_PER_LEVEL {
+                    // More pages exist than we can safely traverse — fail closed.
+                    return Ok(None);
+                }
+                let next_key = keylet_dir_page(&root_key, next_page);
+                let next_raw = match tokio::time::timeout_at(
+                    deadline,
+                    self.get_checkpoint_entry(cp_seq, next_key),
+                )
+                .await
+                {
+                    Ok(Ok(Some(raw))) => raw,
+                    Ok(Ok(None)) | Err(_) => return Ok(None),
+                    Ok(Err(e)) => return Err(e),
+                };
+                cur_raw = next_raw;
             }
             if offer_keys.len() >= cap {
                 break;
@@ -4483,7 +4532,6 @@ impl LakehouseReader {
             // Fail closed when BookDirectory scan hit its page/block cap before filling `cap`.
             return Ok(None);
         }
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut sorted_keys = offer_keys.clone();
         sorted_keys.sort_unstable();
         sorted_keys.dedup();
@@ -8425,8 +8473,40 @@ fn format_amz_time(secs: u64) -> (String, String) {
     (date_stamp, amz_date)
 }
 
+/// Persists a cache file atomically via a unique sibling temp file + `rename` inside a
+/// single `spawn_blocking` call so cancellation cannot orphan `.tmp.` files and concurrent
+/// readers never observe truncated/half-written headers or footers.
+async fn atomic_write_file(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut rnd = [0u8; 8];
+    let _ = openssl::rand::rand_bytes(&mut rnd);
+    let nonce = u64::from_le_bytes(rnd);
+    let path_owned = path.to_path_buf();
+    let data_owned = data.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let file_name = path_owned
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("cache");
+        let tmp_path = path_owned.with_file_name(format!(".{file_name}.tmp.{nonce:016x}.{seq}"));
+        if let Err(e) = std::fs::write(&tmp_path, &data_owned) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, &path_owned) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| std::io::Error::other(e.to_string()))?
+}
+
 /// Reads an entire local file or an HTTP-style byte range (`bytes=start-end` or `bytes=-suffix`)
 /// from a local NVMe Lakehouse mirror (`LAKEHOUSE_LOCAL_DIR`). Returns `Ok(None)` if not present.
+/// Enforces `MAX_R2_BODY_BYTES` before allocating so oversized/corrupted files cannot trigger OOM.
 fn read_local_range(
     path: &std::path::Path,
     range: Option<&str>,
@@ -8439,8 +8519,21 @@ fn read_local_range(
     };
     let file_len = file.metadata()?.len();
     let Some(r) = range else {
+        if file_len > MAX_R2_BODY_BYTES as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("local file exceeds MAX_R2_BODY_BYTES ({file_len} > {MAX_R2_BODY_BYTES})"),
+            ));
+        }
         let mut buf = Vec::with_capacity(file_len as usize);
-        file.read_to_end(&mut buf)?;
+        file.take(MAX_R2_BODY_BYTES as u64 + 1)
+            .read_to_end(&mut buf)?;
+        if buf.len() > MAX_R2_BODY_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "local file grew past MAX_R2_BODY_BYTES during read",
+            ));
+        }
         return Ok(Some(buf));
     };
     let spec = r.trim().strip_prefix("bytes=").unwrap_or(r.trim());
@@ -8476,6 +8569,12 @@ fn read_local_range(
             "unsupported range",
         ));
     };
+    if len > MAX_R2_BODY_BYTES as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("local range exceeds MAX_R2_BODY_BYTES ({len} > {MAX_R2_BODY_BYTES})"),
+        ));
+    }
     file.seek(SeekFrom::Start(start))?;
     let mut buf = vec![0u8; len as usize];
     file.read_exact(&mut buf)?;
@@ -12457,7 +12556,7 @@ mod local_tests {
                     let mut buf = [0u8; 2048];
                     let _ = sock.read(&mut buf).await;
                     let n = count.fetch_add(1, AtomicOrdering::SeqCst);
-                    if n % 2 == 0 {
+                    if n.is_multiple_of(2) {
                         // Leader request: notify test so it can abort the leader mid-flight.
                         notify.notify_one();
                         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
