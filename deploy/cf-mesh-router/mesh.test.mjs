@@ -430,7 +430,7 @@ test('sanitizeWsUpgradeResponse sanitizes reserved close codes and omits upstrea
   const writes = new Map(), pending = []
   const worker = runInNewContext(source.replace('export default {', 'globalThis.worker = {'), {
     URL, Headers, Request, Response: WsAwareResponse, WebSocketPair: MockWebSocketPair,
-    TextEncoder, TextDecoder, crypto, AbortSignal, DecompressionStream,
+    TextEncoder, TextDecoder, crypto, AbortSignal, AbortController, setTimeout, clearTimeout, DecompressionStream,
     caches: { default: {
       match: async key => writes.get(key.url)?.clone(),
       put: async (key, response) => writes.set(key.url, response),
@@ -1045,8 +1045,8 @@ test('WebSocket handshake timeout is disarmed on 101 and aborts hung handshakes 
       const id = tid2++
       const entry = { id, fn, ms, cleared: false }
       timers2.push(entry)
-      // Immediately fire on microtask for the hung candidate so we don't wait 3.5s real time.
-      queueMicrotask(() => { if (!entry.cleared) entry.fn() })
+      // Fire on next macrotask so immediate 101 responses clear the timer while hung attempts abort.
+      setTimeout(() => { if (!entry.cleared) entry.fn() }, 0)
       return id
     },
     clearTimeout: (id) => {
@@ -1061,6 +1061,10 @@ test('WebSocket handshake timeout is disarmed on 101 and aborts hung handshakes 
       calls2.push({ url: new URL(url), signal: options?.signal })
       if (attempt === 1) {
         return new Promise((_resolve, reject) => {
+          if (options.signal.aborted) {
+            reject(new Error('aborted'))
+            return
+          }
           options.signal.addEventListener('abort', () => reject(new Error('aborted')))
         })
       }
