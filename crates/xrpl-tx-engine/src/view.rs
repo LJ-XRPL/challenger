@@ -1578,14 +1578,18 @@ impl OpenView {
             let Some(sle) = cached else {
                 return Ok(None);
             };
-            check_keylet_type(keylet, sle)?;
+            if !keylet.check(sle) {
+                return Ok(None);
+            }
             return Ok(Some((**sle).clone()));
         }
         let Some(bytes) = self.base_get(keylet.key.as_bytes())? else {
             return Ok(None);
         };
         let sle = STObject::from_bytes(&bytes)?;
-        check_keylet_type(keylet, &sle)?;
+        if !keylet.check(&sle) {
+            return Ok(None);
+        }
         Ok(Some(sle))
     }
 
@@ -1711,19 +1715,15 @@ impl OpenView {
     }
 }
 
-fn check_keylet_type(keylet: &Keylet, sle: &STObject) -> Result<(), TxEngineError> {
-    if keylet.check(sle) {
-        return Ok(());
+fn keylet_matches_raw_type(expected: LedgerEntryType, raw_type: u16) -> bool {
+    let Some(actual) = LedgerEntryType::from_u16(raw_type) else {
+        return false;
+    };
+    match expected {
+        LedgerEntryType::Any => true,
+        LedgerEntryType::Child => actual != LedgerEntryType::DirectoryNode,
+        expected => actual == expected,
     }
-    let actual = sle
-        .get_u16(&sf::LEDGER_ENTRY_TYPE)
-        .and_then(LedgerEntryType::from_u16)
-        .unwrap_or(LedgerEntryType::Any);
-    Err(TxEngineError::LedgerEntryTypeMismatch {
-        key: keylet.key,
-        expected: keylet.entry_type,
-        actual,
-    })
 }
 
 impl ReadView for OpenView {
@@ -1770,7 +1770,9 @@ impl ReadView for OpenView {
             let Some(sle) = cached else {
                 return Ok(None);
             };
-            check_keylet_type(keylet, sle)?;
+            if !keylet.check(sle) {
+                return Ok(None);
+            }
             return Ok(Some(Arc::clone(sle)));
         }
         if let Ok(rc) = self.read_cache.lock() {
@@ -1778,7 +1780,9 @@ impl ReadView for OpenView {
                 let Some(sle) = cached else {
                     return Ok(None);
                 };
-                check_keylet_type(keylet, sle)?;
+                if !keylet.check(sle) {
+                    return Ok(None);
+                }
                 return Ok(Some(Arc::clone(sle)));
             }
         }
@@ -1792,7 +1796,9 @@ impl ReadView for OpenView {
         if let Ok(mut rc) = self.read_cache.lock() {
             rc.insert(keylet.key, Some(Arc::clone(&sle)));
         }
-        check_keylet_type(keylet, &sle)?;
+        if !keylet.check(&sle) {
+            return Ok(None);
+        }
         Ok(Some(sle))
     }
 
@@ -1815,8 +1821,7 @@ impl ReadView for OpenView {
             let Some(sle) = cached else {
                 return Ok(false);
             };
-            check_keylet_type(keylet, sle)?;
-            return Ok(true);
+            return Ok(keylet.check(sle));
         }
         if matches!(self.state, StateStore::Lazy(_)) {
             return Ok(self.read(keylet)?.is_some());
@@ -1830,15 +1835,7 @@ impl ReadView for OpenView {
         // Canonical SLEs serialize `sfLedgerEntryType` (type=1, field=1 => header 0x11) first.
         if bytes.len() >= 3 && bytes[0] == 0x11 {
             let raw_type = u16::from_be_bytes([bytes[1], bytes[2]]);
-            let actual = LedgerEntryType::from_u16(raw_type).unwrap_or(LedgerEntryType::Any);
-            if actual != keylet.entry_type {
-                return Err(TxEngineError::LedgerEntryTypeMismatch {
-                    key: keylet.key,
-                    expected: keylet.entry_type,
-                    actual,
-                });
-            }
-            return Ok(true);
+            return Ok(keylet_matches_raw_type(keylet.entry_type, raw_type));
         }
         Ok(self.read(keylet)?.is_some())
     }
@@ -1989,7 +1986,9 @@ impl ApplyTable {
                 OverlayAction::Cache(sle)
                 | OverlayAction::Insert(sle)
                 | OverlayAction::Modify { cur: sle, .. } => {
-                    check_keylet_type(keylet, sle)?;
+                    if !keylet.check(sle) {
+                        return Ok(None);
+                    }
                     Ok(Some(sle.clone()))
                 }
                 OverlayAction::Erase { .. } => Ok(None),
@@ -2013,7 +2012,9 @@ impl ApplyTable {
                 OverlayAction::Cache(sle)
                 | OverlayAction::Insert(sle)
                 | OverlayAction::Modify { cur: sle, .. } => {
-                    check_keylet_type(keylet, sle)?;
+                    if !keylet.check(sle) {
+                        return Ok(None);
+                    }
                     Ok(Some(sle.clone()))
                 }
                 OverlayAction::Erase { .. } => Ok(None),
@@ -2027,10 +2028,7 @@ impl ApplyTable {
             return match action {
                 OverlayAction::Cache(sle)
                 | OverlayAction::Insert(sle)
-                | OverlayAction::Modify { cur: sle, .. } => {
-                    check_keylet_type(keylet, sle)?;
-                    Ok(true)
-                }
+                | OverlayAction::Modify { cur: sle, .. } => Ok(keylet.check(sle)),
                 OverlayAction::Erase { .. } => Ok(false),
             };
         }
@@ -3151,11 +3149,11 @@ mod tests {
         );
         assert_eq!(view.read_cache.lock().unwrap().len(), 0);
 
-        // Type mismatch must still be checked.
+        // Type mismatch must be treated as absent (matching rippled ReadView::read).
         let wrong_type = Keylet::new(kl_a.key, LedgerEntryType::Offer);
-        assert!(matches!(
-            view.read_uncached(&wrong_type),
-            Err(TxEngineError::LedgerEntryTypeMismatch { .. })
-        ));
+        assert!(view.read_uncached(&wrong_type).unwrap().is_none());
+        assert!(view.read(&wrong_type).unwrap().is_none());
+        assert!(!view.exists(&wrong_type).unwrap());
+        assert!(view.exists(&Keylet::child(kl_a.key)).unwrap());
     }
 }
