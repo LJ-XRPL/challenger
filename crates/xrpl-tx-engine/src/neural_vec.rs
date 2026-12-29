@@ -1,7 +1,6 @@
 //! Deterministic 512-bit INT8 Vector Inference Engine for XRPL Alphanet Neural LVR-Shield.
 //!
-//! Inspired by `temporalxyz/svm-vec`, this module runs a real quantized **`256 -> 128 -> 16` INT8 MLP**
-//! (34,816 INT8 multiply-accumulates per swap) inside XRPL Alphanet consensus using:
+//! This module runs a real quantized **`256 -> 128 -> 16` INT8 MLP** (34,816 INT8 multiply-accumulates per swap) inside XRPL Alphanet consensus using:
 //! - Hardware **AVX-512 VNNI (`vpdpbusd` / `_mm512_dpbusd_epi32`)** on x86-64 Zen 4 / Genoa CPUs
 //! - **Bit-identical deterministic scalar fallback** on all other architectures
 //!
@@ -23,7 +22,7 @@ use crate::view::ReadView;
 /// into deterministic onchain Neural LVR-Shield dynamic fee pricing (2 bps .. 90 bps).
 pub const NEURAL_FEE_SENTINEL: u16 = 999;
 
-/// Input dimension of the onchain INT8 MLP (matches `svm-vec` 256 -> 128 -> 16 benchmark).
+/// Input dimension of the onchain INT8 MLP (`256 -> 128 -> 16`).
 pub const MLP_IN: usize = 256;
 /// Hidden dimension of the onchain INT8 MLP.
 pub const MLP_HID: usize = 128;
