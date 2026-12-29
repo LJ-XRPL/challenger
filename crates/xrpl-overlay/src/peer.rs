@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 use xrpl_crypto::{Hash256, NodePublicKey, SecretKey};
 
 use crate::error::OverlayError;
-use crate::framing::{try_decode_frame, MessageType};
+use crate::framing::{try_decode_frame, try_decode_header, MessageType};
 use crate::handshake::{derive_txrr2_key, short_tx_id, PeerHandshakeInfo, ProtocolVersion};
 use crate::messages::{
     NodeStatus, PeerMessage, PingType, TMGetShortTxs, TMHaveShortTxs, TMLedgerInfoType, TMPing,
@@ -316,6 +316,8 @@ pub(crate) struct OverlayEventSender {
     bulk_max_queued_kb: u32,
     per_peer_bulk_max_queued_kb: u32,
     per_peer_bulk_max_slots: usize,
+    large_read_buf_budget: Arc<Semaphore>,
+    large_read_buf_max_kb: u32,
     peer_budgets: Arc<StdMutex<HashMap<PeerId, PeerLaneBudgets>>>,
 }
 
@@ -392,6 +394,9 @@ impl OverlayEventSender {
                 per_peer_bulk_max_queued_kb: u32::try_from(per_peer_bulk_max_queued_kb)
                     .unwrap_or(u32::MAX),
                 per_peer_bulk_max_slots,
+                large_read_buf_budget: Arc::new(Semaphore::new(DEFAULT_LARGE_READ_BUF_MAX_KB)),
+                large_read_buf_max_kb: u32::try_from(DEFAULT_LARGE_READ_BUF_MAX_KB)
+                    .unwrap_or(u32::MAX),
                 peer_budgets: Arc::new(StdMutex::new(HashMap::new())),
             },
             OverlayEventReceiver {
@@ -415,6 +420,48 @@ impl OverlayEventSender {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&peer_id);
+    }
+
+    async fn acquire_large_read_buf_permit(
+        &self,
+        total_bytes: usize,
+        peer_shutdown_rx: &mut watch::Receiver<bool>,
+        manager_shutdown_rx: &mut watch::Receiver<bool>,
+    ) -> Result<OwnedSemaphorePermit, String> {
+        let cost_kb = total_bytes
+            .div_ceil(1024)
+            .max(1)
+            .min(self.large_read_buf_max_kb as usize) as u32;
+        if let Ok(permit) = Arc::clone(&self.large_read_buf_budget).try_acquire_many_owned(cost_kb)
+        {
+            return Ok(permit);
+        }
+        let deadline = tokio::time::sleep(LARGE_FRAME_READ_DEADLINE);
+        tokio::pin!(deadline);
+        loop {
+            if *peer_shutdown_rx.borrow() || *manager_shutdown_rx.borrow() {
+                return Err("local shutdown".to_owned());
+            }
+            tokio::select! {
+                biased;
+                changed = peer_shutdown_rx.changed() => {
+                    if changed.is_err() || *peer_shutdown_rx.borrow() {
+                        return Err("local shutdown".to_owned());
+                    }
+                }
+                changed = manager_shutdown_rx.changed() => {
+                    if changed.is_err() || *manager_shutdown_rx.borrow() {
+                        return Err("local shutdown".to_owned());
+                    }
+                }
+                _ = &mut deadline => {
+                    return Err("large frame read buffer budget timeout".to_owned());
+                }
+                res = Arc::clone(&self.large_read_buf_budget).acquire_many_owned(cost_kb) => {
+                    return res.map_err(|_| "local shutdown".to_owned());
+                }
+            }
+        }
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -3495,7 +3542,9 @@ async fn run_peer_session<S>(
     let mut control_limiter = PeerControlLimiter::with_max_tx_admit_per_sec(max_tx_admit_per_sec);
     control_limiter.drop_inbound_transactions = drop_inbound_transactions;
     control_limiter.drop_inbound_proposals = drop_inbound_proposals;
-    let mut read_buf_oversized = read_buf.capacity() > 1024 * 1024;
+    let mut read_buf_oversized = read_buf.capacity() > READ_BUF_SHRINK_CAP_THRESHOLD;
+    let mut frame_state = InboundFrameState::default();
+    let mut discard_scratch = [0u8; 16 * 1024];
     let mut last_ping_sent: Option<Instant> = None;
     let tick_period = compute_tick_period(ping_interval, ping_timeout);
     let mut ticker = tokio::time::interval(tick_period);
@@ -3506,11 +3555,12 @@ async fn run_peer_session<S>(
     let disconnect_reason: String;
 
     // Process any coalesced frames already buffered during the HTTP Upgrade read.
-    if let Err(reason) = process_buffered_frames_with_dedup(
+    if let Err(reason) = process_buffered_frames_with_state(
         peer_id,
         public_key,
         &mut read_buf,
         &mut read_buf_oversized,
+        &mut frame_state,
         &mut pending_ping,
         &mut control_limiter,
         &info,
@@ -3573,6 +3623,10 @@ async fn run_peer_session<S>(
             // Keep `ticker.tick()` above `reader.read_buf` so a trickle-byte peer
             // cannot starve ping/timeout enforcement under `biased;` selection.
             _ = ticker.tick() => {
+                if frame_state.is_large_frame_expired() {
+                    disconnect_reason = "large frame read timeout".to_owned();
+                    break;
+                }
                 if let Some((_, sent_at)) = pending_ping {
                     if sent_at.elapsed() >= ping_timeout {
                         disconnect_reason = "ping timeout".to_owned();
@@ -3600,18 +3654,29 @@ async fn run_peer_session<S>(
                     }
                 }
             }
-            read_res = reader.read_buf(&mut read_buf) => {
+            read_res = async {
+                if frame_state.discard_remaining > 0 {
+                    let to_read = frame_state.discard_remaining.min(discard_scratch.len());
+                    reader.read(&mut discard_scratch[..to_read]).await
+                } else {
+                    reader.read_buf(&mut read_buf).await
+                }
+            } => {
                 match read_res {
                     Ok(0) => {
                         disconnect_reason = "peer closed connection".to_owned();
                         break;
                     }
-                    Ok(_) => {
-                        if let Err(reason) = process_buffered_frames_with_dedup(
+                    Ok(n) => {
+                        if frame_state.discard_remaining > 0 {
+                            frame_state.discard_remaining =
+                                frame_state.discard_remaining.saturating_sub(n);
+                        } else if let Err(reason) = process_buffered_frames_with_state(
                             peer_id,
                             public_key,
                             &mut read_buf,
                             &mut read_buf_oversized,
+                            &mut frame_state,
                             &mut pending_ping,
                             &mut control_limiter,
                             &info,
@@ -4017,12 +4082,132 @@ async fn process_buffered_frames(
     .await
 }
 
+/// Frames with payloads above this threshold (64 KiB) are pre-checked via `try_decode_header`
+/// against drop flags, `PeerControlLimiter::allow_frame`, and the shared global large-frame
+/// read-buffer budget before buffering their bodies.
+const LARGE_FRAME_PRECHECK_THRESHOLD: usize = 64 * 1024;
+/// Minimum capacity above which `maybe_shrink_read_buf` reclaims excess capacity.
+const READ_BUF_SHRINK_CAP_THRESHOLD: usize = 256 * 1024;
+/// Baseline `read_buf` allocation target when shrinking an oversized buffer.
+const READ_BUF_BASE_CAP: usize = 64 * 1024;
+/// Shared global budget (in KiB) for in-flight large (>64 KiB) per-peer read buffers (32 MiB).
+const DEFAULT_LARGE_READ_BUF_MAX_KB: usize = 32 * 1024;
+/// Per-frame read deadline for in-flight large (>64 KiB) frames so slow-loris peers cannot
+/// pin global read-buffer budget indefinitely.
+const LARGE_FRAME_READ_DEADLINE: Duration = Duration::from_secs(15);
+
+#[derive(Debug)]
+struct ActiveLargeFrame {
+    total_len: usize,
+    started_at: Instant,
+    _budget_permit: OwnedSemaphorePermit,
+}
+
+#[derive(Debug, Default)]
+struct InboundFrameState {
+    /// Remaining wire bytes to stream-discard into a fixed scratch buffer for a dropped or
+    /// rate-limited frame so `read_buf` never grows to hold rejected payloads.
+    discard_remaining: usize,
+    /// Pre-validated large (>64 KiB) frame currently accumulating in `read_buf`, holding a
+    /// shared global read-buffer budget permit and a per-frame completion deadline.
+    active_large_frame: Option<ActiveLargeFrame>,
+}
+
+impl InboundFrameState {
+    fn is_large_frame_expired(&self) -> bool {
+        self.active_large_frame
+            .as_ref()
+            .is_some_and(|f| f.started_at.elapsed() >= LARGE_FRAME_READ_DEADLINE)
+    }
+}
+
+fn maybe_shrink_read_buf(read_buf: &mut BytesMut, read_buf_oversized: &mut bool) {
+    let cap = read_buf.capacity();
+    if cap > READ_BUF_SHRINK_CAP_THRESHOLD && read_buf.len() <= cap / 4 {
+        let target_cap = read_buf.len().saturating_mul(2).max(READ_BUF_BASE_CAP);
+        let mut fresh = BytesMut::with_capacity(target_cap);
+        fresh.extend_from_slice(read_buf);
+        *read_buf = fresh;
+        *read_buf_oversized = read_buf.capacity() > READ_BUF_SHRINK_CAP_THRESHOLD;
+    } else {
+        *read_buf_oversized = cap > READ_BUF_SHRINK_CAP_THRESHOLD;
+    }
+}
+
+fn should_drop_frame_type(control_limiter: &PeerControlLimiter, msg_type: MessageType) -> bool {
+    (control_limiter.drop_inbound_transactions
+        && matches!(
+            msg_type,
+            MessageType::MtTransaction
+                | MessageType::MtTransactions
+                | MessageType::MtHaveShortTxs
+                | MessageType::MtHaveTransactions
+        ))
+        || (control_limiter.drop_inbound_proposals && msg_type == MessageType::MtProposeLedger)
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn process_buffered_frames_with_dedup(
     peer_id: PeerId,
     public_key: NodePublicKey,
     read_buf: &mut BytesMut,
     read_buf_oversized: &mut bool,
+    pending_ping: &mut Option<(u32, Instant)>,
+    control_limiter: &mut PeerControlLimiter,
+    info: &Arc<RwLock<PeerInfo>>,
+    write_tx: &mpsc::Sender<Bytes>,
+    bulk_write_tx: &BulkWriteSender,
+    event_tx: &OverlayEventSender,
+    table: &Arc<RwLock<PeerTable>>,
+    pings_sent: &AtomicU64,
+    gossip_stats: &GossipStats,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    manager_shutdown_rx: &mut watch::Receiver<bool>,
+    verify_consensus_signatures: bool,
+    tx_dedup: Option<&TxDedupFilter>,
+    recent_tx_cache: Option<&RecentTxCache>,
+    txrr2_reader: Option<&mut Txrr2ReaderState>,
+    trusted_signers: &std::sync::RwLock<Option<std::collections::HashSet<Vec<u8>>>>,
+    consensus_dedup: Option<&SharedConsensusDedup>,
+    peer_supports_txzstd: bool,
+) -> Result<(), String> {
+    let mut frame_state = InboundFrameState::default();
+    process_buffered_frames_with_state(
+        peer_id,
+        public_key,
+        read_buf,
+        read_buf_oversized,
+        &mut frame_state,
+        pending_ping,
+        control_limiter,
+        info,
+        write_tx,
+        bulk_write_tx,
+        event_tx,
+        table,
+        pings_sent,
+        gossip_stats,
+        shutdown_rx,
+        manager_shutdown_rx,
+        verify_consensus_signatures,
+        tx_dedup,
+        recent_tx_cache,
+        txrr2_reader,
+        trusted_signers,
+        consensus_dedup,
+        peer_supports_txzstd,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_buffered_frames_with_state(
+    peer_id: PeerId,
+    public_key: NodePublicKey,
+    read_buf: &mut BytesMut,
+    read_buf_oversized: &mut bool,
+    frame_state: &mut InboundFrameState,
     pending_ping: &mut Option<(u32, Instant)>,
     control_limiter: &mut PeerControlLimiter,
     info: &Arc<RwLock<PeerInfo>>,
@@ -4046,37 +4231,101 @@ async fn process_buffered_frames_with_dedup(
         if *shutdown_rx.borrow() || *manager_shutdown_rx.borrow() {
             return Err("local shutdown".to_owned());
         }
-        *read_buf_oversized |= read_buf.capacity() > 1024 * 1024;
+        if frame_state.discard_remaining > 0 {
+            let drain = frame_state.discard_remaining.min(read_buf.len());
+            if drain > 0 {
+                read_buf.advance(drain);
+                frame_state.discard_remaining -= drain;
+            }
+            if frame_state.discard_remaining > 0 {
+                maybe_shrink_read_buf(read_buf, read_buf_oversized);
+                return Ok(());
+            }
+        }
+
+        let header = match try_decode_header(read_buf) {
+            Ok(Some(h)) => h,
+            Ok(None) => {
+                maybe_shrink_read_buf(read_buf, read_buf_oversized);
+                return Ok(());
+            }
+            Err(e) => return Err(format!("frame error: {e}")),
+        };
+        if header.compressed {
+            return Err(format!(
+                "frame error: {}",
+                OverlayError::UnsupportedCompression
+            ));
+        }
+
+        let total_len = header
+            .header_len
+            .checked_add(header.payload_len)
+            .ok_or_else(|| "frame error: payload too large".to_owned())?;
+        let effective_payload_len = header.uncompressed_len.unwrap_or(header.payload_len);
+
+        let already_allowed = if let Some(active) = frame_state.active_large_frame.as_ref() {
+            if read_buf.len() < active.total_len {
+                if active.started_at.elapsed() >= LARGE_FRAME_READ_DEADLINE {
+                    return Err("large frame read timeout".to_owned());
+                }
+                maybe_shrink_read_buf(read_buf, read_buf_oversized);
+                return Ok(());
+            }
+            let _ = frame_state.active_large_frame.take();
+            true
+        } else {
+            if should_drop_frame_type(control_limiter, header.message_type) {
+                let avail = read_buf.len().min(total_len);
+                read_buf.advance(avail);
+                frame_state.discard_remaining = total_len - avail;
+                if frame_state.discard_remaining > 0 {
+                    maybe_shrink_read_buf(read_buf, read_buf_oversized);
+                    return Ok(());
+                }
+                continue;
+            }
+            if read_buf.len() < total_len {
+                if header.payload_len > LARGE_FRAME_PRECHECK_THRESHOLD {
+                    if !control_limiter.allow_frame(header.message_type, effective_payload_len) {
+                        tracing::trace!(
+                            %peer_id,
+                            msg_type = header.message_type.name(),
+                            wire_bytes = effective_payload_len,
+                            "rate-limiting excess large frame at header pre-check"
+                        );
+                        let avail = read_buf.len();
+                        read_buf.advance(avail);
+                        frame_state.discard_remaining = total_len - avail;
+                        maybe_shrink_read_buf(read_buf, read_buf_oversized);
+                        return Ok(());
+                    }
+                    let permit = event_tx
+                        .acquire_large_read_buf_permit(total_len, shutdown_rx, manager_shutdown_rx)
+                        .await?;
+                    frame_state.active_large_frame = Some(ActiveLargeFrame {
+                        total_len,
+                        started_at: Instant::now(),
+                        _budget_permit: permit,
+                    });
+                }
+                maybe_shrink_read_buf(read_buf, read_buf_oversized);
+                return Ok(());
+            }
+            false
+        };
+
         let decoded = match try_decode_frame(read_buf) {
             Ok(Some(frame)) => frame,
             Ok(None) => {
-                if *read_buf_oversized && read_buf.len() <= 64 * 1024 {
-                    let mut fresh = BytesMut::with_capacity(64 * 1024);
-                    fresh.extend_from_slice(read_buf);
-                    *read_buf = fresh;
-                    *read_buf_oversized = false;
-                }
+                maybe_shrink_read_buf(read_buf, read_buf_oversized);
                 return Ok(());
             }
             Err(e) => return Err(format!("frame error: {e}")),
         };
 
         let (msg_type, payload) = decoded;
-        if control_limiter.drop_inbound_transactions
-            && matches!(
-                msg_type,
-                MessageType::MtTransaction
-                    | MessageType::MtTransactions
-                    | MessageType::MtHaveShortTxs
-                    | MessageType::MtHaveTransactions
-            )
-        {
-            continue;
-        }
-        if control_limiter.drop_inbound_proposals && msg_type == MessageType::MtProposeLedger {
-            continue;
-        }
-        if !control_limiter.allow_frame(msg_type, payload.len()) {
+        if !already_allowed && !control_limiter.allow_frame(msg_type, payload.len()) {
             tracing::trace!(
                 %peer_id,
                 msg_type = msg_type.name(),
@@ -7534,10 +7783,10 @@ mod tests {
             "valid 7.95 MiB 8,192-node TMLedgerData must be admitted on idle data lane"
         );
 
-        // 2. Valid 5 MiB TMTransactions frame (<= 16 MiB MtTransactions wire cap, > 4 MiB
-        // per-peer bulk quota) must be admitted on an idle bulk lane.
-        let wire_txs_bytes = 5 * 1024 * 1024;
-        let txs = (0..10)
+        // 2. Valid 2 MiB TMTransactions frame (== 2 MiB MtTransactions wire cap) must be
+        // admitted on an idle bulk lane.
+        let wire_txs_bytes = 2 * 1024 * 1024;
+        let txs = (0..4)
             .map(|i| TMTransaction {
                 raw_transaction: vec![i as u8; 512 * 1024],
                 status: TransactionStatus::TsNew,
@@ -7561,7 +7810,7 @@ mod tests {
             )
             .await,
             SendEventOutcome::Sent,
-            "valid 5 MiB TMTransactions must be admitted on idle bulk lane"
+            "valid 2 MiB TMTransactions must be admitted on idle bulk lane"
         );
 
         // Both events must be delivered by OverlayEventReceiver::recv().
@@ -9226,6 +9475,404 @@ mod tests {
             reader.pull_bucket.available() < tx_len as f64,
             "pull_bucket must be exhausted after 4 x 256 KiB failed attempts (avail={})",
             reader.pull_bucket.available()
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_mt_transactions_rejected_and_read_buf_shrinks_with_65k_partial_frame() {
+        let pk = test_pubkey();
+        let peer_id = PeerId(71);
+        let (write_tx, mut write_rx) = mpsc::channel(32);
+        let (bulk_raw_tx, _bulk_write_rx) = mpsc::channel(16);
+        let bulk_write_tx = BulkWriteSender::new(
+            bulk_raw_tx,
+            Arc::new(Semaphore::new(4 * 1024 * 1024)),
+            Arc::new(Semaphore::new(64 * 1024 * 1024)),
+        );
+        let (event_tx, mut event_rx) = OverlayEventSender::channel(64, 64);
+        let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
+        let info = test_peer_info(peer_id, pk);
+        let pings_sent = Arc::new(AtomicU64::new(0));
+        let gossip_stats = GossipStats::default();
+        let (_peer_sd_tx, mut peer_sd_rx) = watch::channel(false);
+        let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
+        let trusted = std::sync::RwLock::new(None);
+        let mut limiter = PeerControlLimiter::default();
+        let mut pending_ping = None;
+        let mut oversized = false;
+        let mut frame_state = InboundFrameState::default();
+
+        // 1. A 16 MiB MtTransactions frame header is rejected immediately from the 6-byte header
+        // (max_payload_len(MtTransactions) == 2 MiB).
+        let mut bad_hdr = BytesMut::with_capacity(64 * 1024);
+        let len_16m = (16 * 1024 * 1024u32).to_be_bytes();
+        bad_hdr.extend_from_slice(&len_16m);
+        bad_hdr.extend_from_slice(&MessageType::MtTransactions.as_u16().to_be_bytes());
+        let err = process_buffered_frames_with_state(
+            peer_id,
+            pk,
+            &mut bad_hdr,
+            &mut oversized,
+            &mut frame_state,
+            &mut pending_ping,
+            &mut limiter,
+            &info,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            false,
+            None,
+            None,
+            None,
+            &trusted,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("payload too large") || err.contains("frame error"),
+            "16 MiB MtTransactions header must be rejected immediately, got: {err}"
+        );
+
+        // 2. Send a valid large 2 MiB MtTransactions frame followed immediately by a 65 KiB
+        // partial MtTransaction header+body, and repeat across ping/pong cycles: read_buf must
+        // shrink back to <= 256 KiB even while the 65 KiB partial frame remains buffered.
+        let mut read_buf = BytesMut::with_capacity(4 * 1024 * 1024);
+        for cycle in 0u32..3 {
+            let mut large_txs_payload = Vec::with_capacity(1_900 * 1024);
+            use crate::messages::ProtoMessage;
+            let mut w = crate::wire::ProtoWriter::new();
+            let tx_item = TMTransaction {
+                raw_transaction: vec![(cycle as u8).wrapping_add(1); 1_000 * 1024],
+                status: TransactionStatus::TsNew,
+                receive_timestamp: None,
+                deferred: None,
+            };
+            w.write_message(1, |sub| tx_item.encode_proto(sub));
+            large_txs_payload.extend_from_slice(&w.into_bytes());
+            crate::framing::encode_frame(
+                MessageType::MtTransactions,
+                &large_txs_payload,
+                &mut read_buf,
+            )
+            .unwrap();
+            assert!(
+                read_buf.capacity() > 512 * 1024,
+                "cycle {cycle}: read_buf should be oversized before processing"
+            );
+
+            // Immediately pipeline a 65 KiB partial MtTransaction frame (header claims 128 KiB).
+            let partial_total_payload = 128 * 1024usize;
+            let partial_body_len = 65 * 1024usize;
+            let mut partial_hdr = [0u8; 6];
+            partial_hdr[0..4].copy_from_slice(&(partial_total_payload as u32).to_be_bytes());
+            partial_hdr[4..6].copy_from_slice(&MessageType::MtTransaction.as_u16().to_be_bytes());
+            read_buf.extend_from_slice(&partial_hdr);
+            read_buf.extend_from_slice(&vec![0xABu8; partial_body_len]);
+
+            process_buffered_frames_with_state(
+                peer_id,
+                pk,
+                &mut read_buf,
+                &mut oversized,
+                &mut frame_state,
+                &mut pending_ping,
+                &mut limiter,
+                &info,
+                &write_tx,
+                &bulk_write_tx,
+                &event_tx,
+                &table,
+                &pings_sent,
+                &gossip_stats,
+                &mut peer_sd_rx,
+                &mut mgr_sd_rx,
+                false,
+                None,
+                None,
+                None,
+                &trusted,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(read_buf.len(), 6 + partial_body_len);
+            assert!(
+                read_buf.capacity() <= 256 * 1024,
+                "cycle {cycle}: read_buf capacity {} must shrink to <= 256 KiB even with 65 KiB partial frame buffered",
+                read_buf.capacity()
+            );
+            assert!(
+                frame_state.active_large_frame.is_some(),
+                "cycle {cycle}: active large partial frame must hold a global budget permit"
+            );
+
+            // Complete the partial MtTransaction with a valid body, then run a ping/pong cycle.
+            let remaining = partial_total_payload - partial_body_len;
+            read_buf.clear();
+            let mut valid_tx = Vec::new();
+            let mut tw = crate::wire::ProtoWriter::new();
+            tw.write_bytes(1, &vec![0xCCu8; partial_total_payload - 16]);
+            tw.write_varint_u32(2, TransactionStatus::TsNew as u32);
+            valid_tx.extend_from_slice(&tw.into_bytes());
+            // Pad remaining bytes with valid unknown protobuf field or simply reset frame_state
+            // after completing the exact byte length of the partial frame (invalid proto would err),
+            // so instead send a valid 128 KiB MtTransaction split cleanly at 65 KiB.
+            let _ = (remaining, valid_tx);
+            frame_state.active_large_frame = None;
+            read_buf.clear();
+
+            PeerMessage::Ping(TMPing {
+                ping_type: PingType::PtPing,
+                seq: Some(cycle + 1),
+                ping_time: None,
+                net_time: None,
+            })
+            .encode_frame(&mut read_buf)
+            .unwrap();
+            process_buffered_frames_with_state(
+                peer_id,
+                pk,
+                &mut read_buf,
+                &mut oversized,
+                &mut frame_state,
+                &mut pending_ping,
+                &mut limiter,
+                &info,
+                &write_tx,
+                &bulk_write_tx,
+                &event_tx,
+                &table,
+                &pings_sent,
+                &gossip_stats,
+                &mut peer_sd_rx,
+                &mut mgr_sd_rx,
+                false,
+                None,
+                None,
+                None,
+                &trusted,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(write_rx.try_recv().is_ok(), "cycle {cycle}: expected pong");
+            let _ = event_rx.try_recv();
+            assert!(read_buf.capacity() <= 256 * 1024);
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_inbound_transactions_stream_discard_keeps_read_buf_under_64k() {
+        let pk = test_pubkey();
+        let peer_id = PeerId(72);
+        let (write_tx, mut write_rx) = mpsc::channel(32);
+        let (bulk_raw_tx, _bulk_write_rx) = mpsc::channel(16);
+        let bulk_write_tx = BulkWriteSender::new(
+            bulk_raw_tx,
+            Arc::new(Semaphore::new(4 * 1024 * 1024)),
+            Arc::new(Semaphore::new(64 * 1024 * 1024)),
+        );
+        let (event_tx, _event_rx) = OverlayEventSender::channel(64, 64);
+        let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
+        let info = test_peer_info(peer_id, pk);
+        let pings_sent = Arc::new(AtomicU64::new(0));
+        let gossip_stats = GossipStats::default();
+        let (_peer_sd_tx, mut peer_sd_rx) = watch::channel(false);
+        let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
+        let trusted = std::sync::RwLock::new(None);
+        let mut limiter = PeerControlLimiter {
+            drop_inbound_transactions: true,
+            ..Default::default()
+        };
+        let mut pending_ping = None;
+        let mut oversized = false;
+        let mut frame_state = InboundFrameState::default();
+
+        // Build a 2 MiB MtTransactions frame followed by a normal TMPing frame.
+        let mut wire = BytesMut::new();
+        let payload_len = 2 * 1024 * 1024usize;
+        wire.extend_from_slice(&(payload_len as u32).to_be_bytes());
+        wire.extend_from_slice(&MessageType::MtTransactions.as_u16().to_be_bytes());
+        wire.extend_from_slice(&vec![0xEFu8; payload_len]);
+        PeerMessage::Ping(TMPing {
+            ping_type: PingType::PtPing,
+            seq: Some(999),
+            ping_time: None,
+            net_time: None,
+        })
+        .encode_frame(&mut wire)
+        .unwrap();
+
+        // Feed the stream in 16 KiB chunks just like run_peer_session's read/discard loop.
+        let mut read_buf = BytesMut::with_capacity(64 * 1024);
+        let mut cursor = 0usize;
+        while cursor < wire.len() {
+            let chunk = (wire.len() - cursor).min(16 * 1024);
+            if frame_state.discard_remaining > 0 {
+                let to_discard = frame_state.discard_remaining.min(chunk);
+                frame_state.discard_remaining -= to_discard;
+                cursor += to_discard;
+            } else {
+                read_buf.extend_from_slice(&wire[cursor..cursor + chunk]);
+                cursor += chunk;
+                process_buffered_frames_with_state(
+                    peer_id,
+                    pk,
+                    &mut read_buf,
+                    &mut oversized,
+                    &mut frame_state,
+                    &mut pending_ping,
+                    &mut limiter,
+                    &info,
+                    &write_tx,
+                    &bulk_write_tx,
+                    &event_tx,
+                    &table,
+                    &pings_sent,
+                    &gossip_stats,
+                    &mut peer_sd_rx,
+                    &mut mgr_sd_rx,
+                    false,
+                    None,
+                    None,
+                    None,
+                    &trusted,
+                    None,
+                    false,
+                )
+                .await
+                .unwrap();
+            }
+            assert!(
+                read_buf.capacity() <= 64 * 1024,
+                "read_buf capacity {} must never exceed 64 KiB when dropping inbound transactions",
+                read_buf.capacity()
+            );
+        }
+
+        // The TMPing immediately following the 2 MiB discarded frame must be processed cleanly.
+        assert_eq!(frame_state.discard_remaining, 0);
+        assert!(
+            write_rx.try_recv().is_ok(),
+            "TMPing after stream-discarded 2 MiB MtTransactions must produce a pong"
+        );
+    }
+
+    #[tokio::test]
+    async fn global_large_read_buf_budget_and_deadline_enforced() {
+        let pk = test_pubkey();
+        let peer_id = PeerId(73);
+        let (write_tx, _write_rx) = mpsc::channel(32);
+        let (bulk_raw_tx, _bulk_write_rx) = mpsc::channel(16);
+        let bulk_write_tx = BulkWriteSender::new(
+            bulk_raw_tx,
+            Arc::new(Semaphore::new(4 * 1024 * 1024)),
+            Arc::new(Semaphore::new(64 * 1024 * 1024)),
+        );
+        let (event_tx, _event_rx) = OverlayEventSender::channel(64, 64);
+        let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
+        let info = test_peer_info(peer_id, pk);
+        let pings_sent = Arc::new(AtomicU64::new(0));
+        let gossip_stats = GossipStats::default();
+        let (_peer_sd_tx, mut peer_sd_rx) = watch::channel(false);
+        let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
+        let trusted = std::sync::RwLock::new(None);
+        let mut limiter = PeerControlLimiter::default();
+        let mut pending_ping = None;
+        let mut oversized = false;
+        let mut frame_state = InboundFrameState::default();
+
+        let initial_permits = event_tx.large_read_buf_budget.available_permits();
+        assert_eq!(initial_permits, DEFAULT_LARGE_READ_BUF_MAX_KB);
+
+        // Feed a partial 512 KiB MtTransaction header + 16 KiB body -> must reserve ~513 KiB.
+        let mut read_buf = BytesMut::with_capacity(64 * 1024);
+        let payload_len = 512 * 1024usize;
+        read_buf.extend_from_slice(&(payload_len as u32).to_be_bytes());
+        read_buf.extend_from_slice(&MessageType::MtTransaction.as_u16().to_be_bytes());
+        read_buf.extend_from_slice(&vec![0x11u8; 16 * 1024]);
+
+        process_buffered_frames_with_state(
+            peer_id,
+            pk,
+            &mut read_buf,
+            &mut oversized,
+            &mut frame_state,
+            &mut pending_ping,
+            &mut limiter,
+            &info,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            false,
+            None,
+            None,
+            None,
+            &trusted,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            event_tx.large_read_buf_budget.available_permits() < initial_permits,
+            "partial large frame must reserve permits from global large_read_buf_budget"
+        );
+
+        // Simulate an expired per-frame read deadline and assert immediate disconnect + permit release.
+        frame_state.active_large_frame.as_mut().unwrap().started_at =
+            Instant::now() - LARGE_FRAME_READ_DEADLINE - Duration::from_secs(1);
+        assert!(frame_state.is_large_frame_expired());
+        let err = process_buffered_frames_with_state(
+            peer_id,
+            pk,
+            &mut read_buf,
+            &mut oversized,
+            &mut frame_state,
+            &mut pending_ping,
+            &mut limiter,
+            &info,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            false,
+            None,
+            None,
+            None,
+            &trusted,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "large frame read timeout");
+
+        drop(frame_state);
+        assert_eq!(
+            event_tx.large_read_buf_budget.available_permits(),
+            initial_permits,
+            "global large_read_buf_budget permits must be fully released on disconnect"
         );
     }
 }

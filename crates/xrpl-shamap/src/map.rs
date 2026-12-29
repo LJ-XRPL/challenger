@@ -184,6 +184,11 @@ impl SHAMap {
     /// Inserts a new `(key, data)` leaf into the map, returning
     /// `Err(SHAMapError::DuplicateKey)` if `key` is already present.
     pub fn insert(&mut self, key: [u8; 32], data: Vec<u8>) -> Result<(), SHAMapError> {
+        if data.is_empty() {
+            return Err(SHAMapError::InvalidState(
+                "SHAMap leaf payload cannot be empty",
+            ));
+        }
         self.ensure_mutable()?;
         let leaf = Arc::new(LeafNode::new(self.kind, key, data));
         insert_into_inner(&mut self.root, 0, leaf)
@@ -199,6 +204,11 @@ impl SHAMap {
         entries: Vec<([u8; 32], Vec<u8>)>,
     ) -> Result<(), SHAMapError> {
         self.ensure_mutable()?;
+        if entries.iter().any(|(_, v)| v.is_empty()) {
+            return Err(SHAMapError::InvalidState(
+                "SHAMap leaf payload cannot be empty",
+            ));
+        }
         if entries.len() < 16 {
             let saved = Arc::clone(&self.root);
             for (k, v) in entries {
@@ -258,6 +268,11 @@ impl SHAMap {
                 "insert_tx is only valid on TransactionNoMeta maps",
             ));
         }
+        if data.is_empty() {
+            return Err(SHAMapError::InvalidState(
+                "SHAMap leaf payload cannot be empty",
+            ));
+        }
         self.ensure_mutable()?;
         let key = crate::node::compute_leaf_hash(SHAMapKind::TransactionNoMeta, &[0u8; 32], &data);
         let leaf = Arc::new(LeafNode {
@@ -273,6 +288,11 @@ impl SHAMap {
     /// Updates an existing leaf at `key` with new `data`, returning
     /// `Err(SHAMapError::KeyNotFound)` if `key` is not in the map.
     pub fn update(&mut self, key: [u8; 32], data: Vec<u8>) -> Result<(), SHAMapError> {
+        if data.is_empty() {
+            return Err(SHAMapError::InvalidState(
+                "SHAMap leaf payload cannot be empty",
+            ));
+        }
         self.ensure_mutable()?;
         let _ = update_in_inner(&mut self.root, 0, self.kind, key, data)?;
         Ok(())
@@ -283,6 +303,11 @@ impl SHAMap {
     /// Returns `Ok(true)` if a new key was inserted, or `Ok(false)` if an existing key
     /// was updated.
     pub fn upsert(&mut self, key: [u8; 32], data: Vec<u8>) -> Result<bool, SHAMapError> {
+        if data.is_empty() {
+            return Err(SHAMapError::InvalidState(
+                "SHAMap leaf payload cannot be empty",
+            ));
+        }
         self.ensure_mutable()?;
         let outcome = upsert_in_inner(&mut self.root, 0, self.kind, key, data)?;
         Ok(matches!(outcome, UpsertOutcome::Inserted))
@@ -1144,5 +1169,71 @@ mod tests {
             snap.visit_subtree_leaves(0, &[0u8; 32], &mut |_, _| {}),
             Err(SHAMapError::MissingNode { hash }) if hash == expected
         ));
+    }
+
+    #[test]
+    fn empty_leaf_payload_rejected_across_all_shamap_mutators() {
+        for kind in [
+            SHAMapKind::State,
+            SHAMapKind::TransactionNoMeta,
+            SHAMapKind::TransactionWithMeta,
+        ] {
+            let mut map = SHAMap::new(kind);
+            let existing_key = [0x11u8; 32];
+            map.insert(existing_key, vec![0xAA; 16]).unwrap();
+            let root_before = map.root_hash();
+            let len_before = map.len();
+
+            let phantom_key = [0x22u8; 32];
+            assert!(matches!(
+                map.insert(phantom_key, Vec::new()),
+                Err(SHAMapError::InvalidState(_))
+            ));
+            assert!(matches!(
+                map.update(existing_key, Vec::new()),
+                Err(SHAMapError::InvalidState(_))
+            ));
+            assert!(matches!(
+                map.upsert(phantom_key, Vec::new()),
+                Err(SHAMapError::InvalidState(_))
+            ));
+            assert!(matches!(
+                map.upsert(existing_key, Vec::new()),
+                Err(SHAMapError::InvalidState(_))
+            ));
+
+            // Small batch (< 16) containing an empty payload must fail atomically.
+            let small_batch = vec![([0x33u8; 32], vec![1, 2, 3]), (phantom_key, Vec::new())];
+            assert!(matches!(
+                map.insert_batch_parallel(small_batch),
+                Err(SHAMapError::InvalidState(_))
+            ));
+
+            // Large parallel batch (>= 16) containing an empty payload must fail atomically.
+            let mut large_batch: Vec<([u8; 32], Vec<u8>)> = (0u8..20)
+                .map(|i| {
+                    let mut k = [0x40u8; 32];
+                    k[0] = i;
+                    (k, vec![i.wrapping_add(1); 8])
+                })
+                .collect();
+            large_batch.push((phantom_key, Vec::new()));
+            assert!(matches!(
+                map.insert_batch_parallel(large_batch),
+                Err(SHAMapError::InvalidState(_))
+            ));
+
+            if kind == SHAMapKind::TransactionNoMeta {
+                assert!(matches!(
+                    map.insert_tx(Vec::new()),
+                    Err(SHAMapError::InvalidState(_))
+                ));
+            }
+
+            assert_eq!(map.root_hash(), root_before);
+            assert_eq!(map.len(), len_before);
+            assert_eq!(map.get(&existing_key), Some(&[0xAA; 16][..]));
+            assert_eq!(map.get(&phantom_key), None);
+        }
     }
 }

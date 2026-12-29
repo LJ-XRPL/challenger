@@ -190,6 +190,11 @@ impl SparseSHAMap {
     /// Inserts or replaces a leaf at `key`. All ancestor inner nodes along `key`'s path must
     /// already be expanded (via [`Self::ingest_verified_proof`]).
     pub fn upsert(&mut self, key: [u8; 32], data: Vec<u8>) -> Result<(), SHAMapError> {
+        if data.is_empty() {
+            return Err(SHAMapError::InvalidState(
+                "SHAMap leaf payload cannot be empty",
+            ));
+        }
         let added = upsert_rec(&mut self.root, key, data, 0)?;
         if added {
             self.ingested_leaves += 1;
@@ -735,5 +740,32 @@ mod tests {
         assert_eq!(sparse.root_hash(), full.root_hash());
         assert_eq!(sparse.get(&k1).unwrap(), None);
         assert_eq!(sparse.get(&k2).unwrap(), Some(&b"v2"[..]));
+    }
+
+    #[test]
+    fn sparse_shamap_upsert_rejects_empty_leaf_payload() {
+        for kind in [
+            SHAMapKind::State,
+            SHAMapKind::TransactionNoMeta,
+            SHAMapKind::TransactionWithMeta,
+        ] {
+            let mut sparse = SparseSHAMap::new(kind, [0u8; 32]);
+            let k1 = [0x11u8; 32];
+            sparse.upsert(k1, vec![0xBB; 12]).unwrap();
+            let root_before = sparse.root_hash();
+
+            let k2 = [0x22u8; 32];
+            assert!(matches!(
+                sparse.upsert(k2, Vec::new()),
+                Err(SHAMapError::InvalidState(_))
+            ));
+            assert!(matches!(
+                sparse.upsert(k1, Vec::new()),
+                Err(SHAMapError::InvalidState(_))
+            ));
+            assert_eq!(sparse.root_hash(), root_before);
+            assert_eq!(sparse.get(&k1).unwrap(), Some(&[0xBB; 12][..]));
+            assert_eq!(sparse.get(&k2).unwrap(), None);
+        }
     }
 }

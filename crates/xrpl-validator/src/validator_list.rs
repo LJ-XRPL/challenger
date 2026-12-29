@@ -29,7 +29,12 @@ impl Manifest {
         if raw.len() > MAX_MANIFEST {
             return None;
         }
-        let obj = deserialize_with_options(raw, false).ok()?;
+        let obj = deserialize_with_options(raw, true).ok()?;
+        for (f, _) in obj.iter() {
+            if !f.is_signing && *f != sf::SIGNATURE && *f != sf::MASTER_SIGNATURE {
+                return None;
+            }
+        }
         let master = NodePublicKey::from_slice(obj.get_vl(&sf::PUBLIC_KEY)?).ok()?;
         let sequence = obj.get_u32(&sf::SEQUENCE)?;
         if !accept(master, sequence) {
@@ -897,5 +902,65 @@ mod tests {
         assert!(vl.ingest_peer_manifest(&rev, &[master]));
         assert_eq!(vl.lookup_manifest_raw(&master), Some(rev.as_slice()));
         assert_eq!(vl.lookup_manifest_raw(&eph2), None);
+    }
+
+    #[test]
+    fn ingest_peer_manifest_rejects_non_canonical_and_extra_non_signing_fields() {
+        use xrpl_codec::{deserialize, serialize, sf, STObject};
+
+        let (master, master_sk) = keypair("manifest-canon-master");
+        let (eph, eph_sk) = keypair("manifest-canon-eph");
+        let mut vl = ValidatorList::default();
+
+        let canonical_raw = crate::ops::keys::build_signed_manifest(
+            KeyType::Ed25519,
+            &master,
+            &master_sk,
+            Some((KeyType::Ed25519, &eph, &eph_sk)),
+            5,
+            None,
+        )
+        .unwrap();
+
+        // 1. Reorder two fields (Sequence and PublicKey) so the blob is non-canonical.
+        let mut seq_obj = STObject::new();
+        seq_obj.set_u32(sf::SEQUENCE, 5).unwrap();
+        let seq_bytes = serialize(&seq_obj).unwrap();
+        let mut pk_obj = STObject::new();
+        pk_obj
+            .set_vl(sf::PUBLIC_KEY, master.as_bytes().to_vec())
+            .unwrap();
+        let pk_bytes = serialize(&pk_obj).unwrap();
+        assert!(canonical_raw.starts_with(&seq_bytes));
+        assert!(canonical_raw[seq_bytes.len()..].starts_with(&pk_bytes));
+
+        let mut reordered = Vec::with_capacity(canonical_raw.len());
+        reordered.extend_from_slice(&pk_bytes);
+        reordered.extend_from_slice(&seq_bytes);
+        reordered.extend_from_slice(&canonical_raw[seq_bytes.len() + pk_bytes.len()..]);
+        assert!(
+            !vl.ingest_peer_manifest(&reordered, &[master]),
+            "non-canonical field order manifest must be rejected"
+        );
+        assert_eq!(vl.lookup_manifest_raw(&master), None);
+
+        // 2. Inject an extraneous non-signing field (sf::TXN_SIGNATURE) into the canonical object.
+        let mut extra_obj = deserialize(&canonical_raw).unwrap();
+        extra_obj
+            .set_vl(sf::TXN_SIGNATURE, vec![0xDE, 0xAD, 0xBE, 0xEF])
+            .unwrap();
+        let extra_raw = serialize(&extra_obj).unwrap();
+        assert!(
+            !vl.ingest_peer_manifest(&extra_raw, &[master]),
+            "manifest with extraneous non-signing field must be rejected"
+        );
+        assert_eq!(vl.lookup_manifest_raw(&master), None);
+
+        // 3. The genuine canonical manifest of the same sequence S=5 must still be accepted
+        // and its stored raw bytes must decode under strict xrpl_codec::deserialize.
+        assert!(vl.ingest_peer_manifest(&canonical_raw, &[master]));
+        let stored = vl.lookup_manifest_raw(&master).unwrap();
+        assert_eq!(stored, canonical_raw.as_slice());
+        assert!(deserialize(stored).is_ok());
     }
 }
