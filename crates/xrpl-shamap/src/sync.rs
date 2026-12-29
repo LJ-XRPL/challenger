@@ -113,6 +113,9 @@ impl SHAMapNodeCache {
     /// `self.kind == SHAMapKind::TransactionNoMeta` and the computed leaf hash does not match
     /// `key`.
     pub fn insert_leaf(&mut self, key: [u8; 32], data: Vec<u8>) -> bool {
+        if data.is_empty() {
+            return false;
+        }
         let entry_bytes = data.len();
         if entry_bytes > self.max_bytes {
             return false;
@@ -1162,5 +1165,20 @@ mod fat_tests {
         cache.set_max_entries(2);
         assert!(cache.len() <= 2);
         assert!(cache.total_bytes() <= max_bytes);
+    }
+
+    #[test]
+    fn node_cache_insert_leaf_rejects_empty_payload() {
+        for kind in [
+            SHAMapKind::State,
+            SHAMapKind::TransactionNoMeta,
+            SHAMapKind::TransactionWithMeta,
+        ] {
+            let mut cache = SHAMapNodeCache::with_max_bytes(kind, 64, 64 * 1024);
+            let key = crate::node::compute_leaf_hash(kind, &[0x11u8; 32], &[]);
+            assert!(!cache.insert_leaf(key, Vec::new()));
+            assert!(cache.is_empty());
+            assert_eq!(cache.total_bytes(), 0);
+        }
     }
 }

@@ -33,7 +33,7 @@ pub const fn max_payload_len(msg_type: MessageType) -> usize {
             4 * 1024
         }
         MessageType::MtHaveShortTxs | MessageType::MtValidation => 8 * 1024,
-        MessageType::MtTransactions => 16 * 1024 * 1024,
+        MessageType::MtTransactions => 2 * 1024 * 1024,
         MessageType::MtLedgerData => 8 * 1024 * 1024,
         MessageType::MtGetObjects | MessageType::MtReplayDeltaResponse => 4 * 1024 * 1024,
         MessageType::MtManifests
@@ -479,7 +479,7 @@ mod tests {
         assert_eq!(max_payload_len(MessageType::MtTransaction), 1024 * 1024);
         assert_eq!(
             max_payload_len(MessageType::MtTransactions),
-            16 * 1024 * 1024
+            2 * 1024 * 1024
         );
         assert_eq!(max_payload_len(MessageType::MtLedgerData), 8 * 1024 * 1024);
         assert_eq!(max_payload_len(MessageType::MtGetObjects), 4 * 1024 * 1024);

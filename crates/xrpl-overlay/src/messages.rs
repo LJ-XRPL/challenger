@@ -8,9 +8,8 @@ use std::collections::HashSet;
 use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use xrpl_codec::{
-    deserialize as codec_deserialize, deserialize_with_options, proposal_signing_bytes,
-    proposal_signing_digest, serialize_for_signing, verify_validation_signature, write_vl,
-    STObject,
+    deserialize as codec_deserialize, proposal_signing_bytes, proposal_signing_digest,
+    serialize_for_signing, verify_validation_signature, write_vl, STObject,
 };
 use xrpl_crypto::{
     keys::normalize_ecdsa_der, sha512_half, sha512_half_prefixed, Hash256, HashPrefix, KeyType,
@@ -710,9 +709,9 @@ impl TMTransaction {
         ))
     }
 
-    /// Decodes `raw_transaction` into an [`STObject`].
+    /// Decodes `raw_transaction` into an [`STObject`], enforcing canonical field order.
     pub fn decode_stobject(&self) -> Result<STObject, OverlayError> {
-        Ok(deserialize_with_options(&self.raw_transaction, false)?)
+        Ok(codec_deserialize(&self.raw_transaction)?)
     }
 }
 
@@ -3113,5 +3112,92 @@ mod repeated_cap_tests {
                 .contains("failed to decompress zstd"),
             "expected zstd window_log_max rejection, got: {big_win_err}"
         );
+    }
+
+    #[test]
+    fn tm_transaction_decode_stobject_rejects_non_canonical_field_order() {
+        use xrpl_codec::{
+            deserialize_with_options, serialize, sf, sign_transaction, transaction_id, STAmount,
+            STObject, TransactionType,
+        };
+        use xrpl_crypto::{AccountId, KeyType, SecretKey};
+
+        let sk = SecretKey::from_bytes([0x42u8; 32]);
+        let pk = sk.derive_public_key(KeyType::Ed25519).unwrap();
+        let src = AccountId::from_public_key(pk.as_bytes());
+        let dst = AccountId([0x11u8; 20]);
+
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(12).unwrap()).unwrap();
+        tx.set_amount(sf::AMOUNT, STAmount::xrp(1_000_000).unwrap())
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, src).unwrap();
+        tx.set_account(sf::DESTINATION, dst).unwrap();
+        sign_transaction(&mut tx, &pk, &sk).unwrap();
+        let canonical_bytes = serialize(&tx).unwrap();
+        let canonical_id = transaction_id(&tx).unwrap();
+
+        let canonical_tm = TMTransaction {
+            raw_transaction: canonical_bytes.clone(),
+            status: TransactionStatus::TsNew,
+            receive_timestamp: None,
+            deferred: None,
+        };
+        assert_eq!(canonical_tm.transaction_id(), canonical_id);
+        assert!(canonical_tm.decode_stobject().is_ok());
+
+        // Construct a non-canonical copy by swapping TransactionType (UInt16, field 2 -> 3 bytes: 0x12 0x00 0x00)
+        // and Sequence (UInt32, field 4 -> 5 bytes: 0x24 0x00 0x00 0x00 0x01) at the front of the wire blob.
+        let mut tt_obj = STObject::new();
+        tt_obj
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+            .unwrap();
+        let tt_bytes = serialize(&tt_obj).unwrap();
+        let mut seq_obj = STObject::new();
+        seq_obj.set_u32(sf::SEQUENCE, 1).unwrap();
+        let seq_bytes = serialize(&seq_obj).unwrap();
+        assert!(canonical_bytes.starts_with(&tt_bytes));
+        assert!(canonical_bytes[tt_bytes.len()..].starts_with(&seq_bytes));
+
+        let mut reordered = Vec::with_capacity(canonical_bytes.len());
+        reordered.extend_from_slice(&seq_bytes);
+        reordered.extend_from_slice(&tt_bytes);
+        reordered.extend_from_slice(&canonical_bytes[tt_bytes.len() + seq_bytes.len()..]);
+
+        // Lenient deserialize accepts the reordered bytes, proving only field order changed.
+        assert!(deserialize_with_options(&reordered, false).is_ok());
+
+        let malleable_tm = TMTransaction {
+            raw_transaction: reordered,
+            status: TransactionStatus::TsNew,
+            receive_timestamp: None,
+            deferred: None,
+        };
+        assert_ne!(malleable_tm.transaction_id(), canonical_id);
+        assert!(
+            malleable_tm.decode_stobject().is_err(),
+            "TMTransaction::decode_stobject must reject non-canonical field order"
+        );
+
+        // Also verify inside a TMTransactions batch of >= 4 items.
+        let batch = TMTransactions {
+            transactions: vec![
+                malleable_tm.clone(),
+                canonical_tm.clone(),
+                canonical_tm.clone(),
+                canonical_tm.clone(),
+            ],
+        };
+        let mut wire = BytesMut::new();
+        batch.encode_frame_zstd(false, &mut wire).unwrap();
+        let (_, payload) = crate::framing::try_decode_frame(&mut wire)
+            .unwrap()
+            .unwrap();
+        let (decoded_batch, _) = TMTransactions::decode_proto_with_options(&payload, true).unwrap();
+        assert!(decoded_batch.transactions[0].decode_stobject().is_err());
+        assert!(decoded_batch.transactions[1].decode_stobject().is_ok());
     }
 }
