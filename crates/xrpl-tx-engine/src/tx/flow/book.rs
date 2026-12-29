@@ -314,6 +314,8 @@ impl AmmOffer {
 pub(super) struct AmmLiquidity {
     amm_account: AccountId,
     trading_fee: u16,
+    neural_fee: bool,
+    neural_computed: bool,
     fix_amm_v1_1: bool,
     pub(super) book_in: Issue,
     pub(super) book_out: Issue,
@@ -332,15 +334,32 @@ impl AmmLiquidity {
     ) -> Result<Self, TxEngineError> {
         let initial_balances = Self::fetch_balances_for(view, &amm_account, &book_in, &book_out)?;
         let fix_amm_v1_1 = view.rules().enabled(&feature_ids::FIX_AM_MV1_1);
+        let neural_fee = trading_fee == crate::neural_vec::NEURAL_FEE_SENTINEL
+            && crate::neural_vec::is_enabled();
         Ok(Self {
             amm_account,
             trading_fee,
+            neural_fee,
+            neural_computed: false,
             fix_amm_v1_1,
             book_in,
             book_out,
             initial_balances,
             amm_ctx,
         })
+    }
+
+    pub(super) fn maybe_compute_neural_fee(&mut self, view: &dyn ReadView, out: STAmount) {
+        if self.neural_fee && !self.neural_computed {
+            self.trading_fee = crate::neural_vec::compute_neural_trading_fee(
+                view,
+                &self.amm_account,
+                self.book_in,
+                self.book_out,
+                Some(out),
+            );
+            self.neural_computed = true;
+        }
     }
 
     fn fetch_balances_for(
@@ -1676,6 +1695,9 @@ impl BookStep {
         self.cache_in = None;
         self.cache_out = None;
         self.fatal_ter = None;
+        if let Some(ref mut amm) = self.amm_liquidity {
+            amm.maybe_compute_neural_fee(sb, out);
+        }
         let zero_in = STAmount::zero_for_issue(self.book_in);
         let zero_out = STAmount::zero_for_issue(self.book_out);
         let is_mpt_out = matches!(self.book_out, Issue::Mpt { .. });

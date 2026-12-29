@@ -1195,6 +1195,14 @@ async fn dispatch_parsed_json_rpc_into(
         );
         return false;
     }
+    if method == "neural_amm_stats" {
+        let mut stats = xrpl_tx_engine::neural_vec::snapshot_json();
+        if let Some(obj) = stats.as_object_mut() {
+            obj.insert("status".into(), Value::String("success".into()));
+        }
+        write_env(out, &json!({ "result": stats }));
+        return false;
+    }
     if let Some(raw_res) = handle.call_rpc_raw(&method, &params, out) {
         return match raw_res {
             Ok(()) => false,
@@ -1249,7 +1257,15 @@ async fn process_json_rpc_into(
                     let _ = serde_json::to_writer(&mut *out, &env);
                     return false;
                 }
-                if let Some(raw_res) = handle.call_rpc_raw(method, &params, out) {
+                if method == "neural_amm_stats" {
+                let mut stats = xrpl_tx_engine::neural_vec::snapshot_json();
+                if let Some(obj) = stats.as_object_mut() {
+                    obj.insert("status".into(), Value::String("success".into()));
+                }
+                let _ = serde_json::to_writer(&mut *out, &json!({ "result": stats }));
+                return false;
+            }
+            if let Some(raw_res) = handle.call_rpc_raw(method, &params, out) {
                     return match raw_res {
                         Ok(()) => false,
                         Err(err) => {

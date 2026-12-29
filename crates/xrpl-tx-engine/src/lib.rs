@@ -11,6 +11,7 @@ pub mod helpers;
 pub mod invariants;
 pub mod keylet;
 pub mod metadata;
+pub mod neural_vec;
 pub mod ter;
 pub mod transactor;
 pub mod tx;
