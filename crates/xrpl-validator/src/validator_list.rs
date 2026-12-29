@@ -132,16 +132,38 @@ impl ValidatorList {
         }
     }
 
-    pub(crate) fn ingest(&mut self, body: &[u8], now: u32) -> Result<(), &'static str> {
+    #[cfg(test)]
+    pub(crate) fn ingest(&mut self, body: &[u8], now: u32) -> Result<bool, &'static str> {
+        self.ingest_inner(body, now).map(|(applied, _)| applied)
+    }
+
+    /// Ingests a signed validator-list JSON envelope and, ONLY when a verified new list
+    /// was actually applied, returns a filtered `TMValidatorListCollection` containing only
+    /// cryptographically verified non-expired blobs from the active publisher manifest.
+    pub(crate) fn ingest_verified_collection(
+        &mut self,
+        body: &[u8],
+        now: u32,
+    ) -> Result<Option<xrpl_overlay::TMValidatorListCollection>, &'static str> {
+        self.ingest_inner(body, now)
+            .map(|(applied, coll)| applied.then_some(coll).flatten())
+    }
+
+    fn ingest_inner(
+        &mut self,
+        body: &[u8],
+        now: u32,
+    ) -> Result<(bool, Option<xrpl_overlay::TMValidatorListCollection>), &'static str> {
         let env: Envelope = serde_json::from_slice(body).map_err(|_| "invalid publisher JSON")?;
         let global = Manifest::from_base64(&env.manifest).ok_or("invalid publisher manifest")?;
         if Some(global.master) != self.pinned {
             return Err("publisher master key is not configured");
         }
         if global.signing.is_none() {
+            let changed = self.publisher != Some(global);
             self.publisher = Some(global);
             self.listed.clear();
-            return Ok(());
+            return Ok((changed, None));
         }
         if self.publisher.is_some_and(|m| {
             m.sequence > global.sequence || (m.sequence == global.sequence && m != global)
@@ -167,9 +189,10 @@ impl ValidatorList {
         };
         let multi = blobs.len() > 1;
         let mut best: Option<(List, Manifest)> = None;
+        let mut verified_blobs: Vec<(Manifest, xrpl_overlay::ValidatorBlobInfo)> = Vec::new();
         for entry in blobs {
-            let manifest = match entry.manifest {
-                Some(raw) => match Manifest::from_base64(&raw) {
+            let manifest = match entry.manifest.as_deref() {
+                Some(raw) => match Manifest::from_base64(raw) {
                     Some(m) => m,
                     None if multi => continue,
                     None => return Err("invalid local publisher manifest"),
@@ -183,9 +206,10 @@ impl ValidatorList {
                 return Err("local manifest has a different publisher master key");
             }
             if manifest.signing.is_none() {
+                let changed = self.publisher != Some(manifest);
                 self.publisher = Some(manifest);
                 self.listed.clear();
-                return Ok(());
+                return Ok((changed, None));
             }
             if manifest.sequence < min_pub_seq
                 || self.publisher.is_some_and(|m| {
@@ -208,7 +232,7 @@ impl ValidatorList {
                 }
                 return Err("invalid list blob");
             };
-            let Ok(sig) = hex::decode(entry.signature) else {
+            let Ok(sig) = hex::decode(&entry.signature) else {
                 if multi {
                     continue;
                 }
@@ -232,6 +256,16 @@ impl ValidatorList {
                 }
                 return Err("invalid list JSON");
             };
+            if now < list.expiration {
+                verified_blobs.push((
+                    manifest,
+                    xrpl_overlay::ValidatorBlobInfo {
+                        manifest: entry.manifest.map(String::into_bytes),
+                        blob: entry.blob.into_bytes(),
+                        signature: entry.signature.into_bytes(),
+                    },
+                ));
+            }
             if list.effective <= now
                 && now < list.expiration
                 && self.sequence.is_none_or(|seq| list.sequence > seq)
@@ -243,12 +277,12 @@ impl ValidatorList {
             }
         }
         let Some((list, manifest)) = best else {
-            return Ok(());
+            return Ok((false, None));
         };
         // Reject a list signed by a publisher manifest that was superseded by a later
         // higher-sequence manifest in the same v2 envelope.
         if self.publisher.is_some_and(|p| p != manifest) {
-            return Ok(());
+            return Ok((false, None));
         }
         let mut listed = HashSet::new();
         let mut manifests = Vec::new();
@@ -274,7 +308,17 @@ impl ValidatorList {
         for (manifest, raw_bytes) in manifests {
             self.apply_manifest(manifest, &raw_bytes);
         }
-        Ok(())
+        let filtered_blobs: Vec<xrpl_overlay::ValidatorBlobInfo> = verified_blobs
+            .into_iter()
+            .filter_map(|(m, info)| (m == manifest).then_some(info))
+            .collect();
+        let collection =
+            (!filtered_blobs.is_empty()).then(|| xrpl_overlay::TMValidatorListCollection {
+                version: 2,
+                manifest: env.manifest.into_bytes(),
+                blobs: filtered_blobs,
+            });
+        Ok((true, collection))
     }
 
     fn apply_manifest(&mut self, manifest: Manifest, raw: &[u8]) -> bool {
@@ -962,5 +1006,83 @@ mod tests {
         let stored = vl.lookup_manifest_raw(&master).unwrap();
         assert_eq!(stored, canonical_raw.as_slice());
         assert!(deserialize(stored).is_ok());
+    }
+
+    #[test]
+    fn stale_and_invalid_multi_blob_envelopes_report_not_applied_and_filter_junk() {
+        let (pub_master, pub_master_sec) = keypair("vl-relay-poison-master");
+        let (pub_eph, pub_eph_sec) = keypair("vl-relay-poison-eph");
+        let (val_1, _) = keypair("vl-relay-poison-val-1");
+
+        let manifest_bytes = crate::ops::keys::build_signed_manifest(
+            KeyType::Ed25519,
+            &pub_master,
+            &pub_master_sec,
+            Some((KeyType::Ed25519, &pub_eph, &pub_eph_sec)),
+            1,
+            None,
+        )
+        .unwrap();
+        let mnf_b64 = xrpl_overlay::encode_base64(&manifest_bytes);
+
+        let list_raw = serde_json::to_vec(&serde_json::json!({
+            "sequence": 10,
+            "effective": 1_000,
+            "expiration": 2_000,
+            "validators": [{
+                "validation_public_key": hex::encode_upper(val_1.as_bytes()),
+            }]
+        }))
+        .unwrap();
+        let list_sig = pub_eph_sec.sign(KeyType::Ed25519, &list_raw).unwrap();
+        let valid_blob_b64 = xrpl_overlay::encode_base64(&list_raw);
+        let valid_sig_hex = hex::encode_upper(list_sig.as_bytes());
+
+        let mut vl = ValidatorList::new(Some(pub_master));
+
+        // 1) Multi-blob envelope containing only invalid/junk blobs returns Ok(false) and
+        //    Ok(None) from ingest_verified_collection (must never be cached or relayed).
+        let junk_only_env = serde_json::to_vec(&serde_json::json!({
+            "version": 2,
+            "manifest": mnf_b64,
+            "blobs_v2": [
+                { "blob": "bm90LWpzb24=", "signature": "00".repeat(64) },
+                { "blob": valid_blob_b64, "signature": "ff".repeat(64) },
+            ]
+        }))
+        .unwrap();
+        assert_eq!(vl.ingest(&junk_only_env, 1_500), Ok(false));
+        assert_eq!(
+            vl.ingest_verified_collection(&junk_only_env, 1_500),
+            Ok(None)
+        );
+        assert!(vl.listed.is_empty());
+
+        // 2) Multi-blob envelope with 1 valid new blob + 1 junk blob applies the valid blob
+        //    and returns a filtered collection containing ONLY the verified blob.
+        let mixed_env = serde_json::to_vec(&serde_json::json!({
+            "version": 2,
+            "manifest": mnf_b64,
+            "blobs_v2": [
+                { "blob": "bm90LWpzb24=", "signature": "00".repeat(64) },
+                { "blob": valid_blob_b64, "signature": valid_sig_hex },
+            ]
+        }))
+        .unwrap();
+        let verified = vl
+            .ingest_verified_collection(&mixed_env, 1_500)
+            .unwrap()
+            .expect("valid new list must return verified collection");
+        assert_eq!(
+            verified.blobs.len(),
+            1,
+            "junk blob must be stripped from relayed TMValidatorListCollection"
+        );
+        assert_eq!(verified.blobs[0].blob, valid_blob_b64.as_bytes());
+        assert_eq!(vl.sequence, Some(10));
+
+        // 3) Replaying the same (now stale) envelope returns Ok(false) / Ok(None).
+        assert_eq!(vl.ingest(&mixed_env, 1_500), Ok(false));
+        assert_eq!(vl.ingest_verified_collection(&mixed_env, 1_500), Ok(None));
     }
 }

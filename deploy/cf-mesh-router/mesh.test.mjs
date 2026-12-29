@@ -1084,4 +1084,3 @@ test('WebSocket handshake timeout is disarmed on 101 and aborts hung handshakes 
   assert.equal(calls2[1].signal.aborted, false)
 })
 
-

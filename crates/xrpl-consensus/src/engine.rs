@@ -1847,9 +1847,6 @@ impl ConsensusEngine {
         } else {
             self.prev_ledger_id
         };
-        let prev_history = self
-            .validation_tracker
-            .build_history(&self.prev_ledger.hash256());
         let preferred = raw_preferred.filter(|&(seq, hash)| {
             if self.conflicts_with_validated(hash, seq) {
                 return false;
@@ -1857,8 +1854,9 @@ impl ConsensusEngine {
             if self.config.parms.is_subsecond() && seq < self.prev_ledger.ledger_seq {
                 // Only ignore lower-sequence targets that are known ancestors on our own
                 // chain; never suppress a diverging fork branch selected by LedgerTrie.
-                let is_known_ancestor = prev_history
-                    .as_ref()
+                let is_known_ancestor = self
+                    .validation_tracker
+                    .build_history(&self.prev_ledger.hash256())
                     .is_some_and(|h| h.ancestor_at(seq) == hash);
                 if is_known_ancestor {
                     return false;

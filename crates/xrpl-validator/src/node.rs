@@ -1563,6 +1563,7 @@ const MAX_VL_COLLECTION_BYTES: usize = 1024 * 1024;
 
 /// Converts a verified publisher VL JSON envelope (v1 or v2) into a P2P
 /// `TMValidatorListCollection` frame for relaying to internal/shielded peers.
+#[cfg(test)]
 fn vl_json_to_collection(body: &[u8]) -> Option<xrpl_overlay::TMValidatorListCollection> {
     if body.len() > MAX_VL_COLLECTION_BYTES {
         return None;
@@ -1982,17 +1983,21 @@ impl NodeRuntime {
                     self.record_handler_elapsed("fetch", started);
                 }
                 Some(body) = list_rx.recv() => {
-                    if let Err(error) = self.validator_list.ingest(&body, self.now_s()) {
-                        warn!(error, "validator-list response ignored");
-                    } else if let Some(collection) = vl_json_to_collection(&body) {
-                        if self.last_vl_collection.as_ref() != Some(&collection) {
-                            self.last_vl_collection = Some(collection.clone());
-                            let sent = self
-                                .overlay
-                                .broadcast(&PeerMessage::ValidatorListCollection(collection))
-                                .await;
-                            self.inc_tx("mtVALIDATOR_LIST_COLLECTION", sent as u64);
+                    match self.validator_list.ingest_verified_collection(&body, self.now_s()) {
+                        Err(error) => {
+                            warn!(error, "validator-list response ignored");
                         }
+                        Ok(Some(collection)) => {
+                            if self.last_vl_collection.as_ref() != Some(&collection) {
+                                self.last_vl_collection = Some(collection.clone());
+                                let sent = self
+                                    .overlay
+                                    .broadcast(&PeerMessage::ValidatorListCollection(collection))
+                                    .await;
+                                self.inc_tx("mtVALIDATOR_LIST_COLLECTION", sent as u64);
+                            }
+                        }
+                        Ok(None) => {}
                     }
                     self.refresh_validator_list();
                 }
@@ -2725,13 +2730,17 @@ impl NodeRuntime {
             PeerMessage::ValidatorListCollection(collection) => {
                 if self.cfg.validator_list.is_some() {
                     if let Some(body) = vl_collection_to_json(&collection) {
-                        match self.validator_list.ingest(&body, self.now_s()) {
-                            Ok(()) => {
-                                if self.last_vl_collection.as_ref() != Some(&collection) {
-                                    self.last_vl_collection = Some(collection);
+                        match self
+                            .validator_list
+                            .ingest_verified_collection(&body, self.now_s())
+                        {
+                            Ok(Some(verified_collection)) => {
+                                if self.last_vl_collection.as_ref() != Some(&verified_collection) {
+                                    self.last_vl_collection = Some(verified_collection);
                                 }
                                 self.refresh_validator_list();
                             }
+                            Ok(None) => {}
                             Err(error) => {
                                 debug!(peer_id = %peer_id, error, "peer TMValidatorListCollection ignored");
                             }
@@ -9999,6 +10008,37 @@ mod tests {
         assert!(
             keys.iter().any(|(m, _)| *m == val_master_pk),
             "TMValidatorListCollection from hub peer must populate UNL without HTTPS egress"
+        );
+        let cached_before = rt.last_vl_collection.clone();
+        assert!(cached_before.is_some());
+
+        // Sending a stale/invalid multi-blob envelope from a peer must NOT overwrite
+        // `last_vl_collection` with junk blobs.
+        let poisoned = xrpl_overlay::TMValidatorListCollection {
+            version: 2,
+            manifest: mnf_b64.into_bytes(),
+            blobs: vec![
+                xrpl_overlay::ValidatorBlobInfo {
+                    manifest: None,
+                    blob: b"bm90LWpzb24=".to_vec(),
+                    signature: b"00".repeat(64),
+                },
+                xrpl_overlay::ValidatorBlobInfo {
+                    manifest: None,
+                    blob: xrpl_overlay::encode_base64(&blob_raw).into_bytes(),
+                    signature: b"ff".repeat(64),
+                },
+            ],
+        };
+        rt.handle_overlay_event(OverlayEvent::Message {
+            peer_id: PeerId(43),
+            public_key: val_master_pk,
+            message: PeerMessage::ValidatorListCollection(poisoned),
+        })
+        .await;
+        assert_eq!(
+            rt.last_vl_collection, cached_before,
+            "stale/invalid multi-blob TMValidatorListCollection must not poison cached relay VL"
         );
 
         rt.overlay.shutdown().await;

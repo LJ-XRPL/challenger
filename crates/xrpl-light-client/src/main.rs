@@ -1236,10 +1236,6 @@ fn prefilter_and_verify_manifests(
         if raw.is_empty() || raw.len() > MAX_MANIFEST_BYTES {
             continue;
         }
-        let digest = xrpl_crypto::sha512_half(&raw);
-        if !guard.mark_seen_if_new(digest) {
-            continue;
-        }
         let Ok(obj) = xrpl_codec::deserialize_with_options(&raw, true) else {
             continue;
         };
@@ -1257,7 +1253,12 @@ fn prefilter_and_verify_manifests(
         };
         let is_publisher = pinned_publisher.is_some_and(|p| p == master.as_bytes());
         if !is_publisher && !trusted_keys.contains(master.as_bytes().as_slice()) {
-            // Non-UNL, non-publisher manifest: skip BEFORE signature verification.
+            // Non-UNL, non-publisher manifest: skip BEFORE dedup recording and signature
+            // verification so a validator entering the UNL later is not suppressed.
+            continue;
+        }
+        let digest = xrpl_crypto::sha512_half(&raw);
+        if !guard.mark_seen_if_new(digest) {
             continue;
         }
         let Some(sequence) = obj.get_u32(&sf::SEQUENCE) else {
@@ -5493,5 +5494,36 @@ mod tests {
             sig_checks_ok, 3,
             "expected 2 sigs for UNL manifest + 1 sig for publisher revocation (duplicate skipped)"
         );
+
+        // 3) A validator whose manifest was seen BEFORE entering the UNL must still be
+        //    accepted and verified once it is later added to `trusted_keys`.
+        let (future_unl_manifest, future_unl_pub) = make_signed_manifest("future-unl-validator", 1);
+        let peer2 = PeerId(8);
+        let (before_verified, before_sigs) = prefilter_and_verify_manifests(
+            peer2,
+            now,
+            &mut guard,
+            &trusted,
+            Some(&pub_key),
+            vec![future_unl_manifest.clone()],
+        );
+        assert!(before_verified.is_empty());
+        assert_eq!(before_sigs, 0);
+
+        trusted.insert(future_unl_pub.to_vec());
+        let (after_verified, after_sigs) = prefilter_and_verify_manifests(
+            peer2,
+            now,
+            &mut guard,
+            &trusted,
+            Some(&pub_key),
+            vec![future_unl_manifest],
+        );
+        assert_eq!(
+            after_verified.len(),
+            1,
+            "manifest seen prior to UNL inclusion must not be suppressed by dedup cache"
+        );
+        assert_eq!(after_sigs, 2);
     }
 }

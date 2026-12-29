@@ -563,8 +563,28 @@ pub(crate) fn nft_history_from_store(
         }));
     }
 
+    let marker = if let Some(m) = params.get("marker").filter(|v| !v.is_null()) {
+        let seq = m
+            .get("ledger")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| (start..=end).contains(n));
+        let index = m
+            .get("seq")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok());
+        Some(
+            seq.zip(index)
+                .ok_or_else(|| RpcError::invalid_params("invalid nft_history marker"))?,
+        )
+    } else {
+        None
+    };
+
     let needle = nft_id.as_bytes();
     let mut txs = Vec::new();
+    let mut next_marker: Option<(u32, u32)> = None;
+    let mut hit_limit = false;
     let mut scan_permit: Option<TxStoreScanPermit> = None;
     let mut matching_seqs: Vec<u32> = seq_to_hash
         .keys()
@@ -576,8 +596,11 @@ pub(crate) fn nft_history_from_store(
         matching_seqs.reverse();
     }
     for seq in matching_seqs {
-        if txs.len() >= limit {
+        if hit_limit {
             break;
+        }
+        if marker.is_some_and(|(m_seq, _)| if forward { seq < m_seq } else { seq > m_seq }) {
+            continue;
         }
         let Some(&ledger_hash) = seq_to_hash.get(&seq) else {
             continue;
@@ -657,8 +680,21 @@ pub(crate) fn nft_history_from_store(
         }
         matching.sort_by_key(|row| if forward { row.0 } else { !row.0 });
 
-        for (_, tx_hash, tx_bytes, meta_bytes, tx_obj, meta) in matching {
+        for (idx, tx_hash, tx_bytes, meta_bytes, tx_obj, meta) in matching {
+            if let Some((m_ledger, m_index)) = marker {
+                if seq == m_ledger
+                    && if forward {
+                        idx < m_index
+                    } else {
+                        idx > m_index
+                    }
+                {
+                    continue;
+                }
+            }
             if txs.len() >= limit {
+                next_marker = Some((seq, idx));
+                hit_limit = true;
                 break;
             }
             let entry = if binary {
@@ -733,7 +769,7 @@ pub(crate) fn nft_history_from_store(
         }
     }
 
-    Ok(json!({
+    let mut result = json!({
         "status": "success",
         "nft_id": nft_id.to_string(),
         "ledger_index_min": start,
@@ -741,7 +777,11 @@ pub(crate) fn nft_history_from_store(
         "limit": limit,
         "transactions": txs,
         "validated": true,
-    }))
+    });
+    if let Some((m_ledger, m_seq)) = next_marker {
+        result["marker"] = json!({"ledger": m_ledger, "seq": m_seq});
+    }
+    Ok(result)
 }
 
 fn book_change_currency_key(amt: &STAmount) -> Option<String> {
@@ -3281,5 +3321,121 @@ mod recent_tx_cache_budget_tests {
         let ok = book_changes_from_store_with_gate(&store, &cache, hash, true, &gate)
             .expect("releasing one permit must allow warm-cache book_changes");
         assert!(ok.is_some());
+    }
+
+    #[test]
+    fn nft_history_paginates_multiple_txs_in_same_ledger_without_skips() {
+        let store = xrpl_nodestore::MemoryNodeStore::new();
+        let cache = RecentTxCache::default();
+        let nft_id = Hash256([0xABu8; 32]);
+
+        let make_nft_tx_entry = |tx_index: u32, tag: u8| -> ([u8; 32], Vec<u8>) {
+            let mut tx = STObject::new();
+            tx.set_u16(sf::TRANSACTION_TYPE, 26).unwrap(); // NFTokenBurn
+            tx.set_account(sf::ACCOUNT, AccountId::from_bytes([tag; 20]))
+                .unwrap();
+            tx.set_u32(sf::SEQUENCE, tx_index + 1).unwrap();
+            tx.set_h256(sf::NFTOKEN_ID, nft_id).unwrap();
+            let tx_bytes = xrpl_codec::serialize(&tx).unwrap();
+
+            let mut meta = STObject::new();
+            meta.set_u8(sf::TRANSACTION_RESULT, 0).unwrap();
+            meta.set_u32(sf::TRANSACTION_INDEX, tx_index).unwrap();
+            meta.set_array(sf::AFFECTED_NODES, xrpl_codec::STArray::new())
+                .unwrap();
+            let meta_bytes = xrpl_codec::serialize(&meta).unwrap();
+
+            let mut leaf = Vec::new();
+            xrpl_codec::write_vl(&tx_bytes, &mut leaf).unwrap();
+            xrpl_codec::write_vl(&meta_bytes, &mut leaf).unwrap();
+            ([tag; 32], leaf)
+        };
+
+        // Ledger 100: 3 NFT txs at indices 0, 2, 5.
+        let l100_hash = Hash256([0x10u8; 32]);
+        let mut l100_map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        for (idx, tag) in [(0u32, 0x01u8), (2, 0x02), (5, 0x03)] {
+            let (k, v) = make_nft_tx_entry(idx, tag);
+            l100_map.put(k, v).unwrap();
+        }
+        cache
+            .insert_if_recent_validated(
+                l100_hash,
+                LedgerHeader {
+                    ledger_seq: 100,
+                    hash: l100_hash.0,
+                    validated: true,
+                    ..LedgerHeader::default()
+                },
+                l100_map,
+            )
+            .unwrap();
+
+        // Ledger 101: 2 NFT txs at indices 1, 4.
+        let l101_hash = Hash256([0x11u8; 32]);
+        let mut l101_map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        for (idx, tag) in [(1u32, 0x04u8), (4, 0x05)] {
+            let (k, v) = make_nft_tx_entry(idx, tag);
+            l101_map.put(k, v).unwrap();
+        }
+        cache
+            .insert_if_recent_validated(
+                l101_hash,
+                LedgerHeader {
+                    ledger_seq: 101,
+                    hash: l101_hash.0,
+                    validated: true,
+                    ..LedgerHeader::default()
+                },
+                l101_map,
+            )
+            .unwrap();
+
+        let recent_validated = vec![(100, l100_hash), (101, l101_hash)];
+
+        // Test both reverse (default) and forward pagination with limit=2 (splits mid-ledger)
+        // and limit=1 (every single tx requires a continuation marker).
+        for (forward, expected_tags) in [
+            (false, vec![0x05u8, 0x04, 0x03, 0x02, 0x01]),
+            (true, vec![0x01u8, 0x02, 0x03, 0x04, 0x05]),
+        ] {
+            for page_limit in [1usize, 2] {
+                let mut collected = Vec::new();
+                let mut marker: Option<Value> = None;
+                let mut pages = 0usize;
+                loop {
+                    let mut req = json!({
+                        "nft_id": nft_id.to_string(),
+                        "ledger_index_min": 100,
+                        "ledger_index_max": 101,
+                        "limit": page_limit,
+                        "forward": forward,
+                        "api_version": 2,
+                    });
+                    if let Some(m) = marker.take() {
+                        req["marker"] = m;
+                    }
+                    let resp =
+                        nft_history_from_store(&store, &cache, &recent_validated, &req).unwrap();
+                    let txs = resp["transactions"].as_array().unwrap();
+                    assert!(txs.len() <= page_limit);
+                    for entry in txs {
+                        let hash_hex = entry["hash"].as_str().unwrap();
+                        let tag = u8::from_str_radix(&hash_hex[..2], 16).unwrap();
+                        collected.push(tag);
+                    }
+                    pages += 1;
+                    marker = resp.get("marker").cloned();
+                    if marker.is_none() {
+                        break;
+                    }
+                    assert!(pages < 10, "pagination loop must terminate");
+                }
+                assert_eq!(
+                    collected, expected_tags,
+                    "multi-page nft_history (forward={forward}, limit={page_limit}) must return every tx without skips or duplicates"
+                );
+            }
+        }
     }
 }

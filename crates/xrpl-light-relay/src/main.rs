@@ -1556,6 +1556,8 @@ impl RateLimitMap {
 const PROOF_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 const WS_GLOBAL_OUTBOUND_MAX_BYTES: usize = 128 * 1024 * 1024;
 const WS_GLOBAL_STREAM_MAX_BYTES: usize = 64 * 1024 * 1024;
+const WS_CONN_STREAM_MAX_BYTES: usize = 1024 * 1024;
+const WS_STREAM_SEM_WAIT: Duration = Duration::from_millis(250);
 const WS_CONN_OUTBOUND_MAX_BYTES: usize = 16 * 1024 * 1024;
 const WS_STREAM_CHUNK_MAX_ITEMS: usize = 32;
 const WS_STREAM_CHUNK_MAX_BYTES: usize = 256 * 1024;
@@ -2485,7 +2487,12 @@ impl AppState {
             .fetch_max(u64::from(seq), Ordering::Relaxed);
         let is_new = {
             let mut guard = self.recent_headers.write().await;
-            if guard.iter().any(|(h, _, _)| *h == hash) {
+            if guard.iter().any(|(h, _, _)| *h == hash)
+                || (guard.len() >= RECENT_HEADERS_CAPACITY
+                    && guard
+                        .front()
+                        .is_some_and(|(_, front_seq, _)| seq < *front_seq))
+            {
                 false
             } else {
                 // Keep `recent_headers` sorted in ascending `ledger_seq` order so out-of-order
@@ -3931,6 +3938,45 @@ fn try_acquire_ws_outbound_budget(
     Some((conn_p, global_p))
 }
 
+enum WsStreamBudgetOutcome {
+    Acquired(
+        tokio::sync::OwnedSemaphorePermit,
+        tokio::sync::OwnedSemaphorePermit,
+    ),
+    ConnCapExceeded,
+    GlobalBusy,
+}
+
+async fn acquire_ws_stream_budget(
+    conn_sem: &Arc<Semaphore>,
+    global_sem: &Arc<Semaphore>,
+    bytes: usize,
+) -> WsStreamBudgetOutcome {
+    if bytes > WS_CONN_STREAM_MAX_BYTES {
+        return WsStreamBudgetOutcome::ConnCapExceeded;
+    }
+    let Ok(permits) = u32::try_from(bytes.max(1)) else {
+        return WsStreamBudgetOutcome::ConnCapExceeded;
+    };
+    let Ok(Ok(conn_p)) = tokio::time::timeout(
+        WS_STREAM_SEM_WAIT,
+        Arc::clone(conn_sem).acquire_many_owned(permits),
+    )
+    .await
+    else {
+        return WsStreamBudgetOutcome::ConnCapExceeded;
+    };
+    let Ok(Ok(global_p)) = tokio::time::timeout(
+        WS_STREAM_SEM_WAIT,
+        Arc::clone(global_sem).acquire_many_owned(permits),
+    )
+    .await
+    else {
+        return WsStreamBudgetOutcome::GlobalBusy;
+    };
+    WsStreamBudgetOutcome::Acquired(conn_p, global_p)
+}
+
 fn ws_slowdown_reply(id: &serde_json::Value, msg: &str) -> QueuedWsReply {
     QueuedWsReply {
         payload: serde_json::json!({
@@ -4187,6 +4233,7 @@ async fn handle_ws_client(
     } else {
         WS_CONN_OUTBOUND_MAX_BYTES
     }));
+    let conn_stream_bytes = Arc::new(Semaphore::new(WS_CONN_STREAM_MAX_BYTES));
     let conn_inflight = Arc::new(Semaphore::new(if is_allowlisted {
         1024
     } else if is_tester {
@@ -4428,17 +4475,32 @@ async fn handle_ws_client(
                                     || chunk_bytes.saturating_add(pre.len())
                                         > WS_STREAM_CHUNK_MAX_BYTES)
                             {
-                                let permits = u32::try_from(chunk_bytes.max(1)).unwrap_or(u32::MAX);
-                                let Ok(_stream_guard) = Arc::clone(&state.ws_stream_byte_sem)
-                                    .try_acquire_many_owned(permits)
-                                else {
-                                    state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
-                                    stream_failed = true;
-                                    break;
-                                };
-                                if !ws_send_stream_chunk_timeout(&state, &mut ws_tx, &chunk).await {
-                                    stream_failed = true;
-                                    break;
+                                match acquire_ws_stream_budget(
+                                    &conn_stream_bytes,
+                                    &state.ws_stream_byte_sem,
+                                    chunk_bytes,
+                                )
+                                .await
+                                {
+                                    WsStreamBudgetOutcome::Acquired(_conn_guard, _global_guard) => {
+                                        if !ws_send_stream_chunk_timeout(&state, &mut ws_tx, &chunk)
+                                            .await
+                                        {
+                                            stream_failed = true;
+                                            break;
+                                        }
+                                    }
+                                    WsStreamBudgetOutcome::ConnCapExceeded => {
+                                        state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
+                                        stream_failed = true;
+                                        break;
+                                    }
+                                    WsStreamBudgetOutcome::GlobalBusy => {
+                                        state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
+                                        chunk.clear();
+                                        chunk_bytes = 0;
+                                        break;
+                                    }
                                 }
                                 chunk.clear();
                                 chunk_bytes = 0;
@@ -4450,15 +4512,27 @@ async fn handle_ws_client(
                             break;
                         }
                         if !chunk.is_empty() {
-                            let permits = u32::try_from(chunk_bytes.max(1)).unwrap_or(u32::MAX);
-                            let Ok(_stream_guard) = Arc::clone(&state.ws_stream_byte_sem)
-                                .try_acquire_many_owned(permits)
-                            else {
-                                state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
-                                break;
-                            };
-                            if !ws_send_stream_chunk_timeout(&state, &mut ws_tx, &chunk).await {
-                                break;
+                            match acquire_ws_stream_budget(
+                                &conn_stream_bytes,
+                                &state.ws_stream_byte_sem,
+                                chunk_bytes,
+                            )
+                            .await
+                            {
+                                WsStreamBudgetOutcome::Acquired(_conn_guard, _global_guard) => {
+                                    if !ws_send_stream_chunk_timeout(&state, &mut ws_tx, &chunk)
+                                        .await
+                                    {
+                                        break;
+                                    }
+                                }
+                                WsStreamBudgetOutcome::ConnCapExceeded => {
+                                    state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
+                                    break;
+                                }
+                                WsStreamBudgetOutcome::GlobalBusy => {
+                                    state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
+                                }
                             }
                         }
                     }
@@ -4573,6 +4647,7 @@ async fn handle_ws_client(
                                 let st = Arc::clone(&state);
                                 let reply_tx = direct_tx.clone();
                                 let conn_bytes_sem = Arc::clone(&conn_outbound_bytes);
+                                let req_id = id.clone();
                                 tokio::spawn(async move {
                                     let _conn_permit = conn_permit;
                                     let res = handle_proof_request(&st, ip, id, ledger_hash, key, map_type).await;
@@ -4588,6 +4663,15 @@ async fn handle_ws_client(
                                                     _conn_bytes: Some(cb),
                                                     _global_bytes: Some(gb),
                                                 })
+                                                .await;
+                                        } else {
+                                            st.rate_limited_requests
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            let _ = reply_tx
+                                                .send(ws_slowdown_reply(
+                                                    &serde_json::Value::String(req_id),
+                                                    "outbound reply buffer full; read responses faster",
+                                                ))
                                                 .await;
                                         }
                                     }
@@ -7198,6 +7282,26 @@ mod tests {
             hit.is_some(),
             "try_sync_ws_cheap_cache must hit when tip_seq == 101"
         );
+
+        // Fill recent_headers to capacity (seq 200..232); a stale header older than front (199)
+        // must be ignored rather than repeatedly treated as new.
+        for s in 200u32..(200 + RECENT_HEADERS_CAPACITY as u32) {
+            let (h, f) = make_hdr_frame(s, (s & 0xFF) as u8);
+            state.record_quorum_header(h, s, f).await;
+        }
+        let front_before = state
+            .recent_headers
+            .read()
+            .await
+            .front()
+            .map(|(_, s, _)| *s);
+        assert_eq!(front_before, Some(200));
+        let (h_stale, f_stale) = make_hdr_frame(199, 0xEE);
+        state.record_quorum_header(h_stale, 199, f_stale).await;
+        let guard = state.recent_headers.read().await;
+        assert_eq!(guard.len(), RECENT_HEADERS_CAPACITY);
+        assert_eq!(guard.front().map(|(_, s, _)| *s), Some(200));
+        assert!(!guard.iter().any(|(h, _, _)| *h == h_stale));
     }
 
     #[test]

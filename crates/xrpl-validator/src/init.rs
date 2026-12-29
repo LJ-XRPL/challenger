@@ -1070,8 +1070,16 @@ mod tests {
             fs::read_to_string(repo_root.join(".github/workflows/release-validator.yml"))
                 .expect("read release-validator.yml");
         assert!(
+            workflow.contains("FROM --platform=$BUILDPLATFORM alpine:3.21 AS prep"),
+            "GHCR Dockerfile must prepare /data in a native $BUILDPLATFORM stage (no QEMU for arm64)"
+        );
+        assert!(
             workflow.contains("install -d -o 65532 -g 65532 -m 0750 /data"),
             "GHCR Dockerfile must create /data owned by 65532:65532"
+        );
+        assert!(
+            workflow.contains("COPY --from=prep --chown=65532:65532 /data /data"),
+            "GHCR Dockerfile must copy prepared /data into the target-arch stage"
         );
         assert!(
             workflow.contains("WORKDIR /data"),
@@ -1086,8 +1094,8 @@ mod tests {
             "GHCR Dockerfile CMD must not enable opt-in --telemetry by default"
         );
         assert!(
-            workflow.contains(r#"CMD ["--conf", "/data/xrpld.cfg", "--standalone", "--fg"]"#),
-            "GHCR Dockerfile CMD must match hardened root Dockerfile default"
+            workflow.contains(r#"CMD ["--net"]"#),
+            "GHCR Dockerfile CMD must default to networked mode without --telemetry"
         );
 
         let script = fs::read_to_string(repo_root.join("scripts/deploy-regional-relay.sh"))

@@ -1698,6 +1698,27 @@ fn extract_account_tx_hash(entry: &serde_json::Value) -> Option<&str> {
         })
 }
 
+fn extract_history_entry_cursor(entry: &serde_json::Value) -> Option<(u32, Option<u32>)> {
+    let ledger = entry
+        .get("ledger_index")
+        .or_else(|| entry.get("tx").and_then(|t| t.get("ledger_index")))
+        .or_else(|| entry.get("tx_json").and_then(|t| t.get("ledger_index")))
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok())?;
+    let tx_seq = entry
+        .get("meta")
+        .and_then(|m| m.get("TransactionIndex"))
+        .or_else(|| {
+            entry
+                .get("tx")
+                .and_then(|t| t.get("meta"))
+                .and_then(|m| m.get("TransactionIndex"))
+        })
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok());
+    Some((ledger, tx_seq))
+}
+
 fn allowed_cache_param_keys(cmd: &str) -> Option<&'static [&'static str]> {
     match cmd {
         "account_info" => Some(&[
@@ -4123,15 +4144,52 @@ async fn proxy_rippled_rpc_execute(
                                             continue;
                                         }
                                         if hub_len >= p.limit && hm > effective_min {
+                                            // Never jump directly to `hm - 1` when a hub omits
+                                            // `marker` on a full page: doing so would skip
+                                            // remaining NFT transactions in `[hm, last_ledger]`.
+                                            // Synthesize a reverse cursor right before the last
+                                            // returned `(ledger, seq)`, only transitioning to
+                                            // Lakehouse at `hm - 1` once the hub has genuinely
+                                            // exhausted its range (`last_ledger <= hm` and
+                                            // `last_seq == 0`). If `last_ledger > hm` without
+                                            // `TransactionIndex`, fail closed so another hub can
+                                            // be tried; if cursor metadata is completely absent
+                                            // (e.g. binary mode), return the hub response as-is
+                                            // without synthesizing a skipping `hm - 1` marker.
+                                            let cursor = hub_txs
+                                                .and_then(|arr| arr.last())
+                                                .and_then(extract_history_entry_cursor);
+                                            let next_marker = match cursor {
+                                                Some((last_ledger, Some(0)))
+                                                    if last_ledger > hm =>
+                                                {
+                                                    Some((last_ledger - 1, u32::MAX))
+                                                }
+                                                Some((_, Some(0))) => {
+                                                    Some((hm.saturating_sub(1), u32::MAX))
+                                                }
+                                                Some((last_ledger, Some(seq))) => {
+                                                    Some((last_ledger, seq - 1))
+                                                }
+                                                Some((last_ledger, None)) if last_ledger > hm => {
+                                                    last_err = format!(
+                                                        "hub returned full nft_history page without marker or TransactionIndex at ledger {last_ledger} above ledger_index_min {hm}"
+                                                    );
+                                                    continue;
+                                                }
+                                                Some((_, None)) | None => None,
+                                            };
                                             let mut marked = result.clone();
-                                            if let Some(obj) = marked.as_object_mut() {
-                                                obj.insert(
-                                                    "marker".to_owned(),
-                                                    serde_json::json!({
-                                                        "ledger": hm.saturating_sub(1),
-                                                        "seq": u32::MAX,
-                                                    }),
-                                                );
+                                            if let Some((m_ledger, m_seq)) = next_marker {
+                                                if let Some(obj) = marked.as_object_mut() {
+                                                    obj.insert(
+                                                        "marker".to_owned(),
+                                                        serde_json::json!({
+                                                            "ledger": m_ledger,
+                                                            "seq": m_seq,
+                                                        }),
+                                                    );
+                                                }
                                             }
                                             return (
                                                 serde_json::json!({
@@ -8129,9 +8187,44 @@ mod tests {
     async fn nft_history_full_hub_page_without_marker_emits_continuation_marker() {
         use axum::{routing::post, Json, Router};
 
+        // Multi-page hub with 3 NFT transactions across [94_999_000, 95_000_500] that omits
+        // `marker` on full pages. The relay must paginate through all 3 without skipping
+        // `[hm, last_ledger]` and only transition to Lakehouse (`94_998_999`) once the hub's
+        // range is genuinely exhausted at `(94_999_000, 0)`.
         let hub_app = Router::new().route(
             "/",
-            post(|| async {
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let p0 = body.pointer("/params/0").cloned().unwrap_or_default();
+                let marker = p0.get("marker").and_then(|m| {
+                    let l = m.get("ledger")?.as_u64()? as u32;
+                    let s = m.get("seq")?.as_u64()? as u32;
+                    Some((l, s))
+                });
+                let all_txs: &[(u32, u32, &str)] = &[
+                    (95_000_200, 5, "33"),
+                    (95_000_200, 2, "44"),
+                    (94_999_000, 0, "55"),
+                ];
+                let page: Vec<serde_json::Value> = all_txs
+                    .iter()
+                    .filter(|(l, s, _)| match marker {
+                        None => true,
+                        Some((ml, ms)) => *l < ml || (*l == ml && *s <= ms),
+                    })
+                    .take(1)
+                    .map(|(l, s, h)| {
+                        serde_json::json!({
+                            "tx": {
+                                "hash": h.repeat(32),
+                                "ledger_index": l,
+                            },
+                            "meta": {
+                                "TransactionIndex": s,
+                            },
+                            "validated": true,
+                        })
+                    })
+                    .collect();
                 Json(serde_json::json!({
                     "result": {
                         "status": "success",
@@ -8139,9 +8232,7 @@ mod tests {
                         "nft_id": "0008000000000000000000000000000000000000000000000000000000000001",
                         "ledger_index_min": 94_999_000,
                         "ledger_index_max": 95_000_500,
-                        "transactions": [
-                            { "tx": { "hash": "33".repeat(32) }, "validated": true }
-                        ]
+                        "transactions": page,
                     }
                 }))
             }),
@@ -8156,22 +8247,29 @@ mod tests {
         let state = make_test_rpc_state(vec![format!("http://{addr}")], Some(lh), None).await;
         seed_quorum_tip(&state, 95_000_500).await;
 
-        let req = serde_json::json!({
+        let nft_id = "0008000000000000000000000000000000000000000000000000000000000001";
+        let req1 = serde_json::json!({
             "command": "nft_history",
-            "nft_id": "0008000000000000000000000000000000000000000000000000000000000001",
+            "nft_id": nft_id,
             "limit": 1,
         });
-        let (res, _) = proxy_rippled_rpc(&state, "nft_history", &req, &serde_json::json!(1)).await;
-        assert_eq!(res.get("status").and_then(|v| v.as_str()), Some("success"));
+        let (res1, _) =
+            proxy_rippled_rpc(&state, "nft_history", &req1, &serde_json::json!(1)).await;
+        assert_eq!(res1.get("status").and_then(|v| v.as_str()), Some("success"));
         assert_eq!(
-            res.pointer("/result/marker"),
-            Some(&serde_json::json!({ "ledger": 94_998_999u32, "seq": u32::MAX })),
-            "full nft_history hub page without marker must emit continuation marker: {res}"
+            res1.pointer("/result/transactions/0/tx/hash")
+                .and_then(|v| v.as_str()),
+            Some("33".repeat(32).as_str())
+        );
+        assert_eq!(
+            res1.pointer("/result/marker"),
+            Some(&serde_json::json!({ "ledger": 95_000_200u32, "seq": 4u32 })),
+            "must resume at last returned (ledger, seq - 1) instead of skipping to hub_min - 1: {res1}"
         );
         // Must not cache a markerless truncated page.
         if let Some(key) = hub_read_cache_key(
             "nft_history",
-            &sanitize_forwarded_rpc_params(&req),
+            &sanitize_forwarded_rpc_params(&req1),
             95_000_500,
         ) {
             assert!(state
@@ -8181,7 +8279,86 @@ mod tests {
                 .get_fresh(&key, 95_000_500)
                 .is_none());
         }
+
+        // Page 2: resumes inside ledger 95_000_200 and gets tx at seq 2 without skipping.
+        let req2 = serde_json::json!({
+            "command": "nft_history",
+            "nft_id": nft_id,
+            "limit": 1,
+            "marker": res1.pointer("/result/marker").unwrap().clone(),
+        });
+        let (res2, _) =
+            proxy_rippled_rpc(&state, "nft_history", &req2, &serde_json::json!(2)).await;
+        assert_eq!(res2.get("status").and_then(|v| v.as_str()), Some("success"));
+        assert_eq!(
+            res2.pointer("/result/transactions/0/tx/hash")
+                .and_then(|v| v.as_str()),
+            Some("44".repeat(32).as_str())
+        );
+        assert_eq!(
+            res2.pointer("/result/marker"),
+            Some(&serde_json::json!({ "ledger": 95_000_200u32, "seq": 1u32 })),
+            "page 2 must continue inside [hm, last_ledger]: {res2}"
+        );
+
+        // Page 3: hits (94_999_000, 0), genuinely exhausting hub range -> transitions to Lakehouse.
+        let req3 = serde_json::json!({
+            "command": "nft_history",
+            "nft_id": nft_id,
+            "limit": 1,
+            "marker": res2.pointer("/result/marker").unwrap().clone(),
+        });
+        let (res3, _) =
+            proxy_rippled_rpc(&state, "nft_history", &req3, &serde_json::json!(3)).await;
+        assert_eq!(res3.get("status").and_then(|v| v.as_str()), Some("success"));
+        assert_eq!(
+            res3.pointer("/result/transactions/0/tx/hash")
+                .and_then(|v| v.as_str()),
+            Some("55".repeat(32).as_str())
+        );
+        assert_eq!(
+            res3.pointer("/result/marker"),
+            Some(&serde_json::json!({ "ledger": 94_998_999u32, "seq": u32::MAX })),
+            "only once hub range is exhausted at (hm, 0) may relay transition to hm - 1: {res3}"
+        );
         srv.abort();
+
+        // Fail-closed case: full hub page without marker where `last_ledger > hm` and
+        // `TransactionIndex` is missing must NOT synthesize `hm - 1` (which would skip
+        // `[hm, last_ledger]`).
+        let opaque_app = Router::new().route(
+            "/",
+            post(|| async {
+                Json(serde_json::json!({
+                    "result": {
+                        "status": "success",
+                        "validated": true,
+                        "nft_id": "0008000000000000000000000000000000000000000000000000000000000001",
+                        "ledger_index_min": 94_999_000,
+                        "ledger_index_max": 95_000_500,
+                        "transactions": [
+                            { "tx": { "hash": "66".repeat(32), "ledger_index": 95_000_100 }, "validated": true }
+                        ]
+                    }
+                }))
+            }),
+        );
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let s2 = tokio::spawn(async move {
+            let _ = axum::serve(l2, opaque_app).await;
+        });
+        let lh2 = lakehouse::LakehouseReader::new_for_test(90_000_000);
+        let st2 = make_test_rpc_state(vec![format!("http://{a2}")], Some(lh2), None).await;
+        seed_quorum_tip(&st2, 95_000_500).await;
+        let (res_opaque, _) =
+            proxy_rippled_rpc(&st2, "nft_history", &req1, &serde_json::json!(4)).await;
+        assert_ne!(
+            res_opaque.get("status").and_then(|v| v.as_str()),
+            Some("success"),
+            "must fail closed when full hub page lacks both marker and cursor metadata: {res_opaque}"
+        );
+        s2.abort();
     }
 
     #[tokio::test]

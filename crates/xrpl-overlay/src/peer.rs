@@ -318,6 +318,8 @@ pub(crate) struct OverlayEventSender {
     per_peer_bulk_max_slots: usize,
     large_read_buf_budget: Arc<Semaphore>,
     large_read_buf_max_kb: u32,
+    large_read_buf_inbound_budget: Arc<Semaphore>,
+    large_read_buf_per_inbound_peer_max_kb: u32,
     peer_budgets: Arc<StdMutex<HashMap<PeerId, PeerLaneBudgets>>>,
 }
 
@@ -397,6 +399,13 @@ impl OverlayEventSender {
                 large_read_buf_budget: Arc::new(Semaphore::new(DEFAULT_LARGE_READ_BUF_MAX_KB)),
                 large_read_buf_max_kb: u32::try_from(DEFAULT_LARGE_READ_BUF_MAX_KB)
                     .unwrap_or(u32::MAX),
+                large_read_buf_inbound_budget: Arc::new(Semaphore::new(
+                    DEFAULT_LARGE_READ_BUF_INBOUND_MAX_KB,
+                )),
+                large_read_buf_per_inbound_peer_max_kb: u32::try_from(
+                    DEFAULT_LARGE_READ_BUF_PER_INBOUND_PEER_MAX_KB,
+                )
+                .unwrap_or(u32::MAX),
                 peer_budgets: Arc::new(StdMutex::new(HashMap::new())),
             },
             OverlayEventReceiver {
@@ -422,44 +431,38 @@ impl OverlayEventSender {
             .remove(&peer_id);
     }
 
-    async fn acquire_large_read_buf_permit(
+    fn try_acquire_large_read_buf_permit(
         &self,
         total_bytes: usize,
-        peer_shutdown_rx: &mut watch::Receiver<bool>,
-        manager_shutdown_rx: &mut watch::Receiver<bool>,
-    ) -> Result<OwnedSemaphorePermit, String> {
-        let cost_kb = total_bytes
-            .div_ceil(1024)
-            .max(1)
-            .min(self.large_read_buf_max_kb as usize) as u32;
-        if let Ok(permit) = Arc::clone(&self.large_read_buf_budget).try_acquire_many_owned(cost_kb)
-        {
-            return Ok(permit);
-        }
-        let deadline = tokio::time::sleep(LARGE_FRAME_READ_DEADLINE);
-        tokio::pin!(deadline);
-        loop {
-            if *peer_shutdown_rx.borrow() || *manager_shutdown_rx.borrow() {
-                return Err("local shutdown".to_owned());
+        direction: PeerDirection,
+    ) -> Option<LargeReadBufPermit> {
+        let raw_cost_kb = total_bytes.div_ceil(1024).max(1);
+        match direction {
+            PeerDirection::Inbound => {
+                if raw_cost_kb > self.large_read_buf_per_inbound_peer_max_kb as usize {
+                    return None;
+                }
+                let cost_kb = raw_cost_kb as u32;
+                let inbound = Arc::clone(&self.large_read_buf_inbound_budget)
+                    .try_acquire_many_owned(cost_kb)
+                    .ok()?;
+                let global = Arc::clone(&self.large_read_buf_budget)
+                    .try_acquire_many_owned(cost_kb)
+                    .ok()?;
+                Some(LargeReadBufPermit {
+                    _global: global,
+                    _inbound: Some(inbound),
+                })
             }
-            tokio::select! {
-                biased;
-                changed = peer_shutdown_rx.changed() => {
-                    if changed.is_err() || *peer_shutdown_rx.borrow() {
-                        return Err("local shutdown".to_owned());
-                    }
-                }
-                changed = manager_shutdown_rx.changed() => {
-                    if changed.is_err() || *manager_shutdown_rx.borrow() {
-                        return Err("local shutdown".to_owned());
-                    }
-                }
-                _ = &mut deadline => {
-                    return Err("large frame read buffer budget timeout".to_owned());
-                }
-                res = Arc::clone(&self.large_read_buf_budget).acquire_many_owned(cost_kb) => {
-                    return res.map_err(|_| "local shutdown".to_owned());
-                }
+            PeerDirection::Outbound => {
+                let cost_kb = raw_cost_kb.min(self.large_read_buf_max_kb as usize) as u32;
+                let global = Arc::clone(&self.large_read_buf_budget)
+                    .try_acquire_many_owned(cost_kb)
+                    .ok()?;
+                Some(LargeReadBufPermit {
+                    _global: global,
+                    _inbound: None,
+                })
             }
         }
     }
@@ -3546,7 +3549,8 @@ async fn run_peer_session<S>(
     let mut frame_state = InboundFrameState::default();
     let mut discard_scratch = [0u8; 16 * 1024];
     let mut last_ping_sent: Option<Instant> = None;
-    let tick_period = compute_tick_period(ping_interval, ping_timeout);
+    let tick_period =
+        compute_tick_period(ping_interval, ping_timeout).min(LARGE_FRAME_IDLE_DEADLINE / 2);
     let mut ticker = tokio::time::interval(tick_period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Consume the immediate first tick so we wait one interval before the first ping.
@@ -4092,32 +4096,49 @@ const READ_BUF_SHRINK_CAP_THRESHOLD: usize = 256 * 1024;
 const READ_BUF_BASE_CAP: usize = 64 * 1024;
 /// Shared global budget (in KiB) for in-flight large (>64 KiB) per-peer read buffers (32 MiB).
 const DEFAULT_LARGE_READ_BUF_MAX_KB: usize = 32 * 1024;
-/// Per-frame read deadline for in-flight large (>64 KiB) frames so slow-loris peers cannot
-/// pin global read-buffer budget indefinitely.
+/// Maximum portion (in KiB) of the global large read-buffer budget available to inbound peers
+/// (16 MiB), keeping at least 16 MiB reserved for outbound/trusted peers.
+const DEFAULT_LARGE_READ_BUF_INBOUND_MAX_KB: usize = 16 * 1024;
+/// Maximum in-flight large read-buffer reservation (in KiB) for any single inbound peer (8 MiB).
+const DEFAULT_LARGE_READ_BUF_PER_INBOUND_PEER_MAX_KB: usize = 8 * 1024;
+/// Total per-frame completion deadline for in-flight large (>64 KiB) frames so slow-loris peers
+/// cannot pin global read-buffer budget indefinitely.
 const LARGE_FRAME_READ_DEADLINE: Duration = Duration::from_secs(15);
+/// Per-frame body progress/idle stall deadline for in-flight large (>64 KiB) frames so a peer
+/// that sends only a header and stalls with zero body bytes is timed out within 2 seconds.
+const LARGE_FRAME_IDLE_DEADLINE: Duration = Duration::from_secs(2);
+
+#[derive(Debug)]
+struct LargeReadBufPermit {
+    _global: OwnedSemaphorePermit,
+    _inbound: Option<OwnedSemaphorePermit>,
+}
 
 #[derive(Debug)]
 struct ActiveLargeFrame {
     total_len: usize,
     started_at: Instant,
-    _budget_permit: OwnedSemaphorePermit,
+    last_progress_at: Instant,
+    last_buffered_len: usize,
+    _budget_permit: LargeReadBufPermit,
 }
 
 #[derive(Debug, Default)]
 struct InboundFrameState {
-    /// Remaining wire bytes to stream-discard into a fixed scratch buffer for a dropped or
-    /// rate-limited frame so `read_buf` never grows to hold rejected payloads.
+    /// Remaining wire bytes to stream-discard into a fixed scratch buffer for a dropped,
+    /// rate-limited, or budget-saturated frame so `read_buf` never grows to hold rejected payloads.
     discard_remaining: usize,
     /// Pre-validated large (>64 KiB) frame currently accumulating in `read_buf`, holding a
-    /// shared global read-buffer budget permit and a per-frame completion deadline.
+    /// shared global read-buffer budget permit and completion/idle deadlines.
     active_large_frame: Option<ActiveLargeFrame>,
 }
 
 impl InboundFrameState {
     fn is_large_frame_expired(&self) -> bool {
-        self.active_large_frame
-            .as_ref()
-            .is_some_and(|f| f.started_at.elapsed() >= LARGE_FRAME_READ_DEADLINE)
+        self.active_large_frame.as_ref().is_some_and(|f| {
+            f.started_at.elapsed() >= LARGE_FRAME_READ_DEADLINE
+                || f.last_progress_at.elapsed() >= LARGE_FRAME_IDLE_DEADLINE
+        })
     }
 }
 
@@ -4264,9 +4285,15 @@ async fn process_buffered_frames_with_state(
             .ok_or_else(|| "frame error: payload too large".to_owned())?;
         let effective_payload_len = header.uncompressed_len.unwrap_or(header.payload_len);
 
-        let already_allowed = if let Some(active) = frame_state.active_large_frame.as_ref() {
+        let already_allowed = if let Some(active) = frame_state.active_large_frame.as_mut() {
+            if read_buf.len() > active.last_buffered_len {
+                active.last_buffered_len = read_buf.len();
+                active.last_progress_at = Instant::now();
+            }
             if read_buf.len() < active.total_len {
-                if active.started_at.elapsed() >= LARGE_FRAME_READ_DEADLINE {
+                if active.started_at.elapsed() >= LARGE_FRAME_READ_DEADLINE
+                    || active.last_progress_at.elapsed() >= LARGE_FRAME_IDLE_DEADLINE
+                {
                     return Err("large frame read timeout".to_owned());
                 }
                 maybe_shrink_read_buf(read_buf, read_buf_oversized);
@@ -4300,12 +4327,29 @@ async fn process_buffered_frames_with_state(
                         maybe_shrink_read_buf(read_buf, read_buf_oversized);
                         return Ok(());
                     }
-                    let permit = event_tx
-                        .acquire_large_read_buf_permit(total_len, shutdown_rx, manager_shutdown_rx)
-                        .await?;
+                    let direction = info.read().map_or(PeerDirection::Inbound, |g| g.direction);
+                    let Some(permit) =
+                        event_tx.try_acquire_large_read_buf_permit(total_len, direction)
+                    else {
+                        tracing::trace!(
+                            %peer_id,
+                            msg_type = header.message_type.name(),
+                            wire_bytes = total_len,
+                            ?direction,
+                            "large read buffer budget saturated; stream-discarding oversized frame"
+                        );
+                        let avail = read_buf.len();
+                        read_buf.advance(avail);
+                        frame_state.discard_remaining = total_len - avail;
+                        maybe_shrink_read_buf(read_buf, read_buf_oversized);
+                        return Ok(());
+                    };
+                    let now = Instant::now();
                     frame_state.active_large_frame = Some(ActiveLargeFrame {
                         total_len,
-                        started_at: Instant::now(),
+                        started_at: now,
+                        last_progress_at: now,
+                        last_buffered_len: read_buf.len(),
                         _budget_permit: permit,
                     });
                 }
@@ -9835,9 +9879,14 @@ mod tests {
             "partial large frame must reserve permits from global large_read_buf_budget"
         );
 
-        // Simulate an expired per-frame read deadline and assert immediate disconnect + permit release.
-        frame_state.active_large_frame.as_mut().unwrap().started_at =
-            Instant::now() - LARGE_FRAME_READ_DEADLINE - Duration::from_secs(1);
+        // Simulate an expired idle stall deadline (2s with zero body progress) and assert
+        // immediate disconnect + permit release without waiting for the full 15s cap.
+        frame_state
+            .active_large_frame
+            .as_mut()
+            .unwrap()
+            .last_progress_at =
+            Instant::now() - LARGE_FRAME_IDLE_DEADLINE - Duration::from_millis(100);
         assert!(frame_state.is_large_frame_expired());
         let err = process_buffered_frames_with_state(
             peer_id,
@@ -9873,6 +9922,203 @@ mod tests {
             event_tx.large_read_buf_budget.available_permits(),
             initial_permits,
             "global large_read_buf_budget permits must be fully released on disconnect"
+        );
+        assert_eq!(
+            event_tx.large_read_buf_inbound_budget.available_permits(),
+            DEFAULT_LARGE_READ_BUF_INBOUND_MAX_KB,
+            "inbound large_read_buf_inbound_budget permits must be fully released on disconnect"
+        );
+    }
+
+    #[tokio::test]
+    async fn inbound_large_read_buf_saturation_discards_without_exhausting_outbound() {
+        let pk = test_pubkey();
+        let (write_tx, _write_rx) = mpsc::channel(32);
+        let (bulk_raw_tx, _bulk_write_rx) = mpsc::channel(16);
+        let bulk_write_tx = BulkWriteSender::new(
+            bulk_raw_tx,
+            Arc::new(Semaphore::new(4 * 1024 * 1024)),
+            Arc::new(Semaphore::new(64 * 1024 * 1024)),
+        );
+        let (event_tx, _event_rx) = OverlayEventSender::channel(64, 64);
+        let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
+        let pings_sent = Arc::new(AtomicU64::new(0));
+        let gossip_stats = GossipStats::default();
+        let (_peer_sd_tx, mut peer_sd_rx) = watch::channel(false);
+        let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
+        let trusted = std::sync::RwLock::new(None);
+        let mut pending_ping = None;
+
+        // 1) A single inbound peer attempting to reserve >8 MiB (e.g. 9 MiB) is rejected
+        //    non-blockingly without consuming any budget, while an outbound peer can reserve it.
+        assert!(
+            event_tx
+                .try_acquire_large_read_buf_permit(9 * 1024 * 1024, PeerDirection::Inbound)
+                .is_none(),
+            "single inbound peer must be capped to 8 MiB"
+        );
+        assert_eq!(
+            event_tx.large_read_buf_inbound_budget.available_permits(),
+            DEFAULT_LARGE_READ_BUF_INBOUND_MAX_KB
+        );
+        {
+            let out_big = event_tx
+                .try_acquire_large_read_buf_permit(9 * 1024 * 1024, PeerDirection::Outbound);
+            assert!(
+                out_big.is_some(),
+                "outbound peer must not be subject to the 8 MiB inbound cap"
+            );
+        }
+
+        // 2) Two inbound peers each reserving 8 MiB saturate the 16 MiB inbound cap while
+        //    leaving 16 MiB reserved for outbound peers.
+        let mut held_states = Vec::new();
+        for idx in 0..2u64 {
+            let pid = PeerId(81 + idx);
+            let pinfo = test_peer_info(pid, pk);
+            let mut limiter = PeerControlLimiter::default();
+            let mut fstate = InboundFrameState::default();
+            let mut ov = false;
+            let mut buf = BytesMut::new();
+            let eight_mib_minus_hdr = 8 * 1024 * 1024 - 6;
+            buf.extend_from_slice(&(eight_mib_minus_hdr as u32).to_be_bytes());
+            buf.extend_from_slice(&MessageType::MtLedgerData.as_u16().to_be_bytes());
+            buf.extend_from_slice(&[0xBBu8; 64]);
+            process_buffered_frames_with_state(
+                pid,
+                pk,
+                &mut buf,
+                &mut ov,
+                &mut fstate,
+                &mut pending_ping,
+                &mut limiter,
+                &pinfo,
+                &write_tx,
+                &bulk_write_tx,
+                &event_tx,
+                &table,
+                &pings_sent,
+                &gossip_stats,
+                &mut peer_sd_rx,
+                &mut mgr_sd_rx,
+                false,
+                None,
+                None,
+                None,
+                &trusted,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(fstate.active_large_frame.is_some());
+            held_states.push(fstate);
+        }
+        assert_eq!(
+            event_tx.large_read_buf_inbound_budget.available_permits(),
+            0,
+            "two 8 MiB inbound peers must saturate the 16 MiB inbound cap"
+        );
+        assert_eq!(
+            event_tx.large_read_buf_budget.available_permits(),
+            DEFAULT_LARGE_READ_BUF_MAX_KB - DEFAULT_LARGE_READ_BUF_INBOUND_MAX_KB,
+            "16 MiB of global budget must remain reserved for outbound peers"
+        );
+
+        // 3) A third inbound peer arriving while inbound budget is saturated must stream-discard
+        //    non-blockingly and NOT disconnect.
+        let p3_info = test_peer_info(PeerId(83), pk);
+        let mut p3_limiter = PeerControlLimiter::default();
+        let mut p3_state = InboundFrameState::default();
+        let mut p3_ov = false;
+        let mut p3_buf = BytesMut::new();
+        let payload_len = 256 * 1024usize;
+        p3_buf.extend_from_slice(&(payload_len as u32).to_be_bytes());
+        p3_buf.extend_from_slice(&MessageType::MtLedgerData.as_u16().to_be_bytes());
+        p3_buf.extend_from_slice(&[0xCCu8; 32]);
+        process_buffered_frames_with_state(
+            PeerId(83),
+            pk,
+            &mut p3_buf,
+            &mut p3_ov,
+            &mut p3_state,
+            &mut pending_ping,
+            &mut p3_limiter,
+            &p3_info,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            false,
+            None,
+            None,
+            None,
+            &trusted,
+            None,
+            false,
+        )
+        .await
+        .expect("saturated inbound budget must discard frame without disconnecting peer");
+        assert!(p3_state.active_large_frame.is_none());
+        assert_eq!(p3_state.discard_remaining, payload_len - 32);
+
+        // 4) An outbound peer can still reserve a large frame from the 16 MiB reserved pool.
+        let out_info = test_peer_info(PeerId(84), pk);
+        out_info.write().unwrap().direction = PeerDirection::Outbound;
+        let mut out_limiter = PeerControlLimiter::default();
+        let mut out_state = InboundFrameState::default();
+        let mut out_ov = false;
+        let mut out_buf = BytesMut::new();
+        let out_payload = 4 * 1024 * 1024usize;
+        out_buf.extend_from_slice(&(out_payload as u32).to_be_bytes());
+        out_buf.extend_from_slice(&MessageType::MtLedgerData.as_u16().to_be_bytes());
+        out_buf.extend_from_slice(&[0xDDu8; 32]);
+        process_buffered_frames_with_state(
+            PeerId(84),
+            pk,
+            &mut out_buf,
+            &mut out_ov,
+            &mut out_state,
+            &mut pending_ping,
+            &mut out_limiter,
+            &out_info,
+            &write_tx,
+            &bulk_write_tx,
+            &event_tx,
+            &table,
+            &pings_sent,
+            &gossip_stats,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            false,
+            None,
+            None,
+            None,
+            &trusted,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            out_state.active_large_frame.is_some(),
+            "outbound peer must succeed using reserved global budget even when inbound is saturated"
+        );
+        assert_eq!(out_state.discard_remaining, 0);
+
+        drop(out_state);
+        drop(held_states);
+        assert_eq!(
+            event_tx.large_read_buf_budget.available_permits(),
+            DEFAULT_LARGE_READ_BUF_MAX_KB
+        );
+        assert_eq!(
+            event_tx.large_read_buf_inbound_budget.available_permits(),
+            DEFAULT_LARGE_READ_BUF_INBOUND_MAX_KB
         );
     }
 }

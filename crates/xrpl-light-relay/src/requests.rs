@@ -31,8 +31,10 @@ pub(super) async fn handle_submit_tx(
     if tx_obj.contains(&sf::MASTER_SIGNATURE) {
         return make_err("unexpected non-signing field MasterSignature".to_owned());
     }
-    if tx_obj.contains(&sf::SPONSOR_SIGNATURE) {
-        return make_err("unexpected non-signing field SponsorSignature".to_owned());
+    if tx_obj.contains(&sf::SPONSOR_SIGNATURE) && tx_obj.get(&sf::SPONSOR).is_none() {
+        return make_err(
+            "unexpected non-signing field SponsorSignature without Sponsor".to_owned(),
+        );
     }
     if tx_obj.contains(&sf::SIGNATURE)
         && tx_type != Some(xrpl_codec::TransactionType::PaymentChannelClaim)
@@ -1000,6 +1002,79 @@ mod tests {
                 assert_eq!(peers_sent, 0);
                 let err = error.expect("expected error for Signers alongside TxnSignature");
                 assert!(err.contains("Signers"), "unexpected error: {err}");
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // (d) SponsorSignature without sf::SPONSOR must be rejected.
+        let mut tx_sponsor_sig_only = tx.clone();
+        tx_sponsor_sig_only
+            .set_object(sf::SPONSOR_SIGNATURE, STObject::new())
+            .unwrap();
+        let sponsor_only_blob = hex::encode(xrpl_codec::serialize(&tx_sponsor_sig_only).unwrap());
+        let res_sponsor_only =
+            handle_submit_tx(&state, "sp-no".to_owned(), sponsor_only_blob).await;
+        match res_sponsor_only {
+            ServerMsg::SubmitRes {
+                tx_hash,
+                peers_sent,
+                error,
+                ..
+            } => {
+                assert!(tx_hash.is_none());
+                assert_eq!(peers_sent, 0);
+                let err = error.expect("expected error for SponsorSignature without Sponsor");
+                assert!(err.contains("SponsorSignature"), "unexpected error: {err}");
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // (e) Valid sponsored tx (sf::SPONSOR + sf::SPONSOR_SIGNATURE) must pass validation
+        // and signature checks (reaching peer broadcast check).
+        let sponsor_sk = SecretKey::random();
+        let sponsor_pk = sponsor_sk.derive_public_key(KeyType::Ed25519).unwrap();
+        let sponsor_acct = AccountId::from_public_key(sponsor_pk.as_bytes());
+        let mut sponsor_sig_obj = STObject::new();
+        sponsor_sig_obj
+            .set_vl(sf::SIGNING_PUB_KEY, sponsor_pk.as_bytes().to_vec())
+            .unwrap();
+        let mut sponsored_tx = STObject::new();
+        sponsored_tx
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+            .unwrap();
+        sponsored_tx.set_account(sf::ACCOUNT, acct).unwrap();
+        sponsored_tx.set_account(sf::DESTINATION, dst).unwrap();
+        sponsored_tx
+            .set_amount(sf::AMOUNT, STAmount::xrp(1_000_000).unwrap())
+            .unwrap();
+        sponsored_tx
+            .set_amount(sf::FEE, STAmount::xrp(12).unwrap())
+            .unwrap();
+        sponsored_tx.set_u32(sf::SEQUENCE, 2).unwrap();
+        sponsored_tx.set_account(sf::SPONSOR, sponsor_acct).unwrap();
+        sponsored_tx
+            .set_vl(sf::SIGNING_PUB_KEY, pk.as_bytes().to_vec())
+            .unwrap();
+        xrpl_codec::sign::sign_transaction(&mut sponsored_tx, &pk, &sk).unwrap();
+        sponsored_tx
+            .set_object(sf::SPONSOR_SIGNATURE, sponsor_sig_obj)
+            .unwrap();
+        let sponsored_blob = hex::encode(xrpl_codec::serialize(&sponsored_tx).unwrap());
+        let res_sponsored = handle_submit_tx(&state, "sp-ok".to_owned(), sponsored_blob).await;
+        match res_sponsored {
+            ServerMsg::SubmitRes {
+                tx_hash,
+                peers_sent,
+                error,
+                ..
+            } => {
+                assert!(tx_hash.is_none());
+                assert_eq!(peers_sent, 0);
+                let err = error.expect("expected no-peers error after passing validation");
+                assert!(
+                    err.contains("no connected XRPL peers"),
+                    "valid sponsored tx should pass validation, got: {err}"
+                );
             }
             other => panic!("unexpected response: {other:?}"),
         }
