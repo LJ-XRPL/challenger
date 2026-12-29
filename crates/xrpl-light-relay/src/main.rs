@@ -830,25 +830,31 @@ fn parse_fee_settings_sle(sle: &xrpl_codec::STObject) -> VerifiedFeeSettings {
 
 #[derive(Clone)]
 struct ValidatedTxBroadcastItem {
-    /// Canonical transaction JSON (without embedded `metaData`/`meta`), with `date` set.
-    tx_v1: serde_json::Value,
-    /// API v2 `tx_json` (without top-level `hash`), with `date` set.
-    tx_v2: serde_json::Value,
-    tx_hash: Option<String>,
-    /// Normalized `meta` object with `delivered_amount` injected per rippled rules.
-    meta: serde_json::Value,
-    ctid: Option<String>,
-    engine_result: String,
-    engine_result_code: i32,
-    engine_result_message: String,
+    /// Pre-serialized API v1 `transaction` stream event shared across all subscribers.
+    event_v1: Arc<str>,
+    /// Pre-serialized API v2 `transaction` stream event shared across all subscribers.
+    event_v2: Arc<str>,
     /// All XRPL classic r-addresses affected by this transaction (tx fields + AffectedNodes).
     affected_accounts: HashSet<String>,
 }
 
+impl ValidatedTxBroadcastItem {
+    fn event_for_api_version(&self, api_version: u32) -> &Arc<str> {
+        if api_version >= 2 {
+            &self.event_v2
+        } else {
+            &self.event_v1
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ValidatedLedgerTxs {
+    #[allow(dead_code)]
     ledger_index: u32,
+    #[allow(dead_code)]
     ledger_hash: String,
+    #[allow(dead_code)]
     close_time_iso: String,
     txs: Vec<ValidatedTxBroadcastItem>,
 }
@@ -1163,15 +1169,39 @@ fn parse_validated_ledger_txs(
         collect_affected_accounts_from_json(&tx_v1, true, &mut affected_accounts);
         collect_affected_accounts_from_json(&meta_val, false, &mut affected_accounts);
 
-        txs.push(ValidatedTxBroadcastItem {
-            tx_v1,
-            tx_v2,
-            tx_hash,
-            meta: meta_val,
-            ctid,
-            engine_result,
+        let close_time_iso_tx = ripple_epoch_to_iso(close_time);
+        let event_v1: Arc<str> = serialize_tx_stream_event(
+            ledger_index,
+            &ledger_hash,
+            &close_time_iso_tx,
+            &engine_result,
             engine_result_code,
-            engine_result_message,
+            &engine_result_message,
+            &meta_val,
+            &tx_v1,
+            tx_hash.as_deref(),
+            ctid.as_deref(),
+            1,
+        )
+        .into();
+        let event_v2: Arc<str> = serialize_tx_stream_event(
+            ledger_index,
+            &ledger_hash,
+            &close_time_iso_tx,
+            &engine_result,
+            engine_result_code,
+            &engine_result_message,
+            &meta_val,
+            &tx_v2,
+            tx_hash.as_deref(),
+            ctid.as_deref(),
+            2,
+        )
+        .into();
+
+        txs.push(ValidatedTxBroadcastItem {
+            event_v1,
+            event_v2,
             affected_accounts,
         });
     }
@@ -1263,48 +1293,66 @@ async fn fetch_closed_ledger_txs(
     None
 }
 
-fn build_tx_stream_event(
-    batch: &ValidatedLedgerTxs,
-    item: &ValidatedTxBroadcastItem,
+#[allow(clippy::too_many_arguments)]
+fn serialize_tx_stream_event(
+    ledger_index: u32,
+    ledger_hash: &str,
+    close_time_iso: &str,
+    engine_result: &str,
+    engine_result_code: i32,
+    engine_result_message: &str,
+    meta: &serde_json::Value,
+    tx_body: &serde_json::Value,
+    tx_hash: Option<&str>,
+    ctid: Option<&str>,
     api_version: u32,
-) -> serde_json::Value {
+) -> String {
     let mut ev = if api_version >= 2 {
         let mut ev = serde_json::json!({
             "type": "transaction",
-            "close_time_iso": batch.close_time_iso,
-            "engine_result": item.engine_result,
-            "engine_result_code": item.engine_result_code,
-            "engine_result_message": item.engine_result_message,
-            "ledger_hash": batch.ledger_hash,
-            "ledger_index": batch.ledger_index,
-            "meta": item.meta,
+            "close_time_iso": close_time_iso,
+            "engine_result": engine_result,
+            "engine_result_code": engine_result_code,
+            "engine_result_message": engine_result_message,
+            "ledger_hash": ledger_hash,
+            "ledger_index": ledger_index,
+            "meta": meta,
             "status": "closed",
-            "tx_json": item.tx_v2,
+            "tx_json": tx_body,
             "validated": true,
         });
-        if let (Some(obj), Some(h)) = (ev.as_object_mut(), &item.tx_hash) {
-            obj.insert("hash".to_owned(), serde_json::Value::String(h.clone()));
+        if let (Some(obj), Some(h)) = (ev.as_object_mut(), tx_hash) {
+            obj.insert("hash".to_owned(), serde_json::Value::String(h.to_owned()));
         }
         ev
     } else {
         serde_json::json!({
             "type": "transaction",
-            "close_time_iso": batch.close_time_iso,
-            "engine_result": item.engine_result,
-            "engine_result_code": item.engine_result_code,
-            "engine_result_message": item.engine_result_message,
-            "ledger_hash": batch.ledger_hash,
-            "ledger_index": batch.ledger_index,
-            "meta": item.meta,
+            "close_time_iso": close_time_iso,
+            "engine_result": engine_result,
+            "engine_result_code": engine_result_code,
+            "engine_result_message": engine_result_message,
+            "ledger_hash": ledger_hash,
+            "ledger_index": ledger_index,
+            "meta": meta,
             "status": "closed",
-            "transaction": item.tx_v1,
+            "transaction": tx_body,
             "validated": true,
         })
     };
-    if let (Some(obj), Some(ctid)) = (ev.as_object_mut(), &item.ctid) {
-        obj.insert("ctid".to_owned(), serde_json::Value::String(ctid.clone()));
+    if let (Some(obj), Some(c)) = (ev.as_object_mut(), ctid) {
+        obj.insert("ctid".to_owned(), serde_json::Value::String(c.to_owned()));
     }
-    ev
+    ev.to_string()
+}
+
+#[cfg(test)]
+fn build_tx_stream_event(
+    _batch: &ValidatedLedgerTxs,
+    item: &ValidatedTxBroadcastItem,
+    api_version: u32,
+) -> serde_json::Value {
+    serde_json::from_str(item.event_for_api_version(api_version)).expect("valid pre-serialized tx")
 }
 
 fn build_ledger_closed_event(
@@ -1337,9 +1385,50 @@ fn pack_binary_frame(tag: u8, payload: &[u8]) -> Arc<Vec<u8>> {
     Arc::new(buf)
 }
 
+/// Fixed-size O(1) sliding-window counter per IP/48 (~32 bytes, zero per-request allocation).
+#[derive(Clone, Copy)]
+struct RateLimitBucket {
+    window_start: Instant,
+    prev_count: u32,
+    curr_count: u32,
+    last_seq: u64,
+}
+
+impl RateLimitBucket {
+    fn is_expired(&self, now: Instant, window: Duration) -> bool {
+        now.saturating_duration_since(self.window_start) >= window.saturating_mul(2)
+            || (self.prev_count == 0 && self.curr_count == 0)
+    }
+
+    fn advance(&mut self, now: Instant, window: Duration) {
+        let elapsed = now.saturating_duration_since(self.window_start);
+        if elapsed >= window.saturating_mul(2) {
+            self.window_start = now;
+            self.prev_count = 0;
+            self.curr_count = 0;
+        } else if elapsed >= window {
+            self.window_start = self.window_start.checked_add(window).unwrap_or(now);
+            self.prev_count = self.curr_count;
+            self.curr_count = 0;
+        }
+    }
+
+    fn effective_count(&self, now: Instant, window: Duration) -> f64 {
+        let win_secs = window.as_secs_f64();
+        if win_secs <= 0.0 {
+            return self.curr_count as f64;
+        }
+        let elapsed = now
+            .saturating_duration_since(self.window_start)
+            .as_secs_f64();
+        let prev_weight = (1.0 - (elapsed / win_secs)).clamp(0.0, 1.0);
+        (self.prev_count as f64) * prev_weight + (self.curr_count as f64)
+    }
+}
+
 /// Bounded `O(1)` amortized sliding-window per-IP/48 rate limiter with LRU eviction at 16,384 keys.
 struct RateLimitMap {
-    buckets: HashMap<IpAddr, (VecDeque<Instant>, u64)>,
+    buckets: HashMap<IpAddr, RateLimitBucket>,
     lru: VecDeque<(IpAddr, u64)>,
     seq: u64,
     last_sweep: Option<Instant>,
@@ -1362,7 +1451,7 @@ impl RateLimitMap {
 
     fn compact_lru(&mut self) {
         self.lru
-            .retain(|(k, s)| self.buckets.get(k).is_some_and(|(_, cur)| cur == s));
+            .retain(|(k, s)| self.buckets.get(k).is_some_and(|b| b.last_seq == *s));
     }
 
     fn evict_lru_one(&mut self) -> bool {
@@ -1370,7 +1459,7 @@ impl RateLimitMap {
             if self
                 .buckets
                 .get(&candidate)
-                .is_some_and(|(_, cur)| *cur == cand_seq)
+                .is_some_and(|b| b.last_seq == cand_seq)
             {
                 self.buckets.remove(&candidate);
                 return true;
@@ -1380,8 +1469,10 @@ impl RateLimitMap {
     }
 
     fn check_at(&mut self, raw_ip: IpAddr, max: usize, window: Duration, now: Instant) -> bool {
+        if max == 0 {
+            return false;
+        }
         let ip = normalize_client_ip(raw_ip);
-        let cutoff = now.checked_sub(window).unwrap_or(now);
 
         if !self.buckets.contains_key(&ip) && self.buckets.len() >= MAX_RATE_LIMIT_IPS {
             // 1. Reclaim expired entries from the LRU head in bounded O(1) work.
@@ -1393,21 +1484,16 @@ impl RateLimitMap {
                 let is_live_head = self
                     .buckets
                     .get(&candidate)
-                    .is_some_and(|(_, cur)| *cur == cand_seq);
+                    .is_some_and(|b| b.last_seq == cand_seq);
                 if !is_live_head {
                     self.lru.pop_front();
                     continue;
                 }
                 probes += 1;
-                let remove_it = match self.buckets.get_mut(&candidate) {
-                    Some((q, _)) => {
-                        while q.front().is_some_and(|&t| t < cutoff) {
-                            q.pop_front();
-                        }
-                        q.is_empty()
-                    }
-                    None => true,
-                };
+                let remove_it = self
+                    .buckets
+                    .get(&candidate)
+                    .is_none_or(|b| b.is_expired(now, window));
                 if remove_it {
                     self.lru.pop_front();
                     self.buckets.remove(&candidate);
@@ -1423,12 +1509,7 @@ impl RateLimitMap {
                     .is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(10))
             {
                 self.last_sweep = Some(now);
-                self.buckets.retain(|_, (q, _)| {
-                    while q.front().is_some_and(|&t| t < cutoff) {
-                        q.pop_front();
-                    }
-                    !q.is_empty()
-                });
+                self.buckets.retain(|_, b| !b.is_expired(now, window));
                 self.compact_lru();
             }
 
@@ -1444,12 +1525,7 @@ impl RateLimitMap {
                 .is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(10))
         {
             self.last_sweep = Some(now);
-            self.buckets.retain(|_, (q, _)| {
-                while q.front().is_some_and(|&t| t < cutoff) {
-                    q.pop_front();
-                }
-                !q.is_empty()
-            });
+            self.buckets.retain(|_, b| !b.is_expired(now, window));
             self.compact_lru();
         }
 
@@ -1459,26 +1535,154 @@ impl RateLimitMap {
 
         self.seq = self.seq.wrapping_add(1);
         let touch_seq = self.seq;
-        let is_new = !self.buckets.contains_key(&ip);
-        let (bucket, last_seq) = self
-            .buckets
-            .entry(ip)
-            .or_insert_with(|| (VecDeque::new(), touch_seq));
-        *last_seq = touch_seq;
+        let bucket = self.buckets.entry(ip).or_insert(RateLimitBucket {
+            window_start: now,
+            prev_count: 0,
+            curr_count: 0,
+            last_seq: touch_seq,
+        });
+        bucket.last_seq = touch_seq;
         self.lru.push_back((ip, touch_seq));
 
-        while bucket.front().is_some_and(|&t| t < cutoff) {
-            bucket.pop_front();
-        }
-        if bucket.len() >= max {
-            if is_new && bucket.is_empty() {
-                self.buckets.remove(&ip);
-            }
+        bucket.advance(now, window);
+        if bucket.effective_count(now, window) >= max as f64 {
             return false;
         }
-        bucket.push_back(now);
+        bucket.curr_count = bucket.curr_count.saturating_add(1);
         true
     }
+}
+
+const PROOF_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const WS_GLOBAL_OUTBOUND_MAX_BYTES: usize = 128 * 1024 * 1024;
+const WS_GLOBAL_STREAM_MAX_BYTES: usize = 64 * 1024 * 1024;
+const WS_CONN_OUTBOUND_MAX_BYTES: usize = 16 * 1024 * 1024;
+const WS_STREAM_CHUNK_MAX_ITEMS: usize = 32;
+const WS_STREAM_CHUNK_MAX_BYTES: usize = 256 * 1024;
+
+fn proof_response_bytes(resp: &TMProofPathResponse) -> usize {
+    let header_len = resp.ledger_header.as_ref().map_or(0, Vec::len);
+    let path_len: usize = resp.path.iter().map(Vec::len).sum();
+    header_len
+        .saturating_add(path_len)
+        .saturating_add(
+            resp.path
+                .len()
+                .saturating_mul(std::mem::size_of::<Vec<u8>>()),
+        )
+        .saturating_add(160)
+}
+
+/// Byte-budgeted FIFO proof cache with incremental eviction (never wipes all entries under a write lock).
+struct ProofCache {
+    entries: HashMap<ProofKey, (Instant, TMProofPathResponse, usize, u64)>,
+    order: VecDeque<(ProofKey, u64)>,
+    total_bytes: usize,
+    max_bytes: usize,
+    max_entries: usize,
+    seq: u64,
+}
+
+impl ProofCache {
+    fn new() -> Self {
+        Self::with_limits(PROOF_CACHE_MAX_BYTES, PROOF_CACHE_CAPACITY)
+    }
+
+    fn with_limits(max_bytes: usize, max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+            max_bytes,
+            max_entries,
+            seq: 0,
+        }
+    }
+
+    fn get(&self, key: &ProofKey) -> Option<TMProofPathResponse> {
+        let (ts, resp, _, _) = self.entries.get(key)?;
+        if ts.elapsed() <= PROOF_CACHE_TTL {
+            Some(resp.clone())
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, key: ProofKey, resp: TMProofPathResponse) {
+        let bytes = proof_response_bytes(&resp);
+        if bytes > self.max_bytes {
+            return;
+        }
+        if let Some((_, _, old_bytes, _)) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let gen = self.seq;
+        self.entries.insert(key, (Instant::now(), resp, bytes, gen));
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.order.push_back((key, gen));
+
+        while self.total_bytes > self.max_bytes || self.entries.len() > self.max_entries {
+            let Some((cand_key, cand_gen)) = self.order.pop_front() else {
+                break;
+            };
+            let is_live = self
+                .entries
+                .get(&cand_key)
+                .is_some_and(|(_, _, _, g)| *g == cand_gen);
+            if is_live {
+                if let Some((_, _, evicted_bytes, _)) = self.entries.remove(&cand_key) {
+                    self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
+                }
+            }
+        }
+        if self.order.len() > self.max_entries.saturating_mul(2).max(1024) {
+            self.order
+                .retain(|(k, g)| self.entries.get(k).is_some_and(|(_, _, _, cur)| cur == g));
+        }
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
+struct TcpPerIpGuard {
+    map: Arc<std::sync::Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl Drop for TcpPerIpGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock() {
+            if let Some(cnt) = guard.get_mut(&self.ip) {
+                if *cnt <= 1 {
+                    guard.remove(&self.ip);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
+    }
+}
+
+fn try_acquire_tcp_per_ip_permit(
+    map: &Arc<std::sync::Mutex<HashMap<IpAddr, usize>>>,
+    remote_ip: IpAddr,
+    max_per_ip: usize,
+) -> Option<TcpPerIpGuard> {
+    let ip = normalize_client_ip(remote_ip);
+    let mut guard = map.lock().ok()?;
+    let entry = guard.entry(ip).or_insert(0);
+    if *entry >= max_per_ip {
+        return None;
+    }
+    *entry += 1;
+    Some(TcpPerIpGuard {
+        map: Arc::clone(map),
+        ip,
+    })
 }
 
 type ProofKey = (Hash256, Hash256, TMLedgerMapType);
@@ -1855,7 +2059,7 @@ struct AppState {
     peer_model: std::sync::Mutex<PeerDecisionModel>,
     next_cookie: AtomicU64,
     cookie_secret: u32,
-    proof_cache: RwLock<HashMap<ProofKey, (Instant, TMProofPathResponse)>>,
+    proof_cache: RwLock<ProofCache>,
     proof_neg_cache: RwLock<HashMap<ProofKey, (Instant, String)>>,
     hot_state_keys: std::sync::Mutex<HashMap<String, (Instant, u32)>>,
     fetch_closed_txs_sem: Arc<Semaphore>,
@@ -1866,7 +2070,8 @@ struct AppState {
     banned_ips: Mutex<HashMap<IpAddr, Instant>>,
     proof_rr: AtomicUsize,
     discovered_peers: Mutex<VecDeque<SocketAddr>>,
-    cached_unl: RwLock<Option<String>>,
+    cached_unl: RwLock<Option<axum::body::Bytes>>,
+    cached_health: RwLock<Option<(Instant, axum::body::Bytes)>>,
     edge_verifier: RwLock<LightVerifier>,
     verified_fee_cache: std::sync::Mutex<Option<(u32, VerifiedFeeSettings)>>,
     live_fee_cache: RwLock<Option<(Instant, Option<serde_json::Value>)>>,
@@ -1903,9 +2108,18 @@ struct AppState {
     hub_rpc_sem: Arc<Semaphore>,
     heavy_hub_sem: Arc<Semaphore>,
     hub_read_cache: RwLock<rpc::HubReadCache>,
-    hub_read_inflight:
-        std::sync::Mutex<HashMap<String, (u64, Vec<oneshot::Sender<(RpcBackend, Arc<String>)>>)>>,
+    hub_read_inflight: std::sync::Mutex<
+        HashMap<
+            String,
+            (
+                u64,
+                Vec<oneshot::Sender<Result<(RpcBackend, Arc<String>), ()>>>,
+            ),
+        >,
+    >,
     hub_inflight_gen: AtomicU64,
+    ws_outbound_byte_sem: Arc<Semaphore>,
+    ws_stream_byte_sem: Arc<Semaphore>,
     cheap_rpc_cache: std::sync::RwLock<Option<(u32, Instant, CheapRpcSnapshot)>>,
     inflight_per_ip: std::sync::Mutex<HashMap<IpAddr, usize>>,
     rpc_http: reqwest::Client,
@@ -2274,10 +2488,13 @@ impl AppState {
             if guard.iter().any(|(h, _, _)| *h == hash) {
                 false
             } else {
-                if guard.len() >= RECENT_HEADERS_CAPACITY {
+                // Keep `recent_headers` sorted in ascending `ledger_seq` order so out-of-order
+                // late headers never regress `back()` / RPC tip state.
+                let insert_pos = guard.partition_point(|(_, s, _)| *s <= seq);
+                guard.insert(insert_pos, (hash, seq, Arc::clone(&frame)));
+                while guard.len() > RECENT_HEADERS_CAPACITY {
                     guard.pop_front();
                 }
-                guard.push_back((hash, seq, Arc::clone(&frame)));
                 true
             }
         };
@@ -2556,24 +2773,12 @@ impl AppState {
 
     async fn get_cached_proof(&self, key: &ProofKey) -> Option<TMProofPathResponse> {
         let guard = self.proof_cache.read().await;
-        let (ts, resp) = guard.get(key)?;
-        if ts.elapsed() <= PROOF_CACHE_TTL {
-            Some(resp.clone())
-        } else {
-            None
-        }
+        guard.get(key)
     }
 
     async fn put_cached_proof(&self, key: ProofKey, resp: TMProofPathResponse) {
         let mut guard = self.proof_cache.write().await;
-        if guard.len() >= PROOF_CACHE_CAPACITY {
-            let now = Instant::now();
-            guard.retain(|_, (ts, _)| now.duration_since(*ts) <= PROOF_CACHE_TTL);
-            if guard.len() >= PROOF_CACHE_CAPACITY {
-                guard.clear();
-            }
-        }
-        guard.insert(key, (Instant::now(), resp));
+        guard.insert(key, resp);
     }
 
     async fn add_discovered_peer(&self, addr: SocketAddr) {
@@ -2747,7 +2952,7 @@ async fn main() {
         peer_model: std::sync::Mutex::new(PeerDecisionModel::new()),
         next_cookie: AtomicU64::new(1),
         cookie_secret,
-        proof_cache: RwLock::new(HashMap::new()),
+        proof_cache: RwLock::new(ProofCache::new()),
         proof_neg_cache: RwLock::new(HashMap::new()),
         hot_state_keys: std::sync::Mutex::new(HashMap::new()),
         fetch_closed_txs_sem: Arc::new(Semaphore::new(FETCH_CLOSED_TXS_CONCURRENCY)),
@@ -2759,6 +2964,7 @@ async fn main() {
         proof_rr: AtomicUsize::new(0),
         discovered_peers: Mutex::new(VecDeque::with_capacity(DISCOVERED_PEERS_CAPACITY)),
         cached_unl: RwLock::new(None),
+        cached_health: RwLock::new(None),
         edge_verifier: RwLock::new(edge_verifier),
         verified_fee_cache: std::sync::Mutex::new(None),
         live_fee_cache: RwLock::new(None),
@@ -2802,6 +3008,8 @@ async fn main() {
         hub_read_cache: RwLock::new(rpc::HubReadCache::new()),
         hub_read_inflight: std::sync::Mutex::new(HashMap::new()),
         hub_inflight_gen: AtomicU64::new(1),
+        ws_outbound_byte_sem: Arc::new(Semaphore::new(WS_GLOBAL_OUTBOUND_MAX_BYTES)),
+        ws_stream_byte_sem: Arc::new(Semaphore::new(WS_GLOBAL_STREAM_MAX_BYTES)),
         cheap_rpc_cache: std::sync::RwLock::new(None),
         inflight_per_ip: std::sync::Mutex::new(HashMap::new()),
         rpc_http: reqwest::Client::builder()
@@ -2981,6 +3189,9 @@ async fn main() {
     let tcp_conn_sem = Arc::new(Semaphore::new(
         config.max_clients.saturating_mul(2).max(256),
     ));
+    let tcp_per_ip_counts: Arc<std::sync::Mutex<HashMap<IpAddr, usize>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let tcp_max_per_ip = config.max_clients_per_ip.saturating_mul(2).max(16);
 
     loop {
         let (tcp_stream, remote_addr) = match listener.accept().await {
@@ -2991,6 +3202,18 @@ async fn main() {
                 continue;
             }
         };
+        let tcp_ip_guard = if !is_trusted_proxy_ip(remote_addr.ip()) {
+            let Some(g) =
+                try_acquire_tcp_per_ip_permit(&tcp_per_ip_counts, remote_addr.ip(), tcp_max_per_ip)
+            else {
+                state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
+                drop(tcp_stream);
+                continue;
+            };
+            Some(g)
+        } else {
+            None
+        };
         let Ok(permit) = Arc::clone(&tcp_conn_sem).try_acquire_owned() else {
             state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
             drop(tcp_stream);
@@ -3000,6 +3223,7 @@ async fn main() {
         let app_clone = app.clone();
         tokio::spawn(async move {
             let _tcp_permit = permit;
+            let _tcp_ip_guard = tcp_ip_guard;
             let io = TokioIo::new(tcp_stream);
             let upgrade_started = Arc::new(Notify::new());
             let upgrade_signal = Arc::clone(&upgrade_started);
@@ -3413,6 +3637,7 @@ async fn ws_upgrade_common(
             .fetch_add(1, Ordering::Relaxed);
         return (
             StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, "120")],
             "temporarily banned due to abusive traffic",
         )
             .into_response();
@@ -3425,6 +3650,7 @@ async fn ws_upgrade_common(
             .fetch_add(1, Ordering::Relaxed);
         return (
             StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, "120")],
             "too many WebSocket connection attempts",
         )
             .into_response();
@@ -3439,6 +3665,7 @@ async fn ws_upgrade_common(
                 .fetch_add(1, Ordering::Relaxed);
             return (
                 StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, "120")],
                 "too many concurrent connections from this IP",
             )
                 .into_response();
@@ -3682,18 +3909,99 @@ async fn ws_send_timeout(
     )
 }
 
+struct QueuedWsReply {
+    payload: String,
+    _conn_bytes: Option<tokio::sync::OwnedSemaphorePermit>,
+    _global_bytes: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+fn try_acquire_ws_outbound_budget(
+    conn_sem: &Arc<Semaphore>,
+    global_sem: &Arc<Semaphore>,
+    bytes: usize,
+) -> Option<(
+    tokio::sync::OwnedSemaphorePermit,
+    tokio::sync::OwnedSemaphorePermit,
+)> {
+    let permits = u32::try_from(bytes.max(1)).ok()?;
+    let conn_p = Arc::clone(conn_sem).try_acquire_many_owned(permits).ok()?;
+    let global_p = Arc::clone(global_sem)
+        .try_acquire_many_owned(permits)
+        .ok()?;
+    Some((conn_p, global_p))
+}
+
+fn ws_slowdown_reply(id: &serde_json::Value, msg: &str) -> QueuedWsReply {
+    QueuedWsReply {
+        payload: serde_json::json!({
+            "id": id,
+            "status": "error",
+            "error": "slowDown",
+            "error_message": msg,
+        })
+        .to_string(),
+        _conn_bytes: None,
+        _global_bytes: None,
+    }
+}
+
+fn json_value_approx_bytes(v: &serde_json::Value) -> usize {
+    match v {
+        serde_json::Value::Null => 4,
+        serde_json::Value::Bool(b) => {
+            if *b {
+                4
+            } else {
+                5
+            }
+        }
+        serde_json::Value::Number(_) => 16,
+        serde_json::Value::String(s) => s.len().saturating_add(2),
+        serde_json::Value::Array(arr) => arr.iter().fold(2usize, |acc, item| {
+            acc.saturating_add(json_value_approx_bytes(item))
+                .saturating_add(1)
+        }),
+        serde_json::Value::Object(map) => map.iter().fold(2usize, |acc, (k, val)| {
+            acc.saturating_add(k.len())
+                .saturating_add(4)
+                .saturating_add(json_value_approx_bytes(val))
+        }),
+    }
+}
+
 async fn ws_send_batch_timeout(
     state: &AppState,
     ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    batch: Vec<String>,
+    batch: Vec<QueuedWsReply>,
 ) -> bool {
-    let total_bytes: usize = batch.iter().map(String::len).sum();
+    let total_bytes: usize = batch.iter().map(|r| r.payload.len()).sum();
     if total_bytes > 0 {
         state.consume_bandwidth(total_bytes).await;
     }
     let fut = async {
-        for text in batch {
-            ws_tx.feed(Message::Text(text)).await?;
+        for item in batch {
+            ws_tx.feed(Message::Text(item.payload)).await?;
+        }
+        ws_tx.flush().await
+    };
+    matches!(
+        tokio::time::timeout(WS_WRITE_TIMEOUT, fut).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn ws_send_stream_chunk_timeout(
+    state: &AppState,
+    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    chunk: &[Arc<str>],
+) -> bool {
+    let total_bytes: usize = chunk.iter().map(|s| s.len()).sum();
+    if total_bytes > 0 {
+        state.consume_bandwidth(total_bytes).await;
+    }
+    let fut = async {
+        for text in chunk {
+            ws_tx.feed(Message::Text(text.as_ref().to_owned())).await?;
         }
         ws_tx.flush().await
     };
@@ -3864,13 +4172,21 @@ async fn handle_ws_client(
 
     let is_allowlisted = state.is_ip_allowlisted(ip);
     let is_tester = state.is_tester_ip(ip);
-    let (direct_tx, mut direct_rx) = tokio::sync::mpsc::channel::<String>(if is_allowlisted {
-        2048
+    let (direct_tx, mut direct_rx) =
+        tokio::sync::mpsc::channel::<QueuedWsReply>(if is_allowlisted {
+            2048
+        } else if is_tester {
+            512
+        } else {
+            128
+        });
+    let conn_outbound_bytes = Arc::new(Semaphore::new(if is_allowlisted {
+        WS_CONN_OUTBOUND_MAX_BYTES * 4
     } else if is_tester {
-        512
+        WS_CONN_OUTBOUND_MAX_BYTES * 2
     } else {
-        128
-    });
+        WS_CONN_OUTBOUND_MAX_BYTES
+    }));
     let conn_inflight = Arc::new(Semaphore::new(if is_allowlisted {
         1024
     } else if is_tester {
@@ -4066,8 +4382,13 @@ async fn handle_ws_client(
                                                     if still_current {
                                                         if let Some(ev) = push_opt {
                                                             if !reply_tx.is_closed() {
-                                                                let _ = reply_tx
-                                                                    .try_send(ev.to_string());
+                                                                let _ = reply_tx.try_send(
+                                                                    QueuedWsReply {
+                                                                        payload: ev.to_string(),
+                                                                        _conn_bytes: None,
+                                                                        _global_bytes: None,
+                                                                    },
+                                                                );
                                                             }
                                                         }
                                                     }
@@ -4089,7 +4410,9 @@ async fn handle_ws_client(
                             continue;
                         }
                         let sub_all_tx = rpc_sub_transactions || rpc_sub_transactions_proposed;
-                        let mut out_batch = Vec::new();
+                        let mut chunk: Vec<Arc<str>> = Vec::with_capacity(WS_STREAM_CHUNK_MAX_ITEMS);
+                        let mut chunk_bytes: usize = 0;
+                        let mut stream_failed = false;
                         for item in &batch.txs {
                             let matched = sub_all_tx
                                 || item.affected_accounts.iter().any(|a| {
@@ -4099,13 +4422,44 @@ async fn handle_ws_client(
                             if !matched {
                                 continue;
                             }
-                            let ev = build_tx_stream_event(&batch, item, rpc_api_version);
-                            out_batch.push(ev.to_string());
+                            let pre = item.event_for_api_version(rpc_api_version);
+                            if !chunk.is_empty()
+                                && (chunk.len() >= WS_STREAM_CHUNK_MAX_ITEMS
+                                    || chunk_bytes.saturating_add(pre.len())
+                                        > WS_STREAM_CHUNK_MAX_BYTES)
+                            {
+                                let permits = u32::try_from(chunk_bytes.max(1)).unwrap_or(u32::MAX);
+                                let Ok(_stream_guard) = Arc::clone(&state.ws_stream_byte_sem)
+                                    .try_acquire_many_owned(permits)
+                                else {
+                                    state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
+                                    stream_failed = true;
+                                    break;
+                                };
+                                if !ws_send_stream_chunk_timeout(&state, &mut ws_tx, &chunk).await {
+                                    stream_failed = true;
+                                    break;
+                                }
+                                chunk.clear();
+                                chunk_bytes = 0;
+                            }
+                            chunk_bytes = chunk_bytes.saturating_add(pre.len());
+                            chunk.push(Arc::clone(pre));
                         }
-                        if !out_batch.is_empty()
-                            && !ws_send_batch_timeout(&state, &mut ws_tx, out_batch).await
-                        {
+                        if stream_failed {
                             break;
+                        }
+                        if !chunk.is_empty() {
+                            let permits = u32::try_from(chunk_bytes.max(1)).unwrap_or(u32::MAX);
+                            let Ok(_stream_guard) = Arc::clone(&state.ws_stream_byte_sem)
+                                .try_acquire_many_owned(permits)
+                            else {
+                                state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
+                                break;
+                            };
+                            if !ws_send_stream_chunk_timeout(&state, &mut ws_tx, &chunk).await {
+                                break;
+                            }
                         }
                     }
                     Ok(BroadcastItem::Validation { bytes, surplus }) => {
@@ -4218,11 +4572,24 @@ async fn handle_ws_client(
                                 };
                                 let st = Arc::clone(&state);
                                 let reply_tx = direct_tx.clone();
+                                let conn_bytes_sem = Arc::clone(&conn_outbound_bytes);
                                 tokio::spawn(async move {
                                     let _conn_permit = conn_permit;
                                     let res = handle_proof_request(&st, ip, id, ledger_hash, key, map_type).await;
                                     if let Ok(j) = serde_json::to_string(&res) {
-                                        let _ = reply_tx.send(j).await;
+                                        if let Some((cb, gb)) = try_acquire_ws_outbound_budget(
+                                            &conn_bytes_sem,
+                                            &st.ws_outbound_byte_sem,
+                                            j.len(),
+                                        ) {
+                                            let _ = reply_tx
+                                                .send(QueuedWsReply {
+                                                    payload: j,
+                                                    _conn_bytes: Some(cb),
+                                                    _global_bytes: Some(gb),
+                                                })
+                                                .await;
+                                        }
                                     }
                                 });
                             }
@@ -4277,7 +4644,13 @@ async fn handle_ws_client(
                                     let _permits = (conn_permit, global_permit);
                                     let res = handle_submit_tx(&st, id, tx_blob).await;
                                     if let Ok(j) = serde_json::to_string(&res) {
-                                        let _ = reply_tx.send(j).await;
+                                        let _ = reply_tx
+                                            .send(QueuedWsReply {
+                                                payload: j,
+                                                _conn_bytes: None,
+                                                _global_bytes: None,
+                                            })
+                                            .await;
                                     }
                                 });
                             }
@@ -4604,7 +4977,13 @@ async fn handle_ws_client(
                                                             ok,
                                                             t0.elapsed().as_millis() as u32,
                                                         );
-                                                        let _ = reply_tx.send(res.to_string()).await;
+                                                        let _ = reply_tx
+                                                            .send(QueuedWsReply {
+                                                                payload: res.to_string(),
+                                                                _conn_bytes: None,
+                                                                _global_bytes: None,
+                                                            })
+                                                            .await;
                                                     });
                                                     continue;
                                                 }
@@ -4672,7 +5051,13 @@ async fn handle_ws_client(
                                                             ok,
                                                             t0.elapsed().as_millis() as u32,
                                                         );
-                                                        let _ = reply_tx.send(res.to_string()).await;
+                                                        let _ = reply_tx
+                                                            .send(QueuedWsReply {
+                                                                payload: res.to_string(),
+                                                                _conn_bytes: None,
+                                                                _global_bytes: None,
+                                                            })
+                                                            .await;
                                                     });
                                                     continue;
                                                 }
@@ -4739,7 +5124,14 @@ async fn handle_ws_client(
                                         if let Some((raw_reply, backend)) =
                                             try_sync_ws_cheap_cache(&state, cmd, &val)
                                         {
-                                            if direct_tx.try_send(raw_reply).is_ok() {
+                                            if direct_tx
+                                                .try_send(QueuedWsReply {
+                                                    payload: raw_reply,
+                                                    _conn_bytes: None,
+                                                    _global_bytes: None,
+                                                })
+                                                .is_ok()
+                                            {
                                                 state
                                                     .rpc_telemetry
                                                     .record_with_backend(cmd, backend, true, 0);
@@ -4761,9 +5153,14 @@ async fn handle_ws_client(
                                         };
                                         let st = Arc::clone(&state);
                                         let reply_tx = direct_tx.clone();
+                                        let conn_bytes_sem = Arc::clone(&conn_outbound_bytes);
                                         let mut closed_rx = ws_closed_rx.clone();
                                         let cmd_owned = cmd.to_owned();
                                         let param_keys = extract_param_keys(&val);
+                                        let req_id = val
+                                            .get("id")
+                                            .cloned()
+                                            .unwrap_or(serde_json::Value::Null);
                                         tokio::spawn(async move {
                                             let _conn_permit = conn_permit;
                                             if reply_tx.is_closed() {
@@ -4775,17 +5172,72 @@ async fn handle_ws_client(
                                                 _ = closed_rx.changed() => return,
                                                 out = try_fast_ws_rpc_cache(&st, &cmd_owned, &val) => out,
                                             };
-                                            if let Some((raw_reply, backend)) = fast_res {
+                                            if let Some((fast_reply, backend)) = fast_res {
                                                 if reply_tx.is_closed() {
                                                     return;
                                                 }
+                                                let queued = match fast_reply {
+                                                    rpc::FastWsReply::Prebuilt(s) => {
+                                                        match try_acquire_ws_outbound_budget(
+                                                            &conn_bytes_sem,
+                                                            &st.ws_outbound_byte_sem,
+                                                            s.len(),
+                                                        ) {
+                                                            Some((cb, gb)) => QueuedWsReply {
+                                                                payload: s,
+                                                                _conn_bytes: Some(cb),
+                                                                _global_bytes: Some(gb),
+                                                            },
+                                                            None => {
+                                                                st.rate_limited_requests
+                                                                    .fetch_add(1, Ordering::Relaxed);
+                                                                ws_slowdown_reply(
+                                                                    &req_id,
+                                                                    "outbound reply buffer full; read responses faster",
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                    rpc::FastWsReply::RawResult(raw) => {
+                                                        let needed = raw.len().saturating_add(64);
+                                                        match try_acquire_ws_outbound_budget(
+                                                            &conn_bytes_sem,
+                                                            &st.ws_outbound_byte_sem,
+                                                            needed,
+                                                        ) {
+                                                            Some((cb, gb)) => QueuedWsReply {
+                                                                payload: rpc::splice_ws_cached_reply(
+                                                                    &req_id, &raw,
+                                                                ),
+                                                                _conn_bytes: Some(cb),
+                                                                _global_bytes: Some(gb),
+                                                            },
+                                                            None => {
+                                                                st.rate_limited_requests
+                                                                    .fetch_add(1, Ordering::Relaxed);
+                                                                ws_slowdown_reply(
+                                                                    &req_id,
+                                                                    "outbound reply buffer full; read responses faster",
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                    rpc::FastWsReply::SlowDown => {
+                                                        st.rate_limited_requests
+                                                            .fetch_add(1, Ordering::Relaxed);
+                                                        ws_slowdown_reply(
+                                                            &req_id,
+                                                            "server busy with oversized response; retry shortly",
+                                                        )
+                                                    }
+                                                };
                                                 st.rpc_telemetry.record_with_backend(
                                                     &cmd_owned,
                                                     backend,
                                                     true,
                                                     t0.elapsed().as_millis() as u32,
                                                 );
-                                                let _ = reply_tx.send(raw_reply).await;
+                                                let _ = reply_tx.send(queued).await;
                                                 return;
                                             }
                                             // Cancel in-flight RPC (including heavy hub/R2 Lakehouse work)
@@ -4811,7 +5263,27 @@ async fn handle_ws_client(
                                                 }
                                             }
                                             st.rpc_telemetry.record_with_backend(&cmd_owned, backend, ok || expected_client_err, t0.elapsed().as_millis() as u32);
-                                            let _ = reply_tx.send(res.to_string()).await;
+                                            let approx = json_value_approx_bytes(&res);
+                                            let queued = match try_acquire_ws_outbound_budget(
+                                                &conn_bytes_sem,
+                                                &st.ws_outbound_byte_sem,
+                                                approx,
+                                            ) {
+                                                Some((cb, gb)) => QueuedWsReply {
+                                                    payload: res.to_string(),
+                                                    _conn_bytes: Some(cb),
+                                                    _global_bytes: Some(gb),
+                                                },
+                                                None => {
+                                                    st.rate_limited_requests
+                                                        .fetch_add(1, Ordering::Relaxed);
+                                                    ws_slowdown_reply(
+                                                        &req_id,
+                                                        "outbound reply buffer full; read responses faster",
+                                                    )
+                                                }
+                                            };
+                                            let _ = reply_tx.send(queued).await;
                                         });
                                         continue;
                                     }
@@ -4942,10 +5414,18 @@ async fn static_handler_with_sem(
     };
 
     if state.is_ip_banned(client_ip).await {
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, "120")],
+        )
+            .into_response();
     }
     let Some(ip_permit) = try_acquire_static_ip_permit(client_ip) else {
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, "120")],
+        )
+            .into_response();
     };
 
     let Ok(permit) = sem.try_acquire_owned() else {
@@ -5089,7 +5569,7 @@ async fn apply_fetched_unl(st: &AppState, body: String, now_re: u32) -> bool {
                 quorum = sum.quorum_required,
                 "hydrated edge UNL filter"
             );
-            *st.cached_unl.write().await = Some(body);
+            *st.cached_unl.write().await = Some(axum::body::Bytes::from(body));
             true
         }
         Err(e) if unl_empty => {
@@ -5475,7 +5955,7 @@ mod tests {
             peer_model: std::sync::Mutex::new(PeerDecisionModel::new()),
             next_cookie: AtomicU64::new(1),
             cookie_secret: 0x1234_5678,
-            proof_cache: RwLock::new(HashMap::new()),
+            proof_cache: RwLock::new(ProofCache::new()),
             proof_neg_cache: RwLock::new(HashMap::new()),
             hot_state_keys: std::sync::Mutex::new(HashMap::new()),
             fetch_closed_txs_sem: Arc::new(Semaphore::new(FETCH_CLOSED_TXS_CONCURRENCY)),
@@ -5487,6 +5967,7 @@ mod tests {
             proof_rr: AtomicUsize::new(0),
             discovered_peers: Mutex::new(VecDeque::new()),
             cached_unl: RwLock::new(None),
+            cached_health: RwLock::new(None),
             edge_verifier: RwLock::new(edge_verifier),
             verified_fee_cache: std::sync::Mutex::new(None),
             live_fee_cache: RwLock::new(None),
@@ -5525,6 +6006,8 @@ mod tests {
             hub_read_cache: RwLock::new(rpc::HubReadCache::new()),
             hub_read_inflight: std::sync::Mutex::new(HashMap::new()),
             hub_inflight_gen: AtomicU64::new(1),
+            ws_outbound_byte_sem: Arc::new(Semaphore::new(WS_GLOBAL_OUTBOUND_MAX_BYTES)),
+            ws_stream_byte_sem: Arc::new(Semaphore::new(WS_GLOBAL_STREAM_MAX_BYTES)),
             cheap_rpc_cache: std::sync::RwLock::new(None),
             inflight_per_ip: std::sync::Mutex::new(HashMap::new()),
             rpc_http: reqwest::Client::builder()
@@ -5732,7 +6215,7 @@ mod tests {
             peer_model: std::sync::Mutex::new(PeerDecisionModel::new()),
             next_cookie: AtomicU64::new(1),
             cookie_secret: 0x1234_5678,
-            proof_cache: RwLock::new(HashMap::new()),
+            proof_cache: RwLock::new(ProofCache::new()),
             proof_neg_cache: RwLock::new(HashMap::new()),
             hot_state_keys: std::sync::Mutex::new(HashMap::new()),
             fetch_closed_txs_sem: Arc::new(Semaphore::new(FETCH_CLOSED_TXS_CONCURRENCY)),
@@ -5744,6 +6227,7 @@ mod tests {
             proof_rr: AtomicUsize::new(0),
             discovered_peers: Mutex::new(VecDeque::new()),
             cached_unl: RwLock::new(None),
+            cached_health: RwLock::new(None),
             edge_verifier: RwLock::new(edge_verifier),
             verified_fee_cache: std::sync::Mutex::new(None),
             live_fee_cache: RwLock::new(None),
@@ -5782,6 +6266,8 @@ mod tests {
             hub_read_cache: RwLock::new(rpc::HubReadCache::new()),
             hub_read_inflight: std::sync::Mutex::new(HashMap::new()),
             hub_inflight_gen: AtomicU64::new(1),
+            ws_outbound_byte_sem: Arc::new(Semaphore::new(WS_GLOBAL_OUTBOUND_MAX_BYTES)),
+            ws_stream_byte_sem: Arc::new(Semaphore::new(WS_GLOBAL_STREAM_MAX_BYTES)),
             cheap_rpc_cache: std::sync::RwLock::new(None),
             inflight_per_ip: std::sync::Mutex::new(HashMap::new()),
             rpc_http: reqwest::Client::builder()
@@ -5905,7 +6391,7 @@ mod tests {
             peer_model: std::sync::Mutex::new(PeerDecisionModel::new()),
             next_cookie: AtomicU64::new(1),
             cookie_secret: 0x1234_5678,
-            proof_cache: RwLock::new(HashMap::new()),
+            proof_cache: RwLock::new(ProofCache::new()),
             proof_neg_cache: RwLock::new(HashMap::new()),
             hot_state_keys: std::sync::Mutex::new(HashMap::new()),
             fetch_closed_txs_sem: Arc::new(Semaphore::new(FETCH_CLOSED_TXS_CONCURRENCY)),
@@ -5917,6 +6403,7 @@ mod tests {
             proof_rr: AtomicUsize::new(0),
             discovered_peers: Mutex::new(VecDeque::new()),
             cached_unl: RwLock::new(None),
+            cached_health: RwLock::new(None),
             edge_verifier: RwLock::new(edge_verifier),
             verified_fee_cache: std::sync::Mutex::new(None),
             live_fee_cache: RwLock::new(None),
@@ -5955,6 +6442,8 @@ mod tests {
             hub_read_cache: RwLock::new(rpc::HubReadCache::new()),
             hub_read_inflight: std::sync::Mutex::new(HashMap::new()),
             hub_inflight_gen: AtomicU64::new(1),
+            ws_outbound_byte_sem: Arc::new(Semaphore::new(WS_GLOBAL_OUTBOUND_MAX_BYTES)),
+            ws_stream_byte_sem: Arc::new(Semaphore::new(WS_GLOBAL_STREAM_MAX_BYTES)),
             cheap_rpc_cache: std::sync::RwLock::new(None),
             inflight_per_ip: std::sync::Mutex::new(HashMap::new()),
             rpc_http: reqwest::Client::builder()
@@ -6213,7 +6702,7 @@ mod tests {
             peer_model: std::sync::Mutex::new(PeerDecisionModel::new()),
             next_cookie: AtomicU64::new(1),
             cookie_secret: 0x1234_5678,
-            proof_cache: RwLock::new(HashMap::new()),
+            proof_cache: RwLock::new(ProofCache::new()),
             proof_neg_cache: RwLock::new(HashMap::new()),
             hot_state_keys: std::sync::Mutex::new(HashMap::new()),
             fetch_closed_txs_sem: Arc::new(Semaphore::new(FETCH_CLOSED_TXS_CONCURRENCY)),
@@ -6225,6 +6714,7 @@ mod tests {
             proof_rr: AtomicUsize::new(0),
             discovered_peers: Mutex::new(VecDeque::new()),
             cached_unl: RwLock::new(None),
+            cached_health: RwLock::new(None),
             edge_verifier: RwLock::new(edge_verifier),
             verified_fee_cache: std::sync::Mutex::new(None),
             live_fee_cache: RwLock::new(None),
@@ -6263,6 +6753,8 @@ mod tests {
             hub_read_cache: RwLock::new(rpc::HubReadCache::new()),
             hub_read_inflight: std::sync::Mutex::new(HashMap::new()),
             hub_inflight_gen: AtomicU64::new(1),
+            ws_outbound_byte_sem: Arc::new(Semaphore::new(WS_GLOBAL_OUTBOUND_MAX_BYTES)),
+            ws_stream_byte_sem: Arc::new(Semaphore::new(WS_GLOBAL_STREAM_MAX_BYTES)),
             cheap_rpc_cache: std::sync::RwLock::new(None),
             inflight_per_ip: std::sync::Mutex::new(HashMap::new()),
             rpc_http: reqwest::Client::builder()
@@ -6602,7 +7094,12 @@ mod tests {
         );
         assert!(apply_fetched_unl(&state, valid_unl, 200).await);
         assert_eq!(state.edge_verifier.read().await.unl_count(), 1);
-        let ok_resp = status::unl_handler(State(Arc::clone(&state))).await;
+        let ok_resp = status::unl_handler(
+            HeaderMap::new(),
+            ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))),
+            State(Arc::clone(&state)),
+        )
+        .await;
         assert_eq!(ok_resp.status(), StatusCode::OK);
 
         // Master-signed publisher revocation (Sequence = 0xFFFFFFFF, no signing key)
@@ -6612,11 +7109,260 @@ mod tests {
         assert_eq!(state.edge_verifier.read().await.unl_count(), 0);
         assert!(state.cached_unl.read().await.is_none());
 
-        let revoked_resp = status::unl_handler(State(Arc::clone(&state))).await;
+        let revoked_resp = status::unl_handler(
+            HeaderMap::new(),
+            ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))),
+            State(Arc::clone(&state)),
+        )
+        .await;
         assert_eq!(revoked_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             revoked_resp.headers().get(header::CACHE_CONTROL).unwrap(),
             "no-store"
+        );
+    }
+
+    #[test]
+    fn rate_limit_map_fixed_size_sliding_window_prevents_oom() {
+        let mut rl = RateLimitMap::new();
+        let start = Instant::now();
+        let window = Duration::from_secs(60);
+
+        // Verify O(1) fixed-size bucket struct (<= 48 bytes, zero per-request heap allocation).
+        assert!(
+            std::mem::size_of::<RateLimitBucket>() <= 48,
+            "RateLimitBucket grew too large: {} bytes",
+            std::mem::size_of::<RateLimitBucket>()
+        );
+
+        let ip0 = IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000));
+        for _ in 0..3000 {
+            assert!(rl.check_at(ip0, 3000, window, start));
+        }
+        assert!(
+            !rl.check_at(ip0, 3000, window, start),
+            "3,001st call within window must be rejected"
+        );
+
+        // Fill all 16,384 buckets (0x0a00_0001 .. 0x0a00_3fff).
+        for i in 1..MAX_RATE_LIMIT_IPS as u32 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+            assert!(rl.check_at(ip, 3000, window, start));
+        }
+        assert_eq!(rl.len(), MAX_RATE_LIMIT_IPS);
+
+        // Past 60s window: interpolation allows new calls; after 2x window full budget resets.
+        let after_one_window = start + Duration::from_secs(61);
+        assert!(rl.check_at(ip0, 3000, window, after_one_window));
+        let after_two_windows = start + Duration::from_secs(121);
+        for _ in 0..3000 {
+            assert!(rl.check_at(ip0, 3000, window, after_two_windows));
+        }
+        assert!(!rl.check_at(ip0, 3000, window, after_two_windows));
+    }
+
+    #[tokio::test]
+    async fn out_of_order_quorum_header_does_not_regress_tip_or_cheap_cache() {
+        let (state, _rx) = crate::peers::tests::make_test_relay_state(vec![], 4).await;
+        let make_hdr_frame = |seq: u32, hash_byte: u8| -> (Hash256, Arc<Vec<u8>>) {
+            let mut raw = vec![0u8; 118];
+            raw[0..4].copy_from_slice(&seq.to_be_bytes());
+            raw[112..116].copy_from_slice(&700_000_000u32.to_be_bytes());
+            let mut frame = Vec::with_capacity(119);
+            frame.push(BIN_TAG_LEDGER_HEADER);
+            frame.extend_from_slice(&raw);
+            (Hash256([hash_byte; 32]), Arc::new(frame))
+        };
+
+        let (h101, f101) = make_hdr_frame(101, 0xA1);
+        let (h100, f100) = make_hdr_frame(100, 0xA0);
+
+        state.record_quorum_header(h101, 101, f101).await;
+        // Out-of-order late header 100 arrives after 101.
+        state.record_quorum_header(h100, 100, f100).await;
+
+        let (tip_hash, tip_seq, _) = rpc::latest_quorum_ledger_info(&state)
+            .await
+            .expect("quorum tip must exist");
+        assert_eq!(tip_seq, 101, "late header 100 must not regress tip");
+        assert_eq!(tip_hash, h101);
+
+        let snap = rpc::refresh_cheap_rpc_snapshot(&state).await;
+        assert!(snap.is_some());
+        let hit = rpc::try_sync_ws_cheap_cache(
+            &state,
+            "ledger_closed",
+            &serde_json::json!({ "id": 7, "command": "ledger_closed" }),
+        );
+        assert!(
+            hit.is_some(),
+            "try_sync_ws_cheap_cache must hit when tip_seq == 101"
+        );
+    }
+
+    #[test]
+    fn proof_cache_enforces_byte_budget_with_incremental_eviction() {
+        let budget = 16 * 1024 * 1024;
+        let mut cache = ProofCache::with_limits(budget, PROOF_CACHE_CAPACITY);
+        let hot_key = (
+            Hash256([0xFF; 32]),
+            Hash256([0xEE; 32]),
+            TMLedgerMapType::LmAccountState,
+        );
+
+        for i in 0u32..1000 {
+            let mut lh = [0u8; 32];
+            lh[0..4].copy_from_slice(&i.to_be_bytes());
+            let key = (
+                Hash256(lh),
+                Hash256([1u8; 32]),
+                TMLedgerMapType::LmAccountState,
+            );
+            let resp = TMProofPathResponse {
+                key: key.1,
+                ledger_hash: key.0,
+                map_type: TMLedgerMapType::LmAccountState,
+                ledger_header: Some(vec![0u8; 118]),
+                path: vec![vec![0xABu8; 64 * 1024]],
+                error: None,
+            };
+            cache.insert(key, resp);
+            assert!(
+                cache.total_bytes() <= budget,
+                "proof cache exceeded 16 MiB budget: {}",
+                cache.total_bytes()
+            );
+            if i == 990 {
+                cache.insert(
+                    hot_key,
+                    TMProofPathResponse {
+                        key: hot_key.1,
+                        ledger_hash: hot_key.0,
+                        map_type: TMLedgerMapType::LmAccountState,
+                        ledger_header: Some(vec![0u8; 118]),
+                        path: vec![vec![0xCDu8; 1024]],
+                        error: None,
+                    },
+                );
+            }
+        }
+        assert!(cache.total_bytes() <= budget);
+        assert!(
+            cache.get(&hot_key).is_some(),
+            "recently inserted hot key must remain resident after incremental eviction"
+        );
+    }
+
+    #[test]
+    fn validated_ledger_txs_shares_preserialized_events_and_bounds_stream_bytes() {
+        let raw_txs: Vec<serde_json::Value> = (0..100)
+            .map(|i| {
+                serde_json::json!({
+                    "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+                    "Destination": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+                    "TransactionType": "Payment",
+                    "Amount": "1000000",
+                    "Fee": "12",
+                    "Sequence": i + 1,
+                    "hash": format!("{i:064X}"),
+                    "metaData": {
+                        "TransactionResult": "tesSUCCESS",
+                        "TransactionIndex": i,
+                    }
+                })
+            })
+            .collect();
+        let batch = Arc::new(parse_validated_ledger_txs(
+            95_000_000,
+            "AA".repeat(32),
+            700_000_000,
+            0,
+            &raw_txs,
+        ));
+        assert_eq!(batch.txs.len(), 100);
+        // Multiple subscribers share the exact same Arc<str> allocation without re-serializing.
+        let sub1 = Arc::clone(batch.txs[0].event_for_api_version(1));
+        let sub2 = Arc::clone(batch.txs[0].event_for_api_version(1));
+        assert!(Arc::ptr_eq(&sub1, &sub2));
+        let sub1_v2 = Arc::clone(batch.txs[0].event_for_api_version(2));
+        let sub2_v2 = Arc::clone(batch.txs[0].event_for_api_version(2));
+        assert!(Arc::ptr_eq(&sub1_v2, &sub2_v2));
+
+        // Outbound byte budget helper bounds concurrent queued bytes.
+        let conn_sem = Arc::new(Semaphore::new(8 * 1024 * 1024));
+        let global_sem = Arc::new(Semaphore::new(16 * 1024 * 1024));
+        let p1 = try_acquire_ws_outbound_budget(&conn_sem, &global_sem, 6 * 1024 * 1024);
+        assert!(p1.is_some());
+        let p2 = try_acquire_ws_outbound_budget(&conn_sem, &global_sem, 6 * 1024 * 1024);
+        assert!(
+            p2.is_none(),
+            "second 6 MiB reply must be shed on 8 MiB conn budget"
+        );
+        drop(p1);
+        assert!(try_acquire_ws_outbound_budget(&conn_sem, &global_sem, 6 * 1024 * 1024).is_some());
+    }
+
+    #[tokio::test]
+    async fn unl_and_health_enforce_bans_bandwidth_and_tcp_per_ip_cap() {
+        let (state, _rx) = crate::peers::tests::make_test_relay_state(vec![], 4).await;
+        let payload = r#"{"blob":"ok","signature":"deadbeef"}"#;
+        *state.cached_unl.write().await = Some(axum::body::Bytes::from_static(payload.as_bytes()));
+
+        let banned_ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 10));
+        let good_ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 20));
+        state.ban_ip(banned_ip, Duration::from_secs(60)).await;
+
+        let unl_banned = status::unl_handler(
+            HeaderMap::new(),
+            ConnectInfo(SocketAddr::new(banned_ip, 4444)),
+            State(Arc::clone(&state)),
+        )
+        .await;
+        assert_eq!(unl_banned.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            unl_banned.headers().get(header::RETRY_AFTER).unwrap(),
+            "120"
+        );
+
+        let health_banned = status::health_handler(
+            HeaderMap::new(),
+            ConnectInfo(SocketAddr::new(banned_ip, 4445)),
+            State(Arc::clone(&state)),
+        )
+        .await;
+        assert_eq!(health_banned.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            health_banned.headers().get(header::RETRY_AFTER).unwrap(),
+            "120"
+        );
+
+        let before_bytes = state.bytes_served_total.load(Ordering::Relaxed);
+        let unl_ok = status::unl_handler(
+            HeaderMap::new(),
+            ConnectInfo(SocketAddr::new(good_ip, 4446)),
+            State(Arc::clone(&state)),
+        )
+        .await;
+        assert_eq!(unl_ok.status(), StatusCode::OK);
+        let after_bytes = state.bytes_served_total.load(Ordering::Relaxed);
+        assert_eq!(after_bytes - before_bytes, payload.len() as u64);
+
+        // Per-IP TCP connection cap: one IP hitting the cap must not starve a second IP.
+        let tcp_counts = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(
+                try_acquire_tcp_per_ip_permit(&tcp_counts, banned_ip, 4)
+                    .expect("within per-IP cap"),
+            );
+        }
+        assert!(
+            try_acquire_tcp_per_ip_permit(&tcp_counts, banned_ip, 4).is_none(),
+            "5th connection from same IP must be rejected"
+        );
+        assert!(
+            try_acquire_tcp_per_ip_permit(&tcp_counts, good_ip, 4).is_some(),
+            "second IP must still be accepted"
         );
     }
 }

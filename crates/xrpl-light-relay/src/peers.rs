@@ -1530,7 +1530,7 @@ async fn broadcast_peer_list(state: &Arc<AppState>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1586,7 +1586,7 @@ mod tests {
         assert!(!check_proof_response_bounds(&too_many_bytes));
     }
 
-    async fn make_test_relay_state(
+    pub(crate) async fn make_test_relay_state(
         seed_peers: Vec<String>,
         max_peers: usize,
     ) -> (Arc<AppState>, xrpl_overlay::OverlayEventReceiver) {
@@ -1612,7 +1612,7 @@ mod tests {
             peer_model: std::sync::Mutex::new(PeerDecisionModel::new()),
             next_cookie: AtomicU64::new(1),
             cookie_secret: 0x1234_5678,
-            proof_cache: RwLock::new(HashMap::new()),
+            proof_cache: RwLock::new(ProofCache::new()),
             proof_neg_cache: RwLock::new(HashMap::new()),
             hot_state_keys: std::sync::Mutex::new(HashMap::new()),
             fetch_closed_txs_sem: Arc::new(Semaphore::new(FETCH_CLOSED_TXS_CONCURRENCY)),
@@ -1624,6 +1624,7 @@ mod tests {
             proof_rr: AtomicUsize::new(0),
             discovered_peers: Mutex::new(VecDeque::new()),
             cached_unl: RwLock::new(None),
+            cached_health: RwLock::new(None),
             edge_verifier: RwLock::new(edge_verifier),
             verified_fee_cache: std::sync::Mutex::new(None),
             live_fee_cache: RwLock::new(None),
@@ -1662,6 +1663,8 @@ mod tests {
             hub_read_cache: RwLock::new(rpc::HubReadCache::new()),
             hub_read_inflight: std::sync::Mutex::new(HashMap::new()),
             hub_inflight_gen: AtomicU64::new(1),
+            ws_outbound_byte_sem: Arc::new(Semaphore::new(WS_GLOBAL_OUTBOUND_MAX_BYTES)),
+            ws_stream_byte_sem: Arc::new(Semaphore::new(WS_GLOBAL_STREAM_MAX_BYTES)),
             cheap_rpc_cache: std::sync::RwLock::new(None),
             inflight_per_ip: std::sync::Mutex::new(HashMap::new()),
             rpc_http: reqwest::Client::builder()
@@ -1680,18 +1683,45 @@ mod tests {
     ) -> (Vec<SocketAddr>, Vec<tokio::task::JoinHandle<()>>) {
         let mut addrs = Vec::with_capacity(count);
         let mut tasks = Vec::with_capacity(count);
+        let mut used_ipv6_loopback = false;
         for i in 1..=count {
             let bind_addr: SocketAddr = format!("127.0.{i}.1:0").parse().unwrap();
-            let listener = tokio::net::TcpListener::bind(bind_addr).await.unwrap();
-            let local_addr = listener.local_addr().unwrap();
-            addrs.push(local_addr);
-            tasks.push(tokio::spawn(async move {
-                let mut held = Vec::new();
-                while let Ok((stream, _)) = listener.accept().await {
-                    // Hold accepted socket open without writing bytes (TCP tarpit).
-                    held.push(stream);
+            match tokio::net::TcpListener::bind(bind_addr).await {
+                Ok(listener) => {
+                    let local_addr = listener.local_addr().unwrap();
+                    addrs.push(local_addr);
+                    tasks.push(tokio::spawn(async move {
+                        let mut held = Vec::new();
+                        while let Ok((stream, _)) = listener.accept().await {
+                            // Hold accepted socket open without writing bytes (TCP tarpit).
+                            held.push(stream);
+                        }
+                    }));
                 }
-            }));
+                Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => {
+                    // macOS `lo0` only configures `127.0.0.1` and `::1` by default, so
+                    // `127.0.{i}.1` returns EADDRNOTAVAIL. Bind `[::1]:0` for the first
+                    // tarpit (distinct from `127.0.0.1` seed hubs so dials genuinely stall
+                    // until timeout) and use distinct `/24` RFC 2544 addresses for the rest.
+                    if !used_ipv6_loopback {
+                        if let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await {
+                            used_ipv6_loopback = true;
+                            let local_addr = listener.local_addr().unwrap();
+                            addrs.push(local_addr);
+                            tasks.push(tokio::spawn(async move {
+                                let mut held = Vec::new();
+                                while let Ok((stream, _)) = listener.accept().await {
+                                    held.push(stream);
+                                }
+                            }));
+                            continue;
+                        }
+                    }
+                    let fallback: SocketAddr = format!("198.18.{i}.1:9").parse().unwrap();
+                    addrs.push(fallback);
+                }
+                Err(e) => panic!("failed to bind tarpit listener {bind_addr}: {e}"),
+            }
         }
         (addrs, tasks)
     }

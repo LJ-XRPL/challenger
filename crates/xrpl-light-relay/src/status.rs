@@ -2,7 +2,58 @@
 
 use super::*;
 
-pub(super) async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
+pub(super) async fn health_handler(
+    req_headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let (client_ip, _) = extract_client_ip_with_edge(
+        &req_headers,
+        addr.ip(),
+        state.config.trust_cf_headers,
+        state.config.edge_secret.as_deref(),
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    if state.is_ip_banned(client_ip).await {
+        state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("120"));
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            headers,
+            r#"{"error":"temporarily banned due to abusive traffic"}"#,
+        )
+            .into_response();
+    }
+    if !state.check_rpc_rate_limit(client_ip).await {
+        state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("120"));
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            headers,
+            r#"{"error":"rate limit exceeded"}"#,
+        )
+            .into_response();
+    }
+
+    if let Some(cached) = {
+        let guard = state.cached_health.read().await;
+        guard
+            .as_ref()
+            .filter(|(ts, _)| ts.elapsed() < Duration::from_secs(1))
+            .map(|(_, body)| body.clone())
+    } {
+        state.consume_bandwidth(cached.len()).await;
+        return (StatusCode::OK, headers, cached).into_response();
+    }
+
     let peers = state.overlay.peers().await;
     let latest = state.latest_ledger_seq.load(Ordering::Relaxed);
     let discovered = state.discovered_peers.lock().await.len();
@@ -87,16 +138,10 @@ pub(super) async fn health_handler(State(state): State<Arc<AppState>>) -> Respon
         "unl_cached": state.cached_unl.read().await.is_some(),
         "uptime_secs": state.started_at.elapsed().as_secs(),
     });
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    (StatusCode::OK, headers, body.to_string()).into_response()
+    let body_bytes = axum::body::Bytes::from(body.to_string());
+    *state.cached_health.write().await = Some((Instant::now(), body_bytes.clone()));
+    state.consume_bandwidth(body_bytes.len()).await;
+    (StatusCode::OK, headers, body_bytes).into_response()
 }
 
 fn is_internal_metrics_ip(ip: IpAddr) -> bool {
@@ -585,7 +630,17 @@ pub(super) async fn metrics_handler(
     (StatusCode::OK, resp_headers, out).into_response()
 }
 
-pub(super) async fn unl_handler(State(state): State<Arc<AppState>>) -> Response {
+pub(super) async fn unl_handler(
+    req_headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let (client_ip, _) = extract_client_ip_with_edge(
+        &req_headers,
+        addr.ip(),
+        state.config.trust_cf_headers,
+        state.config.edge_secret.as_deref(),
+    );
     let mut headers = HeaderMap::new();
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
@@ -595,8 +650,29 @@ pub(super) async fn unl_handler(State(state): State<Arc<AppState>>) -> Response 
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
+    if state.is_ip_banned(client_ip).await {
+        state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("120"));
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            headers,
+            r#"{"error":"temporarily banned due to abusive traffic"}"#,
+        )
+            .into_response();
+    }
+    if !state.check_rpc_rate_limit(client_ip).await {
+        state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("120"));
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            headers,
+            r#"{"error":"rate limit exceeded"}"#,
+        )
+            .into_response();
+    }
 
     if let Some(body) = state.cached_unl.read().await.clone() {
+        state.consume_bandwidth(body.len()).await;
         headers.insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static("public, max-age=60, s-maxage=120"),
