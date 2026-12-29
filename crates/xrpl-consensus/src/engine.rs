@@ -826,10 +826,15 @@ impl ConsensusEngine {
         for key in ambiguous {
             signers.remove(&key);
         }
-        if self.validator_signers.as_ref() == Some(&signers) {
+        let mut trusted: Vec<_> = masters.keys().copied().collect();
+        trusted.sort_unstable();
+        trusted.dedup();
+        let mut current_trusted = self.config.trusted_unl.clone();
+        current_trusted.sort_unstable();
+        current_trusted.dedup();
+        if self.validator_signers.as_ref() == Some(&signers) && current_trusted == trusted {
             return;
         }
-        let trusted: Vec<_> = signers.values().copied().collect();
         let ids: BTreeSet<_> = trusted.iter().map(NodePublicKey::node_id).collect();
         let removed: Vec<_> = self
             .validation_tracker
@@ -920,6 +925,18 @@ impl ConsensusEngine {
             && !self.validation_tracker.is_trusted(&canonical_peer_id)
         {
             return Err(ConsensusError::UntrustedValidator(canonical_peer_id));
+        }
+
+        // Ignore proposals from our own validator (including reflected/malleated copies)
+        // so the local validator is never double-counted in `curr_peer_positions` + `count_self`.
+        if self.canonical_self_key().map(|k| k.node_id()) == Some(canonical_peer_id)
+            || self
+                .config
+                .validator_keys
+                .as_ref()
+                .is_some_and(|(pk, _)| pk.node_id() == canonical_peer_id)
+        {
+            return Ok(Vec::new());
         }
 
         // 2. Reject wildly skewed proposal close_times (preserving `close_time == 0`,
@@ -1116,6 +1133,15 @@ impl ConsensusEngine {
         }
 
         let peer_id = prop.node_id;
+        if self.canonical_self_key().map(|k| k.node_id()) == Some(peer_id)
+            || self
+                .config
+                .validator_keys
+                .as_ref()
+                .is_some_and(|(pk, _)| pk.node_id() == peer_id)
+        {
+            return false;
+        }
         if self.dead_nodes.contains(&peer_id) {
             return false;
         }
@@ -1157,7 +1183,8 @@ impl ConsensusEngine {
             if self.phase_state.round().is_some() {
                 self.update_disputes(peer_id, &tx_set, actions);
             }
-        } else if self.requested_tx_sets.insert(pos_hash) {
+        } else if self.mode != ConsensusMode::WrongLedger && self.requested_tx_sets.insert(pos_hash)
+        {
             actions.push(ConsensusAction::AcquireTxSet(pos_hash));
         }
 
@@ -1170,7 +1197,8 @@ impl ConsensusEngine {
         if matches!(
             self.phase_state,
             PhaseState::Accepted(_) | PhaseState::Processing(_)
-        ) {
+        ) || self.mode == ConsensusMode::WrongLedger
+        {
             return actions;
         }
 
@@ -1684,6 +1712,12 @@ impl ConsensusEngine {
             self.prev_ledger.ledger_seq.saturating_sub(anchor_seq) > max_unvalidated_gap;
         let self_id = self.canonical_self_key().map(|k| k.node_id());
         let peer_cutoff = now_s.saturating_sub(self.config.parms.propose_freshness_s);
+        let close_time_cutoff = peer_cutoff.saturating_sub(u32::from(self.close_resolution) / 2);
+        let min_unknown_close_time = if self.prev_ledger.close_time > 0 {
+            round_close_time(self.prev_ledger.close_time, self.close_resolution)
+        } else {
+            0
+        };
 
         let mut counts: BTreeMap<Hash256, usize> = BTreeMap::new();
         let mut total_fresh_votes = 0usize;
@@ -1720,7 +1754,7 @@ impl ConsensusEngine {
                 || bowed_out_same_ledger
                 || latest.proposal.close_time == 0
                 || latest.proposal.is_stale(peer_cutoff)
-                || latest.proposal.close_time <= peer_cutoff
+                || latest.proposal.close_time <= close_time_cutoff
             {
                 continue;
             }
@@ -1729,8 +1763,8 @@ impl ConsensusEngine {
                     .validation_tracker
                     .get_ledger(&latest.proposal.prev_ledger)
                     .is_none()
-                && self.prev_ledger.close_time > 0
-                && latest.proposal.close_time < self.prev_ledger.close_time
+                && min_unknown_close_time > 0
+                && latest.proposal.close_time < min_unknown_close_time
             {
                 continue;
             }
@@ -1813,11 +1847,24 @@ impl ConsensusEngine {
         } else {
             self.prev_ledger_id
         };
+        let prev_history = self
+            .validation_tracker
+            .build_history(&self.prev_ledger.hash256());
         let preferred = raw_preferred.filter(|&(seq, hash)| {
-            !self.conflicts_with_validated(hash, seq)
-                && (!self.config.parms.is_subsecond()
-                    || seq >= self.prev_ledger.ledger_seq
-                    || self.validation_tracker.is_quorum_met(&hash))
+            if self.conflicts_with_validated(hash, seq) {
+                return false;
+            }
+            if self.config.parms.is_subsecond() && seq < self.prev_ledger.ledger_seq {
+                // Only ignore lower-sequence targets that are known ancestors on our own
+                // chain; never suppress a diverging fork branch selected by LedgerTrie.
+                let is_known_ancestor = prev_history
+                    .as_ref()
+                    .is_some_and(|h| h.ancestor_at(seq) == hash);
+                if is_known_ancestor {
+                    return false;
+                }
+            }
+            true
         });
         let mut net_lgr = preferred.map_or(fallback_lgr, |(_, h)| h);
         let mut net_seq = preferred.map(|(s, _)| s);
@@ -1992,6 +2039,8 @@ impl ConsensusEngine {
             self.dead_nodes.clear();
             self.initial_close_time_peers.clear();
             self.requested_tx_sets.clear();
+            self.acquired.clear();
+            self.round_proposal_counts.clear();
         }
 
         if self.prev_ledger.hash256() == self.prev_ledger_id {
@@ -2024,10 +2073,10 @@ impl ConsensusEngine {
             if ledger_changed || self.wrong_ledger_target_since_mono_ms.is_none() {
                 self.wrong_ledger_target_since_mono_ms = Some(now_mono_ms);
             }
+            self.set_mode(ConsensusMode::WrongLedger, actions);
             if ledger_changed {
                 self.playback_proposals(actions);
             }
-            self.set_mode(ConsensusMode::WrongLedger, actions);
             actions.push(ConsensusAction::AcquireLedger {
                 ledger_hash: self.prev_ledger_id,
                 ledger_seq: target_seq,
@@ -2118,12 +2167,11 @@ impl ConsensusEngine {
             let _ = txns.insert_raw(raw_tx.clone());
         }
         let tx_hash = txns.id();
-        let rounded_close = round_close_time(now_s, self.close_resolution);
         let position = Proposal::new_initial(
             self.self_node_id(),
             self.prev_ledger_id,
             tx_hash,
-            rounded_close,
+            now_s,
             now_s,
         );
 
@@ -6590,5 +6638,488 @@ mod tests {
             a,
             ConsensusAction::AcquireLedger { ledger_hash, .. } if *ledger_hash == live_y
         )));
+    }
+
+    #[test]
+    fn self_proposal_high_s_reflection_is_rejected_and_not_double_counted() {
+        const SECP256K1_N: [u8; 32] = [
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFE, 0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C,
+            0xD0, 0x36, 0x41, 0x41,
+        ];
+
+        fn encode_der_int(val: &[u8; 32]) -> Vec<u8> {
+            let trimmed = match val.iter().position(|&b| b != 0) {
+                Some(idx) => &val[idx..],
+                None => &[0u8][..],
+            };
+            let mut out = Vec::with_capacity(2 + 1 + trimmed.len());
+            out.push(0x02);
+            if (trimmed[0] & 0x80) != 0 {
+                out.push((trimmed.len() + 1) as u8);
+                out.push(0x00);
+            } else {
+                out.push(trimmed.len() as u8);
+            }
+            out.extend_from_slice(trimmed);
+            out
+        }
+
+        fn to_high_s_der(sig: &[u8]) -> Vec<u8> {
+            assert_eq!(sig[0], 0x30);
+            let r_len = usize::from(sig[3]);
+            let r_slice = &sig[4..4 + r_len];
+            let s_offset = 4 + r_len;
+            let s_len = usize::from(sig[s_offset + 1]);
+            let s_slice = &sig[s_offset + 2..s_offset + 2 + s_len];
+
+            let mut s_be = [0u8; 32];
+            let s_trimmed = if s_slice.len() == 33 {
+                &s_slice[1..]
+            } else {
+                s_slice
+            };
+            s_be[32 - s_trimmed.len()..].copy_from_slice(s_trimmed);
+
+            let mut high_s = [0u8; 32];
+            let mut borrow = 0u16;
+            for i in (0..32).rev() {
+                let n_byte = u16::from(SECP256K1_N[i]);
+                let s_byte = u16::from(s_be[i]) + borrow;
+                if n_byte >= s_byte {
+                    high_s[i] = (n_byte - s_byte) as u8;
+                    borrow = 0;
+                } else {
+                    high_s[i] = (n_byte + 256 - s_byte) as u8;
+                    borrow = 1;
+                }
+            }
+
+            let mut r_part = Vec::with_capacity(2 + r_len);
+            r_part.push(0x02);
+            r_part.push(r_len as u8);
+            r_part.extend_from_slice(r_slice);
+            let s_part = encode_der_int(&high_s);
+
+            let mut der = Vec::with_capacity(2 + r_part.len() + s_part.len());
+            der.push(0x30);
+            der.push((r_part.len() + s_part.len()) as u8);
+            der.extend_from_slice(&r_part);
+            der.extend_from_slice(&s_part);
+            der
+        }
+
+        let keys: Vec<_> = (0..5)
+            .map(|i| {
+                let seed = Seed::from_passphrase(&format!("self-reflect-secp-{i}"));
+                seed.derive_node_keypair(KeyType::Secp256k1).unwrap()
+            })
+            .collect();
+        let now_s = 1_000u32;
+        let mut l1 = make_genesis();
+        l1.close_time = now_s.saturating_sub(5);
+        let parms = ConsensusParms::rippled_modern();
+        let max_cons_ms = parms.ledger_max_consensus_ms;
+        let mut engine = ConsensusEngine::new(
+            ConsensusConfig {
+                validator_keys: Some(keys[0].clone()),
+                parms,
+                trusted_unl: keys.iter().map(|(pk, _)| *pk).collect(),
+                proposing: true,
+                require_trusted_proposals: true,
+                validation_cookie: 7,
+                quorum_override: None,
+            },
+            l1.clone(),
+            now_s,
+            0,
+        );
+        let _ = engine.start_round(now_s, 1_000, l1.hash256(), l1, &[], true);
+        let _ = engine.open_txs.insert_raw(vec![0xAA; 8]);
+
+        // Enter Establish and capture our broadcast proposal.
+        let open_actions = engine.timer_entry(now_s + 10, 11_000);
+        assert_eq!(engine.phase(), ConsensusPhase::Establish);
+        let low_s = open_actions
+            .into_iter()
+            .find_map(|a| match a {
+                ConsensusAction::BroadcastProposal(p) => Some(p),
+                _ => None,
+            })
+            .expect("must broadcast initial proposal");
+
+        let mut high_s = low_s.clone();
+        high_s.signature = to_high_s_der(&low_s.signature);
+        assert_ne!(high_s.signature, low_s.signature);
+        assert!(
+            high_s.verify().is_ok(),
+            "high-S twin must still pass verify()"
+        );
+        assert_eq!(
+            high_s.suppression_id(),
+            low_s.suppression_id(),
+            "suppression_id must normalize high-S Secp256k1 twin"
+        );
+
+        // Reflect the high-S proposal back to the local validator (both unverified and preverified).
+        let reflected_actions = engine
+            .peer_proposal_with_preverified(now_s + 10, high_s.clone(), false)
+            .unwrap();
+        assert!(
+            !reflected_actions
+                .iter()
+                .any(|a| matches!(a, ConsensusAction::RelayProposal(_))),
+            "reflected self-proposal must not be relayed"
+        );
+        assert!(
+            engine.peer_proposals().is_empty(),
+            "reflected self-proposal must not enter curr_peer_positions"
+        );
+
+        let preverified_actions = engine
+            .peer_proposal_with_preverified(now_s + 10, high_s, true)
+            .unwrap();
+        assert!(preverified_actions.is_empty());
+        assert!(engine.peer_proposals().is_empty());
+
+        // An isolated validator must not reach ConsensusState::Yes before ledger_max_consensus_ms.
+        let before_max_ms = 11_000 + max_cons_ms - 1_000;
+        let _ = engine.timer_entry(now_s + 13, before_max_ms);
+        assert_eq!(engine.phase(), ConsensusPhase::Establish);
+        assert_ne!(
+            engine.phase_state.round().map(|r| r.state),
+            Some(ConsensusState::Yes)
+        );
+    }
+
+    #[test]
+    fn set_validator_signers_preserves_full_unl_quorum_on_colliding_ephemeral_keys() {
+        let masters: Vec<_> = (0..10)
+            .map(|i| make_key(&format!("unl-master-{i}")))
+            .collect();
+        let eph: Vec<_> = (0..10).map(|i| make_key(&format!("unl-eph-{i}"))).collect();
+
+        let now_s = 2_000u32;
+        let l1 = make_genesis();
+        let mut engine = ConsensusEngine::new(
+            ConsensusConfig {
+                validator_keys: None,
+                parms: ConsensusParms::rippled_modern(),
+                trusted_unl: Vec::new(),
+                proposing: false,
+                require_trusted_proposals: true,
+                validation_cookie: 9,
+                quorum_override: None,
+            },
+            l1.clone(),
+            now_s,
+            0,
+        );
+
+        // Masters 0 and 1 collide on the same ephemeral signing key `eph[0]`.
+        let mut signer_map = std::collections::HashMap::new();
+        signer_map.insert(masters[0].0, eph[0].0);
+        signer_map.insert(masters[1].0, eph[0].0);
+        for i in 2..10 {
+            signer_map.insert(masters[i].0, eph[i].0);
+        }
+        engine.set_validator_signers(&signer_map);
+
+        // Put 2 non-colliding masters (8 and 9) on the Negative UNL.
+        let neg: std::collections::HashSet<[u8; 20]> =
+            [masters[8].0.node_id(), masters[9].0.node_id()]
+                .into_iter()
+                .collect();
+        engine.validation_tracker_mut().set_negative_unl(neg);
+
+        // Full UNL size must remain 10 (not 8), and quorum for (total=10, effective=8) is 7.
+        assert_eq!(engine.validation_tracker().unl_size(), 10);
+        assert_eq!(engine.validation_tracker().quorum(), 7);
+
+        // Proposals signed by the colliding ephemeral key must be rejected.
+        let colliding_prop = PeerProposal::sign_new(
+            Proposal::new_initial(
+                eph[0].0.node_id(),
+                l1.hash256(),
+                Hash256([0x33; 32]),
+                now_s,
+                now_s,
+            ),
+            &eph[0].0,
+            &eph[0].1,
+        )
+        .unwrap();
+        assert!(engine.peer_proposal(now_s, colliding_prop).is_err());
+
+        // Validations signed by the colliding ephemeral key must also be rejected.
+        let colliding_val = SignedValidation::build_and_sign(
+            &ValidationPayload {
+                ledger_hash: l1.hash256(),
+                ledger_seq: l1.ledger_seq,
+                signing_time: now_s,
+                is_full: true,
+                consensus_hash: None,
+                close_time: None,
+                cookie: Some(1),
+                validated_hash: None,
+                load_fee: None,
+                server_version: None,
+                base_fee_drops: None,
+                reserve_base_drops: None,
+                reserve_increment_drops: None,
+                amendments: None,
+            },
+            &eph[0].0,
+            &eph[0].1,
+        )
+        .unwrap();
+        let val_actions = engine.peer_validation(now_s, colliding_val).unwrap();
+        assert!(val_actions.is_empty());
+        assert_eq!(
+            engine
+                .validation_tracker()
+                .trusted_full_count(&l1.hash256()),
+            0
+        );
+    }
+
+    #[test]
+    fn preferred_ledger_from_proposals_accepts_rounded_close_time_at_coarse_resolution() {
+        let keys: Vec<_> = (0..5)
+            .map(|i| make_key(&format!("coarse-res-{i}")))
+            .collect();
+        let now_s = 1_049u32;
+        let mut prev = make_genesis();
+        prev.ledger_seq = 50;
+        prev.close_time = 1_030;
+        prev.close_time_resolution = 60;
+        prev.hash = xrpl_crypto::sha512_half(b"coarse-res-prev");
+
+        let mut engine = ConsensusEngine::new(
+            ConsensusConfig {
+                validator_keys: Some(keys[0].clone()),
+                parms: ConsensusParms::rippled_modern(),
+                trusted_unl: keys.iter().map(|(pk, _)| *pk).collect(),
+                proposing: true,
+                require_trusted_proposals: true,
+                validation_cookie: 11,
+                quorum_override: None,
+            },
+            prev.clone(),
+            now_s,
+            0,
+        );
+        let _ = engine.start_round(now_s, 0, prev.hash256(), prev, &[], true);
+        engine.close_resolution = 60;
+
+        // Verify close_ledger sends unrounded `now_s` in initial `propose_seq == 0` proposal.
+        let mut close_actions = Vec::new();
+        engine.close_ledger(now_s, 2_000, &mut close_actions);
+        let init_prop = close_actions
+            .iter()
+            .find_map(|a| match a {
+                ConsensusAction::BroadcastProposal(p) => Some(p),
+                _ => None,
+            })
+            .expect("must broadcast initial proposal");
+        assert_eq!(init_prop.proposal.propose_seq, 0);
+        assert_eq!(init_prop.proposal.close_time, now_s);
+
+        // At now_s = 1049 with close_resolution = 60, round_close_time(1049, 60) == 1020
+        // which is <= now_s - propose_freshness_s (1029) and < prev_ledger.close_time (1030).
+        let rounded_ct = round_close_time(now_s, 60);
+        assert_eq!(rounded_ct, 1_020);
+        let successor = Hash256(xrpl_crypto::sha512_half(b"coarse-res-successor"));
+        let tx_hash = Hash256([0x55; 32]);
+        for (pk, sk) in keys.iter().skip(1).take(3) {
+            let prop = PeerProposal::sign_new(
+                Proposal::new_initial(pk.node_id(), successor, tx_hash, rounded_ct, now_s),
+                pk,
+                sk,
+            )
+            .unwrap();
+            let _ = engine.peer_proposal(now_s, prop).unwrap();
+        }
+
+        assert_eq!(
+            engine.preferred_ledger_from_proposals(now_s),
+            Some(successor)
+        );
+    }
+
+    #[test]
+    fn subsecond_check_ledger_switches_to_majority_lower_seq_fork_branch() {
+        let keys: Vec<_> = (0..5)
+            .map(|i| make_key(&format!("subsec-fork-{i}")))
+            .collect();
+        let now_s = 5_000u32;
+
+        let mut l100 = make_genesis();
+        l100.ledger_seq = 100;
+        l100.close_time = now_s.saturating_sub(2);
+        l100.validated = true;
+        l100.hash = xrpl_crypto::sha512_half(b"subsec-fork-l100");
+
+        let mut l101f = l100.clone();
+        l101f.ledger_seq = 101;
+        l101f.parent_hash = l100.hash;
+        l101f.validated = false;
+        l101f.hash = xrpl_crypto::sha512_half(b"subsec-fork-l101f");
+
+        let mut l102f = l101f.clone();
+        l102f.ledger_seq = 102;
+        l102f.parent_hash = l101f.hash;
+        l102f.hash = xrpl_crypto::sha512_half(b"subsec-fork-l102f");
+
+        let mut l101m = l100.clone();
+        l101m.ledger_seq = 101;
+        l101m.parent_hash = l100.hash;
+        l101m.validated = false;
+        l101m.hash = xrpl_crypto::sha512_half(b"subsec-fork-l101m");
+
+        let mut parms = ConsensusParms::rippled_modern();
+        parms.ledger_min_close_ms = 150;
+        parms.ledger_idle_interval_ms = 200;
+        parms.ledger_min_consensus_ms = 150;
+        parms.allow_subsecond_validation_signing_time = true;
+        assert!(parms.is_subsecond());
+
+        let mut engine = ConsensusEngine::new(
+            ConsensusConfig {
+                validator_keys: Some(keys[0].clone()),
+                parms,
+                trusted_unl: keys.iter().map(|(pk, _)| *pk).collect(),
+                proposing: true,
+                require_trusted_proposals: true,
+                validation_cookie: 12,
+                quorum_override: None,
+            },
+            l100.clone(),
+            now_s,
+            0,
+        );
+        engine.validation_tracker_mut().register_ledger_header(l100);
+        engine
+            .validation_tracker_mut()
+            .register_ledger_header(l101f);
+        engine
+            .validation_tracker_mut()
+            .register_ledger_header(l102f.clone());
+        engine
+            .validation_tracker_mut()
+            .register_ledger_header(l101m.clone());
+        engine.validated_seq = 100;
+        let _ = engine.start_round(now_s, 100, l102f.hash256(), l102f, &[], true);
+        assert_eq!(engine.validation_tracker().quorum(), 4);
+
+        // 3 of 5 validators (majority, below quorum=4) validate competing fork 101M.
+        for (idx, (pk, sk)) in keys.iter().enumerate().skip(2) {
+            let val = SignedValidation::build_and_sign(
+                &ValidationPayload {
+                    ledger_hash: l101m.hash256(),
+                    ledger_seq: 101,
+                    signing_time: now_s,
+                    is_full: true,
+                    consensus_hash: None,
+                    close_time: None,
+                    cookie: Some(idx as u64),
+                    validated_hash: None,
+                    load_fee: None,
+                    server_version: None,
+                    base_fee_drops: None,
+                    reserve_base_drops: None,
+                    reserve_increment_drops: None,
+                    amendments: None,
+                },
+                pk,
+                sk,
+            )
+            .unwrap();
+            let _ = engine.peer_validation(now_s, val).unwrap();
+        }
+        assert!(!engine.validation_tracker().is_quorum_met(&l101m.hash256()));
+
+        // Running timer_entry on the 102F validator must switch to competing majority fork 101M.
+        let actions = engine.timer_entry(now_s, 150);
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                ConsensusAction::SwitchedLedger(h) if h.hash256() == l101m.hash256()
+            )),
+            "102F validator must emit SwitchedLedger(101M), got {actions:?}"
+        );
+        assert_eq!(engine.prev_ledger_id(), l101m.hash256());
+    }
+
+    #[test]
+    fn handle_wrong_ledger_clears_acquired_and_round_proposal_counts_across_hops() {
+        let keys: Vec<_> = (0..5)
+            .map(|i| make_key(&format!("wrong-ledger-hop-{i}")))
+            .collect();
+        let now_s = 6_000u32;
+        let l1 = make_genesis();
+        let mut engine = ConsensusEngine::new(
+            ConsensusConfig {
+                validator_keys: Some(keys[0].clone()),
+                parms: ConsensusParms::rippled_modern(),
+                trusted_unl: keys.iter().map(|(pk, _)| *pk).collect(),
+                proposing: true,
+                require_trusted_proposals: true,
+                validation_cookie: 13,
+                quorum_override: None,
+            },
+            l1.clone(),
+            now_s,
+            0,
+        );
+        let _ = engine.start_round(now_s, 0, l1.hash256(), l1, &[], true);
+
+        let (peer_pk, peer_sk) = &keys[1];
+        let mut last_prop_actions = Vec::new();
+        for hop in 0..70u32 {
+            let target = Hash256(xrpl_crypto::sha512_half(&hop.to_be_bytes()));
+            let mut tx_set = TxSet::new();
+            let tx_id = Hash256(xrpl_crypto::sha512_half(format!("hop-tx-{hop}").as_bytes()));
+            let _ = tx_set.insert(tx_id, vec![(hop & 0xFF) as u8; 16]);
+            let pos_hash = tx_set.id();
+
+            let mut wrong_actions = Vec::new();
+            engine.handle_wrong_ledger(
+                now_s,
+                u64::from(hop + 1) * 100,
+                target,
+                Some(10 + hop),
+                &mut wrong_actions,
+            );
+            assert_eq!(engine.mode(), ConsensusMode::WrongLedger);
+
+            let prop = PeerProposal::sign_new(
+                Proposal::new_initial(peer_pk.node_id(), target, pos_hash, now_s, now_s),
+                peer_pk,
+                peer_sk,
+            )
+            .unwrap();
+            let prop_actions = engine.peer_proposal(now_s, prop).unwrap();
+            assert!(
+                !prop_actions
+                    .iter()
+                    .any(|a| matches!(a, ConsensusAction::AcquireTxSet(_))),
+                "must not emit AcquireTxSet while in WrongLedger"
+            );
+            let _ = engine.got_tx_set(now_s, tx_set);
+            assert!(
+                engine.acquired.is_empty(),
+                "acquired TxSets must not accumulate in WrongLedger"
+            );
+            last_prop_actions = prop_actions;
+        }
+
+        // The 70th proposal (> MAX_PROPOSALS_PER_PEER_PER_ROUND = 64) must still be accepted & relayed.
+        assert!(
+            last_prop_actions
+                .iter()
+                .any(|a| matches!(a, ConsensusAction::RelayProposal(_))),
+            "70th hop proposal must still be accepted and relayed"
+        );
     }
 }

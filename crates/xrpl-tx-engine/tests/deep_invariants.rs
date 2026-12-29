@@ -1502,3 +1502,113 @@ fn prop_adversarial_tx_zero_panics() {
         }
     }
 }
+
+#[test]
+fn keylet_type_mismatch_treated_as_absent_across_transactors() {
+    let mut h = LedgerHarness::new(all_rules());
+    let alice = Actor::from_passphrase("mismatch-alice");
+    let bob = Actor::from_passphrase("mismatch-bob");
+    h.fund_account(alice.id, 100_000_000, 0);
+    h.fund_account(bob.id, 100_000_000, 0);
+
+    // Ensure an actual DirectoryNode SLE exists at bob's owner directory key.
+    let bob_dir_key = Keylet::owner_dir(&bob.id).key;
+    let mut dir_sle = STObject::new();
+    dir_sle
+        .set_u16(
+            sf::LEDGER_ENTRY_TYPE,
+            LedgerEntryType::DirectoryNode.as_u16(),
+        )
+        .unwrap();
+    dir_sle.set_account(sf::OWNER, bob.id).unwrap();
+    dir_sle.set_h256(sf::ROOT_INDEX, bob_dir_key).unwrap();
+    dir_sle.set_vector256(sf::INDEXES, Vec::new()).unwrap();
+    h.view.raw_insert(bob_dir_key, &dir_sle).unwrap();
+
+    let bob_acct_key = Keylet::account(&bob.id).key;
+
+    // 1. PaymentChannelClaim with Channel = AccountRoot key -> applied TecNoTarget, fee charged, seq advanced.
+    let bal_before = h.xrp_balance(&alice.id);
+    let seq_before = h.seq(&alice.id);
+    let mut claim_tx = STObject::new();
+    claim_tx
+        .set_u16(
+            sf::TRANSACTION_TYPE,
+            TransactionType::PaymentChannelClaim.as_u16(),
+        )
+        .unwrap();
+    claim_tx.set_h256(sf::CHANNEL, bob_acct_key).unwrap();
+    let res = h.sign_and_apply(&alice, claim_tx);
+    assert!(res.applied);
+    assert_eq!(res.ter, TER::TecNoTarget);
+    assert_eq!(h.xrp_balance(&alice.id), bal_before - BASE_FEE);
+    assert_eq!(h.seq(&alice.id), seq_before + 1);
+
+    // 2. PaymentChannelFund with Channel = AccountRoot key -> applied TecNoEntry, fee charged, seq advanced.
+    let bal_before = h.xrp_balance(&alice.id);
+    let seq_before = h.seq(&alice.id);
+    let mut fund_tx = STObject::new();
+    fund_tx
+        .set_u16(
+            sf::TRANSACTION_TYPE,
+            TransactionType::PaymentChannelFund.as_u16(),
+        )
+        .unwrap();
+    fund_tx.set_h256(sf::CHANNEL, bob_acct_key).unwrap();
+    fund_tx
+        .set_amount(sf::AMOUNT, STAmount::xrp(1_000).unwrap())
+        .unwrap();
+    let res = h.sign_and_apply(&alice, fund_tx);
+    assert!(res.applied);
+    assert_eq!(res.ter, TER::TecNoEntry);
+    assert_eq!(h.xrp_balance(&alice.id), bal_before - BASE_FEE);
+    assert_eq!(h.seq(&alice.id), seq_before + 1);
+
+    // 3. Payment with wrong-type CredentialIDs -> applied TecBadCredentials.
+    let mut pay_tx = STObject::new();
+    pay_tx
+        .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+        .unwrap();
+    pay_tx.set_account(sf::DESTINATION, bob.id).unwrap();
+    pay_tx
+        .set_amount(sf::AMOUNT, STAmount::xrp(1_000).unwrap())
+        .unwrap();
+    pay_tx
+        .set_vector256(sf::CREDENTIAL_IDS, vec![bob_acct_key])
+        .unwrap();
+    let res = h.sign_and_apply(&alice, pay_tx);
+    assert!(res.applied);
+    assert_eq!(res.ter, TER::TecBadCredentials);
+
+    // 4. OfferCreate with wrong-type DomainID -> applied TecNoPermission.
+    let usd = Currency::from_iso("USD").unwrap();
+    let mut offer_tx = STObject::new();
+    offer_tx
+        .set_u16(sf::TRANSACTION_TYPE, TransactionType::OfferCreate.as_u16())
+        .unwrap();
+    offer_tx
+        .set_amount(sf::TAKER_GETS, STAmount::xrp(1_000).unwrap())
+        .unwrap();
+    offer_tx
+        .set_amount(sf::TAKER_PAYS, STAmount::iou(10, 0, usd, bob.id).unwrap())
+        .unwrap();
+    offer_tx.set_h256(sf::DOMAIN_ID, bob_acct_key).unwrap();
+    let res = h.sign_and_apply(&alice, offer_tx);
+    assert!(res.applied);
+    assert_eq!(res.ter, TER::TecNoPermission);
+
+    // 5. NFTokenCancelOffer listing an owner-directory key -> applied TesSuccess.
+    let mut cancel_tx = STObject::new();
+    cancel_tx
+        .set_u16(
+            sf::TRANSACTION_TYPE,
+            TransactionType::NFTokenCancelOffer.as_u16(),
+        )
+        .unwrap();
+    cancel_tx
+        .set_vector256(sf::NFTOKEN_OFFERS, vec![bob_dir_key])
+        .unwrap();
+    let res = h.sign_and_apply(&alice, cancel_tx);
+    assert!(res.applied);
+    assert_eq!(res.ter, TER::TesSuccess);
+}

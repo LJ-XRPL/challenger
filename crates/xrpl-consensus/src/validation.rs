@@ -738,8 +738,30 @@ impl ValidationTracker {
         self.known_ledgers.get(ledger_hash)
     }
 
+    /// Maximum ancestor walk depth for `build_history` and `expire` retention.
+    ///
+    /// Keeps the traditional 256-ledger depth on Mainnet, while scaling in sub-second
+    /// mode to span `validation_valid_early_s` so still-current validations from an offline
+    /// validator do not split a linear chain into phantom `LedgerTrie` forks.
+    #[must_use]
+    fn history_walk_limit(&self) -> usize {
+        if !self.parms.is_subsecond() {
+            return 256;
+        }
+        let min_open_ms = self
+            .parms
+            .ledger_idle_interval_ms
+            .min(self.parms.ledger_min_close_ms);
+        let min_block_ms = min_open_ms
+            .saturating_add(self.parms.ledger_min_consensus_ms)
+            .max(100);
+        let early_ms = u64::from(self.parms.validation_valid_early_s).saturating_mul(1_000);
+        let span = early_ms.div_ceil(min_block_ms).saturating_add(64);
+        usize::try_from(span).unwrap_or(1_024).clamp(256, 1_024)
+    }
+
     /// Builds a [`LedgerHistory`] for `ledger_hash` by walking `parent_hash` through
-    /// `known_ledgers` (up to 256 ancestors).
+    /// `known_ledgers` (up to [`Self::history_walk_limit`] ancestors).
     #[must_use]
     pub fn build_history(&self, ledger_hash: &Hash256) -> Option<LedgerHistory> {
         let head = self.known_ledgers.get(ledger_hash)?;
@@ -747,8 +769,9 @@ impl ValidationTracker {
         ancestors.insert(0, Hash256::ZERO);
         ancestors.insert(head.ledger_seq, *ledger_hash);
 
+        let max_depth = self.history_walk_limit();
         let mut curr = head;
-        for _ in 0..256 {
+        for _ in 0..max_depth {
             if curr.ledger_seq <= 1 {
                 break;
             }
@@ -976,7 +999,8 @@ impl ValidationTracker {
             self.known_ledgers.remove(&hash);
         }
         if let Some(low) = keep_low {
-            let known_floor = low.saturating_sub(256);
+            let retention_depth = u32::try_from(self.history_walk_limit()).unwrap_or(1_024);
+            let known_floor = low.saturating_sub(retention_depth);
             self.known_ledgers
                 .retain(|h, hdr| hdr.ledger_seq >= known_floor || self.by_ledger.contains_key(h));
         }
@@ -1207,11 +1231,22 @@ impl ValidationTracker {
     pub fn get_nodes_after(&self, working: &LedgerHeader, target_hash: &Hash256) -> usize {
         if working.hash256() == *target_hash {
             if let Some(history) = self.build_history(target_hash) {
-                return self
+                let trie_after = self
                     .trie
                     .branch_support(&history)
                     .saturating_sub(self.trie.tip_support(&history))
                     as usize;
+                let direct_after = if target_hash.is_zero() {
+                    0
+                } else {
+                    self.last_ledger
+                        .values()
+                        .filter(|hist| {
+                            hist.seq > history.seq && hist.ancestor_at(history.seq) == *target_hash
+                        })
+                        .count()
+                };
+                return trie_after.max(direct_after);
             }
         }
 
@@ -2250,5 +2285,68 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tracker.add(now_s + 200, v_dup), ValStatus::Conflicting);
+    }
+
+    #[test]
+    fn subsecond_validation_tracker_preserves_linear_chain_past_256_ledgers() {
+        let keys: Vec<_> = (0..5)
+            .map(|i| make_key(&format!("subsec-depth-{i}"), KeyType::Secp256k1))
+            .collect();
+        let unl: Vec<_> = keys.iter().map(|(pk, _)| *pk).collect();
+        let mut parms = ConsensusParms::rippled_modern();
+        parms.ledger_min_close_ms = 175;
+        parms.ledger_idle_interval_ms = 200;
+        parms.ledger_min_consensus_ms = 175;
+        parms.allow_subsecond_validation_signing_time = true;
+        assert!(parms.is_subsecond());
+
+        let mut tracker = ValidationTracker::new(unl, parms);
+
+        let mut headers = Vec::new();
+        let mut prev_hash = [0x10u8; 32];
+        for seq in 1_000..=1_258u32 {
+            let hdr = make_header(seq, prev_hash, 10_000 + ((seq - 1_000) / 3));
+            prev_hash = hdr.hash;
+            tracker.register_ledger_header(hdr.clone());
+            headers.push(hdr);
+        }
+        let l1000 = &headers[0];
+        let l1256 = &headers[256];
+        let l1258 = &headers[258];
+
+        // 1 offline validator still-current at seq 1000 (t = 10_000),
+        // 1 at 1256 (t = 10_090), and 3 at 1258 (t = 10_090).
+        let v0 = SignedValidation::build_and_sign(
+            &make_payload(1_000, l1000.hash256(), 10_000, true, 0),
+            &keys[0].0,
+            &keys[0].1,
+        )
+        .unwrap();
+        assert_eq!(tracker.add(10_000, v0), ValStatus::Current);
+
+        let v1 = SignedValidation::build_and_sign(
+            &make_payload(1_256, l1256.hash256(), 10_090, true, 1),
+            &keys[1].0,
+            &keys[1].1,
+        )
+        .unwrap();
+        assert_eq!(tracker.add(10_090, v1), ValStatus::Current);
+
+        for (i, (pk, sk)) in keys.iter().enumerate().skip(2) {
+            let v = SignedValidation::build_and_sign(
+                &make_payload(1_258, l1258.hash256(), 10_090, true, i as u64),
+                pk,
+                sk,
+            )
+            .unwrap();
+            assert_eq!(tracker.add(10_090, v), ValStatus::Current);
+        }
+
+        assert_eq!(tracker.get_nodes_after(l1256, &l1256.hash256()), 3);
+        assert_eq!(tracker.get_preferred(l1256), Some((1_258, l1258.hash256())));
+
+        // Expiring at seq 1258 must retain ancestors back to 1000 in sub-second mode.
+        tracker.expire(10_090, Some(1_258), Some(1_259));
+        assert!(tracker.has_ledger(&l1000.hash256()));
     }
 }

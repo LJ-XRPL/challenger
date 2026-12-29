@@ -194,16 +194,29 @@ impl PeerProposal {
     }
 
     /// Computes the canonical relay suppression ID (`rippled::RCLCxPeerPos::suppressionID`):
-    /// `sha512_half(position || prev_ledger || propose_seq_be || close_time_be || VL(pk) || VL(sig))`.
+    /// `sha512_half(position || prev_ledger || propose_seq_be || close_time_be || VL(pk) || VL(sig))`,
+    /// normalizing Secp256k1 signatures to canonical low-S DER so high-S malleable twins
+    /// map to the same suppression ID.
     #[must_use]
     pub fn suppression_id(&self) -> Hash256 {
-        let mut buf = Vec::with_capacity(32 + 32 + 4 + 4 + 34 + 74);
+        let normalized_sig;
+        let sig_bytes = if self.public_key.key_type() == xrpl_crypto::KeyType::Secp256k1 {
+            if let Some(norm) = xrpl_crypto::keys::normalize_ecdsa_der(&self.signature) {
+                normalized_sig = norm;
+                normalized_sig.as_slice()
+            } else {
+                &self.signature
+            }
+        } else {
+            &self.signature
+        };
+        let mut buf = Vec::with_capacity(32 + 32 + 4 + 4 + 34 + sig_bytes.len() + 2);
         buf.extend_from_slice(self.proposal.position.as_bytes());
         buf.extend_from_slice(self.proposal.prev_ledger.as_bytes());
         buf.extend_from_slice(&self.proposal.propose_seq.to_be_bytes());
         buf.extend_from_slice(&self.proposal.close_time.to_be_bytes());
         let _ = write_vl(self.public_key.as_bytes(), &mut buf);
-        let _ = write_vl(&self.signature, &mut buf);
+        let _ = write_vl(sig_bytes, &mut buf);
         Hash256(sha512_half(&buf))
     }
 }
