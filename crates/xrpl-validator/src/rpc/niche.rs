@@ -21,7 +21,7 @@ use xrpl_shamap::LedgerHeader;
 use xrpl_tx_engine::flags::{
     LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH, LSF_HIGH_NO_RIPPLE, LSF_LOW_NO_RIPPLE, LSF_SELL_NFTOKEN,
 };
-use xrpl_tx_engine::{dir_for_each, FeeSettings, Keylet, OpenView, ReadView, Rules};
+use xrpl_tx_engine::{FeeSettings, Keylet, OpenView, ReadView, Rules};
 
 use crate::error::RpcError;
 use crate::ledger_store::open_view_from_bonneville;
@@ -30,6 +30,157 @@ const MAX_SCAN_ENTRIES: usize = 400;
 /// Full-account aggregate RPCs (`gateway_balances`, `account_currencies`) must scan
 /// large issuer owner directories (e.g. Bitstamp has >100k trustlines) to match rippled.
 const MAX_AGGREGATE_SCAN_ENTRIES: usize = 500_000;
+/// Maximum concurrent multi-entry directory / NFTokenPage / batch-oracle scans.
+pub(crate) const MAX_CONCURRENT_DIRECTORY_SCANS: usize = 16;
+
+/// Read-only [`ReadView`] wrapper over [`OpenView`] that routes all reads through
+/// [`OpenView::read_uncached`] so shared `"current"` snapshots never mutate `read_cache`.
+pub(crate) struct UncachedReadView<'a>(pub(crate) &'a OpenView);
+
+impl ReadView for UncachedReadView<'_> {
+    fn is_open(&self) -> bool {
+        self.0.is_open()
+    }
+    fn seq(&self) -> u32 {
+        self.0.seq()
+    }
+    fn parent_close_time(&self) -> u32 {
+        self.0.parent_close_time()
+    }
+    fn close_time(&self) -> u32 {
+        self.0.close_time()
+    }
+    fn parent_hash(&self) -> Hash256 {
+        self.0.parent_hash()
+    }
+    fn rules(&self) -> &Rules {
+        self.0.rules()
+    }
+    fn fees(&self) -> &FeeSettings {
+        self.0.fees()
+    }
+    fn read(&self, keylet: &Keylet) -> Result<Option<STObject>, xrpl_tx_engine::TxEngineError> {
+        self.0.read_uncached(keylet)
+    }
+    fn read_arc(
+        &self,
+        keylet: &Keylet,
+    ) -> Result<Option<Arc<STObject>>, xrpl_tx_engine::TxEngineError> {
+        Ok(self.0.read_uncached(keylet)?.map(Arc::new))
+    }
+    fn exists(&self, keylet: &Keylet) -> Result<bool, xrpl_tx_engine::TxEngineError> {
+        Ok(self.0.read_uncached(keylet)?.is_some())
+    }
+    fn succ(&self, key: &Hash256, limit: Option<&Hash256>) -> Option<Hash256> {
+        self.0.succ(key, limit)
+    }
+    fn tx_exists(&self, tx_id: &Hash256) -> bool {
+        self.0.tx_exists(tx_id)
+    }
+    fn tx_count(&self) -> u32 {
+        self.0.tx_count()
+    }
+}
+
+struct DirectoryScanGate {
+    in_flight: std::sync::atomic::AtomicUsize,
+}
+
+impl DirectoryScanGate {
+    const fn new() -> Self {
+        Self {
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[allow(deprecated)] // MSRV 1.89: AtomicUsize::try_update requires Rust 1.95
+    fn try_acquire(&'static self, max_concurrent: usize) -> Result<DirectoryScanPermit, RpcError> {
+        self.in_flight
+            .fetch_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |cur| (cur < max_concurrent).then_some(cur + 1),
+            )
+            .map(|_| DirectoryScanPermit(Some(self)))
+            .map_err(|_| {
+                RpcError::too_busy("directory scan concurrency limit reached; retry shortly.")
+            })
+    }
+}
+
+pub(crate) struct DirectoryScanPermit(Option<&'static DirectoryScanGate>);
+
+impl Drop for DirectoryScanPermit {
+    fn drop(&mut self) {
+        if let Some(gate) = self.0 {
+            gate.in_flight
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
+thread_local! {
+    static DIRECTORY_PERMIT_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn directory_scan_gate() -> &'static DirectoryScanGate {
+    static GATE: DirectoryScanGate = DirectoryScanGate::new();
+    &GATE
+}
+
+/// Returns true if `method` performs multi-entry directory, NFTokenPage, or batch-oracle scans
+/// and must be gated by [`DirectoryScanGate`].
+pub(crate) fn is_directory_scan_method(method: &str) -> bool {
+    matches!(
+        method,
+        "account_objects"
+            | "account_lines"
+            | "account_offers"
+            | "account_channels"
+            | "account_nfts"
+            | "nft_buy_offers"
+            | "nft_sell_offers"
+            | "nft_info"
+            | "get_aggregate_price"
+    )
+}
+
+/// Non-blocking try-acquire for multi-entry directory / NFTokenPage / batch-oracle scans.
+pub(crate) fn try_acquire_directory_scan_permit() -> Result<DirectoryScanPermit, RpcError> {
+    directory_scan_gate().try_acquire(MAX_CONCURRENT_DIRECTORY_SCANS)
+}
+
+/// Runs `f` on the current thread while holding an optional pre-acquired
+/// [`DirectoryScanPermit`], preventing nested `acquire_directory_scan_permit()` calls on
+/// the same thread from double-acquiring a permit.
+pub(crate) fn with_optional_directory_scan_permit<R>(
+    permit: Option<DirectoryScanPermit>,
+    f: impl FnOnce() -> R,
+) -> R {
+    let Some(_permit) = permit else {
+        return f();
+    };
+    struct ResetHeld(bool);
+    impl Drop for ResetHeld {
+        fn drop(&mut self) {
+            DIRECTORY_PERMIT_HELD.with(|c| c.set(self.0));
+        }
+    }
+    let prev = DIRECTORY_PERMIT_HELD.with(|c| {
+        let old = c.get();
+        c.set(true);
+        old
+    });
+    let _reset = ResetHeld(prev);
+    f()
+}
+
+pub(crate) fn acquire_directory_scan_permit() -> Result<DirectoryScanPermit, RpcError> {
+    if DIRECTORY_PERMIT_HELD.with(std::cell::Cell::get) {
+        return Ok(DirectoryScanPermit(None));
+    }
+    try_acquire_directory_scan_permit()
+}
 
 /// Returns true if `method` is served by this module's lock-free state-snapshot dispatcher.
 pub(crate) fn is_niche_state_method(method: &str) -> bool {
@@ -85,6 +236,11 @@ pub(crate) fn run_niche_on_view(
     validated: bool,
     params: &Value,
 ) -> Result<Value, RpcError> {
+    let _dir_permit = if is_directory_scan_method(method) {
+        Some(acquire_directory_scan_permit()?)
+    } else {
+        None
+    };
     let mut res = match method {
         "amm_info" => amm_info(view, params)?,
         "account_channels" => account_channels(view, params)?,

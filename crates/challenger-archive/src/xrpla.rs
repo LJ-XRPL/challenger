@@ -18,6 +18,7 @@ const SEGMENT_MAX: usize = 512 << 20;
 const SEGMENT_DECOMPRESSED_MAX: usize = 512 << 20;
 const ATOM_MEMO_MAX: usize = 128 << 20;
 const SEGMENT_OUTPUT_MAX: usize = 512 << 20;
+const MAX_HIST_STEPS: usize = 32_000_000;
 const VIEW_CACHE_MAX: usize = 64 << 20;
 const VIEW_CACHE_ENTRY_OVERHEAD: usize = std::mem::size_of::<(usize, Vec<usize>)>() + 16;
 const PAGE_OUTPUT_OVERHEAD: usize = std::mem::size_of::<TxPageOwned>();
@@ -1069,14 +1070,22 @@ fn decode_xrph_segment_with_budgets(
         atom_offs: Vec<usize>,
         atom_memo: Vec<Option<Vec<u8>>>,
         atom_memo_bytes: usize,
-        shapes: Vec<Vec<usize>>,
+        shapes: &'a [Vec<usize>],
         pages: &'a [PageMeta],
         tx_pages: &'a [TxPageOwned],
         first: u32,
         count: u32,
+        remaining_steps: usize,
     }
 
     impl<'a> DictCtx<'a> {
+        fn charge_steps(&mut self, steps: usize) -> Result<(), String> {
+            self.remaining_steps = self
+                .remaining_steps
+                .checked_sub(steps)
+                .ok_or_else(|| "XRPH history decode exceeds MAX_HIST_STEPS".to_string())?;
+            Ok(())
+        }
         fn val(&self, i: usize) -> Result<&'a [u8], String> {
             let &off = self.values.get(i).ok_or("dict value index oob")?;
             let mut r = Reader::at(self.dict_raw, off);
@@ -1244,6 +1253,7 @@ fn decode_xrph_segment_with_budgets(
             max_len: usize,
             remaining_output: &mut usize,
         ) -> Result<(), String> {
+            self.charge_steps(1)?;
             if let Some(Some(m)) = self.atom_memo.get(i) {
                 return Self::append_bounded(out, m, max_len, remaining_output);
             }
@@ -1298,6 +1308,7 @@ fn decode_xrph_segment_with_budgets(
                 4 => {
                     let prefix = self.val(ar.var(ITEMS_MAX)?)?;
                     let entries = ar.var(RECORD_MAX / 32)?;
+                    self.charge_steps(entries)?;
                     push_part(&mut built, prefix, self.atom_memo_bytes)?;
                     for _ in 0..entries {
                         let id = self.identity(ar.var(ITEMS_MAX)?, 0)?;
@@ -1321,11 +1332,11 @@ fn decode_xrph_segment_with_budgets(
             remaining_output: &mut usize,
         ) -> Result<(), String> {
             let sh_idx = r.var(self.shapes.len())?;
-            let shape = self.shapes.get(sh_idx).ok_or("shape index oob")?.clone();
+            let shape: &'a [usize] = self.shapes.get(sh_idx).ok_or("shape index oob")?;
+            self.charge_steps(shape.len().saturating_add(1))?;
             let mask = r.take(shape.len().div_ceil(8))?;
             let hlen = self.headers.len();
             let entry = cache.get_or_insert(key, hlen)?;
-            let mut aids = Vec::with_capacity(shape.len());
             for (j, &hid) in shape.iter().enumerate() {
                 let slot = entry.get_mut(hid).ok_or("shape header index oob")?;
                 if (mask[j / 8] & (1 << (j % 8))) != 0 {
@@ -1335,9 +1346,6 @@ fn decode_xrph_segment_with_budgets(
                 if aid == usize::MAX {
                     return Err("missing page anchor".into());
                 }
-                aids.push(aid);
-            }
-            for aid in aids {
                 self.atom_into(aid, out, max_len, remaining_output)?;
             }
             Ok(())
@@ -1351,6 +1359,7 @@ fn decode_xrph_segment_with_budgets(
             max_len: usize,
             remaining_output: &mut usize,
         ) -> Result<(), String> {
+            self.charge_steps(1)?;
             if depth > 64 {
                 return Err("node depth".into());
             }
@@ -1383,13 +1392,14 @@ fn decode_xrph_segment_with_budgets(
             Ok(())
         }
         fn skip_view(
-            &self,
+            &mut self,
             r: &mut Reader<'_>,
             key: usize,
             cache: &mut ViewCache,
         ) -> Result<(), String> {
             let sh_idx = r.var(self.shapes.len())?;
-            let shape = self.shapes.get(sh_idx).ok_or("shape index oob")?;
+            let shape: &'a [usize] = self.shapes.get(sh_idx).ok_or("shape index oob")?;
+            self.charge_steps(shape.len().saturating_add(1))?;
             let mask = r.take(shape.len().div_ceil(8))?;
             let hlen = self.headers.len();
             let entry = cache.get_or_insert(key, hlen)?;
@@ -1413,11 +1423,12 @@ fn decode_xrph_segment_with_budgets(
         atom_offs,
         atom_memo: vec![None; ac],
         atom_memo_bytes: 0,
-        shapes,
+        shapes: &shapes,
         pages: &pages,
         tx_pages: &tx_pages,
         first,
         count,
+        remaining_steps: MAX_HIST_STEPS,
     };
 
     // 3. Decode each history page into per-ledger metadata, then move tx_pages into BinaryLedger.
@@ -1437,6 +1448,7 @@ fn decode_xrph_segment_with_budgets(
             }
             let mut metas: Vec<Vec<u8>> = vec![Vec::new(); mc];
             for _ in 0..mc {
+                ctx.charge_steps(1)?;
                 let at = hr.var(mc)?;
                 let len = hr.var(RECORD_MAX)?;
                 let tag = hr.byte()?;
@@ -1460,6 +1472,7 @@ fn decode_xrph_segment_with_budgets(
             // Skip object patches while keeping the page view cache in sync!
             let pc = hr.var(1_000_000)?;
             for _ in 0..pc {
+                ctx.charge_steps(1)?;
                 let kid = hr.var(ctx.hash_modes.len())?;
                 let len = hr.var(RECORD_MAX)?;
                 if len == 0 {
@@ -2270,6 +2283,120 @@ mod tests {
             assert!(
                 err.contains("SECTION_MAX"),
                 "expected SECTION_MAX budget error for XHD2 shapes, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_xrph_segment_rejects_zero_byte_view_and_skip_view_step_amplification() {
+        const SHAPE_LEN: usize = 65_536;
+        const MASK_LEN: usize = SHAPE_LEN / 8;
+        // 600 calls * (65_536 + 1) > MAX_HIST_STEPS (32_000_000)
+        const REPEATS: usize = 600;
+
+        // Build XHD2 with 1 empty header, 1 empty value, 1 raw identity, 1 zero-byte atom,
+        // and 1 shape of 65,536 entries referencing header 0.
+        let mut dict_raw = Vec::new();
+        dict_raw.extend_from_slice(b"XHD2");
+        push_var(&mut dict_raw, 1); // hc = 1
+        push_blob(&mut dict_raw, b""); // header 0 = empty
+        push_var(&mut dict_raw, 1); // vc = 1
+        push_blob(&mut dict_raw, b""); // val 0 = empty
+        push_var(&mut dict_raw, 1); // idc = 1
+        dict_raw.push(0); // mode 0 (raw 32-byte identity)
+        dict_raw.extend_from_slice(&[0u8; 32]);
+        push_var(&mut dict_raw, 1); // ac = 1
+        push_var(&mut dict_raw, 0); // hdr_idx = 0
+        push_var(&mut dict_raw, 0); // kind = 0 (header + val)
+        push_var(&mut dict_raw, 0); // val_idx = 0 -> atom 0 is 0 bytes!
+        push_var(&mut dict_raw, 1); // sc = 1
+        push_var(&mut dict_raw, SHAPE_LEN as u64);
+        for _ in 0..SHAPE_LEN {
+            push_var(&mut dict_raw, 0);
+        }
+        let dict_zstd = zstd_compress(&dict_raw);
+
+        // (a) tag == 2 (view_into) amplification in metadata decoding
+        {
+            let mut tx_raw = Vec::new();
+            push_var(&mut tx_raw, 1); // 1 ledger
+            tx_raw.extend_from_slice(&1u32.to_le_bytes()); // seq
+            push_blob(&mut tx_raw, b""); // header
+            push_var(&mut tx_raw, 1); // 1 tx
+            push_blob(&mut tx_raw, b"tx");
+
+            let mut hist_raw = Vec::new();
+            push_var(&mut hist_raw, 1); // 1 ledger
+            push_var(&mut hist_raw, 1); // mc = 1
+            push_var(&mut hist_raw, 0); // at = 0
+            push_var(&mut hist_raw, 0); // len = 0 (zero-byte output!)
+            hist_raw.push(1); // tag = 1 (node list)
+            push_var(&mut hist_raw, REPEATS as u64); // cnt = 600 tag==2 nodes
+            for idx in 0..REPEATS {
+                hist_raw.push(2); // tag = 2 (view_into)
+                push_var(&mut hist_raw, 0); // hid = 0
+                push_blob(&mut hist_raw, b""); // end = empty
+                push_var(&mut hist_raw, 0); // key = 0
+                hist_raw.push(0); // reset = 0
+                push_var(&mut hist_raw, 0); // sh_idx = 0
+                if idx == 0 {
+                    // Populate cache slot 0 with atom 0 on first entry
+                    let mut mask = vec![0u8; MASK_LEN];
+                    mask[0] = 1;
+                    hist_raw.extend_from_slice(&mask);
+                    push_var(&mut hist_raw, 0); // aid = 0
+                } else {
+                    // All-zero mask: reuses cached slot 0 for all 65,536 entries
+                    hist_raw.extend_from_slice(&vec![0u8; MASK_LEN]);
+                }
+            }
+            push_var(&mut hist_raw, 0); // pc = 0
+
+            let sections = vec![
+                (dict_raw.len() as u32, dict_zstd.clone()),
+                (tx_raw.len() as u32, zstd_compress(&tx_raw)),
+                (hist_raw.len() as u32, zstd_compress(&hist_raw)),
+            ];
+            let (seg, digest) =
+                build_synthetic_xrph_segment(2, 1, 1, 1, &[(1, 1, 0, 1)], &sections);
+            let err = decode_xrph_segment(&seg, &digest).unwrap_err();
+            assert!(
+                err.contains("MAX_HIST_STEPS"),
+                "expected MAX_HIST_STEPS error for view_into bomb, got: {err}"
+            );
+        }
+
+        // (b) skip_view amplification in object patches
+        {
+            let mut tx_raw = Vec::new();
+            push_var(&mut tx_raw, 1); // 1 ledger
+            tx_raw.extend_from_slice(&1u32.to_le_bytes()); // seq
+            push_blob(&mut tx_raw, b""); // header
+            push_var(&mut tx_raw, 0); // 0 txs
+
+            let mut hist_raw = Vec::new();
+            push_var(&mut hist_raw, 1); // 1 ledger
+            push_var(&mut hist_raw, 0); // mc = 0
+            push_var(&mut hist_raw, REPEATS as u64); // pc = 600 skip_view patches
+            for _ in 0..REPEATS {
+                push_var(&mut hist_raw, 0); // kid = 0
+                push_var(&mut hist_raw, 1); // len = 1 (non-zero triggers patch tag)
+                hist_raw.push(1); // tag = 1 (skip_view)
+                push_var(&mut hist_raw, 0); // sh_idx = 0
+                hist_raw.extend_from_slice(&vec![0u8; MASK_LEN]); // all-zero mask
+            }
+
+            let sections = vec![
+                (dict_raw.len() as u32, dict_zstd),
+                (tx_raw.len() as u32, zstd_compress(&tx_raw)),
+                (hist_raw.len() as u32, zstd_compress(&hist_raw)),
+            ];
+            let (seg, digest) =
+                build_synthetic_xrph_segment(2, 1, 1, 1, &[(1, 1, 0, 0)], &sections);
+            let err = decode_xrph_segment(&seg, &digest).unwrap_err();
+            assert!(
+                err.contains("MAX_HIST_STEPS"),
+                "expected MAX_HIST_STEPS error for skip_view bomb, got: {err}"
             );
         }
     }

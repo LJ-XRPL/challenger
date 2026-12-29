@@ -1343,83 +1343,103 @@ impl ValidatorHandle {
                     } else {
                         None
                     };
+                    let pf_permit = if method == "ripple_path_find" {
+                        Some(crate::rpc::pathfind::acquire_pathfind_permit()?)
+                    } else {
+                        None
+                    };
+                    let dir_permit = if crate::rpc::niche::is_directory_scan_method(method) {
+                        Some(crate::rpc::niche::try_acquire_directory_scan_permit()?)
+                    } else {
+                        None
+                    };
                     let method_owned = method.to_owned();
                     let params_owned = params;
                     let rules = tip.rules.clone();
                     let fees = tip.fees;
                     let network_id = tip.network_id;
-                    return tokio::task::spawn_blocking(move || match method_owned.as_str() {
-                        "account_info" => history_rpc::account_info_from_snapshot(
-                            &header,
-                            &snap,
-                            true,
-                            &params_owned,
-                        ),
-                        "ledger_data" => history_rpc::ledger_data_from_snapshot(
-                            &header,
-                            &snap,
-                            true,
-                            &params_owned,
-                        ),
-                        "book_offers" => history_rpc::book_offers_from_snapshot(
-                            &header,
-                            &snap,
-                            true,
-                            &params_owned,
-                        ),
-                        "ripple_path_find" => crate::rpc::pathfind::ripple_path_find_from_snapshot(
-                            &header,
-                            snap,
-                            rules,
-                            fees,
-                            true,
-                            &params_owned,
-                        ),
-                        "simulate" => match sim_permit.as_ref() {
-                            Some(permit) => {
-                                crate::rpc::simulate::simulate_from_snapshot_with_permit(
+                    return tokio::task::spawn_blocking(move || {
+                        crate::rpc::niche::with_optional_directory_scan_permit(dir_permit, || {
+                            match method_owned.as_str() {
+                                "account_info" => history_rpc::account_info_from_snapshot(
                                     &header,
-                                    snap,
-                                    rules,
-                                    fees,
-                                    network_id,
+                                    &snap,
                                     true,
                                     &params_owned,
-                                    permit,
-                                )
+                                ),
+                                "ledger_data" => history_rpc::ledger_data_from_snapshot(
+                                    &header,
+                                    &snap,
+                                    true,
+                                    &params_owned,
+                                ),
+                                "book_offers" => history_rpc::book_offers_from_snapshot(
+                                    &header,
+                                    &snap,
+                                    true,
+                                    &params_owned,
+                                ),
+                                "ripple_path_find" => match pf_permit.as_ref() {
+                                    Some(permit) => {
+                                        crate::rpc::pathfind::ripple_path_find_from_snapshot_with_permit(
+                                            &header,
+                                            snap,
+                                            rules,
+                                            fees,
+                                            true,
+                                            &params_owned,
+                                            permit,
+                                        )
+                                    }
+                                    None => Err(RpcError::bad_syntax("pathfind permit unavailable")),
+                                },
+                                "simulate" => match sim_permit.as_ref() {
+                                    Some(permit) => {
+                                        crate::rpc::simulate::simulate_from_snapshot_with_permit(
+                                            &header,
+                                            snap,
+                                            rules,
+                                            fees,
+                                            network_id,
+                                            true,
+                                            &params_owned,
+                                            permit,
+                                        )
+                                    }
+                                    None => Err(RpcError::bad_syntax("simulate permit unavailable")),
+                                },
+                                "ledger_entry" => history_rpc::ledger_entry_from_snapshot(
+                                    &header,
+                                    &snap,
+                                    true,
+                                    &params_owned,
+                                ),
+                                "account_objects" => history_rpc::account_objects_from_snapshot(
+                                    &header,
+                                    &snap,
+                                    true,
+                                    &params_owned,
+                                ),
+                                "account_lines" => history_rpc::account_lines_from_snapshot(
+                                    &header,
+                                    &snap,
+                                    true,
+                                    &params_owned,
+                                ),
+                                m if crate::rpc::niche::is_niche_state_method(m) => {
+                                    crate::rpc::niche::run_niche_from_snapshot(
+                                        m,
+                                        &header,
+                                        snap,
+                                        rules,
+                                        fees,
+                                        true,
+                                        &params_owned,
+                                    )
+                                }
+                                _ => Err(RpcError::bad_syntax("unsupported snapshot RPC method")),
                             }
-                            None => Err(RpcError::bad_syntax("simulate permit unavailable")),
-                        },
-                        "ledger_entry" => history_rpc::ledger_entry_from_snapshot(
-                            &header,
-                            &snap,
-                            true,
-                            &params_owned,
-                        ),
-                        "account_objects" => history_rpc::account_objects_from_snapshot(
-                            &header,
-                            &snap,
-                            true,
-                            &params_owned,
-                        ),
-                        "account_lines" => history_rpc::account_lines_from_snapshot(
-                            &header,
-                            &snap,
-                            true,
-                            &params_owned,
-                        ),
-                        m if crate::rpc::niche::is_niche_state_method(m) => {
-                            crate::rpc::niche::run_niche_from_snapshot(
-                                m,
-                                &header,
-                                snap,
-                                rules,
-                                fees,
-                                true,
-                                &params_owned,
-                            )
-                        }
-                        _ => Err(RpcError::bad_syntax("unsupported snapshot RPC method")),
+                        })
                     })
                     .await
                     .map_err(|_| RpcError::bad_syntax("RPC read worker panicked"))?;

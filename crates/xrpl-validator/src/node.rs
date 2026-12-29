@@ -724,6 +724,7 @@ impl ValidatorNode {
             tx_queue,
             cfg,
             validator_list,
+            last_vl_collection: None,
             static_unl: trusted_unl,
             discovery_tx,
             bootstrap,
@@ -732,6 +733,7 @@ impl ValidatorNode {
             ledger_mgr,
             engine,
             open_view,
+            open_view_epoch: 0,
             open_view_snapshot_cache: None,
             sync: SyncEngine::new(),
             store_tx: Some(store_tx),
@@ -1024,6 +1026,7 @@ impl BoundedEventQueue {
 pub(crate) struct NodeRuntime {
     pub(crate) cfg: ValidatorConfig,
     pub(crate) validator_list: ValidatorList,
+    last_vl_collection: Option<xrpl_overlay::TMValidatorListCollection>,
     static_unl: Vec<NodePublicKey>,
     discovery_tx: mpsc::Sender<SocketAddr>,
     pub(crate) bootstrap: Option<Hash256>,
@@ -1032,9 +1035,10 @@ pub(crate) struct NodeRuntime {
     pub(crate) ledger_mgr: LedgerManager,
     pub(crate) engine: ConsensusEngine,
     pub(crate) open_view: OpenView,
+    pub(crate) open_view_epoch: u64,
     #[allow(clippy::type_complexity)]
     pub(crate) open_view_snapshot_cache:
-        Option<((Hash256, u32, usize, u64), Arc<xrpl_tx_engine::OpenView>)>,
+        Option<((u64, u32, usize, u64), Arc<xrpl_tx_engine::OpenView>)>,
     sync: SyncEngine,
     store_tx: Option<std::sync::mpsc::SyncSender<(Hash256, u32, PreparedLedgerStore)>>,
     store_rx: mpsc::Receiver<(
@@ -1554,6 +1558,123 @@ fn persist_last_signed_validation(
     Ok(())
 }
 
+const MAX_VL_COLLECTION_BLOBS: usize = 32;
+const MAX_VL_COLLECTION_BYTES: usize = 1024 * 1024;
+
+/// Converts a verified publisher VL JSON envelope (v1 or v2) into a P2P
+/// `TMValidatorListCollection` frame for relaying to internal/shielded peers.
+fn vl_json_to_collection(body: &[u8]) -> Option<xrpl_overlay::TMValidatorListCollection> {
+    if body.len() > MAX_VL_COLLECTION_BYTES {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let version = val.get("version")?.as_u64()? as u32;
+    let manifest = val.get("manifest")?.as_str()?.as_bytes().to_vec();
+    let blobs = match version {
+        1 => {
+            let blob = val.get("blob")?.as_str()?.as_bytes().to_vec();
+            let signature = val.get("signature")?.as_str()?.as_bytes().to_vec();
+            vec![xrpl_overlay::ValidatorBlobInfo {
+                manifest: None,
+                blob,
+                signature,
+            }]
+        }
+        2 => {
+            let arr = val.get("blobs_v2")?.as_array()?;
+            if arr.is_empty() || arr.len() > MAX_VL_COLLECTION_BLOBS {
+                return None;
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let blob = item.get("blob")?.as_str()?.as_bytes().to_vec();
+                let signature = item.get("signature")?.as_str()?.as_bytes().to_vec();
+                let local_manifest = item
+                    .get("manifest")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|s| s.as_bytes().to_vec());
+                out.push(xrpl_overlay::ValidatorBlobInfo {
+                    manifest: local_manifest,
+                    blob,
+                    signature,
+                });
+            }
+            out
+        }
+        _ => return None,
+    };
+    Some(xrpl_overlay::TMValidatorListCollection {
+        version: 2,
+        manifest,
+        blobs,
+    })
+}
+
+/// Converts an inbound P2P `TMValidatorListCollection` into a JSON v2 envelope accepted
+/// by `ValidatorList::ingest` (supporting both rippled base64/hex ASCII bytes and raw bytes).
+fn vl_collection_to_json(collection: &xrpl_overlay::TMValidatorListCollection) -> Option<Vec<u8>> {
+    if collection.blobs.is_empty() || collection.blobs.len() > MAX_VL_COLLECTION_BLOBS {
+        return None;
+    }
+    let total_bytes: usize = collection.manifest.len().saturating_add(
+        collection
+            .blobs
+            .iter()
+            .map(|b| {
+                b.manifest
+                    .as_deref()
+                    .map_or(0, <[u8]>::len)
+                    .saturating_add(b.blob.len())
+                    .saturating_add(b.signature.len())
+            })
+            .sum(),
+    );
+    if total_bytes > MAX_VL_COLLECTION_BYTES {
+        return None;
+    }
+    let to_b64 = |bytes: &[u8]| -> String {
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && xrpl_overlay::decode_base64(trimmed).is_ok() {
+                return trimmed.to_owned();
+            }
+        }
+        xrpl_overlay::encode_base64(bytes)
+    };
+    let to_hex = |bytes: &[u8]| -> String {
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty()
+                && trimmed.len().is_multiple_of(2)
+                && hex::decode(trimmed).is_ok()
+            {
+                return trimmed.to_owned();
+            }
+        }
+        hex::encode(bytes)
+    };
+    let blobs_v2: Vec<serde_json::Value> = collection
+        .blobs
+        .iter()
+        .map(|b| {
+            let mut obj = serde_json::json!({
+                "blob": to_b64(&b.blob),
+                "signature": to_hex(&b.signature),
+            });
+            if let Some(m) = b.manifest.as_deref() {
+                obj["manifest"] = serde_json::Value::String(to_b64(m));
+            }
+            obj
+        })
+        .collect();
+    let envelope = serde_json::json!({
+        "version": 2,
+        "manifest": to_b64(&collection.manifest),
+        "blobs_v2": blobs_v2,
+    });
+    serde_json::to_vec(&envelope).ok()
+}
+
 fn is_consensus_priority_event(ev: &OverlayEvent) -> bool {
     match ev {
         OverlayEvent::PeerConnected(_) | OverlayEvent::PeerDisconnected { .. } => true,
@@ -1863,6 +1984,15 @@ impl NodeRuntime {
                 Some(body) = list_rx.recv() => {
                     if let Err(error) = self.validator_list.ingest(&body, self.now_s()) {
                         warn!(error, "validator-list response ignored");
+                    } else if let Some(collection) = vl_json_to_collection(&body) {
+                        if self.last_vl_collection.as_ref() != Some(&collection) {
+                            self.last_vl_collection = Some(collection.clone());
+                            let sent = self
+                                .overlay
+                                .broadcast(&PeerMessage::ValidatorListCollection(collection))
+                                .await;
+                            self.inc_tx("mtVALIDATOR_LIST_COLLECTION", sent as u64);
+                        }
                     }
                     self.refresh_validator_list();
                 }
@@ -1926,6 +2056,11 @@ impl NodeRuntime {
         self.overlay.shutdown().await;
         self.ledger_mgr.sync_on_shutdown()?;
         Ok(())
+    }
+
+    fn bump_open_view_epoch(&mut self) {
+        self.open_view_epoch = self.open_view_epoch.wrapping_add(1);
+        self.open_view_snapshot_cache = None;
     }
 
     fn refresh_validator_list(&mut self) {
@@ -2307,7 +2442,7 @@ impl NodeRuntime {
         let seq = header.ledger_seq;
         let snapshot = self.ledger_mgr.anchor_bootstrap(hash, seq)?;
         self.open_view = self.ledger_mgr.new_open_view()?;
-        self.open_view_snapshot_cache = None;
+        self.bump_open_view_epoch();
         self.tx_queue.refresh_fee_levels_if_changed(&self.open_view);
         let (tx_count, fee_levels) = closed_ledger_fee_levels(&snapshot.tx_map, &self.open_view);
         let evicted = self
@@ -2455,6 +2590,19 @@ impl NodeRuntime {
                         self.inc_tx("mtSTATUS_CHANGE", 1);
                     }
                 }
+                if let Some(ref collection) = self.last_vl_collection {
+                    if self
+                        .overlay
+                        .send_to(
+                            info.id,
+                            &PeerMessage::ValidatorListCollection(collection.clone()),
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        self.inc_tx("mtVALIDATOR_LIST_COLLECTION", 1);
+                    }
+                }
                 if let Some(val) = &self.last_self_validation {
                     let tm_val = TMValidation {
                         validation: val.raw_bytes.clone(),
@@ -2572,6 +2720,23 @@ impl NodeRuntime {
                 }
                 if changed {
                     self.refresh_validator_list();
+                }
+            }
+            PeerMessage::ValidatorListCollection(collection) => {
+                if self.cfg.validator_list.is_some() {
+                    if let Some(body) = vl_collection_to_json(&collection) {
+                        match self.validator_list.ingest(&body, self.now_s()) {
+                            Ok(()) => {
+                                if self.last_vl_collection.as_ref() != Some(&collection) {
+                                    self.last_vl_collection = Some(collection);
+                                }
+                                self.refresh_validator_list();
+                            }
+                            Err(error) => {
+                                debug!(peer_id = %peer_id, error, "peer TMValidatorListCollection ignored");
+                            }
+                        }
+                    }
                 }
             }
             PeerMessage::StatusChange(sc) => {
@@ -3241,6 +3406,7 @@ impl NodeRuntime {
                 .record_verified_sig(id, self.open_view.rules());
         }
         if result.applied {
+            self.bump_open_view_epoch();
             self.tx_queue.remove_applied(tx);
         }
         Ok(result)
@@ -3933,8 +4099,10 @@ impl NodeRuntime {
                     if let Some((header, tx_map)) =
                         self.ledger_mgr.get_cached_header_and_tx_map(&ledger_hash)
                     {
-                        self.recent_tx_cache
-                            .insert_if_absent(ledger_hash, header, tx_map);
+                        let cache = Arc::clone(&self.recent_tx_cache);
+                        tokio::task::spawn_blocking(move || {
+                            cache.insert_if_absent(ledger_hash, header, tx_map);
+                        });
                     }
                     self.enqueue_validated_ledgers_for_ws(ledger_hash, ledger_seq);
                     self.publish_validated_tip();
@@ -4275,7 +4443,7 @@ impl NodeRuntime {
             u64::try_from(done.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         match close_res {
             Ok((outcome, prepared)) => {
-                self.open_view_snapshot_cache = None;
+                self.bump_open_view_epoch();
                 let closed = outcome.header;
                 for tx_id in &outcome.applied_txs {
                     self.remove_deferred_tx(tx_id);
@@ -4503,7 +4671,7 @@ impl NodeRuntime {
         let current_epoch = self.lcl_advance_epoch;
         if let Ok(view) = self.ledger_mgr.new_open_view() {
             self.open_view = view;
-            self.open_view_snapshot_cache = None;
+            self.bump_open_view_epoch();
             self.open_started = Instant::now();
             // Latch the latest adaptive cutover only when entering a new Open round so
             // admission boundaries remain strictly monotonic within each round (and are
@@ -4771,6 +4939,7 @@ impl NodeRuntime {
                             .record_verified_sig(cand.tx_id, self.open_view.rules());
                     }
                     if res.applied {
+                        self.bump_open_view_epoch();
                         let newly_seen = self.seen_txs.insert(cand.tx_id);
                         let _ = self.engine.submit_open_tx(cand.raw_tx.clone());
                         if cand.is_local_rpc && !cand.needs_initial_broadcast && self.is_subsecond()
@@ -4908,6 +5077,7 @@ impl NodeRuntime {
                 };
                 match engine.apply(&mut self.open_view, &tx, replay_flags) {
                     Ok(res) if res.applied => {
+                        self.bump_open_view_epoch();
                         if replay_flags == ApplyFlags::NONE && !is_pseudo_tx(&tx) {
                             self.ledger_mgr
                                 .record_verified_sig(id, self.open_view.rules());
@@ -5941,12 +6111,14 @@ mod tests {
             discovery_tx: mpsc::channel(1).0,
             bootstrap: None,
             validator_list: ValidatorList::default(),
+            last_vl_collection: None,
             cfg,
             proposing: true,
             boot_instant: Instant::now(),
             ledger_mgr,
             engine,
             open_view,
+            open_view_epoch: 0,
             open_view_snapshot_cache: None,
             sync: SyncEngine::new(),
             store_tx: None,
@@ -9663,7 +9835,7 @@ mod tests {
 
         let snap = Arc::new(rt.open_view.clone());
         let weak = Arc::downgrade(&snap);
-        rt.open_view_snapshot_cache = Some(((Hash256([0x11; 32]), 1, 0, 10), snap));
+        rt.open_view_snapshot_cache = Some(((1u64, 1, 0, 10), snap));
         assert!(weak.upgrade().is_some());
 
         let _ = rt.sync_open_view_to_engine();
@@ -9740,6 +9912,193 @@ mod tests {
         rt.paced_deferred_txs_bytes = 0;
         assert!(!rt.subsecond_paced_backlog_full(true, 100));
 
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn peer_validator_list_collection_populates_unl_without_https_egress() {
+        use xrpl_codec::{serialize, serialize_for_signing, sf, STObject};
+        use xrpl_crypto::{HashPrefix, KeyType, Seed};
+
+        let mut rt = build_test_runtime(false).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+
+        let (pub_master_pk, pub_master_sk) = Seed::from_passphrase("vl-publisher-master")
+            .derive_node_keypair(KeyType::Ed25519)
+            .unwrap();
+        let (pub_sign_pk, pub_sign_sk) = Seed::from_passphrase("vl-publisher-signing")
+            .derive_node_keypair(KeyType::Ed25519)
+            .unwrap();
+        let (val_master_pk, _) = Seed::from_passphrase("vl-trusted-validator-1")
+            .derive_node_keypair(KeyType::Ed25519)
+            .unwrap();
+
+        // Configure an unreachable HTTPS VL site with the pinned publisher master key.
+        rt.cfg.validator_list = Some((
+            "https://127.0.0.1:1/unreachable-vl.json".to_owned(),
+            pub_master_pk,
+        ));
+        rt.validator_list = ValidatorList::new(Some(pub_master_pk));
+        rt.static_unl.clear();
+        assert!(rt
+            .validator_list
+            .keys(&rt.static_unl, rt.now_s())
+            .is_empty());
+
+        // Build a signed publisher manifest.
+        let mut mnf = STObject::new();
+        mnf.set_u32(sf::SEQUENCE, 1).unwrap();
+        mnf.set_vl(sf::PUBLIC_KEY, pub_master_pk.as_bytes().to_vec())
+            .unwrap();
+        mnf.set_vl(sf::SIGNING_PUB_KEY, pub_sign_pk.as_bytes().to_vec())
+            .unwrap();
+        let mnf_payload = serialize_for_signing(&mnf).unwrap();
+        let mnf_sig = pub_sign_sk
+            .sign_prefixed(KeyType::Ed25519, HashPrefix::Manifest, &[&mnf_payload])
+            .unwrap();
+        let mnf_master_sig = pub_master_sk
+            .sign_prefixed(KeyType::Ed25519, HashPrefix::Manifest, &[&mnf_payload])
+            .unwrap();
+        mnf.set_vl(sf::SIGNATURE, mnf_sig.as_bytes().to_vec())
+            .unwrap();
+        mnf.set_vl(sf::MASTER_SIGNATURE, mnf_master_sig.as_bytes().to_vec())
+            .unwrap();
+        let mnf_b64 = xrpl_overlay::encode_base64(&serialize(&mnf).unwrap());
+
+        // Build a signed VL blob active at rt.now_s().
+        let now_s = rt.now_s();
+        let list_json = serde_json::json!({
+            "sequence": 1,
+            "effective": now_s.saturating_sub(60),
+            "expiration": now_s.saturating_add(3600),
+            "validators": [{
+                "validation_public_key": hex::encode_upper(val_master_pk.as_bytes()),
+            }]
+        });
+        let blob_raw = serde_json::to_vec(&list_json).unwrap();
+        let blob_sig = pub_sign_sk.sign(KeyType::Ed25519, &blob_raw).unwrap();
+        let vl_envelope = serde_json::json!({
+            "version": 2,
+            "manifest": mnf_b64,
+            "blobs_v2": [{
+                "blob": xrpl_overlay::encode_base64(&blob_raw),
+                "signature": hex::encode_upper(blob_sig.as_bytes()),
+            }]
+        });
+        let collection = vl_json_to_collection(&serde_json::to_vec(&vl_envelope).unwrap()).unwrap();
+
+        rt.handle_overlay_event(OverlayEvent::Message {
+            peer_id: PeerId(42),
+            public_key: val_master_pk,
+            message: PeerMessage::ValidatorListCollection(collection),
+        })
+        .await;
+
+        let keys = rt.validator_list.keys(&rt.static_unl, now_s);
+        assert!(
+            keys.iter().any(|(m, _)| *m == val_master_pk),
+            "TMValidatorListCollection from hub peer must populate UNL without HTTPS egress"
+        );
+
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn ledger_validated_offloads_recent_tx_cache_insert_without_blocking_consensus_loop() {
+        let mut rt = build_test_runtime(true).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+
+        let (lcl_seq, lcl_hash) = rt.ledger_mgr.lcl();
+        // Ensure RecentTxCache does not already hold lcl_hash.
+        assert!(!rt.recent_tx_cache.contains_ledger_for_test(&lcl_hash));
+
+        // Hold RecentTxCache's write lock on a background OS thread.
+        let cache = Arc::clone(&rt.recent_tx_cache);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = cache.lock_write_for_test();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        // Trigger ConsensusAction::LedgerValidated: must return promptly without blocking on the lock.
+        let started = Instant::now();
+        rt.process_actions(vec![ConsensusAction::LedgerValidated {
+            ledger_hash: lcl_hash,
+            ledger_seq: lcl_seq,
+        }])
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "LedgerValidated blocked consensus loop for {:?}",
+            started.elapsed()
+        );
+
+        // Release the write lock and confirm the off-loop task completes the insertion.
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        let mut populated = false;
+        for _ in 0..50 {
+            if rt.recent_tx_cache.contains_ledger_for_test(&lcl_hash) {
+                populated = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            populated,
+            "off-loop task must populate RecentTxCache after write lock is released"
+        );
+
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn ripple_path_find_rejects_too_busy_when_pathfind_gate_saturated() {
+        let mut rt = build_test_runtime(true).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+
+        // Drain all 16 PathFindGate permits.
+        let mut permits = Vec::new();
+        while let Ok(p) = crate::rpc::pathfind::acquire_pathfind_permit() {
+            permits.push(p);
+        }
+        assert!(!permits.is_empty());
+
+        for params in [
+            serde_json::json!({"ledger_index": "validated"}),
+            serde_json::json!({"ledger_index": 999_999}),
+        ] {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            rt.handle_command(NodeCommand::RipplePathFind { params, reply: tx })
+                .await;
+            let err = rx
+                .await
+                .unwrap()
+                .expect_err("saturated PathFindGate must reject before state resolution");
+            assert_eq!(err.error, "tooBusy");
+        }
+
+        // Releasing one permit lets the command proceed past the gate (to parameter validation).
+        permits.pop();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.handle_command(NodeCommand::RipplePathFind {
+            params: serde_json::json!({"ledger_index": "validated"}),
+            reply: tx,
+        })
+        .await;
+        let err = rx.await.unwrap().unwrap_err();
+        assert_ne!(
+            err.error, "tooBusy",
+            "releasing a permit must allow ripple_path_find past PathFindGate"
+        );
+
+        drop(permits);
         rt.overlay.shutdown().await;
         let _ = std::fs::remove_dir_all(db_dir);
     }

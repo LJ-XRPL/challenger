@@ -1889,13 +1889,14 @@ impl RecentTxCache {
         guard: &mut RecentTxCacheInner,
         ledger_hash: Hash256,
         tx_hashes: Vec<[u8; 32]>,
-    ) {
+    ) -> Vec<Vec<[u8; 32]>> {
+        let mut evicted = Vec::new();
         let add_len = tx_hashes.len();
         if add_len > RECENT_TX_INDEX_MAX_ENTRIES {
-            return;
+            return evicted;
         }
         if !guard.tx_indexed_ledgers.insert(ledger_hash) {
-            return;
+            return evicted;
         }
         while !guard.tx_indexed_order.is_empty()
             && (guard.tx_indexed_order.len() >= RECENT_TX_INDEX_CAP
@@ -1904,11 +1905,12 @@ impl RecentTxCache {
             if let Some((old_hash, old_txs)) = guard.tx_indexed_order.pop_front() {
                 guard.tx_indexed_ledgers.remove(&old_hash);
                 guard.tx_index_entries = guard.tx_index_entries.saturating_sub(old_txs.len());
-                for h in old_txs {
-                    if guard.tx_index.get(&h) == Some(&old_hash) {
-                        guard.tx_index.remove(&h);
+                for h in &old_txs {
+                    if guard.tx_index.get(h) == Some(&old_hash) {
+                        guard.tx_index.remove(h);
                     }
                 }
+                evicted.push(old_txs);
             }
         }
         for &h in &tx_hashes {
@@ -1916,12 +1918,16 @@ impl RecentTxCache {
         }
         guard.tx_index_entries = guard.tx_index_entries.saturating_add(add_len);
         guard.tx_indexed_order.push_back((ledger_hash, tx_hashes));
+        evicted
     }
 
     pub(super) fn insert_tx_index(&self, ledger_hash: Hash256, tx_hashes: Vec<[u8; 32]>) {
-        if let Ok(mut guard) = self.inner.write() {
-            Self::insert_tx_index_locked(&mut guard, ledger_hash, tx_hashes);
-        }
+        let evicted = if let Ok(mut guard) = self.inner.write() {
+            Self::insert_tx_index_locked(&mut guard, ledger_hash, tx_hashes)
+        } else {
+            Vec::new()
+        };
+        drop(evicted);
     }
 
     /// Returns `Some(true)` if `ledger_hash` is NFT-indexed and may touch `nft_id`,
@@ -2045,6 +2051,16 @@ impl RecentTxCache {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn lock_write_for_test(&self) -> impl Drop + '_ {
+        self.inner.write().expect("RecentTxCache write lock")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_ledger_for_test(&self, ledger_hash: &Hash256) -> bool {
+        self.get_ledger(ledger_hash).is_some()
+    }
+
     fn collect_tx_hashes_and_bytes(tx_map: &SHAMap) -> (Vec<[u8; 32]>, usize) {
         let mut tx_hashes = Vec::new();
         let mut approx_bytes: usize = 0;
@@ -2056,17 +2072,23 @@ impl RecentTxCache {
         (tx_hashes, approx_bytes)
     }
 
-    fn evict_ledgers_for_budget(guard: &mut RecentTxCacheInner, incoming_bytes: usize) {
+    fn evict_ledgers_for_budget(
+        guard: &mut RecentTxCacheInner,
+        incoming_bytes: usize,
+    ) -> Vec<Arc<CachedTxLedger>> {
+        let mut evicted = Vec::new();
         while !guard.order.is_empty()
             && (guard.order.len() >= RECENT_TX_CACHE_CAP
                 || guard.cached_bytes.saturating_add(incoming_bytes) > RECENT_TX_CACHE_MAX_BYTES)
         {
             if let Some((old_hash, old_bytes)) = guard.order.pop_front() {
-                if guard.ledgers.remove(&old_hash).is_some() {
+                if let Some(old_entry) = guard.ledgers.remove(&old_hash) {
                     guard.cached_bytes = guard.cached_bytes.saturating_sub(old_bytes);
+                    evicted.push(old_entry);
                 }
             }
         }
+        evicted
     }
 
     /// Inserts a validated ledger into the cache only if its sequence is within
@@ -2080,29 +2102,48 @@ impl RecentTxCache {
         tx_map: SHAMap,
     ) -> Result<Arc<CachedTxLedger>, (LedgerHeader, SHAMap)> {
         let seq = header.ledger_seq;
-        let Ok(mut guard) = self.inner.write() else {
-            return Err((header, tx_map));
-        };
-        if let Some(existing) = guard.ledgers.get(&ledger_hash) {
-            return Ok(Arc::clone(existing));
+        // Fast read-lock pre-check so we don't traverse tx_map unnecessarily.
+        if let Ok(guard) = self.inner.read() {
+            if let Some(existing) = guard.ledgers.get(&ledger_hash) {
+                return Ok(Arc::clone(existing));
+            }
+            if guard.max_validated_seq != 0
+                && guard.max_validated_seq.saturating_sub(seq) >= RECENT_TX_CACHE_CAP as u32
+            {
+                return Err((header, tx_map));
+            }
         }
-        if guard.max_validated_seq != 0
-            && guard.max_validated_seq.saturating_sub(seq) >= RECENT_TX_CACHE_CAP as u32
-        {
-            return Err((header, tx_map));
-        }
+        // Traverse tx_map outside the write lock.
         let (tx_hashes, approx_bytes) = Self::collect_tx_hashes_and_bytes(&tx_map);
-        guard.max_validated_seq = guard.max_validated_seq.max(seq);
         if approx_bytes > RECENT_TX_CACHE_MAX_BYTES {
             return Err((header, tx_map));
         }
-        let entry = Arc::new(CachedTxLedger { header, tx_map });
-        Self::evict_ledgers_for_budget(&mut guard, approx_bytes);
-        Self::insert_tx_index_locked(&mut guard, ledger_hash, tx_hashes);
-        guard.cached_bytes = guard.cached_bytes.saturating_add(approx_bytes);
-        guard.order.push_back((ledger_hash, approx_bytes));
-        guard.ledgers.insert(ledger_hash, Arc::clone(&entry));
-        Ok(entry)
+        let (res, evicted_ledgers, evicted_tx_vecs) = {
+            let Ok(mut guard) = self.inner.write() else {
+                return Err((header, tx_map));
+            };
+            if let Some(existing) = guard.ledgers.get(&ledger_hash) {
+                (Ok(Arc::clone(existing)), Vec::new(), Vec::new())
+            } else if guard.max_validated_seq != 0
+                && guard.max_validated_seq.saturating_sub(seq) >= RECENT_TX_CACHE_CAP as u32
+            {
+                (Err((header, tx_map)), Vec::new(), Vec::new())
+            } else {
+                guard.max_validated_seq = guard.max_validated_seq.max(seq);
+                let entry = Arc::new(CachedTxLedger { header, tx_map });
+                let evicted_ledgers = Self::evict_ledgers_for_budget(&mut guard, approx_bytes);
+                let evicted_tx_vecs =
+                    Self::insert_tx_index_locked(&mut guard, ledger_hash, tx_hashes);
+                guard.cached_bytes = guard.cached_bytes.saturating_add(approx_bytes);
+                guard.order.push_back((ledger_hash, approx_bytes));
+                guard.ledgers.insert(ledger_hash, Arc::clone(&entry));
+                (Ok(entry), evicted_ledgers, evicted_tx_vecs)
+            }
+        };
+        // Drop evicted SHAMap trees and index allocations outside the write lock.
+        drop(evicted_ledgers);
+        drop(evicted_tx_vecs);
+        res
     }
 
     pub(super) fn insert(
@@ -2114,21 +2155,28 @@ impl RecentTxCache {
         let (tx_hashes, approx_bytes) = Self::collect_tx_hashes_and_bytes(&tx_map);
         let seq = header.ledger_seq;
         let entry = Arc::new(CachedTxLedger { header, tx_map });
-        if let Ok(mut guard) = self.inner.write() {
+        let (out, evicted_ledgers, evicted_tx_vecs) = if let Ok(mut guard) = self.inner.write() {
             guard.max_validated_seq = guard.max_validated_seq.max(seq);
             if let Some(existing) = guard.ledgers.get(&ledger_hash) {
-                return Arc::clone(existing);
+                (Arc::clone(existing), Vec::new(), Vec::new())
+            } else if approx_bytes > RECENT_TX_CACHE_MAX_BYTES {
+                (entry, Vec::new(), Vec::new())
+            } else {
+                let evicted_ledgers = Self::evict_ledgers_for_budget(&mut guard, approx_bytes);
+                let evicted_tx_vecs =
+                    Self::insert_tx_index_locked(&mut guard, ledger_hash, tx_hashes);
+                guard.cached_bytes = guard.cached_bytes.saturating_add(approx_bytes);
+                guard.order.push_back((ledger_hash, approx_bytes));
+                guard.ledgers.insert(ledger_hash, Arc::clone(&entry));
+                (entry, evicted_ledgers, evicted_tx_vecs)
             }
-            if approx_bytes > RECENT_TX_CACHE_MAX_BYTES {
-                return entry;
-            }
-            Self::evict_ledgers_for_budget(&mut guard, approx_bytes);
-            Self::insert_tx_index_locked(&mut guard, ledger_hash, tx_hashes);
-            guard.cached_bytes = guard.cached_bytes.saturating_add(approx_bytes);
-            guard.order.push_back((ledger_hash, approx_bytes));
-            guard.ledgers.insert(ledger_hash, Arc::clone(&entry));
-        }
-        entry
+        } else {
+            (entry, Vec::new(), Vec::new())
+        };
+        // Drop evicted SHAMap trees and index allocations outside the write lock.
+        drop(evicted_ledgers);
+        drop(evicted_tx_vecs);
+        out
     }
 }
 

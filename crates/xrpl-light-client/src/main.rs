@@ -66,6 +66,18 @@ const MAX_TRACKED_HEADER_REQUESTS: usize = 512;
 const MAX_TRACKED_PEERS_PER_HASH: usize = 16;
 /// Verified validation/proposal payloads remembered per generation for duplicate suppression.
 const RECENT_SIGNED_MESSAGES_CAPACITY: usize = 4096;
+/// Maximum manifests inspected from a single `TMManifests` frame.
+const MAX_MANIFESTS_PER_MESSAGE: usize = 64;
+/// Maximum manifests accepted per peer per rate-limit window.
+const MAX_MANIFESTS_PER_PEER_WINDOW: usize = 128;
+/// Per-peer manifest rate-limit window duration.
+const MANIFEST_RATE_WINDOW: Duration = Duration::from_secs(60);
+/// Maximum serialized byte size of a single `TMManifest` STObject.
+const MAX_MANIFEST_BYTES: usize = 4096;
+/// Maximum recent manifest digests cached for deduplication.
+const MAX_MANIFEST_DEDUP_ENTRIES: usize = 4096;
+/// Maximum distinct peer entries retained in the manifest rate limiter.
+const MAX_MANIFEST_RATE_TRACKED_PEERS: usize = 256;
 const DEFAULT_MAX_PEERS: usize = 2;
 const DEFAULT_MESH_MAX_PEERS: usize = 6;
 const MAX_UNL_BYTES: usize = 2 * 1024 * 1024;
@@ -1155,6 +1167,137 @@ fn is_header_stale(close_time: u32, now_unix_secs: u64, max_tip_age_secs: u64) -
     now_unix_secs.saturating_sub(hdr_unix) > max_tip_age_secs
 }
 
+/// Per-peer rate limiter and bounded hash deduplicator for inbound `TMManifests` frames.
+#[derive(Default)]
+struct ManifestIngestGuard {
+    per_peer: HashMap<PeerId, (Instant, usize)>,
+    seen_set: HashSet<[u8; 32]>,
+    seen_order: VecDeque<[u8; 32]>,
+}
+
+impl ManifestIngestGuard {
+    fn allow_peer_item(&mut self, peer_id: PeerId, now: Instant) -> bool {
+        if !self.per_peer.contains_key(&peer_id)
+            && self.per_peer.len() >= MAX_MANIFEST_RATE_TRACKED_PEERS
+        {
+            self.per_peer.retain(|_, (start, _)| {
+                now.saturating_duration_since(*start) < MANIFEST_RATE_WINDOW
+            });
+            if self.per_peer.len() >= MAX_MANIFEST_RATE_TRACKED_PEERS {
+                if let Some((&oldest_peer, _)) = self.per_peer.iter().min_by_key(|(_, (t, _))| *t) {
+                    self.per_peer.remove(&oldest_peer);
+                }
+            }
+        }
+        let entry = self.per_peer.entry(peer_id).or_insert((now, 0));
+        if now.saturating_duration_since(entry.0) >= MANIFEST_RATE_WINDOW {
+            *entry = (now, 0);
+        }
+        if entry.1 >= MAX_MANIFESTS_PER_PEER_WINDOW {
+            return false;
+        }
+        entry.1 += 1;
+        true
+    }
+
+    fn mark_seen_if_new(&mut self, digest: [u8; 32]) -> bool {
+        if !self.seen_set.insert(digest) {
+            return false;
+        }
+        if self.seen_order.len() >= MAX_MANIFEST_DEDUP_ENTRIES {
+            if let Some(evicted) = self.seen_order.pop_front() {
+                self.seen_set.remove(&evicted);
+            }
+        }
+        self.seen_order.push_back(digest);
+        true
+    }
+}
+
+/// Bounds, deduplicates, UNL/publisher pre-filters, and cryptographically pre-verifies inbound
+/// `TMManifest` blobs completely outside `LightVerifier`'s exclusive write lock.
+///
+/// Returns `(verified_blobs, sig_verifications_performed)`.
+fn prefilter_and_verify_manifests(
+    peer_id: PeerId,
+    now: Instant,
+    guard: &mut ManifestIngestGuard,
+    trusted_keys: &HashSet<Vec<u8>>,
+    pinned_publisher: Option<&[u8; 33]>,
+    raw_manifests: Vec<Vec<u8>>,
+) -> (Vec<Vec<u8>>, usize) {
+    let mut verified = Vec::new();
+    let mut sig_verifications = 0usize;
+
+    for raw in raw_manifests.into_iter().take(MAX_MANIFESTS_PER_MESSAGE) {
+        if !guard.allow_peer_item(peer_id, now) {
+            break;
+        }
+        if raw.is_empty() || raw.len() > MAX_MANIFEST_BYTES {
+            continue;
+        }
+        let digest = xrpl_crypto::sha512_half(&raw);
+        if !guard.mark_seen_if_new(digest) {
+            continue;
+        }
+        let Ok(obj) = xrpl_codec::deserialize_with_options(&raw, true) else {
+            continue;
+        };
+        if obj
+            .iter()
+            .any(|(f, _)| !f.is_signing && *f != sf::SIGNATURE && *f != sf::MASTER_SIGNATURE)
+        {
+            continue;
+        }
+        let Some(pub_bytes) = obj.get_vl(&sf::PUBLIC_KEY) else {
+            continue;
+        };
+        let Ok(master) = xrpl_crypto::NodePublicKey::from_slice(pub_bytes) else {
+            continue;
+        };
+        let is_publisher = pinned_publisher.is_some_and(|p| p == master.as_bytes());
+        if !is_publisher && !trusted_keys.contains(master.as_bytes().as_slice()) {
+            // Non-UNL, non-publisher manifest: skip BEFORE signature verification.
+            continue;
+        }
+        let Some(sequence) = obj.get_u32(&sf::SEQUENCE) else {
+            continue;
+        };
+        let Ok(payload) = xrpl_codec::serialize_for_signing(&obj) else {
+            continue;
+        };
+        let Some(master_sig) = obj.get_vl(&sf::MASTER_SIGNATURE) else {
+            continue;
+        };
+        sig_verifications += 1;
+        if !master.verify_prefixed(xrpl_crypto::HashPrefix::Manifest, &[&payload], master_sig) {
+            continue;
+        }
+        if sequence == u32::MAX {
+            if obj.get_vl(&sf::SIGNING_PUB_KEY).is_some() || obj.get_vl(&sf::SIGNATURE).is_some() {
+                continue;
+            }
+        } else {
+            let Some(signing_bytes) = obj.get_vl(&sf::SIGNING_PUB_KEY) else {
+                continue;
+            };
+            let Ok(signing_key) = xrpl_crypto::NodePublicKey::from_slice(signing_bytes) else {
+                continue;
+            };
+            let Some(sig) = obj.get_vl(&sf::SIGNATURE) else {
+                continue;
+            };
+            sig_verifications += 1;
+            if !signing_key.verify_prefixed(xrpl_crypto::HashPrefix::Manifest, &[&payload], sig) {
+                continue;
+            }
+        }
+        verified.push(raw);
+    }
+
+    (verified, sig_verifications)
+}
+
 async fn run_peer_connector(state: Arc<ClientState>) {
     let mut attempt: u64 = 0;
     loop {
@@ -1229,6 +1372,10 @@ async fn run_overlay_loop(
 ) {
     let mut header_requests = HeaderRequestTracker::default();
     let mut recent_signed = RecentSignedMessages::new(RECENT_SIGNED_MESSAGES_CAPACITY);
+    let mut manifest_guard = ManifestIngestGuard::default();
+    let pinned_publisher_bytes: Option<[u8; 33]> = hex::decode(&state.config.publisher_key)
+        .ok()
+        .and_then(|v| v.try_into().ok());
     let mut first_quorum_logged = false;
     let mut retry_tick = tokio::time::interval(HEADER_RETRY_TICK_INTERVAL);
     retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1431,15 +1578,29 @@ async fn run_overlay_loop(
                     }
                 }
                 PeerMessage::Manifests(manifests) => {
-                    let mut v = state.verifier.write().await;
-                    let mut updated = false;
-                    for m in manifests.list {
-                        if v.ingest_manifest_bytes(&m.stobject) {
-                            updated = true;
+                    let trusted_keys = state.verifier.read().await.trusted_signer_keys();
+                    let raw_list: Vec<Vec<u8>> =
+                        manifests.list.into_iter().map(|m| m.stobject).collect();
+                    let (verified, _sig_checks) = prefilter_and_verify_manifests(
+                        peer_id,
+                        Instant::now(),
+                        &mut manifest_guard,
+                        &trusted_keys,
+                        pinned_publisher_bytes.as_ref(),
+                        raw_list,
+                    );
+                    if !verified.is_empty() {
+                        let mut updated = false;
+                        for blob in verified {
+                            let mut v = state.verifier.write().await;
+                            if v.ingest_manifest_bytes(&blob) {
+                                updated = true;
+                            }
                         }
-                    }
-                    if updated {
-                        state.overlay.set_trusted_signers(v.trusted_signing_keys());
+                        if updated {
+                            let signers = state.verifier.read().await.trusted_signing_keys();
+                            state.overlay.set_trusted_signers(signers);
+                        }
                     }
                 }
                 PeerMessage::Endpoints(eps) => {
@@ -5246,6 +5407,91 @@ mod tests {
         assert_eq!(
             parse_sha256sum_for_asset(&sums, "challenger-light-linux-x86_64.tar.gz"),
             None
+        );
+    }
+
+    #[test]
+    fn manifest_ingest_prefilter_skips_non_unl_and_bounds_large_batches() {
+        use xrpl_codec::{serialize, serialize_for_signing, STObject};
+        use xrpl_crypto::{HashPrefix, KeyType, Seed};
+
+        let make_signed_manifest = |seed_label: &str, seq: u32| -> (Vec<u8>, [u8; 33]) {
+            let (master_pk, master_sk) = Seed::from_passphrase(seed_label)
+                .derive_node_keypair(KeyType::Ed25519)
+                .unwrap();
+            let mut obj = STObject::new();
+            obj.set_u32(sf::SEQUENCE, seq).unwrap();
+            obj.set_vl(sf::PUBLIC_KEY, master_pk.as_bytes().to_vec())
+                .unwrap();
+            if seq != u32::MAX {
+                let (sign_pk, sign_sk) = Seed::from_passphrase(&format!("{seed_label}-ephemeral"))
+                    .derive_node_keypair(KeyType::Ed25519)
+                    .unwrap();
+                obj.set_vl(sf::SIGNING_PUB_KEY, sign_pk.as_bytes().to_vec())
+                    .unwrap();
+                let payload = serialize_for_signing(&obj).unwrap();
+                let sig = sign_sk
+                    .sign_prefixed(KeyType::Ed25519, HashPrefix::Manifest, &[&payload])
+                    .unwrap();
+                let master_sig = master_sk
+                    .sign_prefixed(KeyType::Ed25519, HashPrefix::Manifest, &[&payload])
+                    .unwrap();
+                obj.set_vl(sf::SIGNATURE, sig.as_bytes().to_vec()).unwrap();
+                obj.set_vl(sf::MASTER_SIGNATURE, master_sig.as_bytes().to_vec())
+                    .unwrap();
+            } else {
+                let payload = serialize_for_signing(&obj).unwrap();
+                let master_sig = master_sk
+                    .sign_prefixed(KeyType::Ed25519, HashPrefix::Manifest, &[&payload])
+                    .unwrap();
+                obj.set_vl(sf::MASTER_SIGNATURE, master_sig.as_bytes().to_vec())
+                    .unwrap();
+            }
+            (serialize(&obj).unwrap(), *master_pk.as_bytes())
+        };
+
+        let (unl_manifest, unl_pub) = make_signed_manifest("trusted-unl-validator", 1);
+        let (pub_revocation, pub_key) = make_signed_manifest("pinned-publisher", u32::MAX);
+        let mut trusted = HashSet::new();
+        trusted.insert(unl_pub.to_vec());
+
+        // 1) 1,024 syntactically valid non-UNL manifests must trigger ZERO signature verifications
+        //    and only consume MAX_MANIFESTS_PER_MESSAGE (64) from the peer's rate-limit budget.
+        let mut flood = Vec::with_capacity(1024);
+        for i in 0..1024 {
+            let (raw, _) = make_signed_manifest(&format!("non-unl-attacker-{i}"), 1);
+            flood.push(raw);
+        }
+        let mut guard = ManifestIngestGuard::default();
+        let now = Instant::now();
+        let peer = PeerId(7);
+        let (verified, sig_checks) =
+            prefilter_and_verify_manifests(peer, now, &mut guard, &trusted, Some(&pub_key), flood);
+        assert!(verified.is_empty());
+        assert_eq!(
+            sig_checks, 0,
+            "non-UNL manifests must be skipped before signature verification"
+        );
+        assert_eq!(
+            guard.per_peer.get(&peer).map(|(_, count)| *count),
+            Some(MAX_MANIFESTS_PER_MESSAGE),
+            "per-message cap must bound inspected manifests per TMManifests frame"
+        );
+
+        // 2) Valid UNL manifest and pinned-publisher revocation manifest pass pre-verification,
+        //    and duplicate submissions are deduplicated without re-verifying signatures.
+        let (verified_ok, sig_checks_ok) = prefilter_and_verify_manifests(
+            peer,
+            now,
+            &mut guard,
+            &trusted,
+            Some(&pub_key),
+            vec![unl_manifest.clone(), unl_manifest, pub_revocation],
+        );
+        assert_eq!(verified_ok.len(), 2);
+        assert_eq!(
+            sig_checks_ok, 3,
+            "expected 2 sigs for UNL manifest + 1 sig for publisher revocation (duplicate skipped)"
         );
     }
 }

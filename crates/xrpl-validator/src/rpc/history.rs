@@ -174,8 +174,7 @@ impl StateRead for OpenViewStateRead<'_> {
     }
 
     fn get_raw(&self, key: &[u8; 32]) -> Result<Option<RawBytes<'_>>, ReadErr> {
-        use xrpl_tx_engine::ReadView;
-        match self.0.read(&Keylet::unchecked(Hash256(*key))) {
+        match self.0.read_uncached(&Keylet::unchecked(Hash256(*key))) {
             Ok(Some(sle)) => {
                 let bytes = xrpl_codec::serialize(&sle).map_err(|e| ReadErr::Rpc(syntax(e)))?;
                 Ok(Some(RawBytes::Owned(bytes)))
@@ -186,9 +185,8 @@ impl StateRead for OpenViewStateRead<'_> {
     }
 
     fn get_sle(&self, key: &[u8; 32]) -> Result<Option<STObject>, ReadErr> {
-        use xrpl_tx_engine::ReadView;
         self.0
-            .read(&Keylet::unchecked(Hash256(*key)))
+            .read_uncached(&Keylet::unchecked(Hash256(*key)))
             .map_err(|e| ReadErr::Rpc(syntax(e)))
     }
 
@@ -211,7 +209,7 @@ impl StateRead for OpenViewStateRead<'_> {
                 None => {
                     if let Some(sle) = self
                         .0
-                        .read(&Keylet::unchecked(Hash256::ZERO))
+                        .read_uncached(&Keylet::unchecked(Hash256::ZERO))
                         .map_err(|e| ReadErr::Rpc(syntax(e)))?
                     {
                         let bytes =
@@ -233,7 +231,7 @@ impl StateRead for OpenViewStateRead<'_> {
             }
             if let Some(sle) = self
                 .0
-                .read(&Keylet::unchecked(Hash256(k)))
+                .read_uncached(&Keylet::unchecked(Hash256(k)))
                 .map_err(|e| ReadErr::Rpc(syntax(e)))?
             {
                 let bytes = xrpl_codec::serialize(&sle).map_err(|e| ReadErr::Rpc(syntax(e)))?;
@@ -1886,6 +1884,7 @@ fn is_deletion_blocker_type(lt: u16) -> bool {
 }
 
 fn account_objects_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, ReadErr> {
+    let _dir_permit = crate::rpc::niche::acquire_directory_scan_permit()?;
     let account = parse_account(params.get("account"), "account")?;
     if state.get_raw(&Keylet::account(&account).key.0)?.is_none() {
         return Err(RpcError::act_not_found("Account not found.").into());
@@ -2016,6 +2015,7 @@ fn account_objects_read<S: StateRead>(state: &S, params: &Value) -> Result<Value
 }
 
 fn account_lines_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, ReadErr> {
+    let _dir_permit = crate::rpc::niche::acquire_directory_scan_permit()?;
     let account = parse_account(params.get("account"), "account")?;
     if state.get_raw(&Keylet::account(&account).key.0)?.is_none() {
         return Err(RpcError::act_not_found("Account not found.").into());
