@@ -19,7 +19,8 @@ const upgrade = { status: 101, webSocket: {} }
 async function fixture(nodes = [community], reply = () => upgrade, archive) {
   const calls = [], writes = new Map(), pending = []
   const worker = runInNewContext(source.replace('export default {', 'globalThis.worker = {'), {
-    URL, Headers, Request, Response, TextEncoder, TextDecoder, crypto, AbortSignal, DecompressionStream,
+    URL, Headers, Request, Response, TextEncoder, TextDecoder, crypto, AbortSignal, AbortController,
+    setTimeout, clearTimeout, DecompressionStream,
     caches: { default: {
       match: async key => writes.get(key.url)?.clone(),
       put: async (key, response) => writes.set(key.url, response)
@@ -686,7 +687,8 @@ test('extra trusted manifest origins do not displace built-in FALLBACK_NODES (e.
   const writes = new Map()
   const pending = []
   const worker = runInNewContext(source.replace('export default {', 'globalThis.worker = {'), {
-    URL, Headers, Request, Response, TextEncoder, TextDecoder, crypto, AbortSignal, DecompressionStream,
+    URL, Headers, Request, Response, TextEncoder, TextDecoder, crypto, AbortSignal, AbortController,
+    setTimeout, clearTimeout, DecompressionStream,
     caches: { default: {
       match: async key => writes.get(key.url)?.clone(),
       put: async (key, response) => writes.set(key.url, response),
@@ -961,4 +963,121 @@ test('/archive/ledger/:seq rejects non-canonical and out-of-range sequences with
   }
   assert.equal(reads.length, 0)
 })
+
+test('/unl strips query strings before forwarding to upstream', async () => {
+  const { send, calls } = await fixture([community], () => Response.json({ blob: 'ok' }))
+  const resp = await send('/unl?cachebust=12345&foo=bar')
+  assert.equal(resp.status, 200)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].url.pathname, '/unl')
+  assert.equal(calls[0].url.search, '')
+})
+
+test('WebSocket handshake timeout is disarmed on 101 and aborts hung handshakes at 3.5s', async () => {
+  // Case 1: 101 from community relay disarms the handshake timer so the signal never aborts.
+  const scheduled = []
+  let nextTimerId = 1
+  const fakeSetTimeout = (fn, ms) => {
+    const id = nextTimerId++
+    scheduled.push({ id, fn, ms, cleared: false })
+    return id
+  }
+  const fakeClearTimeout = (id) => {
+    const entry = scheduled.find(t => t.id === id)
+    if (entry) entry.cleared = true
+  }
+
+  let closedClient = false
+  const makeFakeSocket = () => {
+    const listeners = new Map()
+    return {
+      accept() {},
+      send() {},
+      close() { closedClient = true },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, [])
+        listeners.get(ev).push(fn)
+      },
+      _emit(ev, data) {
+        for (const fn of listeners.get(ev) || []) fn(data)
+      },
+    }
+  }
+  function FakeWebSocketPair() {
+    this[0] = makeFakeSocket()
+    this[1] = makeFakeSocket()
+  }
+
+  const calls1 = []
+  const worker1 = runInNewContext(source.replace('export default {', 'globalThis.worker = {'), {
+    URL, Headers, Request, Response, TextEncoder, TextDecoder, crypto, AbortSignal, AbortController,
+    setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout, DecompressionStream,
+    WebSocketPair: FakeWebSocketPair,
+    caches: { default: { match: async () => undefined, put: async () => {} } },
+    fetch: async (url, options) => {
+      if (new URL(url).pathname === '/network.json') return Response.json({ nodes: [community] })
+      calls1.push({ url: new URL(url), signal: options?.signal })
+      return { status: 101, webSocket: makeFakeSocket(), headers: new Headers() }
+    },
+  }, { filename: 'worker.js' })
+  await worker1.fetch(new Request('https://mesh.example/router/stats'), { EDGE_SECRET: 'fixture-only' }, { waitUntil() {} })
+  const wsResp = await worker1.fetch(
+    new Request('https://mesh.example/ws', { headers: { Upgrade: 'websocket' } }),
+    { EDGE_SECRET: 'fixture-only' },
+    { waitUntil() {} },
+  )
+  assert.equal(wsResp.status, 101)
+  assert.equal(calls1.length, 1)
+  // Run any uncleared timers (simulating advancing past 3500ms)
+  for (const t of scheduled) {
+    if (!t.cleared) t.fn()
+  }
+  assert.equal(calls1[0].signal.aborted, false, 'handshake signal must be disarmed after 101')
+  assert.equal(closedClient, false, 'client socket must remain open after 3500ms')
+
+  // Case 2: hung fetch is aborted when the 3500ms handshake timer fires and fails over.
+  const timers2 = []
+  let tid2 = 1
+  const calls2 = []
+  const worker2 = runInNewContext(source.replace('export default {', 'globalThis.worker = {'), {
+    URL, Headers, Request, Response, TextEncoder, TextDecoder, crypto, AbortSignal, AbortController,
+    setTimeout: (fn, ms) => {
+      const id = tid2++
+      const entry = { id, fn, ms, cleared: false }
+      timers2.push(entry)
+      // Immediately fire on microtask for the hung candidate so we don't wait 3.5s real time.
+      queueMicrotask(() => { if (!entry.cleared) entry.fn() })
+      return id
+    },
+    clearTimeout: (id) => {
+      const entry = timers2.find(t => t.id === id)
+      if (entry) entry.cleared = true
+    },
+    DecompressionStream,
+    caches: { default: { match: async () => undefined, put: async () => {} } },
+    fetch: async (url, options) => {
+      if (new URL(url).pathname === '/network.json') return Response.json({ nodes: [community] })
+      const attempt = calls2.length + 1
+      calls2.push({ url: new URL(url), signal: options?.signal })
+      if (attempt === 1) {
+        return new Promise((_resolve, reject) => {
+          options.signal.addEventListener('abort', () => reject(new Error('aborted')))
+        })
+      }
+      return { status: 101, webSocket: makeFakeSocket(), headers: new Headers() }
+    },
+  }, { filename: 'worker.js' })
+  await worker2.fetch(new Request('https://mesh.example/router/stats'), { EDGE_SECRET: 'fixture-only' }, { waitUntil() {} })
+  const wsResp2 = await worker2.fetch(
+    new Request('https://mesh.example/ws', { headers: { Upgrade: 'websocket' } }),
+    { EDGE_SECRET: 'fixture-only' },
+    { waitUntil() {} },
+  )
+  assert.equal(wsResp2.status, 101)
+  assert.equal(calls2.length, 2, 'must fail over to next candidate after 3.5s handshake abort')
+  assert.equal(calls2[0].signal.aborted, true)
+  assert.equal(timers2[0].ms, 3500)
+  assert.equal(calls2[1].signal.aborted, false)
+})
+
 

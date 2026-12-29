@@ -21,16 +21,36 @@ pub(super) async fn handle_submit_tx(
     let Ok(raw_tx) = hex::decode(trimmed) else {
         return make_err("malformed hex tx_blob".to_owned());
     };
-    let tm_tx = TMTransaction {
-        raw_transaction: raw_tx,
-        status: TransactionStatus::TsNew,
-        receive_timestamp: None,
-        deferred: None,
-    };
-    let tx_obj = match tm_tx.decode_stobject() {
+    let tx_obj = match xrpl_codec::deserialize(&raw_tx) {
         Ok(o) => o,
         Err(e) => return make_err(format!("invalid canonical XRPL transaction: {e}")),
     };
+    let tx_type = tx_obj
+        .get_u16(&sf::TRANSACTION_TYPE)
+        .and_then(xrpl_codec::TransactionType::from_u16);
+    if tx_obj.contains(&sf::MASTER_SIGNATURE) {
+        return make_err("unexpected non-signing field MasterSignature".to_owned());
+    }
+    if tx_obj.contains(&sf::SPONSOR_SIGNATURE) {
+        return make_err("unexpected non-signing field SponsorSignature".to_owned());
+    }
+    if tx_obj.contains(&sf::SIGNATURE)
+        && tx_type != Some(xrpl_codec::TransactionType::PaymentChannelClaim)
+    {
+        return make_err("unexpected non-signing field Signature for transaction type".to_owned());
+    }
+    if tx_obj.contains(&sf::COUNTERPARTY_SIGNATURE)
+        && tx_type != Some(xrpl_codec::TransactionType::LoanSet)
+    {
+        return make_err(
+            "unexpected non-signing field CounterpartySignature for transaction type".to_owned(),
+        );
+    }
+    if tx_obj.contains(&sf::BATCH_SIGNERS) && tx_type != Some(xrpl_codec::TransactionType::Batch) {
+        return make_err(
+            "unexpected non-signing field BatchSigners for transaction type".to_owned(),
+        );
+    }
     if tx_obj.get_account(&sf::ACCOUNT).is_none() {
         return make_err("transaction missing required Account field".to_owned());
     }
@@ -47,6 +67,9 @@ pub(super) async fn handle_submit_tx(
         }
     }
     if let Some(sig) = tx_obj.get_vl(&sf::TXN_SIGNATURE) {
+        if tx_obj.contains(&sf::SIGNERS) {
+            return make_err("single-signed transaction must not include Signers".to_owned());
+        }
         if sig.is_empty() || sig.len() > 72 {
             return make_err("invalid TxnSignature length".to_owned());
         }
@@ -69,7 +92,20 @@ pub(super) async fn handle_submit_tx(
     } else {
         return make_err("unsigned transaction rejected (sign locally in your wallet)".to_owned());
     }
-    let tx_id = tm_tx.transaction_id();
+    let canonical_raw = match xrpl_codec::serialize(&tx_obj) {
+        Ok(b) => b,
+        Err(e) => return make_err(format!("failed to serialize canonical transaction: {e}")),
+    };
+    let tx_id = match xrpl_codec::sign::transaction_id(&tx_obj) {
+        Ok(id) => id,
+        Err(e) => return make_err(format!("failed to hash canonical transaction: {e}")),
+    };
+    let tm_tx = TMTransaction {
+        raw_transaction: canonical_raw,
+        status: TransactionStatus::TsNew,
+        receive_timestamp: None,
+        deferred: None,
+    };
     if state.is_tx_recently_relayed(tx_id).await {
         return make_err("duplicate transaction already relayed recently".to_owned());
     }
@@ -860,5 +896,112 @@ mod tests {
             .unwrap();
         let err = verify_multisign_signers(&base, &dup_signers).unwrap_err();
         assert!(err.contains("duplicate signer"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn handle_submit_tx_rejects_non_canonical_order_and_extra_non_signing_fields() {
+        let sk = SecretKey::random();
+        let pk = sk.derive_public_key(KeyType::Ed25519).unwrap();
+        let acct = AccountId::from_public_key(pk.as_bytes());
+        let dst = AccountId::from_public_key(
+            SecretKey::random()
+                .derive_public_key(KeyType::Ed25519)
+                .unwrap()
+                .as_bytes(),
+        );
+
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, acct).unwrap();
+        tx.set_account(sf::DESTINATION, dst).unwrap();
+        tx.set_amount(sf::AMOUNT, STAmount::xrp(1_000_000).unwrap())
+            .unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(12).unwrap()).unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        tx.set_vl(sf::SIGNING_PUB_KEY, pk.as_bytes().to_vec())
+            .unwrap();
+        xrpl_codec::sign::sign_transaction(&mut tx, &pk, &sk).unwrap();
+        let sig_bytes = tx.get_vl(&sf::TXN_SIGNATURE).unwrap().to_vec();
+
+        let (state, _rx) = crate::peers::tests::make_test_relay_state(vec![], 4).await;
+
+        // (a) Non-canonical field order: serialize Sequence (type 2, field 4) before TransactionType (type 1, field 2).
+        let canonical = xrpl_codec::serialize(&tx).unwrap();
+        // First field in canonical Payment is TransactionType (header 0x12 + 2 bytes = 3 bytes),
+        // second is Sequence (header 0x24 + 4 bytes = 5 bytes). Swapping them yields valid
+        // non-canonical bytes that decode with strict=false but must fail strict deserialize.
+        assert_eq!(canonical[0], 0x12);
+        assert_eq!(canonical[3], 0x24);
+        let mut swapped = Vec::with_capacity(canonical.len());
+        swapped.extend_from_slice(&canonical[3..8]);
+        swapped.extend_from_slice(&canonical[0..3]);
+        swapped.extend_from_slice(&canonical[8..]);
+        let res_non_canon = handle_submit_tx(&state, "nc".to_owned(), hex::encode(&swapped)).await;
+        match res_non_canon {
+            ServerMsg::SubmitRes {
+                tx_hash,
+                peers_sent,
+                error,
+                ..
+            } => {
+                assert!(tx_hash.is_none());
+                assert_eq!(peers_sent, 0);
+                let err = error.expect("expected error for non-canonical field order");
+                assert!(
+                    err.contains("invalid canonical XRPL transaction"),
+                    "unexpected error: {err}"
+                );
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // (b) Canonically ordered tx with injected sf::MASTER_SIGNATURE (a kNotSigning field).
+        let mut tx_with_master_sig = tx.clone();
+        tx_with_master_sig
+            .set_vl(sf::MASTER_SIGNATURE, vec![0xDE, 0xAD, 0xBE, 0xEF])
+            .unwrap();
+        let master_blob = hex::encode(xrpl_codec::serialize(&tx_with_master_sig).unwrap());
+        let res_master = handle_submit_tx(&state, "ms".to_owned(), master_blob).await;
+        match res_master {
+            ServerMsg::SubmitRes {
+                tx_hash,
+                peers_sent,
+                error,
+                ..
+            } => {
+                assert!(tx_hash.is_none());
+                assert_eq!(peers_sent, 0);
+                let err = error.expect("expected error for MasterSignature");
+                assert!(err.contains("MasterSignature"), "unexpected error: {err}");
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // (c) Single-signed tx with extraneous sf::SIGNERS array.
+        let mut tx_with_signers = tx.clone();
+        let mut extra_signers = STArray::new();
+        extra_signers
+            .push(sf::SIGNER, mk_signer_entry(acct, pk.as_bytes(), &sig_bytes))
+            .unwrap();
+        tx_with_signers
+            .set_array(sf::SIGNERS, extra_signers)
+            .unwrap();
+        let signers_blob = hex::encode(xrpl_codec::serialize(&tx_with_signers).unwrap());
+        let res_signers = handle_submit_tx(&state, "sg".to_owned(), signers_blob).await;
+        match res_signers {
+            ServerMsg::SubmitRes {
+                tx_hash,
+                peers_sent,
+                error,
+                ..
+            } => {
+                assert!(tx_hash.is_none());
+                assert_eq!(peers_sent, 0);
+                let err = error.expect("expected error for Signers alongside TxnSignature");
+                assert!(err.contains("Signers"), "unexpected error: {err}");
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
     }
 }

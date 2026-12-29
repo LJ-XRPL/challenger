@@ -304,27 +304,234 @@ pub struct LakehouseReader {
     tx_cache: RwLock<BoundedLru<(String, bool, u32), Value>>,
     state_manifest_cache: RwLock<Option<(Instant, Vec<u32>)>>,
     state_index_cache: RwLock<HashMap<u32, Vec<([u8; 32], u64, u32)>>>,
-    state_block_cache: RwLock<BoundedLru<(u32, u64), Arc<Vec<u8>>>>,
-    state_block_inflight: std::sync::Mutex<
-        HashMap<(u32, u64), Vec<oneshot::Sender<Result<Option<Arc<Vec<u8>>>, String>>>>,
+    state_block_cache: Arc<RwLock<BoundedLru<(u32, u64), Arc<Vec<u8>>>>>,
+    state_block_inflight: Arc<
+        std::sync::Mutex<
+            HashMap<(u32, u64), Vec<oneshot::Sender<Result<Option<Arc<Vec<u8>>>, String>>>>,
+        >,
     >,
     pub(crate) state_entry_cache: RwLock<BoundedLru<(u32, [u8; 32]), Option<Vec<u8>>>>,
     bloom_cache: RwLock<BoundedLru<u32, Arc<Vec<u8>>>>,
-    acct_idx_cache: RwLock<BoundedLru<u32, Arc<Vec<u8>>>>,
-    acct_idx_neg_cache: RwLock<HashMap<u32, Instant>>,
-    acct_idx_inflight:
+    acct_idx_cache: Arc<RwLock<BoundedLru<u32, Arc<Vec<u8>>>>>,
+    acct_idx_neg_cache: Arc<RwLock<HashMap<u32, Instant>>>,
+    acct_idx_inflight: Arc<
         std::sync::Mutex<HashMap<u32, Vec<oneshot::Sender<Result<Option<Arc<Vec<u8>>>, String>>>>>,
+    >,
     nft_bloom_cache: RwLock<BoundedLru<u32, Arc<Vec<u8>>>>,
-    nft_idx_cache: RwLock<BoundedLru<u32, Arc<Vec<u8>>>>,
-    nft_idx_neg_cache: RwLock<HashMap<u32, Instant>>,
-    nft_idx_inflight:
+    nft_idx_cache: Arc<RwLock<BoundedLru<u32, Arc<Vec<u8>>>>>,
+    nft_idx_neg_cache: Arc<RwLock<HashMap<u32, Instant>>>,
+    nft_idx_inflight: Arc<
         std::sync::Mutex<HashMap<u32, Vec<oneshot::Sender<Result<Option<Arc<Vec<u8>>>, String>>>>>,
+    >,
     pub(crate) op_sem: Arc<Semaphore>,
     pub(crate) hint_sem: Arc<Semaphore>,
     tx_global_headers: RwLock<HashMap<u8, Arc<Vec<u32>>>>,
     disk_cache_dir: Option<std::path::PathBuf>,
     local_dir: Option<std::path::PathBuf>,
-    stats: LakehouseStats,
+    stats: Arc<LakehouseStats>,
+}
+
+struct DetachedR2Client {
+    http: reqwest::Client,
+    public_base_url: Option<String>,
+    endpoint: String,
+    host: String,
+    bucket: String,
+    access_key: String,
+    secret_key: Zeroizing<String>,
+    local_dir: Option<std::path::PathBuf>,
+    stats: Arc<LakehouseStats>,
+}
+
+impl DetachedR2Client {
+    async fn r2_get(&self, key: &str, range: Option<&str>) -> Result<Option<Vec<u8>>, String> {
+        r2_get_impl(
+            &self.http,
+            self.public_base_url.as_deref(),
+            &self.endpoint,
+            &self.host,
+            &self.bucket,
+            &self.access_key,
+            &self.secret_key,
+            self.local_dir.as_deref(),
+            &self.stats,
+            key,
+            range,
+        )
+        .await
+    }
+}
+
+const DETACHED_SINGLEFLIGHT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+#[allow(clippy::too_many_arguments)]
+async fn r2_get_impl(
+    http: &reqwest::Client,
+    public_base_url: Option<&str>,
+    endpoint: &str,
+    host: &str,
+    bucket: &str,
+    access_key: &str,
+    secret_key: &str,
+    local_dir: Option<&std::path::Path>,
+    stats: &LakehouseStats,
+    key: &str,
+    range: Option<&str>,
+) -> Result<Option<Vec<u8>>, String> {
+    let key_clean = key.trim_start_matches('/');
+    if let Some(local_root) = local_dir {
+        if !key_clean.contains("..") && !key_clean.starts_with('/') {
+            let path = local_root.join(key_clean);
+            let range_owned = range.map(|s| s.to_owned());
+            if let Ok(Ok(Some(bytes))) =
+                tokio::task::spawn_blocking(move || read_local_range(&path, range_owned.as_deref()))
+                    .await
+            {
+                return Ok(Some(bytes));
+            }
+        }
+    }
+    let public_only = endpoint.is_empty();
+    let is_small_public_artifact = range.is_none()
+        && (key_clean.starts_with("dicts/")
+            || key_clean.starts_with("acct_idx_v3/")
+            || key_clean.starts_with("tx_idx_v3/")
+            || key_clean.ends_with(".bloom.zst"));
+    if let Some(pub_base) = public_base_url {
+        if public_only || is_small_public_artifact {
+            let t0 = Instant::now();
+            let url = format!("{pub_base}/{key_clean}");
+            let mut req = http.get(&url).header("user-agent", "challenger-relay/0.1");
+            if let Some(r) = range {
+                req = req.header("range", r);
+            }
+            match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.as_u16() == 404 {
+                        if public_only {
+                            stats.r2_requests.fetch_add(1, Ordering::Relaxed);
+                            stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
+                            return Ok(None);
+                        }
+                    } else if status.is_success() {
+                        match read_response_bounded(resp, MAX_R2_BODY_BYTES).await {
+                            Ok(bytes) => {
+                                stats.r2_requests.fetch_add(1, Ordering::Relaxed);
+                                stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
+                                stats
+                                    .r2_bytes_read
+                                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                                return Ok(Some(bytes));
+                            }
+                            Err(e) if public_only => {
+                                stats.r2_errors.fetch_add(1, Ordering::Relaxed);
+                                return Err(format!("public lakehouse body {key_clean}: {e}"));
+                            }
+                            Err(_) => {}
+                        }
+                    } else if public_only {
+                        stats.r2_errors.fetch_add(1, Ordering::Relaxed);
+                        return Err(format!("public lakehouse HTTP {status} for {key_clean}"));
+                    }
+                }
+                Err(e) if public_only => {
+                    stats.r2_errors.fetch_add(1, Ordering::Relaxed);
+                    return Err(format!(
+                        "public lakehouse GET {key_clean}: {}",
+                        e.without_url()
+                    ));
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    if public_only {
+        return Err("public lakehouse URL not configured".to_owned());
+    }
+
+    let canonical_uri = format!("/{}/{}", bucket, key_clean);
+    let url = format!("{}{}", endpoint, canonical_uri);
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let (date_stamp, amz_date) = format_amz_time(now);
+    let payload_hash = hex::encode(Sha256::digest(b""));
+
+    let mut canonical_headers = format!(
+        "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n",
+        host, payload_hash, amz_date
+    );
+    let mut signed_headers = "host;x-amz-content-sha256;x-amz-date".to_owned();
+    if let Some(r) = range {
+        canonical_headers = format!(
+            "host:{}\nrange:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n",
+            host, r, payload_hash, amz_date
+        );
+        signed_headers = "host;range;x-amz-content-sha256;x-amz-date".to_owned();
+    }
+
+    let canonical_request = format!(
+        "GET\n{}\n\n{}\n{}\n{}",
+        canonical_uri, canonical_headers, signed_headers, payload_hash
+    );
+    let scope = format!("{}/auto/s3/aws4_request", date_stamp);
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{}\n{}\n{}",
+        amz_date,
+        scope,
+        hex::encode(Sha256::digest(canonical_request.as_bytes()))
+    );
+    let sig = sign_v4(secret_key, &date_stamp, &string_to_sign);
+    let auth = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
+        access_key, scope, signed_headers, sig
+    );
+
+    let mut req = http
+        .get(&url)
+        .header("x-amz-content-sha256", &payload_hash)
+        .header("x-amz-date", &amz_date)
+        .header("Authorization", auth);
+    if let Some(r) = range {
+        req = req.header("Range", r);
+    }
+
+    stats.r2_requests.fetch_add(1, Ordering::Relaxed);
+    let t0 = Instant::now();
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            stats.r2_errors.fetch_add(1, Ordering::Relaxed);
+            stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
+            return Err(format!("R2 GET {key}: {}", e.without_url()));
+        }
+    };
+    let status = resp.status();
+    if status.as_u16() == 404 || status.as_u16() == 416 {
+        stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
+        return Ok(None);
+    }
+    if !status.is_success() {
+        stats.r2_errors.fetch_add(1, Ordering::Relaxed);
+        stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
+        return Err(format!("R2 GET {key} HTTP {status}"));
+    }
+    let bytes = match read_response_bounded(resp, MAX_R2_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(e) => {
+            stats.r2_errors.fetch_add(1, Ordering::Relaxed);
+            stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
+            return Err(e);
+        }
+    };
+    stats
+        .r2_bytes_read
+        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+    stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
+    Ok(Some(bytes))
 }
 
 struct SharedTxOpPermit {
@@ -462,12 +669,12 @@ impl LakehouseReader {
             )),
             state_manifest_cache: RwLock::new(None),
             state_index_cache: RwLock::new(HashMap::new()),
-            state_block_cache: RwLock::new(BoundedLru::with_byte_budget(
+            state_block_cache: Arc::new(RwLock::new(BoundedLru::with_byte_budget(
                 256,
                 DEFAULT_STATE_BLOCK_CACHE_MAX_BYTES,
                 DEFAULT_CACHE_MAX_ENTRY_BYTES,
-            )),
-            state_block_inflight: std::sync::Mutex::new(HashMap::new()),
+            ))),
+            state_block_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             state_entry_cache: RwLock::new(BoundedLru::with_byte_budget(
                 4096,
                 DEFAULT_STATE_ENTRY_CACHE_MAX_BYTES,
@@ -478,25 +685,25 @@ impl LakehouseReader {
                 DEFAULT_BLOOM_CACHE_MAX_BYTES,
                 4 * 1024 * 1024,
             )),
-            acct_idx_cache: RwLock::new(BoundedLru::with_byte_budget(
+            acct_idx_cache: Arc::new(RwLock::new(BoundedLru::with_byte_budget(
                 acct_idx_cap,
                 acct_idx_max_bytes,
                 DEFAULT_CACHE_MAX_ENTRY_BYTES,
-            )),
-            acct_idx_neg_cache: RwLock::new(HashMap::new()),
-            acct_idx_inflight: std::sync::Mutex::new(HashMap::new()),
+            ))),
+            acct_idx_neg_cache: Arc::new(RwLock::new(HashMap::new())),
+            acct_idx_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             nft_bloom_cache: RwLock::new(BoundedLru::with_byte_budget(
                 64,
                 DEFAULT_NFT_BLOOM_CACHE_MAX_BYTES,
                 4 * 1024 * 1024,
             )),
-            nft_idx_cache: RwLock::new(BoundedLru::with_byte_budget(
+            nft_idx_cache: Arc::new(RwLock::new(BoundedLru::with_byte_budget(
                 acct_idx_cap.min(256),
                 nft_idx_max_bytes,
                 DEFAULT_CACHE_MAX_ENTRY_BYTES,
-            )),
-            nft_idx_neg_cache: RwLock::new(HashMap::new()),
-            nft_idx_inflight: std::sync::Mutex::new(HashMap::new()),
+            ))),
+            nft_idx_neg_cache: Arc::new(RwLock::new(HashMap::new())),
+            nft_idx_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             op_sem: Arc::new(Semaphore::new(max_ops)),
             hint_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_TX_HINT_RPCS)),
             tx_global_headers: RwLock::new(HashMap::new()),
@@ -505,7 +712,7 @@ impl LakehouseReader {
                 .filter(|s| !s.is_empty())
                 .map(std::path::PathBuf::from),
             local_dir,
-            stats: LakehouseStats::default(),
+            stats: Arc::new(LakehouseStats::default()),
         })
     }
 
@@ -560,174 +767,39 @@ impl LakehouseReader {
         Ok(v.as_slice())
     }
 
+    fn detached_r2(&self) -> DetachedR2Client {
+        DetachedR2Client {
+            http: self.http.clone(),
+            public_base_url: self.public_base_url.clone(),
+            endpoint: self.endpoint.clone(),
+            host: self.host.clone(),
+            bucket: self.bucket.clone(),
+            access_key: self.access_key.clone(),
+            secret_key: Zeroizing::new((*self.secret_key).clone()),
+            local_dir: self.local_dir.clone(),
+            stats: Arc::clone(&self.stats),
+        }
+    }
+
+    fn has_r2_storage(&self) -> bool {
+        self.public_base_url.is_some() || !self.endpoint.is_empty() || self.local_dir.is_some()
+    }
+
     async fn r2_get(&self, key: &str, range: Option<&str>) -> Result<Option<Vec<u8>>, String> {
-        let key_clean = key.trim_start_matches('/');
-        // 0) Local NVMe mirror fast-path (`LAKEHOUSE_LOCAL_DIR`): ~1ms pread() for any mirrored
-        //    `.cpack`, `tx_global/*.idx`, `dicts/`, `state_v3/`, etc., with transparent R2 fallback.
-        if let Some(ref local_root) = self.local_dir {
-            if !key_clean.contains("..") && !key_clean.starts_with('/') {
-                let path = local_root.join(key_clean);
-                let range_owned = range.map(|s| s.to_owned());
-                if let Ok(Ok(Some(bytes))) = tokio::task::spawn_blocking(move || {
-                    read_local_range(&path, range_owned.as_deref())
-                })
-                .await
-                {
-                    return Ok(Some(bytes));
-                }
-            }
-        }
-        // Small whole-object immutable artifacts ride `archive.lukejudges.com` (CF Edge Cache).
-        // Large byte-range `.cpack`, `.cstate`, and `tx_global/` reads go straight to R2 S3
-        // to avoid Cloudflare CDN range cache-fill latency on 100MB-1GB objects.
-        let public_only = self.endpoint.is_empty();
-        let is_small_public_artifact = range.is_none()
-            && (key_clean.starts_with("dicts/")
-                || key_clean.starts_with("acct_idx_v3/")
-                || key_clean.starts_with("tx_idx_v3/")
-                || key_clean.ends_with(".bloom.zst"));
-        if let Some(ref pub_base) = self.public_base_url {
-            if public_only || is_small_public_artifact {
-                let t0 = Instant::now();
-                let url = format!("{pub_base}/{key_clean}");
-                let mut req = self
-                    .http
-                    .get(&url)
-                    .header("user-agent", "challenger-relay/0.1");
-                if let Some(r) = range {
-                    req = req.header("range", r);
-                }
-                match req.send().await {
-                    Ok(resp) => {
-                        let status = resp.status();
-                        if status.as_u16() == 404 {
-                            if public_only {
-                                self.stats.r2_requests.fetch_add(1, Ordering::Relaxed);
-                                self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
-                                return Ok(None);
-                            }
-                            // Public CDN (archive.lukejudges.com) may serve a stale cached 404
-                            // for recently flushed shards queried before their 1,000-ledger
-                            // pack closed; fall through to authoritative R2 S3 (issue #12).
-                        } else if status.is_success() {
-                            match read_response_bounded(resp, MAX_R2_BODY_BYTES).await {
-                                Ok(bytes) => {
-                                    self.stats.r2_requests.fetch_add(1, Ordering::Relaxed);
-                                    self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
-                                    self.stats
-                                        .r2_bytes_read
-                                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                                    return Ok(Some(bytes));
-                                }
-                                Err(e) if public_only => {
-                                    self.stats.r2_errors.fetch_add(1, Ordering::Relaxed);
-                                    return Err(format!("public lakehouse body {key_clean}: {e}"));
-                                }
-                                Err(_) => {}
-                            }
-                        } else if public_only {
-                            self.stats.r2_errors.fetch_add(1, Ordering::Relaxed);
-                            return Err(format!("public lakehouse HTTP {status} for {key_clean}"));
-                        }
-                    }
-                    Err(e) if public_only => {
-                        self.stats.r2_errors.fetch_add(1, Ordering::Relaxed);
-                        return Err(format!(
-                            "public lakehouse GET {key_clean}: {}",
-                            e.without_url()
-                        ));
-                    }
-                    Err(_) => {}
-                }
-            }
-        }
-        if public_only {
-            return Err("public lakehouse URL not configured".to_owned());
-        }
-
-        let canonical_uri = format!("/{}/{}", self.bucket, key_clean);
-        let url = format!("{}{}", self.endpoint, canonical_uri);
-
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let (date_stamp, amz_date) = format_amz_time(now);
-        let payload_hash = hex::encode(Sha256::digest(b""));
-
-        let mut canonical_headers = format!(
-            "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n",
-            self.host, payload_hash, amz_date
-        );
-        let mut signed_headers = "host;x-amz-content-sha256;x-amz-date".to_owned();
-        if let Some(r) = range {
-            canonical_headers = format!(
-                "host:{}\nrange:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n",
-                self.host, r, payload_hash, amz_date
-            );
-            signed_headers = "host;range;x-amz-content-sha256;x-amz-date".to_owned();
-        }
-
-        let canonical_request = format!(
-            "GET\n{}\n\n{}\n{}\n{}",
-            canonical_uri, canonical_headers, signed_headers, payload_hash
-        );
-        let scope = format!("{}/auto/s3/aws4_request", date_stamp);
-        let string_to_sign = format!(
-            "AWS4-HMAC-SHA256\n{}\n{}\n{}",
-            amz_date,
-            scope,
-            hex::encode(Sha256::digest(canonical_request.as_bytes()))
-        );
-        let sig = sign_v4(&self.secret_key, &date_stamp, &string_to_sign);
-        let auth = format!(
-            "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
-            self.access_key, scope, signed_headers, sig
-        );
-
-        let mut req = self
-            .http
-            .get(&url)
-            .header("x-amz-content-sha256", &payload_hash)
-            .header("x-amz-date", &amz_date)
-            .header("Authorization", auth);
-        if let Some(r) = range {
-            req = req.header("Range", r);
-        }
-
-        self.stats.r2_requests.fetch_add(1, Ordering::Relaxed);
-        let t0 = Instant::now();
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                self.stats.r2_errors.fetch_add(1, Ordering::Relaxed);
-                self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
-                return Err(format!("R2 GET {key}: {}", e.without_url()));
-            }
-        };
-        let status = resp.status();
-        if status.as_u16() == 404 || status.as_u16() == 416 {
-            self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
-            return Ok(None);
-        }
-        if !status.is_success() {
-            self.stats.r2_errors.fetch_add(1, Ordering::Relaxed);
-            self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
-            return Err(format!("R2 GET {key} HTTP {status}"));
-        }
-        let bytes = match read_response_bounded(resp, MAX_R2_BODY_BYTES).await {
-            Ok(b) => b,
-            Err(e) => {
-                self.stats.r2_errors.fetch_add(1, Ordering::Relaxed);
-                self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
-                return Err(e);
-            }
-        };
-        self.stats
-            .r2_bytes_read
-            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
-        Ok(Some(bytes))
+        r2_get_impl(
+            &self.http,
+            self.public_base_url.as_deref(),
+            &self.endpoint,
+            &self.host,
+            &self.bucket,
+            &self.access_key,
+            &self.secret_key,
+            self.local_dir.as_deref(),
+            &self.stats,
+            key,
+            range,
+        )
+        .await
     }
 
     async fn get_pack_footer(&self, base: u32) -> Result<Option<Vec<(u64, u32)>>, String> {
@@ -1000,36 +1072,51 @@ impl LakehouseReader {
         }
 
         let deadline = is_ranged.then(|| Instant::now() + std::time::Duration::from_secs(5));
+        if !self.has_r2_storage() {
+            return Ok(None);
+        }
+        let mut first_err: Option<String> = None;
         // Fetch shards in parallel batches of 8.
         for chunk in bases.chunks(8) {
             if deadline.is_some_and(|dl| Instant::now() >= dl) {
-                break;
+                return Err("lakehouse tx index lookup timed out".to_owned());
             }
             let futs = chunk.iter().map(|&b| async move {
                 let key = format!("tx_idx_v3/{b:09}.txfp.zst");
-                let comp = self.r2_get(&key, None).await.ok().flatten()?;
+                let Some(comp) = self.r2_get(&key, None).await? else {
+                    return Ok(None);
+                };
                 let seqs = tokio::task::spawn_blocking(move || find_tx_prefix_in_shard(&comp, p8))
                     .await
-                    .ok()?
-                    .ok()?;
+                    .map_err(|e| format!("tx_idx_v3 decode task error: {e}"))??;
                 if seqs.is_empty() {
-                    None
+                    Ok(None)
                 } else {
-                    Some(seqs)
+                    Ok(Some(seqs))
                 }
             });
             let results = if let Some(dl) = deadline {
                 let Some(rem) = dl.checked_duration_since(Instant::now()) else {
-                    break;
+                    return Err("lakehouse tx index lookup timed out".to_owned());
                 };
                 match tokio::time::timeout(rem, futures_util::future::join_all(futs)).await {
                     Ok(r) => r,
-                    Err(_) => break,
+                    Err(_) => return Err("lakehouse tx index lookup timed out".to_owned()),
                 }
             } else {
                 futures_util::future::join_all(futs).await
             };
-            for seqs in results.into_iter().flatten() {
+            for shard_res in results {
+                let seqs = match shard_res {
+                    Ok(Some(s)) => s,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                        continue;
+                    }
+                };
                 for seq in seqs {
                     if min_ledger.is_some_and(|lo| seq < lo)
                         || max_ledger.is_some_and(|hi| seq > hi)
@@ -1038,14 +1125,17 @@ impl LakehouseReader {
                     }
                     let bl_opt = if let Some(dl) = deadline {
                         let Some(rem) = dl.checked_duration_since(Instant::now()) else {
-                            return Ok(None);
+                            return Err("lakehouse tx ledger lookup timed out".to_owned());
                         };
                         match tokio::time::timeout(rem, self.get_ledger(seq)).await {
                             Ok(Ok(v)) => v,
-                            _ => return Ok(None),
+                            Ok(Err(e)) => return Err(e),
+                            Err(_) => {
+                                return Err("lakehouse tx ledger lookup timed out".to_owned());
+                            }
                         }
                     } else {
-                        self.get_ledger(seq).await.ok().flatten()
+                        self.get_ledger(seq).await?
                     };
                     if let Some(bl) = bl_opt {
                         if let Some(res) =
@@ -1058,6 +1148,9 @@ impl LakehouseReader {
                 }
             }
         }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
         Ok(None)
     }
 
@@ -1069,7 +1162,7 @@ impl LakehouseReader {
         for chunk in shards.chunks(32) {
             let futs = chunk.iter().map(|&s| self.get_tx_global_header(s));
             for res in futures_util::future::join_all(futs).await {
-                if res.is_some() {
+                if matches!(res, Ok(Some(_))) {
                     warmed += 1;
                 }
             }
@@ -1078,9 +1171,12 @@ impl LakehouseReader {
     }
 
     /// Fetches & caches the 16 KB `CHALTXG1` 4,096-sub-bucket header for shard `b0` (4 MB total RAM for all 256 shards).
-    async fn get_tx_global_header(&self, shard: u8) -> Option<Arc<Vec<u32>>> {
+    async fn get_tx_global_header(&self, shard: u8) -> Result<Option<Arc<Vec<u32>>>, String> {
         if let Some(hit) = self.tx_global_headers.read().await.get(&shard).cloned() {
-            return Some(hit);
+            return Ok(Some(hit));
+        }
+        if !self.has_r2_storage() {
+            return Ok(None);
         }
         const HEADER_BYTES: usize = 16 + 4097 * 4; // 16,404 bytes
         let disk_path = self
@@ -1096,20 +1192,29 @@ impl LakehouseReader {
                 } else {
                     let key = format!("tx_global/{shard:02x}.idx");
                     let range = format!("bytes=0-{}", HEADER_BYTES - 1);
-                    self.r2_get(&key, Some(&range)).await.ok().flatten()?
+                    let Some(b) = self.r2_get(&key, Some(&range)).await? else {
+                        return Ok(None);
+                    };
+                    b
                 }
             } else {
                 let key = format!("tx_global/{shard:02x}.idx");
                 let range = format!("bytes=0-{}", HEADER_BYTES - 1);
-                self.r2_get(&key, Some(&range)).await.ok().flatten()?
+                let Some(b) = self.r2_get(&key, Some(&range)).await? else {
+                    return Ok(None);
+                };
+                b
             }
         } else {
             let key = format!("tx_global/{shard:02x}.idx");
             let range = format!("bytes=0-{}", HEADER_BYTES - 1);
-            self.r2_get(&key, Some(&range)).await.ok().flatten()?
+            let Some(b) = self.r2_get(&key, Some(&range)).await? else {
+                return Ok(None);
+            };
+            b
         };
         if raw.len() < HEADER_BYTES || &raw[0..8] != b"CHALTXG1" {
-            return None;
+            return Err(format!("corrupt tx_global/{shard:02x}.idx header"));
         }
         if !from_disk {
             if let Some(ref p) = disk_path {
@@ -1122,18 +1227,19 @@ impl LakehouseReader {
         let mut offsets = Vec::with_capacity(4097);
         for i in 0..4097 {
             let p = 16 + i * 4;
-            offsets.push(
-                raw.get(p..p + 4)
-                    .and_then(|s| s.try_into().ok())
-                    .map(u32::from_le_bytes)?,
-            );
+            let off = raw
+                .get(p..p + 4)
+                .and_then(|s| s.try_into().ok())
+                .map(u32::from_le_bytes)
+                .ok_or_else(|| format!("truncated tx_global/{shard:02x}.idx header"))?;
+            offsets.push(off);
         }
         let arc = Arc::new(offsets);
         self.tx_global_headers
             .write()
             .await
             .insert(shard, Arc::clone(&arc));
-        Some(arc)
+        Ok(Some(arc))
     }
 
     /// 1-hop sovereign unhinted `tx` lookup via `tx_global/{b0:02x}.idx` (~60 KB R2 Range-GET, ~35 ms).
@@ -1143,24 +1249,34 @@ impl LakehouseReader {
         cache_key: &(String, bool, u32),
         binary: bool,
         api_version: u32,
-    ) -> Option<Value> {
+    ) -> Result<Option<Value>, String> {
         if hash_bytes.len() != 32 {
-            return None;
+            return Ok(None);
         }
         let shard = hash_bytes[0];
         let sub = ((hash_bytes[1] as usize) << 4) | ((hash_bytes[2] as usize) >> 4);
-        let offsets = self.get_tx_global_header(shard).await?;
-        let start_idx = *offsets.get(sub)? as u64;
-        let end_idx = *offsets.get(sub + 1)? as u64;
+        let Some(offsets) = self.get_tx_global_header(shard).await? else {
+            return Ok(None);
+        };
+        let Some(&start_raw) = offsets.get(sub) else {
+            return Ok(None);
+        };
+        let Some(&end_raw) = offsets.get(sub + 1) else {
+            return Ok(None);
+        };
+        let start_idx = start_raw as u64;
+        let end_idx = end_raw as u64;
         if end_idx <= start_idx {
-            return None;
+            return Ok(None);
         }
         const HEADER_BYTES: u64 = 16 + 4097 * 4;
         let byte_start = HEADER_BYTES + start_idx * 12;
         let byte_end = HEADER_BYTES + end_idx * 12 - 1;
         let key = format!("tx_global/{shard:02x}.idx");
         let range = format!("bytes={byte_start}-{byte_end}");
-        let slice = self.r2_get(&key, Some(&range)).await.ok().flatten()?;
+        let Some(slice) = self.r2_get(&key, Some(&range)).await? else {
+            return Ok(None);
+        };
         let count = slice.len() / 12;
         let mut p8 = [0u8; 8];
         p8.copy_from_slice(&hash_bytes[..8]);
@@ -1182,27 +1298,26 @@ impl LakehouseReader {
             if slice[off..off + 8] != p8[..] {
                 break;
             }
-            seqs.push(
-                slice
-                    .get(off + 8..off + 12)
-                    .and_then(|s| s.try_into().ok())
-                    .map(u32::from_le_bytes)?,
-            );
+            let seq = slice
+                .get(off + 8..off + 12)
+                .and_then(|s| s.try_into().ok())
+                .map(u32::from_le_bytes)
+                .ok_or_else(|| format!("truncated tx_global/{shard:02x}.idx entry"))?;
+            seqs.push(seq);
             lo += 1;
         }
         for seq in seqs {
-            if let Ok(Some(bl)) = self.get_ledger(seq).await {
-                if let Ok(Some(res)) = extract_tx_from_ledger(&bl, hash_bytes, binary, api_version)
-                {
+            if let Some(bl) = self.get_ledger(seq).await? {
+                if let Some(res) = extract_tx_from_ledger(&bl, hash_bytes, binary, api_version)? {
                     self.tx_cache
                         .write()
                         .await
                         .insert(cache_key.clone(), res.clone());
-                    return Some(res);
+                    return Ok(Some(res));
                 }
             }
         }
-        None
+        Ok(None)
     }
 
     /// Fast-path `tx` lookup: checks in-memory LRU cache first; for unhinted queries,
@@ -1250,7 +1365,7 @@ impl LakehouseReader {
         tip_seq: u32,
         binary: bool,
         api_version: u32,
-    ) -> Result<Option<Value>, &'static str> {
+    ) -> Result<Option<Value>, String> {
         self.handle_tx_rpc_fast_with_hint_upstreams(
             tx_hash_hex,
             min_ledger,
@@ -1273,9 +1388,9 @@ impl LakehouseReader {
         binary: bool,
         api_version: u32,
         hint_upstreams: &[&str],
-    ) -> Result<Option<Value>, &'static str> {
+    ) -> Result<Option<Value>, String> {
         let Ok(permit) = self.op_sem.clone().try_acquire_owned() else {
-            return Err("lakehouse concurrency limit");
+            return Err("lakehouse concurrency limit".to_owned());
         };
         let cache_key = (tx_hash_hex.trim().to_ascii_uppercase(), binary, api_version);
         if let Some(hit) = self.tx_cache.write().await.get(&cache_key) {
@@ -1292,7 +1407,7 @@ impl LakehouseReader {
             return Ok(Some(hit));
         }
         if min_ledger.is_some() || max_ledger.is_some() {
-            return Ok(self
+            return self
                 .handle_tx_rpc_inner(
                     tx_hash_hex,
                     min_ledger,
@@ -1301,9 +1416,7 @@ impl LakehouseReader {
                     binary,
                     api_version,
                 )
-                .await
-                .ok()
-                .flatten());
+                .await;
         }
         if let Ok(hash_bytes) = hex::decode(&cache_key.0) {
             if hash_bytes.len() == 32 {
@@ -1367,13 +1480,17 @@ impl LakehouseReader {
                 let mut g_done = false;
                 let mut r_done = false;
                 let mut h_done = false;
-                let mut hint_err: Option<&'static str> = None;
+                let mut global_err: Option<String> = None;
+                let mut recent_err: Option<String> = None;
+                let mut hint_err: Option<String> = None;
                 while !g_done || !r_done || !h_done {
                     tokio::select! {
                         g = &mut global_fut, if !g_done => {
                             g_done = true;
-                            if let Some(v) = g {
-                                return Ok(Some(v));
+                            match g {
+                                Ok(Some(v)) => return Ok(Some(v)),
+                                Ok(None) => {}
+                                Err(e) => global_err = Some(e),
                             }
                             if r_done {
                                 release_local_permit();
@@ -1381,8 +1498,10 @@ impl LakehouseReader {
                         }
                         r = &mut recent_fut, if !r_done => {
                             r_done = true;
-                            if let Ok(Some(v)) = r {
-                                return Ok(Some(v));
+                            match r {
+                                Ok(Some(v)) => return Ok(Some(v)),
+                                Ok(None) => {}
+                                Err(e) => recent_err = Some(e),
                             }
                             if g_done {
                                 release_local_permit();
@@ -1398,7 +1517,7 @@ impl LakehouseReader {
                         }
                     }
                 }
-                if let Some(e) = hint_err {
+                if let Some(e) = hint_err.or(global_err).or(recent_err) {
                     return Err(e);
                 }
                 return Ok(None);
@@ -1472,7 +1591,7 @@ impl LakehouseReader {
         hinted_seq: Option<u32>,
         _fallback: Option<Value>,
         shared_op: Option<&std::sync::Mutex<SharedTxOpPermit>>,
-    ) -> Result<Option<Value>, &'static str> {
+    ) -> Result<Option<Value>, String> {
         let Some(seq) = hinted_seq else {
             // Never return an unverified third-party response without a canonical R2 ledger check.
             return Ok(None);
@@ -1490,22 +1609,28 @@ impl LakehouseReader {
             local_permit = self.op_sem.try_acquire().ok();
         }
         if shared_guard.is_none() && local_permit.is_none() {
-            return Err("lakehouse concurrency limit");
+            return Err("lakehouse concurrency limit".to_owned());
         }
         let ledger_res = self.get_ledger(seq).await;
         drop(shared_guard);
         drop(local_permit);
-        if let Ok(Some(bl)) = ledger_res {
-            if let Ok(Some(res)) = extract_tx_from_ledger(&bl, hash_bytes, binary, api_version) {
-                self.tx_cache
-                    .write()
-                    .await
-                    .insert(cache_key.clone(), res.clone());
-                return Ok(Some(res));
-            }
+        let ledger_opt = match ledger_res {
+            Ok(v) => v,
+            Err(_) if !self.has_r2_storage() => None,
+            Err(e) => return Err(e),
+        };
+        let Some(bl) = ledger_opt else {
+            // Reject unverified third-party fallbacks when the hinted ledger is missing
+            // or unarchived in canonical R2 storage.
+            return Ok(None);
+        };
+        if let Some(res) = extract_tx_from_ledger(&bl, hash_bytes, binary, api_version)? {
+            self.tx_cache
+                .write()
+                .await
+                .insert(cache_key.clone(), res.clone());
+            return Ok(Some(res));
         }
-        // Reject unverified third-party fallbacks when the hinted ledger is missing,
-        // unarchived, or does not contain the transaction in canonical R2 storage.
         Ok(None)
     }
 
@@ -1559,14 +1684,16 @@ impl LakehouseReader {
     /// Returns `Ok(Some(raw))` on hit, `Ok(None)` on clean 404/NotFound, and `Err(_)` on
     /// transport or decompression errors so callers can fail closed.
     async fn get_acct_idx_shard(&self, base: u32) -> Result<Option<Arc<Vec<u8>>>, String> {
-        struct ShardGuard<'a> {
-            inflight: &'a std::sync::Mutex<
-                HashMap<u32, Vec<oneshot::Sender<Result<Option<Arc<Vec<u8>>>, String>>>>,
+        struct ShardGuard {
+            inflight: Arc<
+                std::sync::Mutex<
+                    HashMap<u32, Vec<oneshot::Sender<Result<Option<Arc<Vec<u8>>>, String>>>>,
+                >,
             >,
             base: u32,
             armed: bool,
         }
-        impl Drop for ShardGuard<'_> {
+        impl Drop for ShardGuard {
             fn drop(&mut self) {
                 if !self.armed {
                     return;
@@ -1595,77 +1722,82 @@ impl LakehouseReader {
                     }
                 }
             }
-            let waiter_rx = {
+            let (rx, is_leader) = {
                 let mut inflight = self
                     .acct_idx_inflight
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
+                let (tx, rx) = oneshot::channel();
                 if let Some(waiters) = inflight.get_mut(&base) {
-                    let (tx, rx) = oneshot::channel();
                     waiters.push(tx);
-                    Some(rx)
+                    (rx, false)
                 } else {
-                    inflight.insert(base, Vec::new());
-                    None
+                    inflight.insert(base, vec![tx]);
+                    (rx, true)
                 }
             };
-            if let Some(rx) = waiter_rx {
-                match rx.await {
-                    Ok(res) => return res,
-                    Err(_) => continue,
-                }
-            }
-            let mut guard = ShardGuard {
-                inflight: &self.acct_idx_inflight,
-                base,
-                armed: true,
-            };
-
-            let key = format!("acct_idx_v3/{base:09}.roar.zst");
-            let result: Result<Option<Arc<Vec<u8>>>, String> = match self.r2_get(&key, None).await {
-                Ok(Some(comp)) => match tokio::task::spawn_blocking(move || {
-                    zstd_decode_bounded(&comp, MAX_LAKEHOUSE_DECOMPRESSED_BYTES).map(Arc::new)
-                })
-                .await
-                {
-                    Ok(Ok(raw)) => Ok(Some(raw)),
-                    Ok(Err(e)) => Err(format!("corrupt acct_idx_v3 shard {base}: {e}")),
-                    Err(e) => Err(format!("acct_idx_v3 decode task error: {e}")),
-                },
-                Ok(None) => Ok(None),
-                Err(e) => Err(e),
-            };
-            match &result {
-                Ok(Some(raw)) => {
-                    self.acct_idx_cache
-                        .write()
+            if is_leader {
+                let r2 = self.detached_r2();
+                let cache = Arc::clone(&self.acct_idx_cache);
+                let neg_cache = Arc::clone(&self.acct_idx_neg_cache);
+                let inflight = Arc::clone(&self.acct_idx_inflight);
+                tokio::spawn(async move {
+                    let mut guard = ShardGuard {
+                        inflight: Arc::clone(&inflight),
+                        base,
+                        armed: true,
+                    };
+                    let key = format!("acct_idx_v3/{base:09}.roar.zst");
+                    let result: Result<Option<Arc<Vec<u8>>>, String> = match tokio::time::timeout(
+                        DETACHED_SINGLEFLIGHT_TIMEOUT,
+                        r2.r2_get(&key, None),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Some(comp))) => match tokio::task::spawn_blocking(move || {
+                            zstd_decode_bounded(&comp, MAX_LAKEHOUSE_DECOMPRESSED_BYTES)
+                                .map(Arc::new)
+                        })
                         .await
-                        .insert(base, Arc::clone(raw));
-                }
-                Ok(None) => {
-                    let mut neg = self.acct_idx_neg_cache.write().await;
-                    if neg.len() >= MAX_CACHED_ACCT_IDX_NEG {
-                        neg.retain(|_, ts| ts.elapsed().as_secs() < ACCT_IDX_NEG_CACHE_TTL_SECS);
-                        if neg.len() >= MAX_CACHED_ACCT_IDX_NEG {
-                            neg.clear();
+                        {
+                            Ok(Ok(raw)) => Ok(Some(raw)),
+                            Ok(Err(e)) => Err(format!("corrupt acct_idx_v3 shard {base}: {e}")),
+                            Err(e) => Err(format!("acct_idx_v3 decode task error: {e}")),
+                        },
+                        Ok(Ok(None)) => Ok(None),
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => Err(format!("acct_idx_v3 shard {base} fetch timed out")),
+                    };
+                    match &result {
+                        Ok(Some(raw)) => {
+                            cache.write().await.insert(base, Arc::clone(raw));
+                        }
+                        Ok(None) => {
+                            let mut neg = neg_cache.write().await;
+                            if neg.len() >= MAX_CACHED_ACCT_IDX_NEG {
+                                neg.retain(|_, ts| {
+                                    ts.elapsed().as_secs() < ACCT_IDX_NEG_CACHE_TTL_SECS
+                                });
+                                if neg.len() >= MAX_CACHED_ACCT_IDX_NEG {
+                                    neg.clear();
+                                }
+                            }
+                            neg.insert(base, Instant::now());
+                        }
+                        Err(_) => {}
+                    }
+                    guard.armed = false;
+                    if let Some(waiters) = inflight.lock().ok().and_then(|mut m| m.remove(&base)) {
+                        for tx in waiters {
+                            let _ = tx.send(result.clone());
                         }
                     }
-                    neg.insert(base, Instant::now());
-                }
-                Err(_) => {}
+                });
             }
-            guard.armed = false;
-            if let Some(waiters) = self
-                .acct_idx_inflight
-                .lock()
-                .ok()
-                .and_then(|mut m| m.remove(&base))
-            {
-                for tx in waiters {
-                    let _ = tx.send(result.clone());
-                }
+            match rx.await {
+                Ok(res) => return res,
+                Err(_) => continue,
             }
-            return result;
         }
         Err("acct_idx singleflight cancelled".to_owned())
     }
@@ -2248,14 +2380,16 @@ impl LakehouseReader {
         len: u32,
         disk_path: Option<&std::path::Path>,
     ) -> Result<Option<Arc<Vec<u8>>>, String> {
-        struct BlockGuard<'a> {
-            inflight: &'a std::sync::Mutex<
-                HashMap<(u32, u64), Vec<oneshot::Sender<Result<Option<Arc<Vec<u8>>>, String>>>>,
+        struct BlockGuard {
+            inflight: Arc<
+                std::sync::Mutex<
+                    HashMap<(u32, u64), Vec<oneshot::Sender<Result<Option<Arc<Vec<u8>>>, String>>>>,
+                >,
             >,
             key: (u32, u64),
             armed: bool,
         }
-        impl Drop for BlockGuard<'_> {
+        impl Drop for BlockGuard {
             fn drop(&mut self) {
                 if !self.armed {
                     return;
@@ -2269,83 +2403,91 @@ impl LakehouseReader {
             }
         }
 
+        let end = off
+            .checked_add(u64::from(len))
+            .and_then(|v| v.checked_sub(1))
+            .ok_or_else(|| "byte range overflow".to_owned())?;
+
         for _attempt in 0..MAX_SINGLEFLIGHT_RETRIES {
             if let Some(hit) = self.state_block_cache.write().await.get(&(cp_seq, off)) {
                 return Ok(Some(hit));
             }
-            let waiter_rx = {
+            let (rx, is_leader) = {
                 let mut inflight = self
                     .state_block_inflight
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
+                let (tx, rx) = oneshot::channel();
                 if let Some(waiters) = inflight.get_mut(&(cp_seq, off)) {
-                    let (tx, rx) = oneshot::channel();
                     waiters.push(tx);
-                    Some(rx)
+                    (rx, false)
                 } else {
-                    inflight.insert((cp_seq, off), Vec::new());
-                    None
+                    inflight.insert((cp_seq, off), vec![tx]);
+                    (rx, true)
                 }
             };
-            if let Some(rx) = waiter_rx {
-                match rx.await {
-                    Ok(res) => return res,
-                    Err(_) => continue,
-                }
-            }
-            let mut guard = BlockGuard {
-                inflight: &self.state_block_inflight,
-                key: (cp_seq, off),
-                armed: true,
-            };
-
-            let end = off
-                .checked_add(u64::from(len))
-                .and_then(|v| v.checked_sub(1))
-                .ok_or_else(|| "byte range overflow".to_owned())?;
-
-            let from_disk = if let Some(p) = disk_path {
-                tokio::fs::read(p).await.ok()
-            } else {
-                None
-            };
-            let result: Result<Option<Arc<Vec<u8>>>, String> = if let Some(b) = from_disk {
-                Ok(Some(Arc::new(b)))
-            } else {
-                let key = format!("state_v3/{cp_seq:09}.cstate");
-                let range = format!("bytes={off}-{end}");
-                match self.r2_get(&key, Some(&range)).await {
-                    Ok(Some(b)) => {
-                        if let Some(p) = disk_path {
-                            if let Some(parent) = p.parent() {
-                                let _ = tokio::fs::create_dir_all(parent).await;
-                            }
-                            let _ = atomic_write_file(p, &b).await;
-                        }
+            if is_leader {
+                let r2 = self.detached_r2();
+                let cache = Arc::clone(&self.state_block_cache);
+                let inflight = Arc::clone(&self.state_block_inflight);
+                let disk_owned = disk_path.map(std::path::Path::to_path_buf);
+                tokio::spawn(async move {
+                    let mut guard = BlockGuard {
+                        inflight: Arc::clone(&inflight),
+                        key: (cp_seq, off),
+                        armed: true,
+                    };
+                    let from_disk = if let Some(ref p) = disk_owned {
+                        tokio::fs::read(p).await.ok()
+                    } else {
+                        None
+                    };
+                    let result: Result<Option<Arc<Vec<u8>>>, String> = if let Some(b) = from_disk {
                         Ok(Some(Arc::new(b)))
+                    } else {
+                        let key = format!("state_v3/{cp_seq:09}.cstate");
+                        let range = format!("bytes={off}-{end}");
+                        match tokio::time::timeout(
+                            DETACHED_SINGLEFLIGHT_TIMEOUT,
+                            r2.r2_get(&key, Some(&range)),
+                        )
+                        .await
+                        {
+                            Ok(Ok(Some(b))) => {
+                                if let Some(ref p) = disk_owned {
+                                    if let Some(parent) = p.parent() {
+                                        let _ = tokio::fs::create_dir_all(parent).await;
+                                    }
+                                    let _ = atomic_write_file(p, &b).await;
+                                }
+                                Ok(Some(Arc::new(b)))
+                            }
+                            Ok(Ok(None)) => Ok(None),
+                            Ok(Err(e)) => Err(e),
+                            Err(_) => Err(format!(
+                                "state_v3/{cp_seq:09}.cstate block@{off} fetch timed out"
+                            )),
+                        }
+                    };
+                    if let Ok(Some(ref arc_b)) = result {
+                        cache.write().await.insert((cp_seq, off), Arc::clone(arc_b));
                     }
-                    Ok(None) => Ok(None),
-                    Err(e) => Err(e),
-                }
-            };
-            if let Ok(Some(ref arc_b)) = result {
-                self.state_block_cache
-                    .write()
-                    .await
-                    .insert((cp_seq, off), Arc::clone(arc_b));
+                    guard.armed = false;
+                    if let Some(waiters) = inflight
+                        .lock()
+                        .ok()
+                        .and_then(|mut m| m.remove(&(cp_seq, off)))
+                    {
+                        for tx in waiters {
+                            let _ = tx.send(result.clone());
+                        }
+                    }
+                });
             }
-            guard.armed = false;
-            if let Some(waiters) = self
-                .state_block_inflight
-                .lock()
-                .ok()
-                .and_then(|mut m| m.remove(&(cp_seq, off)))
-            {
-                for tx in waiters {
-                    let _ = tx.send(result.clone());
-                }
+            match rx.await {
+                Ok(res) => return res,
+                Err(_) => continue,
             }
-            return result;
         }
         Err("state block singleflight cancelled".to_owned())
     }
@@ -4283,6 +4425,13 @@ impl LakehouseReader {
     }
 
     #[cfg(test)]
+    pub(crate) fn new_for_test_with_public_url(cp_seq: u32, url: String) -> Self {
+        let mut lh = local_tests::make_test_reader_with_checkpoint(cp_seq);
+        lh.public_base_url = Some(url);
+        lh
+    }
+
+    #[cfg(test)]
     pub(crate) async fn seed_ledger_for_test(&self, seq: u32) {
         let mut header = vec![0u8; 118];
         header[0..4].copy_from_slice(&seq.to_be_bytes());
@@ -5947,14 +6096,16 @@ impl LakehouseReader {
     /// Fetches, decompresses, and caches an immutable `nft_idx_v1/{base:09}.roar.zst` shard
     /// with singleflight coalescing.
     async fn get_nft_idx_shard(&self, base: u32) -> Result<Option<Arc<Vec<u8>>>, String> {
-        struct NftShardGuard<'a> {
-            inflight: &'a std::sync::Mutex<
-                HashMap<u32, Vec<oneshot::Sender<Result<Option<Arc<Vec<u8>>>, String>>>>,
+        struct NftShardGuard {
+            inflight: Arc<
+                std::sync::Mutex<
+                    HashMap<u32, Vec<oneshot::Sender<Result<Option<Arc<Vec<u8>>>, String>>>>,
+                >,
             >,
             base: u32,
             armed: bool,
         }
-        impl Drop for NftShardGuard<'_> {
+        impl Drop for NftShardGuard {
             fn drop(&mut self) {
                 if !self.armed {
                     return;
@@ -5983,78 +6134,82 @@ impl LakehouseReader {
                     }
                 }
             }
-            let waiter_rx = {
+            let (rx, is_leader) = {
                 let mut inflight = self
                     .nft_idx_inflight
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
+                let (tx, rx) = oneshot::channel();
                 if let Some(waiters) = inflight.get_mut(&base) {
-                    let (tx, rx) = oneshot::channel();
                     waiters.push(tx);
-                    Some(rx)
+                    (rx, false)
                 } else {
-                    inflight.insert(base, Vec::new());
-                    None
+                    inflight.insert(base, vec![tx]);
+                    (rx, true)
                 }
             };
-            if let Some(rx) = waiter_rx {
-                match rx.await {
-                    Ok(res) => return res,
-                    Err(_) => continue,
-                }
-            }
-            let mut guard = NftShardGuard {
-                inflight: &self.nft_idx_inflight,
-                base,
-                armed: true,
-            };
-
-            let key = format!("nft_idx_v1/{base:09}.roar.zst");
-            let outcome: Result<Option<Arc<Vec<u8>>>, String> = match self.r2_get(&key, None).await
-            {
-                Ok(Some(comp)) => match tokio::task::spawn_blocking(move || {
-                    zstd_decode_bounded(&comp, MAX_LAKEHOUSE_DECOMPRESSED_BYTES).map(Arc::new)
-                })
-                .await
-                {
-                    Ok(Ok(arc)) => Ok(Some(arc)),
-                    Ok(Err(e)) => Err(e),
-                    Err(e) => Err(e.to_string()),
-                },
-                Ok(None) => Ok(None),
-                Err(e) => Err(e),
-            };
-            match &outcome {
-                Ok(Some(raw)) => {
-                    self.nft_idx_cache
-                        .write()
+            if is_leader {
+                let r2 = self.detached_r2();
+                let cache = Arc::clone(&self.nft_idx_cache);
+                let neg_cache = Arc::clone(&self.nft_idx_neg_cache);
+                let inflight = Arc::clone(&self.nft_idx_inflight);
+                tokio::spawn(async move {
+                    let mut guard = NftShardGuard {
+                        inflight: Arc::clone(&inflight),
+                        base,
+                        armed: true,
+                    };
+                    let key = format!("nft_idx_v1/{base:09}.roar.zst");
+                    let outcome: Result<Option<Arc<Vec<u8>>>, String> = match tokio::time::timeout(
+                        DETACHED_SINGLEFLIGHT_TIMEOUT,
+                        r2.r2_get(&key, None),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Some(comp))) => match tokio::task::spawn_blocking(move || {
+                            zstd_decode_bounded(&comp, MAX_LAKEHOUSE_DECOMPRESSED_BYTES)
+                                .map(Arc::new)
+                        })
                         .await
-                        .insert(base, Arc::clone(raw));
-                }
-                Ok(None) => {
-                    let mut neg = self.nft_idx_neg_cache.write().await;
-                    if neg.len() >= MAX_CACHED_ACCT_IDX_NEG {
-                        neg.retain(|_, ts| ts.elapsed().as_secs() < ACCT_IDX_NEG_CACHE_TTL_SECS);
-                        if neg.len() >= MAX_CACHED_ACCT_IDX_NEG {
-                            neg.clear();
+                        {
+                            Ok(Ok(arc)) => Ok(Some(arc)),
+                            Ok(Err(e)) => Err(e),
+                            Err(e) => Err(e.to_string()),
+                        },
+                        Ok(Ok(None)) => Ok(None),
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => Err(format!("nft_idx_v1 shard {base} fetch timed out")),
+                    };
+                    match &outcome {
+                        Ok(Some(raw)) => {
+                            cache.write().await.insert(base, Arc::clone(raw));
+                        }
+                        Ok(None) => {
+                            let mut neg = neg_cache.write().await;
+                            if neg.len() >= MAX_CACHED_ACCT_IDX_NEG {
+                                neg.retain(|_, ts| {
+                                    ts.elapsed().as_secs() < ACCT_IDX_NEG_CACHE_TTL_SECS
+                                });
+                                if neg.len() >= MAX_CACHED_ACCT_IDX_NEG {
+                                    neg.clear();
+                                }
+                            }
+                            neg.insert(base, Instant::now());
+                        }
+                        Err(_) => {}
+                    }
+                    guard.armed = false;
+                    if let Some(waiters) = inflight.lock().ok().and_then(|mut m| m.remove(&base)) {
+                        for tx in waiters {
+                            let _ = tx.send(outcome.clone());
                         }
                     }
-                    neg.insert(base, Instant::now());
-                }
-                Err(_) => {}
+                });
             }
-            guard.armed = false;
-            if let Some(waiters) = self
-                .nft_idx_inflight
-                .lock()
-                .ok()
-                .and_then(|mut m| m.remove(&base))
-            {
-                for tx in waiters {
-                    let _ = tx.send(outcome.clone());
-                }
+            match rx.await {
+                Ok(res) => return res,
+                Err(_) => continue,
             }
-            return outcome;
         }
         Err("nft index singleflight leader cancelled".to_owned())
     }
@@ -8861,23 +9016,23 @@ mod local_tests {
             tx_cache: RwLock::new(BoundedLru::new(8)),
             state_manifest_cache: RwLock::new(Some((Instant::now(), vec![cp_seq]))),
             state_index_cache: RwLock::new(HashMap::new()),
-            state_block_cache: RwLock::new(BoundedLru::new(8)),
-            state_block_inflight: std::sync::Mutex::new(HashMap::new()),
+            state_block_cache: Arc::new(RwLock::new(BoundedLru::new(8))),
+            state_block_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             state_entry_cache: RwLock::new(BoundedLru::new(32)),
             bloom_cache: RwLock::new(BoundedLru::new(8)),
-            acct_idx_cache: RwLock::new(BoundedLru::new(8)),
-            acct_idx_neg_cache: RwLock::new(HashMap::new()),
-            acct_idx_inflight: std::sync::Mutex::new(HashMap::new()),
+            acct_idx_cache: Arc::new(RwLock::new(BoundedLru::new(8))),
+            acct_idx_neg_cache: Arc::new(RwLock::new(HashMap::new())),
+            acct_idx_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             nft_bloom_cache: RwLock::new(BoundedLru::new(8)),
-            nft_idx_cache: RwLock::new(BoundedLru::new(8)),
-            nft_idx_neg_cache: RwLock::new(HashMap::new()),
-            nft_idx_inflight: std::sync::Mutex::new(HashMap::new()),
+            nft_idx_cache: Arc::new(RwLock::new(BoundedLru::new(8))),
+            nft_idx_neg_cache: Arc::new(RwLock::new(HashMap::new())),
+            nft_idx_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             op_sem: Arc::new(Semaphore::new(4)),
             hint_sem: Arc::new(Semaphore::new(4)),
             tx_global_headers: RwLock::new(HashMap::new()),
             disk_cache_dir: None,
             local_dir: None,
-            stats: LakehouseStats::default(),
+            stats: Arc::new(LakehouseStats::default()),
         }
     }
 
@@ -12651,12 +12806,11 @@ mod local_tests {
                 tokio::spawn(async move {
                     let mut buf = [0u8; 2048];
                     let _ = sock.read(&mut buf).await;
-                    let n = count.fetch_add(1, AtomicOrdering::SeqCst);
-                    if n.is_multiple_of(2) {
-                        // Leader request: notify test so it can abort the leader mid-flight.
-                        notify.notify_one();
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                    }
+                    let _n = count.fetch_add(1, AtomicOrdering::SeqCst);
+                    // Leader request: notify test so it can abort the leader mid-flight while
+                    // the detached singleflight task still completes the R2 fetch.
+                    notify.notify_one();
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
                     let hdr = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
@@ -12852,5 +13006,63 @@ mod local_tests {
             recreated_res.is_some(),
             "handle_account_lines_rpc must succeed when AccountRoot was recreated after deletion"
         );
+    }
+
+    #[tokio::test]
+    async fn aborted_singleflight_leader_does_not_cancel_acct_idx_shard_fetch() {
+        use axum::{routing::get, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let raw_payload = b"mock-roaring-shard-bytes".to_vec();
+        let compressed = zstd::encode_all(raw_payload.as_slice(), 1).unwrap();
+        let app = Router::new().route(
+            "/acct_idx_v3/090000000.roar.zst",
+            get(move || {
+                let hits = Arc::clone(&hits_srv);
+                let body = compressed.clone();
+                async move {
+                    hits.fetch_add(1, AtomicOrdering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    body
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut lh = make_test_reader_with_checkpoint(90_000_000);
+        lh.public_base_url = Some(format!("http://{addr}"));
+        let lh = Arc::new(lh);
+
+        let lh_leader = Arc::clone(&lh);
+        let leader = tokio::spawn(async move { lh_leader.get_acct_idx_shard(90_000_000).await });
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+        let mut followers = Vec::new();
+        for _ in 0..4 {
+            let lh_f = Arc::clone(&lh);
+            followers.push(tokio::spawn(async move {
+                lh_f.get_acct_idx_shard(90_000_000).await
+            }));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        // Abort the leader while the R2 fetch is in flight.
+        leader.abort();
+
+        for f in followers {
+            let res = f.await.unwrap().expect("follower must succeed");
+            assert_eq!(res.as_deref(), Some(&raw_payload));
+        }
+        assert_eq!(
+            hits.load(AtomicOrdering::SeqCst),
+            1,
+            "singleflight must issue only 1 R2 GET even when leader aborts"
+        );
+        srv.abort();
     }
 }

@@ -1354,13 +1354,16 @@ function sanitizeWsErrorResponse(resp) {
         const base = cand.node.url.replace(/\/$/, "");
         const trustedCore = isTrustedCoreOrigin(base);
         const t0 = Date.now();
+        const wsAbort = new AbortController();
+        const wsTimer = setTimeout(() => wsAbort.abort(), 3500);
         try {
           const resp = await fetch(`${base}${targetPath}${url.search}`, {
             method: "GET",
             headers: await buildForwardHeaders(request, env, base),
             redirect: "manual",
-            signal: AbortSignal.timeout(3500),
+            signal: wsAbort.signal,
           });
+          clearTimeout(wsTimer);
           const rtt = Date.now() - t0;
           if (resp.status === 101 && Boolean(resp.webSocket)) {
             const reward = clamp(1.0 - rtt / 1000, 0.05, 1.0);
@@ -1388,6 +1391,8 @@ function sanitizeWsErrorResponse(resp) {
           updateBandit(cand.node.url, cand.x, -1.0, rtt, false);
         } catch {
           updateBandit(cand.node.url, cand.x, -1.0, Date.now() - t0, false);
+        } finally {
+          clearTimeout(wsTimer);
         }
       }
       return new Response("All Challenger Mesh relays unreachable", { status: 503 });
@@ -1543,7 +1548,8 @@ function sanitizeWsErrorResponse(resp) {
       const trustedCore = isTrustedCoreOrigin(base);
       const t0 = Date.now();
       try {
-        const resp = await fetch(`${base}${httpPath}${url.search}`, {
+        const forwardSearch = httpPath === "/unl" ? "" : url.search;
+        const resp = await fetch(`${base}${httpPath}${forwardSearch}`, {
           method: request.method,
           headers: await buildForwardHeaders(request, env, base),
           redirect: "manual",
