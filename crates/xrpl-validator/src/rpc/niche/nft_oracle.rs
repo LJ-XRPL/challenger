@@ -19,7 +19,7 @@ pub(super) fn nft_offers(view: &OpenView, params: &Value, is_buy: bool) -> Resul
                 .parse::<Hash256>()
                 .map_err(|_| RpcError::invalid_params("Malformed 'marker'."))?;
             let offer_sle = view
-                .read(&Keylet::unchecked(h))
+                .read_uncached(&Keylet::unchecked(h))
                 .ok()
                 .flatten()
                 .ok_or_else(|| RpcError::invalid_params("Marker offer not found."))?;
@@ -41,7 +41,7 @@ pub(super) fn nft_offers(view: &OpenView, params: &Value, is_buy: bool) -> Resul
     } else {
         Keylet::nft_sells(&nft_id)
     };
-    if view.read(&dir_keylet).ok().flatten().is_none() {
+    if view.read_uncached(&dir_keylet).ok().flatten().is_none() {
         return Err(RpcError::object_not_found(
             "The requested object was not found.",
         ));
@@ -69,7 +69,7 @@ pub(super) fn nft_offers(view: &OpenView, params: &Value, is_buy: bool) -> Resul
             Keylet::page(root_key, page_idx)
         };
         let Some(dir) = view
-            .read(&page_kl)
+            .read_uncached(&page_kl)
             .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?
         else {
             if first_page && resume_obj.is_some() {
@@ -101,7 +101,7 @@ pub(super) fn nft_offers(view: &OpenView, params: &Value, is_buy: bool) -> Resul
                 }
                 scanned += 1;
                 if let Some(sle) = view
-                    .read(&Keylet::unchecked(key))
+                    .read_uncached(&Keylet::unchecked(key))
                     .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?
                 {
                     let mut o = serde_json::Map::new();
@@ -177,7 +177,7 @@ pub(super) fn vault_info(view: &OpenView, params: &Value) -> Result<Value, RpcEr
     };
 
     let sle = view
-        .read(&keylet)
+        .read_uncached(&keylet)
         .ok()
         .flatten()
         .ok_or_else(|| RpcError::entry_not_found("Entry not found."))?;
@@ -197,7 +197,7 @@ pub(super) fn oracle_get(view: &OpenView, params: &Value) -> Result<Value, RpcEr
         .ok_or_else(|| RpcError::invalid_params("Missing field 'oracle_document_id'."))?;
 
     let sle = view
-        .read(&Keylet::oracle(&account, doc_id))
+        .read_uncached(&Keylet::oracle(&account, doc_id))
         .ok()
         .flatten()
         .ok_or_else(|| RpcError::act_not_found("Oracle not found."))?;
@@ -538,7 +538,7 @@ pub(super) fn get_aggregate_price(view: &OpenView, params: &Value) -> Result<Val
         if !seen_oracles.insert((account, doc_id)) {
             continue;
         }
-        let Ok(Some(sle)) = view.read(&Keylet::oracle(&account, doc_id)) else {
+        let Ok(Some(sle)) = view.read_uncached(&Keylet::oracle(&account, doc_id)) else {
             continue;
         };
         let last_update = sle.get_u32(&sf::LAST_UPDATE_TIME).unwrap_or(0);
@@ -627,7 +627,7 @@ fn find_nft_in_account_pages(
         let Some(k) = page_key else {
             break;
         };
-        if let Ok(Some(page)) = view.read(&Keylet::unchecked(k)) {
+        if let Ok(Some(page)) = view.read_uncached(&Keylet::unchecked(k)) {
             if let Some(arr) = page.get_array(&sf::NFTOKENS) {
                 for (_f, tok) in arr.iter() {
                     if tok.get_h256(&sf::NFTOKEN_ID) == Some(*nft_id) {
@@ -647,7 +647,12 @@ fn find_nft_in_account_pages(
     for _ in 0..64 {
         let next_key = if first {
             first = false;
-            if view.read(&Keylet::unchecked(cur)).ok().flatten().is_some() {
+            if view
+                .read_uncached(&Keylet::unchecked(cur))
+                .ok()
+                .flatten()
+                .is_some()
+            {
                 Some(cur)
             } else {
                 view.succ(&cur, None)
@@ -660,7 +665,7 @@ fn find_nft_in_account_pages(
             return None;
         }
         cur = k;
-        if let Ok(Some(page)) = view.read(&Keylet::unchecked(k)) {
+        if let Ok(Some(page)) = view.read_uncached(&Keylet::unchecked(k)) {
             if let Some(arr) = page.get_array(&sf::NFTOKENS) {
                 for (_f, tok) in arr.iter() {
                     if tok.get_h256(&sf::NFTOKEN_ID) == Some(*nft_id) {
@@ -694,10 +699,10 @@ pub(super) fn nft_info(view: &OpenView, params: &Value) -> Result<Value, RpcErro
         candidate_owners.push(issuer);
     }
     // Check sell-offer directory for this NFTokenID — any open sell offer carries the current owner.
-    if let Ok(Some(dir)) = view.read(&Keylet::nft_sells(&nft_id)) {
+    if let Ok(Some(dir)) = view.read_uncached(&Keylet::nft_sells(&nft_id)) {
         if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
             if let Some(offer_key) = indexes.first() {
-                if let Ok(Some(offer_sle)) = view.read(&Keylet::unchecked(*offer_key)) {
+                if let Ok(Some(offer_sle)) = view.read_uncached(&Keylet::unchecked(*offer_key)) {
                     if let Some(sell_owner) = offer_sle.get_account(&sf::OWNER) {
                         if !candidate_owners.contains(&sell_owner) {
                             candidate_owners.push(sell_owner);

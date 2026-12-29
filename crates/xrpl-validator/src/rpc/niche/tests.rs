@@ -1552,3 +1552,139 @@ fn nft_offers_validates_sell_flag_marker_and_seeks_directly_to_offer_node() {
         .collect();
     assert_eq!(ids, vec![buy_p1_a.to_string(), buy_p1_b.to_string()]);
 }
+
+#[test]
+fn directory_scan_gate_rejects_all_nine_public_scan_rpcs_with_too_busy() {
+    use xrpl_shamap::{LedgerHeader, SHAMap, SHAMapKind};
+
+    let acct = AccountId([0x41u8; 20]);
+    let acct_b58 = acct.to_base58();
+    let header = LedgerHeader {
+        ledger_seq: 100,
+        ..LedgerHeader::default()
+    };
+    let view = OpenView::from_maps(
+        header.clone(),
+        SHAMap::new(SHAMapKind::State),
+        SHAMap::new(SHAMapKind::TransactionWithMeta),
+        Rules::default(),
+        FeeSettings::default(),
+        true,
+    );
+
+    // Saturate the global DirectoryScanGate.
+    let mut permits = Vec::new();
+    while let Ok(p) = super::try_acquire_directory_scan_permit() {
+        permits.push(p);
+    }
+    assert_eq!(permits.len(), super::MAX_CONCURRENT_DIRECTORY_SCANS);
+
+    // 1-2: history.rs current-ledger view scans (account_objects, account_lines)
+    let err_objs =
+        crate::rpc::history::account_objects_from_view(&view, &json!({ "account": &acct_b58 }))
+            .expect_err("account_objects_from_view must reject with tooBusy");
+    assert_eq!(err_objs.error, "tooBusy");
+
+    let err_lines =
+        crate::rpc::history::account_lines_from_view(&view, &json!({ "account": &acct_b58 }))
+            .expect_err("account_lines_from_view must reject with tooBusy");
+    assert_eq!(err_lines.error, "tooBusy");
+
+    // 3-9: niche directory, NFTokenPage, and batch-oracle scans
+    let niche_cases: [(&str, serde_json::Value); 7] = [
+        ("account_offers", json!({ "account": &acct_b58 })),
+        ("account_channels", json!({ "account": &acct_b58 })),
+        ("account_nfts", json!({ "account": &acct_b58 })),
+        ("nft_buy_offers", json!({ "nft_id": "0".repeat(64) })),
+        ("nft_sell_offers", json!({ "nft_id": "0".repeat(64) })),
+        ("nft_info", json!({ "nft_id": "0".repeat(64) })),
+        (
+            "get_aggregate_price",
+            json!({
+                "base_asset": "XRP",
+                "quote_asset": "USD",
+                "oracles": [{ "account": &acct_b58, "oracle_document_id": 1 }],
+            }),
+        ),
+    ];
+    for (method, params) in &niche_cases {
+        let err = run_niche_on_view(method, &view, &header, true, false, params).expect_err(
+            &format!("{method} must reject with tooBusy when gate saturated"),
+        );
+        assert_eq!(err.error, "tooBusy", "unexpected error for {method}");
+    }
+
+    // Releasing one permit lets calls proceed past the gate.
+    permits.pop();
+    let err_after =
+        crate::rpc::history::account_lines_from_view(&view, &json!({ "account": &acct_b58 }))
+            .unwrap_err();
+    assert_eq!(
+        err_after.error, "actNotFound",
+        "releasing a permit must allow account_lines_from_view past DirectoryScanGate"
+    );
+    drop(permits);
+}
+
+#[test]
+fn shared_open_view_current_reads_use_read_uncached_for_distinct_oracle_and_state_lookups() {
+    use xrpl_shamap::{LedgerHeader, SHAMap, SHAMapKind};
+
+    let header = LedgerHeader {
+        ledger_seq: 101,
+        ..LedgerHeader::default()
+    };
+    let view = Arc::new(OpenView::from_maps(
+        header.clone(),
+        SHAMap::new(SHAMapKind::State),
+        SHAMap::new(SHAMapKind::TransactionWithMeta),
+        Rules::default(),
+        FeeSettings::default(),
+        true,
+    ));
+
+    // Exercise UncachedReadView, ledger_entry_from_view, account_objects_from_view, and
+    // get_aggregate_price (200 distinct oracle keys) against a shared Arc<OpenView>.
+    let uncached = super::UncachedReadView(&view);
+    for i in 0u8..50 {
+        assert!(uncached
+            .read(&Keylet::unchecked(Hash256([i; 32])))
+            .unwrap()
+            .is_none());
+    }
+    let oracles: Vec<serde_json::Value> = (0u32..200)
+        .map(|doc_id| {
+            let mut raw = [0u8; 20];
+            raw[..4].copy_from_slice(&doc_id.to_be_bytes());
+            json!({
+                "account": AccountId(raw).to_base58(),
+                "oracle_document_id": doc_id,
+            })
+        })
+        .collect();
+    let agg_err = run_niche_on_view(
+        "get_aggregate_price",
+        &view,
+        &header,
+        true,
+        false,
+        &json!({
+            "base_asset": "XRP",
+            "quote_asset": "USD",
+            "oracles": oracles,
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(agg_err.error, "objectNotFound");
+
+    let acct_b58 = AccountId([0x77u8; 20]).to_base58();
+    let le_err =
+        crate::rpc::history::ledger_entry_from_view(&view, &json!({ "account_root": &acct_b58 }))
+            .unwrap_err();
+    assert_eq!(le_err.error, "entryNotFound");
+
+    let ao_err =
+        crate::rpc::history::account_objects_from_view(&view, &json!({ "account": &acct_b58 }))
+            .unwrap_err();
+    assert_eq!(ao_err.error, "actNotFound");
+}

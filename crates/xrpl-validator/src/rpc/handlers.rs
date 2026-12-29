@@ -74,37 +74,12 @@ enum ResolvedStateTarget {
     },
 }
 
-fn open_view_cache_key(view: &OpenView, node_public_key: &[u8; 33]) -> (Hash256, u32, usize, u64) {
-    let header = view.header();
-    let is_externally_backed = view.is_externally_backed();
-    let fees = view.fees();
-    let mut buf = Vec::with_capacity(200);
-    buf.extend_from_slice(node_public_key);
-    buf.extend_from_slice(&header.ledger_seq.to_be_bytes());
-    buf.extend_from_slice(&header.parent_hash);
-    buf.extend_from_slice(&header.account_hash);
-    buf.extend_from_slice(&header.close_time.to_be_bytes());
-    buf.extend_from_slice(&header.parent_close_time.to_be_bytes());
-    buf.extend_from_slice(&header.drops.to_be_bytes());
-    buf.extend_from_slice(&view.tx_count().to_be_bytes());
-    buf.extend_from_slice(&view.tx_map().root_hash());
-    if is_externally_backed {
-        buf.extend_from_slice(&[0u8; 32]);
-    } else {
-        buf.extend_from_slice(&view.state_map().root_hash());
-    }
-    buf.extend_from_slice(&fees.base_drops.to_be_bytes());
-    buf.extend_from_slice(&fees.reserve_base_drops.to_be_bytes());
-    buf.extend_from_slice(&fees.reserve_increment_drops.to_be_bytes());
-    buf.extend_from_slice(&fees.reference_fee_units.to_be_bytes());
-    buf.push(u8::from(view.is_open()));
-    buf.push(u8::from(is_externally_backed));
-    let digest = Hash256(xrpl_crypto::sha512_half(&buf));
+fn open_view_cache_key(view: &OpenView, mutation_epoch: u64) -> (u64, u32, usize, u64) {
     (
-        digest,
-        header.ledger_seq,
+        mutation_epoch,
+        view.header().ledger_seq,
         view.tx_count() as usize,
-        fees.base_drops,
+        view.fees().base_drops,
     )
 }
 
@@ -445,20 +420,36 @@ impl NodeRuntime {
                 );
             }
             NodeCommand::AccountObjects { params, reply } => {
-                self.dispatch_state_rpc(
+                let dir_permit = match crate::rpc::niche::try_acquire_directory_scan_permit() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                        return;
+                    }
+                };
+                self.dispatch_state_rpc_with_dir_permit(
                     params,
                     "validated",
                     reply,
+                    Some(dir_permit),
                     crate::rpc::history::account_objects_from_snapshot,
                     crate::rpc::history::account_objects_from_view,
                     |snap, _, _, p| crate::rpc::history::account_objects(snap, p),
                 );
             }
             NodeCommand::AccountLines { params, reply } => {
-                self.dispatch_state_rpc(
+                let dir_permit = match crate::rpc::niche::try_acquire_directory_scan_permit() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                        return;
+                    }
+                };
+                self.dispatch_state_rpc_with_dir_permit(
                     params,
                     "validated",
                     reply,
+                    Some(dir_permit),
                     crate::rpc::history::account_lines_from_snapshot,
                     crate::rpc::history::account_lines_from_view,
                     |snap, _, _, p| crate::rpc::history::account_lines(snap, p),
@@ -563,6 +554,13 @@ impl NodeRuntime {
                 }
             }
             NodeCommand::RipplePathFind { params, reply } => {
+                let pf_permit = match crate::rpc::pathfind::acquire_pathfind_permit() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                        return;
+                    }
+                };
                 match self.resolve_state_target(&params, "validated") {
                     Ok(ResolvedStateTarget::Bonneville(deferred)) => {
                         let fallback_rules = self.ledger_mgr.rules();
@@ -575,8 +573,8 @@ impl NodeRuntime {
                                             &snap,
                                         )
                                         .unwrap_or(fallback_rules);
-                                    crate::rpc::pathfind::ripple_path_find_from_snapshot(
-                                        &header, snap, rules, fees, validated, &params,
+                                    crate::rpc::pathfind::ripple_path_find_from_snapshot_with_permit(
+                                        &header, snap, rules, fees, validated, &params, &pf_permit,
                                     )
                                 }
                                 None => Err(RpcError::lgr_not_found("ledgerNotFound")),
@@ -586,8 +584,8 @@ impl NodeRuntime {
                     }
                     Ok(ResolvedStateTarget::OpenView { view, header }) => {
                         tokio::task::spawn_blocking(move || {
-                            let result = crate::rpc::pathfind::ripple_path_find_on_view(
-                                &view, &header, true, false, &params,
+                            let result = crate::rpc::pathfind::ripple_path_find_on_view_with_permit(
+                                &view, &header, true, false, &params, &pf_permit,
                             );
                             let _ = reply.send(result);
                         });
@@ -604,13 +602,14 @@ impl NodeRuntime {
                         let fees = self.ledger_mgr.fees();
                         tokio::task::spawn_blocking(move || {
                             let result =
-                                crate::rpc::pathfind::ripple_path_find_from_ledger_snapshot(
-                                    &snap, is_open, validated, rules, fees, &params,
+                                crate::rpc::pathfind::ripple_path_find_from_ledger_snapshot_with_permit(
+                                    &snap, is_open, validated, rules, fees, &params, &pf_permit,
                                 );
                             let _ = reply.send(result);
                         });
                     }
                     Err(e) => {
+                        drop(pf_permit);
                         let _ = reply.send(Err(e));
                     }
                 }
@@ -634,6 +633,18 @@ impl NodeRuntime {
                 } else {
                     None
                 };
+                let dir_permit = if crate::rpc::niche::is_directory_scan_method(method.as_str()) {
+                    match crate::rpc::niche::try_acquire_directory_scan_permit() {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            drop(scan_permit);
+                            let _ = reply.send(Err(e));
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
                 match self.resolve_state_target(&params, "validated") {
                     Ok(ResolvedStateTarget::Bonneville(deferred)) => {
                         let fallback_rules = self.ledger_mgr.rules();
@@ -641,18 +652,24 @@ impl NodeRuntime {
                         tokio::task::spawn_blocking(move || {
                             let result = crate::rpc::niche::with_optional_gateway_scan_permit(
                                 scan_permit,
-                                || match deferred.resolve() {
-                                    Some((header, snap, validated)) => {
-                                        let rules =
-                                            crate::ledger_store::LedgerManager::rules_for_state_snapshot(
-                                                &snap,
-                                            )
-                                            .unwrap_or(fallback_rules);
-                                        crate::rpc::niche::run_niche_from_snapshot(
-                                            &method, &header, snap, rules, fees, validated, &params,
-                                        )
-                                    }
-                                    None => Err(RpcError::lgr_not_found("ledgerNotFound")),
+                                || {
+                                    crate::rpc::niche::with_optional_directory_scan_permit(
+                                        dir_permit,
+                                        || match deferred.resolve() {
+                                            Some((header, snap, validated)) => {
+                                                let rules =
+                                                    crate::ledger_store::LedgerManager::rules_for_state_snapshot(
+                                                        &snap,
+                                                    )
+                                                    .unwrap_or(fallback_rules);
+                                                crate::rpc::niche::run_niche_from_snapshot(
+                                                    &method, &header, snap, rules, fees, validated,
+                                                    &params,
+                                                )
+                                            }
+                                            None => Err(RpcError::lgr_not_found("ledgerNotFound")),
+                                        },
+                                    )
                                 },
                             );
                             let _ = reply.send(result);
@@ -663,8 +680,13 @@ impl NodeRuntime {
                             let result = crate::rpc::niche::with_optional_gateway_scan_permit(
                                 scan_permit,
                                 || {
-                                    crate::rpc::niche::run_niche_on_view(
-                                        &method, &view, &header, true, false, &params,
+                                    crate::rpc::niche::with_optional_directory_scan_permit(
+                                        dir_permit,
+                                        || {
+                                            crate::rpc::niche::run_niche_on_view(
+                                                &method, &view, &header, true, false, &params,
+                                            )
+                                        },
                                     )
                                 },
                             );
@@ -685,21 +707,26 @@ impl NodeRuntime {
                             let result = crate::rpc::niche::with_optional_gateway_scan_permit(
                                 scan_permit,
                                 || {
-                                    let view = OpenView::from_maps(
-                                        snap.header.clone(),
-                                        snap.state_map.clone(),
-                                        snap.tx_map.clone(),
-                                        rules,
-                                        fees,
-                                        true,
-                                    );
-                                    crate::rpc::niche::run_niche_on_view(
-                                        &method,
-                                        &view,
-                                        &snap.header,
-                                        is_open,
-                                        validated,
-                                        &params,
+                                    crate::rpc::niche::with_optional_directory_scan_permit(
+                                        dir_permit,
+                                        || {
+                                            let view = OpenView::from_maps(
+                                                snap.header.clone(),
+                                                snap.state_map.clone(),
+                                                snap.tx_map.clone(),
+                                                rules,
+                                                fees,
+                                                true,
+                                            );
+                                            crate::rpc::niche::run_niche_on_view(
+                                                &method,
+                                                &view,
+                                                &snap.header,
+                                                is_open,
+                                                validated,
+                                                &params,
+                                            )
+                                        },
                                     )
                                 },
                             );
@@ -707,6 +734,7 @@ impl NodeRuntime {
                         });
                     }
                     Err(e) => {
+                        drop(dir_permit);
                         drop(scan_permit);
                         let _ = reply.send(Err(e));
                     }
@@ -816,21 +844,60 @@ impl NodeRuntime {
             &Value,
         ) -> Result<Value, RpcError>,
     ) {
+        self.dispatch_state_rpc_with_dir_permit(
+            params,
+            default_label,
+            reply,
+            None,
+            on_bonneville,
+            on_view,
+            on_legacy,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_state_rpc_with_dir_permit(
+        &mut self,
+        params: Value,
+        default_label: &str,
+        reply: tokio::sync::oneshot::Sender<Result<Value, RpcError>>,
+        dir_permit: Option<crate::rpc::niche::DirectoryScanPermit>,
+        on_bonneville: fn(
+            &xrpl_shamap::LedgerHeader,
+            &xrpl_bonneville::StateSnapshot,
+            bool,
+            &Value,
+        ) -> Result<Value, RpcError>,
+        on_view: fn(&xrpl_tx_engine::OpenView, &Value) -> Result<Value, RpcError>,
+        on_legacy: fn(
+            &xrpl_nodestore::LedgerSnapshot,
+            bool,
+            bool,
+            &Value,
+        ) -> Result<Value, RpcError>,
+    ) {
         match self.resolve_state_target(&params, default_label) {
             Ok(ResolvedStateTarget::Bonneville(deferred)) => {
                 tokio::task::spawn_blocking(move || {
-                    let res = match deferred.resolve() {
-                        Some((header, snap, validated)) => {
-                            on_bonneville(&header, &snap, validated, &params)
-                        }
-                        None => Err(RpcError::lgr_not_found("ledgerNotFound")),
-                    };
+                    let res =
+                        crate::rpc::niche::with_optional_directory_scan_permit(dir_permit, || {
+                            match deferred.resolve() {
+                                Some((header, snap, validated)) => {
+                                    on_bonneville(&header, &snap, validated, &params)
+                                }
+                                None => Err(RpcError::lgr_not_found("ledgerNotFound")),
+                            }
+                        });
                     let _ = reply.send(res);
                 });
             }
             Ok(ResolvedStateTarget::OpenView { view, .. }) => {
                 tokio::task::spawn_blocking(move || {
-                    let _ = reply.send(on_view(&view, &params));
+                    let res =
+                        crate::rpc::niche::with_optional_directory_scan_permit(dir_permit, || {
+                            on_view(&view, &params)
+                        });
+                    let _ = reply.send(res);
                 });
             }
             Ok(ResolvedStateTarget::LegacySnapshot {
@@ -839,10 +906,15 @@ impl NodeRuntime {
                 validated,
             }) => {
                 tokio::task::spawn_blocking(move || {
-                    let _ = reply.send(on_legacy(&snap, is_open, validated, &params));
+                    let res =
+                        crate::rpc::niche::with_optional_directory_scan_permit(dir_permit, || {
+                            on_legacy(&snap, is_open, validated, &params)
+                        });
+                    let _ = reply.send(res);
                 });
             }
             Err(e) => {
+                drop(dir_permit);
                 let _ = reply.send(Err(e));
             }
         }
@@ -1281,8 +1353,8 @@ impl NodeRuntime {
         })
     }
 
-    fn cached_open_view_snapshot(&mut self) -> Arc<OpenView> {
-        let key = open_view_cache_key(&self.open_view, self.cfg.node_public_key.as_bytes());
+    pub(crate) fn cached_open_view_snapshot(&mut self) -> Arc<OpenView> {
+        let key = open_view_cache_key(&self.open_view, self.open_view_epoch);
         if let Some((cached_key, cached_view)) = &self.open_view_snapshot_cache {
             if *cached_key == key {
                 return Arc::clone(cached_view);
@@ -2939,12 +3011,12 @@ mod submit_multisigned_tests {
                 .unwrap();
         }
 
-        let node_key = [0x42u8; 33];
+        let mut epoch: u64 = 1;
         #[allow(clippy::type_complexity)]
-        let mut cache: Option<((Hash256, u32, usize, u64), Arc<OpenView>)> = None;
+        let mut cache: Option<((u64, u32, usize, u64), Arc<OpenView>)> = None;
         let local_clones = std::sync::atomic::AtomicUsize::new(0);
-        let mut snapshot_for = |v: &OpenView| -> Arc<OpenView> {
-            let key = open_view_cache_key(v, &node_key);
+        let mut snapshot_for = |v: &OpenView, ep: u64| -> Arc<OpenView> {
+            let key = open_view_cache_key(v, ep);
             if let Some((cached_key, cached_view)) = &cache {
                 if *cached_key == key {
                     return Arc::clone(cached_view);
@@ -2956,9 +3028,9 @@ mod submit_multisigned_tests {
             snap
         };
 
-        let first = snapshot_for(&view);
+        let first = snapshot_for(&view, epoch);
         for _ in 0..31 {
-            let next = snapshot_for(&view);
+            let next = snapshot_for(&view, epoch);
             assert!(
                 Arc::ptr_eq(&first, &next),
                 "concurrent current reads must share one cached Arc<OpenView>"
@@ -2971,10 +3043,12 @@ mod submit_multisigned_tests {
         );
         assert_eq!(first.tx_count(), 2_000);
 
-        // Mutating open_view invalidates the cached Arc and exposes the new state.
+        // Mutating open_view and advancing mutation_epoch invalidates the cached Arc and
+        // exposes the new state without computing tx_map().root_hash().
         view.raw_tx_insert(Hash256([0xFFu8; 32]), &[0x44, 0x55], None)
             .unwrap();
-        let updated = snapshot_for(&view);
+        epoch = epoch.wrapping_add(1);
+        let updated = snapshot_for(&view, epoch);
         assert!(!Arc::ptr_eq(&first, &updated));
         assert_eq!(
             local_clones.load(std::sync::atomic::Ordering::Relaxed),

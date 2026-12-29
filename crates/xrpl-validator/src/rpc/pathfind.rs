@@ -24,7 +24,7 @@ use xrpl_tx_engine::flags::LSF_DISALLOW_XRP;
 use xrpl_tx_engine::tx::flow::{flow, OfferCrossing};
 use xrpl_tx_engine::{
     account_funds, dir_for_each, ApplyFlags, FeeSettings, FreezeHandling, Keylet, OpenView,
-    PaymentSandbox, ReadView, Rules, Sandbox,
+    PaymentSandbox, Rules, Sandbox,
 };
 
 use crate::error::RpcError;
@@ -83,7 +83,7 @@ impl PathFindGate {
     }
 }
 
-struct PathFindPermit(&'static PathFindGate);
+pub(crate) struct PathFindPermit(&'static PathFindGate);
 
 impl Drop for PathFindPermit {
     fn drop(&mut self) {
@@ -93,7 +93,7 @@ impl Drop for PathFindPermit {
     }
 }
 
-fn acquire_pathfind_permit() -> Result<PathFindPermit, RpcError> {
+pub(crate) fn acquire_pathfind_permit() -> Result<PathFindPermit, RpcError> {
     static GATE: PathFindGate = PathFindGate::new();
     GATE.try_acquire(MAX_CONCURRENT_PATHFINDS)
 }
@@ -124,7 +124,8 @@ impl LineCache {
             let mut out = Vec::new();
             let mut scanned = 0usize;
             let owner_dir = Keylet::owner_dir(&account);
-            if let Err(e) = dir_for_each(view, &owner_dir, |_key, sle| {
+            let uncached_view = crate::rpc::niche::UncachedReadView(view);
+            if let Err(e) = dir_for_each(&uncached_view, &owner_dir, |_key, sle| {
                 if out.len() >= MAX_LINES_PER_ACCOUNT || scanned >= MAX_OWNER_DIR_SCAN {
                     return Ok(false);
                 }
@@ -177,6 +178,7 @@ impl LineCache {
 
 /// Runs `ripple_path_find` directly against an immutable Bonneville [`StateSnapshot`]
 /// (zero consensus event-loop hop, zero lock contention).
+#[allow(dead_code)]
 pub(crate) fn ripple_path_find_from_snapshot(
     header: &LedgerHeader,
     snap: Arc<StateSnapshot>,
@@ -185,11 +187,29 @@ pub(crate) fn ripple_path_find_from_snapshot(
     validated: bool,
     params: &Value,
 ) -> Result<Value, RpcError> {
+    let permit = acquire_pathfind_permit()?;
+    ripple_path_find_from_snapshot_with_permit(
+        header, snap, rules, fees, validated, params, &permit,
+    )
+}
+
+/// Runs `ripple_path_find` against an immutable Bonneville [`StateSnapshot`] using a
+/// pre-acquired [`PathFindPermit`].
+pub(crate) fn ripple_path_find_from_snapshot_with_permit(
+    header: &LedgerHeader,
+    snap: Arc<StateSnapshot>,
+    rules: Rules,
+    fees: FeeSettings,
+    validated: bool,
+    params: &Value,
+    permit: &PathFindPermit,
+) -> Result<Value, RpcError> {
     let view = open_view_from_bonneville(header, snap, rules, fees);
-    ripple_path_find_on_view(&view, header, false, validated, params)
+    ripple_path_find_on_view_with_permit(&view, header, false, validated, params, permit)
 }
 
 /// Runs `ripple_path_find` against a resolved [`LedgerSnapshot`] (open, closed, or historical).
+#[allow(dead_code)]
 pub(crate) fn ripple_path_find_from_ledger_snapshot(
     snap: &LedgerSnapshot,
     is_open: bool,
@@ -197,6 +217,23 @@ pub(crate) fn ripple_path_find_from_ledger_snapshot(
     rules: Rules,
     fees: FeeSettings,
     params: &Value,
+) -> Result<Value, RpcError> {
+    let permit = acquire_pathfind_permit()?;
+    ripple_path_find_from_ledger_snapshot_with_permit(
+        snap, is_open, validated, rules, fees, params, &permit,
+    )
+}
+
+/// Runs `ripple_path_find` against a resolved [`LedgerSnapshot`] using a pre-acquired
+/// [`PathFindPermit`].
+pub(crate) fn ripple_path_find_from_ledger_snapshot_with_permit(
+    snap: &LedgerSnapshot,
+    is_open: bool,
+    validated: bool,
+    rules: Rules,
+    fees: FeeSettings,
+    params: &Value,
+    permit: &PathFindPermit,
 ) -> Result<Value, RpcError> {
     let view = OpenView::from_maps(
         snap.header.clone(),
@@ -206,10 +243,11 @@ pub(crate) fn ripple_path_find_from_ledger_snapshot(
         fees,
         true,
     );
-    ripple_path_find_on_view(&view, &snap.header, is_open, validated, params)
+    ripple_path_find_on_view_with_permit(&view, &snap.header, is_open, validated, params, permit)
 }
 
 /// Core `ripple_path_find` engine operating on a read-only [`OpenView`].
+#[allow(dead_code)]
 pub(crate) fn ripple_path_find_on_view(
     view: &OpenView,
     header: &LedgerHeader,
@@ -217,7 +255,20 @@ pub(crate) fn ripple_path_find_on_view(
     validated: bool,
     params: &Value,
 ) -> Result<Value, RpcError> {
-    let _permit = acquire_pathfind_permit()?;
+    let permit = acquire_pathfind_permit()?;
+    ripple_path_find_on_view_with_permit(view, header, is_open, validated, params, &permit)
+}
+
+/// Core `ripple_path_find` engine operating on a read-only [`OpenView`] with a pre-acquired
+/// [`PathFindPermit`].
+pub(crate) fn ripple_path_find_on_view_with_permit(
+    view: &OpenView,
+    header: &LedgerHeader,
+    is_open: bool,
+    validated: bool,
+    params: &Value,
+    _permit: &PathFindPermit,
+) -> Result<Value, RpcError> {
     let mut eval_budget = MAX_FLOW_EVALUATIONS_PER_REQUEST;
     ripple_path_find_on_view_with_budget(view, header, is_open, validated, params, &mut eval_budget)
 }
@@ -286,7 +337,12 @@ fn ripple_path_find_on_view_with_budget(
     };
 
     // Verify source account exists.
-    if view.read(&Keylet::account(&src)).ok().flatten().is_none() {
+    if view
+        .read_uncached(&Keylet::account(&src))
+        .ok()
+        .flatten()
+        .is_none()
+    {
         return Err(RpcError::src_act_not_found("Source account not found."));
     }
 
@@ -442,7 +498,7 @@ fn evaluate_source_issue(
     // 0) Direct XRP -> XRP transfer (`flow()` is only for IOU/cross-currency strands).
     if matches!(src_issue, Issue::Xrp) && matches!(dst_issue, Issue::Xrp) {
         let disallow_xrp = view
-            .read(&Keylet::account(&dst))
+            .read_uncached(&Keylet::account(&dst))
             .ok()
             .flatten()
             .and_then(|sle| sle.get_u32(&sf::FLAGS))
@@ -703,7 +759,7 @@ fn compute_destination_currencies(
 ) -> Vec<String> {
     let mut set = BTreeSet::new();
     let disallow_xrp = view
-        .read(&Keylet::account(&dst))
+        .read_uncached(&Keylet::account(&dst))
         .ok()
         .flatten()
         .and_then(|sle| sle.get_u32(&sf::FLAGS))

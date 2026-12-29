@@ -388,6 +388,7 @@ pub(crate) fn init_shielded_validator_with_bootstrap(
             let _ = writeln!(cfg, "[validation_seed]\n{}\n", seed_b58.as_str());
             let _ = writeln!(cfg, "[ips_fixed]\nhub-1 51235\nhub-2 51236\n");
         } else {
+            let _ = writeln!(cfg, "[crawl]\n0\n");
             let _ = writeln!(cfg, "[ips]\nr.ripple.com 51235\ns1.ripple.com 51235\n");
             let _ = writeln!(cfg, "[ips_fixed]\nvalidator-private 51237\n");
             fixed_validator_peers.push(format!("{name} {peer_port}"));
@@ -907,6 +908,46 @@ mod tests {
             );
         }
 
+        // Hub configs must disable public /crawl so validator-private is never leaked,
+        // and validator-private must use an ephemeral overlay identity distinct from its
+        // validator signing key while maintaining a P2P UNL relay path via hub-1/hub-2.
+        let remap = |node_dir: &std::path::Path, cfg_path: &std::path::Path| -> String {
+            fs::read_to_string(cfg_path)
+                .unwrap()
+                .replace("/data", node_dir.to_str().unwrap())
+                .replace("validator-private ", "127.0.0.1 ")
+                .replace("hub-1 ", "127.0.0.1 ")
+                .replace("hub-2 ", "127.0.0.1 ")
+                .replace("r.ripple.com ", "127.0.0.1 ")
+                .replace("s1.ripple.com ", "127.0.0.1 ")
+        };
+        for hub in &summary.nodes[..2] {
+            let parsed =
+                ValidatorConfig::from_ini_str(&remap(&hub.dir, &hub.config_path), &hub.dir)
+                    .unwrap();
+            assert!(
+                !parsed.crawl_overlay && !parsed.crawl_enabled,
+                "hub {} must disable public /crawl overlay disclosure",
+                hub.dir.display()
+            );
+        }
+        let val_node = &summary.nodes[2];
+        let val_raw = fs::read_to_string(&val_node.config_path).unwrap();
+        let val_cfg = ValidatorConfig::from_ini_str(
+            &remap(&val_node.dir, &val_node.config_path),
+            &val_node.dir,
+        )
+        .unwrap();
+        assert_ne!(
+            val_cfg.node_public_key,
+            val_cfg.validator_keys.as_ref().unwrap().public_key,
+            "validator-private must never reuse its validator signing key as P2P overlay identity"
+        );
+        assert!(
+            val_raw.contains("hub-1 51235") && val_raw.contains("hub-2 51236"),
+            "internal-only validator-private must peer with public hubs for TMValidatorListCollection UNL relay"
+        );
+
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1016,5 +1057,67 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn release_validator_workflow_and_regional_relay_script_are_hardened() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
+
+        let workflow =
+            fs::read_to_string(repo_root.join(".github/workflows/release-validator.yml"))
+                .expect("read release-validator.yml");
+        assert!(
+            workflow.contains("install -d -o 65532 -g 65532 -m 0750 /data"),
+            "GHCR Dockerfile must create /data owned by 65532:65532"
+        );
+        assert!(
+            workflow.contains("WORKDIR /data"),
+            "GHCR Dockerfile must set WORKDIR /data"
+        );
+        assert!(
+            workflow.contains("--chmod=555"),
+            "GHCR Dockerfile must install binary read/exec-only (--chmod=555)"
+        );
+        assert!(
+            !workflow.contains("--telemetry"),
+            "GHCR Dockerfile CMD must not enable opt-in --telemetry by default"
+        );
+        assert!(
+            workflow.contains(r#"CMD ["--conf", "/data/xrpld.cfg", "--standalone", "--fg"]"#),
+            "GHCR Dockerfile CMD must match hardened root Dockerfile default"
+        );
+
+        let script = fs::read_to_string(repo_root.join("scripts/deploy-regional-relay.sh"))
+            .expect("read deploy-regional-relay.sh");
+        assert!(
+            !script.contains("get.docker.com") && !script.contains("| sh"),
+            "deploy-regional-relay.sh must not pipe remote scripts to sh"
+        );
+        assert!(
+            script.contains("StrictHostKeyChecking=yes")
+                && script.contains("BatchMode=yes")
+                && script.contains("UserKnownHostsFile="),
+            "deploy-regional-relay.sh must enforce strict SSH host-key verification"
+        );
+        assert!(
+            script.contains("image: caddy:2-alpine@sha256:"),
+            "deploy-regional-relay.sh must digest-pin caddy image"
+        );
+        for required in [
+            "cap_drop:",
+            "NET_BIND_SERVICE",
+            "no-new-privileges:true",
+            "mem_limit:",
+            "pids_limit:",
+            r#"user: "65534:65534""#,
+        ] {
+            assert!(
+                script.contains(required),
+                "deploy-regional-relay.sh missing hardening directive `{required}`"
+            );
+        }
     }
 }

@@ -23,7 +23,7 @@ pub(super) fn account_channels(view: &OpenView, params: &Value) -> Result<Value,
     let marker = parse_dir_page_marker(params)?;
 
     if view
-        .read(&Keylet::account(&account))
+        .read_uncached(&Keylet::account(&account))
         .ok()
         .flatten()
         .is_none()
@@ -53,7 +53,7 @@ pub(super) fn account_channels(view: &OpenView, params: &Value) -> Result<Value,
             Keylet::page(root_key, page_idx)
         };
         let Some(dir) = view
-            .read(&page_kl)
+            .read_uncached(&page_kl)
             .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?
         else {
             if first_page && resume_obj.is_some() {
@@ -85,7 +85,7 @@ pub(super) fn account_channels(view: &OpenView, params: &Value) -> Result<Value,
                 }
                 scanned += 1;
                 if let Some(sle) = view
-                    .read(&Keylet::unchecked(key))
+                    .read_uncached(&Keylet::unchecked(key))
                     .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?
                 {
                     if sle.get_u16(&sf::LEDGER_ENTRY_TYPE)
@@ -347,7 +347,7 @@ pub(super) fn peek_next_view_dir_entry(
             Keylet::page(root_key, page_idx)
         };
         let Some(dir) = view
-            .read(&page_kl)
+            .read_uncached(&page_kl)
             .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?
         else {
             return Ok(None);
@@ -378,7 +378,7 @@ pub(super) fn account_offers(view: &OpenView, params: &Value) -> Result<Value, R
     };
     let marker = parse_dir_page_marker(params)?;
     if view
-        .read(&Keylet::account(&account))
+        .read_uncached(&Keylet::account(&account))
         .ok()
         .flatten()
         .is_none()
@@ -408,7 +408,7 @@ pub(super) fn account_offers(view: &OpenView, params: &Value) -> Result<Value, R
             Keylet::page(root_key, page_idx)
         };
         let Some(dir) = view
-            .read(&page_kl)
+            .read_uncached(&page_kl)
             .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?
         else {
             if first_page && resume_obj.is_some() {
@@ -440,7 +440,7 @@ pub(super) fn account_offers(view: &OpenView, params: &Value) -> Result<Value, R
                 }
                 scanned += 1;
                 if let Some(sle) = view
-                    .read(&Keylet::unchecked(key))
+                    .read_uncached(&Keylet::unchecked(key))
                     .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?
                 {
                     if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::Offer as u16) {
@@ -534,7 +534,7 @@ pub(super) fn account_nfts(view: &OpenView, params: &Value) -> Result<Value, Rpc
         }
     };
     if view
-        .read(&Keylet::account(&account))
+        .read_uncached(&Keylet::account(&account))
         .ok()
         .flatten()
         .is_none()
@@ -562,7 +562,12 @@ pub(super) fn account_nfts(view: &OpenView, params: &Value) -> Result<Value, Rpc
         // `max_key` NFTokenPage is included (view.succ upper bound is exclusive).
         let next_key = if first {
             first = false;
-            if view.read(&Keylet::unchecked(cur)).ok().flatten().is_some() {
+            if view
+                .read_uncached(&Keylet::unchecked(cur))
+                .ok()
+                .flatten()
+                .is_some()
+            {
                 Some(cur)
             } else {
                 view.succ(&cur, None)
@@ -582,7 +587,7 @@ pub(super) fn account_nfts(view: &OpenView, params: &Value) -> Result<Value, Rpc
         }
         pages_scanned += 1;
         cur = k;
-        if let Ok(Some(page)) = view.read(&Keylet::unchecked(k)) {
+        if let Ok(Some(page)) = view.read_uncached(&Keylet::unchecked(k)) {
             if let Some(arr) = page.get_array(&sf::NFTOKENS) {
                 for (_f, tok) in arr.iter() {
                     if let Some(id) = tok.get_h256(&sf::NFTOKEN_ID) {
@@ -628,12 +633,17 @@ pub(super) fn deposit_authorized(view: &OpenView, params: &Value) -> Result<Valu
     let src = parse_account_field(params, "source_account")?;
     let dst = parse_account_field(params, "destination_account")?;
 
-    if view.read(&Keylet::account(&src)).ok().flatten().is_none() {
+    if view
+        .read_uncached(&Keylet::account(&src))
+        .ok()
+        .flatten()
+        .is_none()
+    {
         return Err(RpcError::src_act_not_found("Source account not found."));
     }
 
     let dst_sle = view
-        .read(&Keylet::account(&dst))
+        .read_uncached(&Keylet::account(&dst))
         .ok()
         .flatten()
         .ok_or_else(|| RpcError::act_not_found("Destination account not found."))?;
@@ -642,7 +652,7 @@ pub(super) fn deposit_authorized(view: &OpenView, params: &Value) -> Result<Valu
     let authorized = if src == dst || (flags & LSF_DEPOSIT_AUTH) == 0 {
         true
     } else {
-        view.read(&Keylet::deposit_preauth(&dst, &src))
+        view.read_uncached(&Keylet::deposit_preauth(&dst, &src))
             .ok()
             .flatten()
             .is_some()
@@ -667,7 +677,7 @@ pub(super) fn noripple_check(view: &OpenView, params: &Value) -> Result<Value, R
         ));
     }
     let acct_sle = view
-        .read(&Keylet::account(&account))
+        .read_uncached(&Keylet::account(&account))
         .ok()
         .flatten()
         .ok_or_else(|| RpcError::act_not_found("Account not found."))?;
@@ -713,83 +723,87 @@ pub(super) fn noripple_check(view: &OpenView, params: &Value) -> Result<Value, R
     let _scan_permit = acquire_gateway_scan_permit()?;
     let mut scanned = 0usize;
     let mut truncated = false;
-    dir_for_each(view, &Keylet::owner_dir(&account), |_key, sle| {
-        if problems.len() >= limit {
-            return Ok(false);
-        }
-        if scanned >= max_scan {
-            truncated = true;
-            return Ok(false);
-        }
-        scanned += 1;
-        if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::RippleState as u16) {
-            if let (Some(low_lim), Some(high_lim), Some(bal)) = (
-                sle.get_amount(&sf::LOW_LIMIT),
-                sle.get_amount(&sf::HIGH_LIMIT),
-                sle.get_amount(&sf::BALANCE),
-            ) {
-                if let (
-                    Issue::Iou {
-                        issuer: low_acct, ..
-                    },
-                    Issue::Iou {
-                        issuer: high_acct, ..
-                    },
-                    Some(cur),
-                ) = (low_lim.issue(), high_lim.issue(), bal.currency())
-                {
-                    let line_flags = sle.get_u32(&sf::FLAGS).unwrap_or(0);
-                    let (no_ripple, peer, my_lim) = if low_acct == account {
-                        ((line_flags & LSF_LOW_NO_RIPPLE) != 0, high_acct, low_lim)
-                    } else {
-                        ((line_flags & LSF_HIGH_NO_RIPPLE) != 0, low_acct, high_lim)
-                    };
-                    if is_gateway && no_ripple {
-                        problems.push(format!(
-                            "You should clear the no ripple flag on your {cur} line to {}",
-                            peer.to_base58()
-                        ));
-                        if include_txs {
-                            txs.push(json!({
-                                "Account": account.to_base58(),
-                                "Fee": base_fee,
-                                "Flags": 0x0004_0000u32,
-                                "LimitAmount": {
-                                    "currency": cur.to_string(),
-                                    "issuer": peer.to_base58(),
-                                    "value": my_lim.value_text(),
-                                },
-                                "Sequence": seq,
-                                "TransactionType": "TrustSet",
-                            }));
-                            seq = seq.saturating_add(1);
-                        }
-                    } else if !is_gateway && !no_ripple {
-                        problems.push(format!(
+    super::gateway_balances::dir_for_each_uncached(
+        view,
+        &Keylet::owner_dir(&account),
+        |_key, sle| {
+            if problems.len() >= limit {
+                return Ok(false);
+            }
+            if scanned >= max_scan {
+                truncated = true;
+                return Ok(false);
+            }
+            scanned += 1;
+            if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::RippleState as u16) {
+                if let (Some(low_lim), Some(high_lim), Some(bal)) = (
+                    sle.get_amount(&sf::LOW_LIMIT),
+                    sle.get_amount(&sf::HIGH_LIMIT),
+                    sle.get_amount(&sf::BALANCE),
+                ) {
+                    if let (
+                        Issue::Iou {
+                            issuer: low_acct, ..
+                        },
+                        Issue::Iou {
+                            issuer: high_acct, ..
+                        },
+                        Some(cur),
+                    ) = (low_lim.issue(), high_lim.issue(), bal.currency())
+                    {
+                        let line_flags = sle.get_u32(&sf::FLAGS).unwrap_or(0);
+                        let (no_ripple, peer, my_lim) = if low_acct == account {
+                            ((line_flags & LSF_LOW_NO_RIPPLE) != 0, high_acct, low_lim)
+                        } else {
+                            ((line_flags & LSF_HIGH_NO_RIPPLE) != 0, low_acct, high_lim)
+                        };
+                        if is_gateway && no_ripple {
+                            problems.push(format!(
+                                "You should clear the no ripple flag on your {cur} line to {}",
+                                peer.to_base58()
+                            ));
+                            if include_txs {
+                                txs.push(json!({
+                                    "Account": account.to_base58(),
+                                    "Fee": base_fee,
+                                    "Flags": 0x0004_0000u32,
+                                    "LimitAmount": {
+                                        "currency": cur.to_string(),
+                                        "issuer": peer.to_base58(),
+                                        "value": my_lim.value_text(),
+                                    },
+                                    "Sequence": seq,
+                                    "TransactionType": "TrustSet",
+                                }));
+                                seq = seq.saturating_add(1);
+                            }
+                        } else if !is_gateway && !no_ripple {
+                            problems.push(format!(
                             "You should probably set the no ripple flag on your {cur} line to {}",
                             peer.to_base58()
                         ));
-                        if include_txs {
-                            txs.push(json!({
-                                "Account": account.to_base58(),
-                                "Fee": base_fee,
-                                "Flags": 0x0002_0000u32,
-                                "LimitAmount": {
-                                    "currency": cur.to_string(),
-                                    "issuer": peer.to_base58(),
-                                    "value": my_lim.value_text(),
-                                },
-                                "Sequence": seq,
-                                "TransactionType": "TrustSet",
-                            }));
-                            seq = seq.saturating_add(1);
+                            if include_txs {
+                                txs.push(json!({
+                                    "Account": account.to_base58(),
+                                    "Fee": base_fee,
+                                    "Flags": 0x0002_0000u32,
+                                    "LimitAmount": {
+                                        "currency": cur.to_string(),
+                                        "issuer": peer.to_base58(),
+                                        "value": my_lim.value_text(),
+                                    },
+                                    "Sequence": seq,
+                                    "TransactionType": "TrustSet",
+                                }));
+                                seq = seq.saturating_add(1);
+                            }
                         }
                     }
                 }
             }
-        }
-        Ok(problems.len() < limit)
-    })
+            Ok(problems.len() < limit)
+        },
+    )
     .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?;
 
     if truncated && problems.len() < limit {

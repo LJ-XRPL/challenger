@@ -148,13 +148,15 @@ jobs:
           cat > docker-ctx/Dockerfile <<'EOF'
           FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
           ARG BIN_DIR
+          RUN install -d -o 65532 -g 65532 -m 0750 /data
           COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-          COPY --chmod=755 bin/${BIN_DIR}/challenger /usr/local/bin/challenger
+          COPY --chmod=555 bin/${BIN_DIR}/challenger /usr/local/bin/challenger
           ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
           USER 65532:65532
-          EXPOSE 51235 5095
-          ENTRYPOINT ["challenger"]
-          CMD ["--net", "--telemetry"]
+          WORKDIR /data
+          EXPOSE 5095 51235
+          ENTRYPOINT ["/usr/local/bin/challenger"]
+          CMD ["--conf", "/data/xrpld.cfg", "--standalone", "--fg"]
           EOF
           for spec in "linux/amd64:amd64" "linux/arm64:arm64"; do
             plat="${spec%%:*}"

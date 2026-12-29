@@ -1008,8 +1008,6 @@ impl ValidatorConfig {
                 ));
             }
             (pk, sk)
-        } else if let Some(vk) = &validator_keys {
-            (vk.public_key, vk.private_key.clone())
         } else {
             Seed::random().derive_node_keypair(KeyType::Secp256k1)?
         };
@@ -3157,6 +3155,24 @@ protocol = ws
         assert!(
             !stray_err.contains(secret_typo),
             "stray INI line error must not echo secret: {stray_err}"
+        );
+    }
+
+    #[test]
+    fn omitting_node_seed_never_reuses_validator_signing_key() {
+        let val_seed = Seed::from_passphrase("validator-without-node-seed");
+        let (val_pk, _) = val_seed.derive_node_keypair(KeyType::Secp256k1).unwrap();
+        let ini = format!("[validation_seed]\n{}\n", val_seed.to_base58().as_str());
+        let cfg1 = ValidatorConfig::from_ini_str(&ini, Path::new(".")).unwrap();
+        let cfg2 = ValidatorConfig::from_ini_str(&ini, Path::new(".")).unwrap();
+        assert_eq!(cfg1.validator_keys.as_ref().unwrap().public_key, val_pk);
+        assert_ne!(
+            cfg1.node_public_key, val_pk,
+            "omitting [node_seed] must generate an ephemeral overlay identity, never reuse validator signing key"
+        );
+        assert_ne!(
+            cfg1.node_public_key, cfg2.node_public_key,
+            "ephemeral overlay identity without [node_seed] must be freshly randomized"
         );
     }
 }

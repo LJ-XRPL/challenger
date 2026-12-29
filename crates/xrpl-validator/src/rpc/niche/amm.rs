@@ -38,12 +38,13 @@ fn amm_asset_is_frozen(view: &OpenView, amm_acct: AccountId, issue: Issue) -> Op
         return None;
     };
     // Global freeze on issuer or individual freeze on the AMM trustline.
-    if let Ok(Some(iss_sle)) = view.read(&Keylet::account(&issuer)) {
+    if let Ok(Some(iss_sle)) = view.read_uncached(&Keylet::account(&issuer)) {
         if (iss_sle.get_u32(&sf::FLAGS).unwrap_or(0) & 0x0040_0000) != 0 {
             return Some(true);
         }
     }
-    if let Ok(Some(line)) = view.read(&Keylet::ripple_state(&amm_acct, &issuer, &currency)) {
+    if let Ok(Some(line)) = view.read_uncached(&Keylet::ripple_state(&amm_acct, &issuer, &currency))
+    {
         let flags = line.get_u32(&sf::FLAGS).unwrap_or(0);
         if let Some(low_lim) = line.get_amount(&sf::LOW_LIMIT) {
             if let Issue::Iou {
@@ -82,7 +83,12 @@ pub(super) fn amm_info(view: &OpenView, params: &Value) -> Result<Value, RpcErro
                 .ok_or_else(|| RpcError::act_malformed("Malformed 'account'."))?;
             let acct = AccountId::from_base58(s)
                 .map_err(|_| RpcError::act_malformed("Malformed 'account'."))?;
-            if view.read(&Keylet::account(&acct)).ok().flatten().is_none() {
+            if view
+                .read_uncached(&Keylet::account(&acct))
+                .ok()
+                .flatten()
+                .is_none()
+            {
                 return Err(RpcError::act_not_found("Account not found."));
             }
             Some(acct)
@@ -97,7 +103,7 @@ pub(super) fn amm_info(view: &OpenView, params: &Value) -> Result<Value, RpcErro
         let acct = AccountId::from_base58(acct_str)
             .map_err(|_| RpcError::act_malformed("Malformed 'amm_account'."))?;
         let acct_sle = view
-            .read(&Keylet::account(&acct))
+            .read_uncached(&Keylet::account(&acct))
             .ok()
             .flatten()
             .ok_or_else(|| RpcError::act_not_found("AMM account not found."))?;
@@ -105,7 +111,7 @@ pub(super) fn amm_info(view: &OpenView, params: &Value) -> Result<Value, RpcErro
             .get_h256(&sf::AMMID)
             .ok_or_else(|| RpcError::act_not_found("Account is not an AMM."))?;
         let sle = view
-            .read(&Keylet::unchecked(amm_id))
+            .read_uncached(&Keylet::unchecked(amm_id))
             .ok()
             .flatten()
             .ok_or_else(|| RpcError::act_not_found("AMM entry not found."))?;
@@ -120,7 +126,7 @@ pub(super) fn amm_info(view: &OpenView, params: &Value) -> Result<Value, RpcErro
         let i1 = parse_issue_obj(a1)?;
         let i2 = parse_issue_obj(a2)?;
         let sle = view
-            .read(&Keylet::amm(&i1, &i2))
+            .read_uncached(&Keylet::amm(&i1, &i2))
             .ok()
             .flatten()
             .ok_or_else(|| RpcError::act_not_found("AMM not found."))?;
@@ -308,7 +314,7 @@ fn amm_pool_balance(view: &OpenView, amm_acct: AccountId, issue: Issue) -> Value
     match issue {
         Issue::Xrp => {
             let amt = view
-                .read(&Keylet::account(&amm_acct))
+                .read_uncached(&Keylet::account(&amm_acct))
                 .ok()
                 .flatten()
                 .and_then(|s| s.get_amount(&sf::BALANCE))
@@ -316,7 +322,8 @@ fn amm_pool_balance(view: &OpenView, amm_acct: AccountId, issue: Issue) -> Value
             amount_to_json(&amt)
         }
         Issue::Iou { currency, issuer } => {
-            if let Ok(Some(line)) = view.read(&Keylet::ripple_state(&amm_acct, &issuer, &currency))
+            if let Ok(Some(line)) =
+                view.read_uncached(&Keylet::ripple_state(&amm_acct, &issuer, &currency))
             {
                 if let (Some(low_lim), Some(bal)) = (
                     line.get_amount(&sf::LOW_LIMIT),
