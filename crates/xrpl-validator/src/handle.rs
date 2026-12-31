@@ -107,6 +107,17 @@ impl std::fmt::Debug for PublishedTip {
 }
 
 pub(crate) fn build_published_tip(ledger_mgr: &LedgerManager) -> Arc<PublishedTip> {
+    build_published_tip_with_prev(ledger_mgr, None).0
+}
+
+/// Builds a new [`PublishedTip`] without blocking on Bonneville `flat_lock`.
+/// Returns `(tip, snapshot_contended)`; when `snapshot_contended` is `true`, immutable
+/// snapshots from `prev` are carried over where valid and the caller should schedule a
+/// non-blocking retry on `on_tick`.
+pub(crate) fn build_published_tip_with_prev(
+    ledger_mgr: &LedgerManager,
+    prev: Option<&PublishedTip>,
+) -> (Arc<PublishedTip>, bool) {
     let (validated_seq, validated_hash) = ledger_mgr.validated();
     let (lcl_seq, lcl_hash) = ledger_mgr.lcl();
     let (durable_seq, durable_hash) = ledger_mgr.durable_validated();
@@ -116,7 +127,7 @@ pub(crate) fn build_published_tip(ledger_mgr: &LedgerManager) -> Arc<PublishedTi
         .into();
 
     // Capture the validated tip snapshot and up to 64 recent snapshots in a single
-    // Bonneville lock acquisition sharing one ArenaSnapshot.
+    // non-blocking Bonneville lock acquisition sharing one ArenaSnapshot.
     let mut batch_entries: Vec<(u32, Hash256)> =
         recent_validated.iter().rev().take(64).copied().collect();
     let tip_in_recent = batch_entries
@@ -125,35 +136,62 @@ pub(crate) fn build_published_tip(ledger_mgr: &LedgerManager) -> Arc<PublishedTi
     if !tip_in_recent && validated_seq > 0 {
         batch_entries.push((validated_seq, validated_hash));
     }
-    let mut batch_snaps = ledger_mgr.state_snapshots_for_entries(&batch_entries);
-    let extra_tip_snap = if !tip_in_recent && validated_seq > 0 {
-        batch_snaps.pop().flatten()
-    } else {
-        None
-    };
-    let recent_snapshots: Arc<[(Arc<LedgerHeader>, Arc<xrpl_bonneville::StateSnapshot>)]> =
-        batch_snaps
-            .into_iter()
-            .flatten()
-            .map(|(hdr, snap)| (Arc::new(hdr), snap))
-            .collect::<Vec<_>>()
-            .into_boxed_slice()
-            .into();
 
-    let (validated_header, validated_snapshot) = if tip_in_recent {
-        match recent_snapshots.first() {
-            Some((hdr, snap))
-                if hdr.ledger_seq == validated_seq && hdr.hash == validated_hash.0 =>
-            {
-                (Some(Arc::clone(hdr)), Some(Arc::clone(snap)))
-            }
-            _ => (ledger_mgr.get_header(&validated_hash).map(Arc::new), None),
-        }
-    } else if let Some((hdr, snap)) = extra_tip_snap {
-        (Some(Arc::new(hdr)), Some(snap))
-    } else {
-        (ledger_mgr.get_header(&validated_hash).map(Arc::new), None)
-    };
+    let (recent_snapshots, validated_header, validated_snapshot, snapshot_contended) =
+        if let Some(mut batch_snaps) = ledger_mgr.state_snapshots_for_entries_try(&batch_entries) {
+            let extra_tip_snap = if !tip_in_recent && validated_seq > 0 {
+                batch_snaps.pop().flatten()
+            } else {
+                None
+            };
+            let recent_snapshots: Arc<[(Arc<LedgerHeader>, Arc<xrpl_bonneville::StateSnapshot>)]> =
+                batch_snaps
+                    .into_iter()
+                    .flatten()
+                    .map(|(hdr, snap)| (Arc::new(hdr), snap))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+                    .into();
+            let (validated_header, validated_snapshot) = if tip_in_recent {
+                match recent_snapshots.first() {
+                    Some((hdr, snap))
+                        if hdr.ledger_seq == validated_seq && hdr.hash == validated_hash.0 =>
+                    {
+                        (Some(Arc::clone(hdr)), Some(Arc::clone(snap)))
+                    }
+                    _ => (ledger_mgr.get_header(&validated_hash).map(Arc::new), None),
+                }
+            } else if let Some((hdr, snap)) = extra_tip_snap {
+                (Some(Arc::new(hdr)), Some(snap))
+            } else {
+                (ledger_mgr.get_header(&validated_hash).map(Arc::new), None)
+            };
+            (
+                recent_snapshots,
+                validated_header,
+                validated_snapshot,
+                false,
+            )
+        } else {
+            // `flat_lock` is currently contended (e.g. background Bonneville compaction):
+            // preserve previously published immutable snapshots so lock-free RPCs and `sign`
+            // keep working until `on_tick` retries once the lock is released.
+            let recent_snapshots = prev.map_or_else(
+                || Vec::new().into_boxed_slice().into(),
+                |p| Arc::clone(&p.recent_snapshots),
+            );
+            let (validated_header, validated_snapshot) = match prev {
+                Some(p)
+                    if p.validated_seq == validated_seq
+                        && p.validated_hash == validated_hash
+                        && p.validated_snapshot.is_some() =>
+                {
+                    (p.validated_header.clone(), p.validated_snapshot.clone())
+                }
+                _ => (ledger_mgr.get_header(&validated_hash).map(Arc::new), None),
+            };
+            (recent_snapshots, validated_header, validated_snapshot, true)
+        };
 
     let ledger_closed_envelope: Arc<[u8]> = format!(
         "{{\"result\":{{\"ledger_hash\":\"{validated_hash}\",\"ledger_index\":{validated_seq},\"status\":\"success\"}}}}"
@@ -180,28 +218,31 @@ pub(crate) fn build_published_tip(ledger_mgr: &LedgerManager) -> Arc<PublishedTi
     let validated_txn_count = ledger_mgr
         .get_cached_header_and_tx_map(&validated_hash)
         .map(|(_, tm)| u32::try_from(tm.len()).unwrap_or(u32::MAX));
-    Arc::new(PublishedTip {
-        validated_seq,
-        validated_hash,
-        lcl_seq,
-        lcl_hash,
-        validated_header,
-        validated_snapshot,
-        rules: ledger_mgr.rules(),
-        fees: ledger_mgr.fees(),
-        durable_seq,
-        durable_hash,
-        ledger_closed_envelope,
-        ledger_header_envelope,
-        header_raw_hex,
-        header_meta_json,
-        tx_store: ledger_mgr.tx_store(),
-        recent_validated,
-        recent_snapshots,
-        network_id: ledger_mgr.network_id(),
-        complete_ledgers,
-        validated_txn_count,
-    })
+    (
+        Arc::new(PublishedTip {
+            validated_seq,
+            validated_hash,
+            lcl_seq,
+            lcl_hash,
+            validated_header,
+            validated_snapshot,
+            rules: ledger_mgr.rules(),
+            fees: ledger_mgr.fees(),
+            durable_seq,
+            durable_hash,
+            ledger_closed_envelope,
+            ledger_header_envelope,
+            header_raw_hex,
+            header_meta_json,
+            tx_store: ledger_mgr.tx_store(),
+            recent_validated,
+            recent_snapshots,
+            network_id: ledger_mgr.network_id(),
+            complete_ledgers,
+            validated_txn_count,
+        }),
+        snapshot_contended,
+    )
 }
 
 fn parse_numeric_ledger_index(val: &Value) -> Option<u32> {

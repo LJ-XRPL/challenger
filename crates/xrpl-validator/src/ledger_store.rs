@@ -202,6 +202,7 @@ struct StorageMetrics {
     last_store_persist_ms: AtomicU64,
     bonneville_latest_seq: AtomicU32,
     bonneville_validated_seq: AtomicU32,
+    bonneville_live_leaf_count: AtomicUsize,
     bonneville_last_apply_ms: AtomicU64,
     bonneville_last_diff_entries: AtomicUsize,
     close_last_preverify_ms: AtomicU64,
@@ -727,6 +728,9 @@ fn commit_flat_locked(
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         metrics.bonneville_latest_seq.store(seq, Ordering::Relaxed);
         metrics
+            .bonneville_live_leaf_count
+            .store(flat.live_leaf_count(), Ordering::Relaxed);
+        metrics
             .bonneville_last_apply_ms
             .store(elapsed_ms, Ordering::Relaxed);
         metrics
@@ -823,6 +827,9 @@ fn commit_flat_locked(
     };
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     metrics.bonneville_latest_seq.store(seq, Ordering::Relaxed);
+    metrics
+        .bonneville_live_leaf_count
+        .store(flat.live_leaf_count(), Ordering::Relaxed);
     metrics
         .bonneville_last_apply_ms
         .store(elapsed_ms, Ordering::Relaxed);
@@ -1524,6 +1531,9 @@ impl LedgerManager {
                     .bonneville_latest_seq
                     .store(g.latest_seq(), Ordering::Relaxed);
                 store_metrics
+                    .bonneville_live_leaf_count
+                    .store(g.live_leaf_count(), Ordering::Relaxed);
+                store_metrics
                     .bonneville_validated_seq
                     .store(max_seq, Ordering::Release);
             }
@@ -1771,6 +1781,36 @@ impl LedgerManager {
         (self.durable_validated_seq, self.durable_validated_hash)
     }
 
+    /// Non-blocking variant of [`Self::state_snapshots_for_entries`] for the consensus event loop.
+    /// Uses `try_lock()` on `Mutex<FlatState>` so `publish_validated_tip()` itself does not block
+    /// behind background Bonneville compaction or off-loop ledger commits.
+    ///
+    /// Returns `None` when `flat_lock` is currently contended, allowing the caller to preserve
+    /// previously published snapshots and schedule a non-blocking retry on `on_tick`.
+    #[must_use]
+    #[allow(clippy::type_complexity)]
+    pub fn state_snapshots_for_entries_try(
+        &self,
+        entries: &[(u32, Hash256)],
+    ) -> Option<Vec<Option<(LedgerHeader, Arc<xrpl_bonneville::StateSnapshot>)>>> {
+        if entries.is_empty() {
+            return Some(Vec::new());
+        }
+        let Some(flat_lock) = self.flat.as_ref() else {
+            return Some(vec![None; entries.len()]);
+        };
+        let seqs: Vec<u32> = entries.iter().map(|&(seq, _)| seq).collect();
+        let snaps = match flat_lock.try_lock() {
+            Ok(guard) => guard.snapshots_at(&seqs),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                tracing::error!("Bonneville flat_lock poisoned during non-blocking snapshot try");
+                return Some(vec![None; entries.len()]);
+            }
+        };
+        Some(self.decode_snapshot_entries(entries, snaps))
+    }
+
     /// Captures immutable, lock-free Bonneville [`xrpl_bonneville::StateSnapshot`]s for
     /// multiple `(seq, hash)` entries in a single lock acquisition, sharing one
     /// [`ArenaSnapshot`] across all returned snapshots and decoding headers from RAM.
@@ -1792,6 +1832,14 @@ impl LedgerManager {
             };
             guard.snapshots_at(&seqs)
         };
+        self.decode_snapshot_entries(entries, snaps)
+    }
+
+    fn decode_snapshot_entries(
+        &self,
+        entries: &[(u32, Hash256)],
+        snaps: Vec<Option<Arc<xrpl_bonneville::StateSnapshot>>>,
+    ) -> Vec<Option<(LedgerHeader, Arc<xrpl_bonneville::StateSnapshot>)>> {
         entries
             .iter()
             .zip(snaps)
@@ -3213,6 +3261,9 @@ impl LedgerManager {
             false
         };
 
+        self.store_metrics
+            .bonneville_live_leaf_count
+            .store(flat.live_leaf_count(), Ordering::Relaxed);
         drop(flat);
 
         let installed = match outcome {
@@ -3802,13 +3853,14 @@ impl LedgerManager {
             .map_or(0, |parent| parent.drops.saturating_sub(header.drops))
     }
 
-    /// Returns the number of live state leaves in Bonneville `FlatState` (`0` if unavailable).
+    /// Returns the lock-free Bonneville live state leaf count cached in `StorageMetrics`
+    /// (`0` if unavailable). Never acquires `Mutex<FlatState>`, preventing telemetry ticks
+    /// from stalling behind background Bonneville compaction or off-loop disk commits.
     #[must_use]
     pub fn flat_live_leaf_count(&self) -> usize {
-        self.flat
-            .as_ref()
-            .and_then(|f| f.lock().ok())
-            .map_or(0, |g| g.live_leaf_count())
+        self.store_metrics
+            .bonneville_live_leaf_count
+            .load(Ordering::Relaxed)
     }
 
     /// Returns up to `limit` recent closed ledgers (newest first) with SHAMap leaf counts
@@ -4899,6 +4951,71 @@ mod h8_tests {
         assert!(mgr.get_tx_set_cached(&s1.id()).is_some());
         assert!(mgr.get_tx_set_cached(&s3.id()).is_some());
         assert!(mgr.get_tx_set_cached(&s4.id()).is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flat_live_leaf_count_and_try_snapshots_never_block_under_flat_lock_contention() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrpl-rs-flat-lock-nonblocking-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.start_fresh = true;
+        let mgr = LedgerManager::open_or_init(&cfg).unwrap();
+        let (lcl_seq, lcl_hash) = mgr.lcl();
+        let expected_leaves = mgr.flat_live_leaf_count();
+        assert!(
+            expected_leaves > 0,
+            "genesis flat state should have live leaves"
+        );
+
+        let flat_lock = mgr.flat_state().expect("bonneville flat state present");
+        let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let holder = std::thread::spawn(move || {
+            let _held = flat_lock.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+        });
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("holder thread should acquire flat_lock");
+
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<(usize, bool)>(1);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let leaves = mgr.flat_live_leaf_count();
+                let contended = mgr
+                    .state_snapshots_for_entries_try(&[(lcl_seq, lcl_hash)])
+                    .is_none();
+                let _ = done_tx.send((leaves, contended));
+            });
+            let (leaves, contended) = done_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("event-loop helpers must not block while flat_lock is held");
+            assert_eq!(leaves, expected_leaves);
+            assert!(
+                contended,
+                "try_lock snapshot capture must report contention (None) while flat_lock is held"
+            );
+            let _ = release_tx.send(());
+        });
+        holder.join().unwrap();
+
+        let snaps_after = mgr
+            .state_snapshots_for_entries_try(&[(lcl_seq, lcl_hash)])
+            .expect("try_lock snapshot capture must succeed once flat_lock is released");
+        assert_eq!(snaps_after.len(), 1);
+        assert!(
+            snaps_after[0].is_some(),
+            "snapshot must be present once flat_lock is released"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

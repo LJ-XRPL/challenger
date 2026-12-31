@@ -37,8 +37,8 @@ use crate::decider_plugin::DeciderPlugin;
 use crate::error::ValidatorError;
 pub use crate::handle::ValidatorHandle;
 use crate::handle::{
-    build_published_tip, CachedTelemetry, PublishedTip, QueuedCommand, ValidatedTxStreamItem,
-    WsBroadcastChannels,
+    build_published_tip, build_published_tip_with_prev, CachedTelemetry, PublishedTip,
+    QueuedCommand, ValidatedTxStreamItem, WsBroadcastChannels,
 };
 use crate::ledger_store::{
     ExecutedLedgerClose, LedgerManager, PersistedLedger, PreparedLedgerStore, StoreJobKind,
@@ -60,7 +60,7 @@ use crate::telemetry::{
 };
 use crate::tx_queue::TxQueue;
 use crate::validator_list::{fetch_periodically, ValidatorList};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Canonical sub-second operating-mode predicate matching `ConsensusParms::validate()`:
 /// returns `true` iff the minimum target block time (`min(idle, min_close) + min_consensus`)
@@ -828,6 +828,7 @@ impl ValidatorNode {
             last_broadcast_phase_str: "open",
             last_broadcast_server_state: "",
             validated_tip_tx,
+            tip_snapshot_retry_needed: AtomicBool::new(false),
             rpc_metrics,
             last_telemetry_publish: Instant::now()
                 .checked_sub(Duration::from_secs(10))
@@ -1111,6 +1112,7 @@ pub(crate) struct NodeRuntime {
     last_broadcast_phase_str: &'static str,
     last_broadcast_server_state: &'static str,
     validated_tip_tx: watch::Sender<Arc<PublishedTip>>,
+    tip_snapshot_retry_needed: AtomicBool,
     rpc_metrics: Arc<RpcRuntimeMetrics>,
     last_telemetry_publish: Instant,
     last_endpoints_gossip: Instant,
@@ -2327,6 +2329,12 @@ impl NodeRuntime {
     async fn on_tick(&mut self) {
         self.flush_store_queue();
         self.prune_tel_can_not_queue_dedup_at(Instant::now());
+        // If a prior validated tip publish contended on `flat_lock` during compaction/commit,
+        // retry non-blockingly on the next tick so RPC readers regain a fresh Bonneville snapshot
+        // (and compacted segments are not left pinned by carried-over snapshots).
+        if self.tip_snapshot_retry_needed.load(Ordering::Relaxed) {
+            self.publish_validated_tip();
+        }
         if self.ws_streams.server_status_tx.receiver_count() > 0 {
             let peer_count = self.overlay.peer_count().await;
             let val_seq = self.ledger_mgr.validated().0;
@@ -2604,19 +2612,22 @@ impl NodeRuntime {
         let (lcl_seq, lcl_hash) = self.ledger_mgr.lcl();
         let (durable_seq, durable_hash) = self.ledger_mgr.durable_validated();
         let has_flat = self.ledger_mgr.has_bonneville();
+        let retry_needed = self.tip_snapshot_retry_needed.load(Ordering::Relaxed);
 
         let prev = self.validated_tip_tx.borrow().clone();
+        let tip_metadata_unchanged = prev.validated_seq == validated_seq
+            && prev.validated_hash == validated_hash
+            && prev.lcl_seq == lcl_seq
+            && prev.lcl_hash == lcl_hash
+            && prev.durable_seq == durable_seq
+            && prev.durable_hash == durable_hash;
         let validated_unchanged = !force_refresh
+            && !retry_needed
             && prev.validated_seq == validated_seq
             && prev.validated_hash == validated_hash
             && (prev.validated_snapshot.is_some() || !has_flat);
 
-        if validated_unchanged
-            && prev.lcl_seq == lcl_seq
-            && prev.lcl_hash == lcl_hash
-            && prev.durable_seq == durable_seq
-            && prev.durable_hash == durable_hash
-        {
+        if validated_unchanged && tip_metadata_unchanged {
             return;
         }
 
@@ -2646,7 +2657,13 @@ impl NodeRuntime {
                 validated_txn_count: prev.validated_txn_count,
             })
         } else {
-            build_published_tip(&self.ledger_mgr)
+            let (tip, contended) = build_published_tip_with_prev(&self.ledger_mgr, Some(&prev));
+            self.tip_snapshot_retry_needed
+                .store(contended, Ordering::Relaxed);
+            if contended && tip_metadata_unchanged {
+                return;
+            }
+            tip
         };
         let _ = self.validated_tip_tx.send(next);
     }
@@ -6450,6 +6467,7 @@ mod tests {
             last_broadcast_phase_str: "open",
             last_broadcast_server_state: "",
             validated_tip_tx,
+            tip_snapshot_retry_needed: AtomicBool::new(false),
             rpc_metrics,
             recent_tx_cache: Arc::new(crate::rpc::history::RecentTxCache::default()),
             last_telemetry_publish: Instant::now()
