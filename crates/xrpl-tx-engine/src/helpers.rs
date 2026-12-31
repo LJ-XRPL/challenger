@@ -16,8 +16,8 @@ use crate::flags::{
     LSF_ACCEPTED, LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_GLOBAL_FREEZE,
     LSF_HIGH_AUTH, LSF_HIGH_DEEP_FREEZE, LSF_HIGH_FREEZE, LSF_HIGH_NO_RIPPLE, LSF_HIGH_RESERVE,
     LSF_LOW_AUTH, LSF_LOW_DEEP_FREEZE, LSF_LOW_FREEZE, LSF_LOW_NO_RIPPLE, LSF_LOW_RESERVE,
-    LSF_MPT_AUTHORIZED, LSF_MPT_CAN_TRADE, LSF_MPT_CAN_TRANSFER, LSF_MPT_LOCKED,
-    LSF_MPT_REQUIRE_AUTH, LSF_ONE_OWNER_COUNT, LSF_REQUIRE_DEST_TAG, LSF_SELL_NFTOKEN,
+    LSF_MPT_CAN_TRADE, LSF_MPT_CAN_TRANSFER, LSF_MPT_LOCKED, LSF_MPT_REQUIRE_AUTH,
+    LSF_ONE_OWNER_COUNT, LSF_REQUIRE_DEST_TAG, LSF_SELL_NFTOKEN,
 };
 use crate::keylet::Keylet;
 use crate::ter::TER;
@@ -1229,42 +1229,11 @@ pub fn account_holds_mpt(
     let Some(sle_mpt) = view.read(&Keylet::mptoken(&issuance_k.key, account))? else {
         return Ok(STAmount::mpt(0, false, *mpt_id)?);
     };
-    if freeze_handling == FreezeHandling::ZeroIfFrozen
-        && sle_mpt.is_flag(crate::flags::lsf_mptoken::LSF_MPT_LOCKED)
-    {
+    if freeze_handling == FreezeHandling::ZeroIfFrozen && is_mpt_frozen(view, account, mpt_id)? {
         return Ok(STAmount::mpt(0, false, *mpt_id)?);
     }
-    if freeze_handling == FreezeHandling::ZeroIfFrozen || zero_if_unauthorized {
-        let sle_issuance = view.read(&issuance_k)?;
-        if freeze_handling == FreezeHandling::ZeroIfFrozen
-            && sle_issuance
-                .as_ref()
-                .is_some_and(|sle| sle.is_flag(crate::flags::lsf_mptoken_issuance::LSF_MPT_LOCKED))
-        {
-            return Ok(STAmount::mpt(0, false, *mpt_id)?);
-        }
-        if zero_if_unauthorized {
-            let Some(sle_issuance) = sle_issuance else {
-                return Ok(STAmount::mpt(0, false, *mpt_id)?);
-            };
-            if sle_issuance.get_account(&sf::ISSUER) != Some(*account) {
-                let is_pseudo = (view.rules().enabled(&feature_ids::SINGLE_ASSET_VAULT)
-                    || view.rules().enabled(&feature_ids::MP_TOKENS_V2))
-                    && read_account(view, account)?.is_some_and(|sle| is_pseudo_account(&sle));
-                if !is_pseudo {
-                    let authorized_by_domain = match sle_issuance.get_h256(&sf::DOMAIN_ID) {
-                        Some(domain_id) => has_domain_credential(view, account, domain_id)?,
-                        None => false,
-                    };
-                    if !authorized_by_domain
-                        && sle_issuance.is_flag(LSF_MPT_REQUIRE_AUTH)
-                        && !sle_mpt.is_flag(LSF_MPT_AUTHORIZED)
-                    {
-                        return Ok(STAmount::mpt(0, false, *mpt_id)?);
-                    }
-                }
-            }
-        }
+    if zero_if_unauthorized && !is_mpt_authorized(view, account, mpt_id, false)?.is_tes_success() {
+        return Ok(STAmount::mpt(0, false, *mpt_id)?);
     }
     let bal = sle_mpt.get_u64(&sf::MPT_AMOUNT).unwrap_or(0);
     if view.rules().enabled(&feature_ids::MP_TOKENS_V2) {
@@ -2323,7 +2292,9 @@ mod tests {
     use super::*;
     use crate::amendments::Rules;
     use crate::fees::FeeSettings;
-    use crate::flags::{LSF_MPT_CAN_TRANSFER, LSF_MPT_LOCKED, LSF_MPT_REQUIRE_AUTH};
+    use crate::flags::{
+        LSF_MPT_AUTHORIZED, LSF_MPT_CAN_TRANSFER, LSF_MPT_LOCKED, LSF_MPT_REQUIRE_AUTH,
+    };
     use crate::view::{OpenView, Sandbox};
 
     #[test]

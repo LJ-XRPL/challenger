@@ -939,6 +939,7 @@ pub struct LedgerManager {
     tx_sets_order: VecDeque<(Hash256, usize)>,
     tx_sets_bytes: usize,
     tx_sets_max_bytes: usize,
+    pinned_tx_sets: HashSet<Hash256>,
     tx_set_node_cache: SHAMapNodeCache,
     validated_meta_path: Option<PathBuf>,
     store_metrics: Arc<StorageMetrics>,
@@ -1054,6 +1055,7 @@ impl LedgerManager {
                     tx_sets_order: VecDeque::new(),
                     tx_sets_bytes: 0,
                     tx_sets_max_bytes: MAX_TX_SET_CACHE_BYTES,
+                    pinned_tx_sets: HashSet::new(),
                     tx_set_node_cache: SHAMapNodeCache::new(SHAMapKind::TransactionNoMeta, 8_192),
                     validated_meta_path,
                     store_metrics: Arc::new(StorageMetrics::default()),
@@ -1202,6 +1204,7 @@ impl LedgerManager {
             tx_sets_order: VecDeque::new(),
             tx_sets_bytes: 0,
             tx_sets_max_bytes: MAX_TX_SET_CACHE_BYTES,
+            pinned_tx_sets: HashSet::new(),
             tx_set_node_cache: SHAMapNodeCache::new(SHAMapKind::TransactionNoMeta, 8_192),
             validated_meta_path,
             store_metrics,
@@ -1568,6 +1571,7 @@ impl LedgerManager {
             tx_sets_order: VecDeque::new(),
             tx_sets_bytes: 0,
             tx_sets_max_bytes: MAX_TX_SET_CACHE_BYTES,
+            pinned_tx_sets: HashSet::new(),
             tx_set_node_cache: SHAMapNodeCache::new(SHAMapKind::TransactionNoMeta, 8_192),
             validated_meta_path,
             store_metrics,
@@ -3399,6 +3403,21 @@ impl LedgerManager {
         SwitchLclResult::Switched
     }
 
+    /// Replaces the set of pinned `TxSet` hashes protected from FIFO eviction in `tx_sets_cache`.
+    pub fn set_pinned_tx_sets(&mut self, pins: impl IntoIterator<Item = Hash256>) {
+        self.pinned_tx_sets.clear();
+        self.pinned_tx_sets.extend(pins);
+    }
+
+    /// Pins a single `TxSet` hash so FIFO eviction in `tx_sets_cache` skips it.
+    /// Capped at 8 active-round pins so pinned sets cannot boundlessly overflow the cache.
+    pub fn pin_tx_set(&mut self, id: Hash256) {
+        if self.pinned_tx_sets.len() >= 8 && !self.pinned_tx_sets.contains(&id) {
+            self.pinned_tx_sets.clear();
+        }
+        self.pinned_tx_sets.insert(id);
+    }
+
     /// Caches a candidate `TxSet` for serving `TMGetLedger(LiTsCandidate)` and indexes its
     /// subtrees into the `O(1)` content-addressed node cache for local grafting.
     pub fn insert_tx_set(&mut self, tx_set: TxSet) {
@@ -3418,12 +3437,19 @@ impl LedgerManager {
             return;
         }
         self.tx_set_node_cache.index_map(tx_set.shamap());
-        while self.tx_sets_cache.len() >= MAX_TX_SET_CACHE
-            || self.tx_sets_bytes.saturating_add(approx_bytes) > self.tx_sets_max_bytes
+        let mut remaining_scans = self.tx_sets_order.len();
+        while (self.tx_sets_cache.len() >= MAX_TX_SET_CACHE
+            || self.tx_sets_bytes.saturating_add(approx_bytes) > self.tx_sets_max_bytes)
+            && remaining_scans > 0
         {
+            remaining_scans -= 1;
             let Some((evict_key, evict_bytes)) = self.tx_sets_order.pop_front() else {
                 break;
             };
+            if self.pinned_tx_sets.contains(&evict_key) {
+                self.tx_sets_order.push_back((evict_key, evict_bytes));
+                continue;
+            }
             if self.tx_sets_cache.remove(&evict_key).is_some() {
                 self.tx_sets_bytes = self.tx_sets_bytes.saturating_sub(evict_bytes);
             }
@@ -4816,6 +4842,63 @@ mod h8_tests {
         assert_eq!(mgr.tx_sets_cache.len(), 2);
         assert!(mgr.get_tx_set_cached(&s2.id()).is_some());
         assert!(mgr.get_tx_set_cached(&s3.id()).is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_tx_set_survives_fifo_eviction_and_all_pinned_terminates() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrpl-rs-txset-pin-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.start_fresh = true;
+        let mut mgr = LedgerManager::open_or_init(&cfg).unwrap();
+
+        let make_set = |tag: u8, payload_len: usize| {
+            let mut set = TxSet::new();
+            let key = Hash256(xrpl_crypto::sha512_half(&[tag]));
+            set.insert(key, vec![tag; payload_len]).unwrap();
+            set
+        };
+        let s1 = make_set(10, 1000);
+        let s2 = make_set(11, 1000);
+        let s3 = make_set(12, 1000);
+        let s4 = make_set(13, 1000);
+
+        let entry_bytes = tx_set_approx_bytes(&s1);
+        // Budget fits 2 entries.
+        mgr.tx_sets_max_bytes = entry_bytes * 2;
+
+        // Insert s1 (oldest) and s2, and pin s1.
+        mgr.insert_tx_set(s1.clone());
+        mgr.insert_tx_set(s2.clone());
+        mgr.pin_tx_set(s1.id());
+
+        // Inserting s3 must skip pinned s1 and evict unpinned s2 instead.
+        mgr.insert_tx_set(s3.clone());
+        assert!(
+            mgr.get_tx_set_cached(&s1.id()).is_some(),
+            "pinned TxSet s1 must survive FIFO eviction"
+        );
+        assert!(
+            mgr.get_tx_set_cached(&s2.id()).is_none(),
+            "unpinned TxSet s2 must be evicted instead of pinned s1"
+        );
+        assert!(mgr.get_tx_set_cached(&s3.id()).is_some());
+
+        // Pin both remaining entries (s1 and s3) via set_pinned_tx_sets, then insert s4:
+        // eviction loop must terminate cleanly without evicting either pinned set.
+        mgr.set_pinned_tx_sets([s1.id(), s3.id()]);
+        mgr.insert_tx_set(s4.clone());
+        assert!(mgr.get_tx_set_cached(&s1.id()).is_some());
+        assert!(mgr.get_tx_set_cached(&s3.id()).is_some());
+        assert!(mgr.get_tx_set_cached(&s4.id()).is_some());
 
         let _ = fs::remove_dir_all(&dir);
     }

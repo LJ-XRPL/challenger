@@ -442,9 +442,15 @@ fn require_auth_mpt(
             let err = match asset {
                 Issue::Xrp => TER::TesSuccess,
                 Issue::Iou { currency, issuer } => {
-                    require_auth_iou(view, &currency, &issuer, account, auth)?
+                    // IOU underlying vault assets use WeakAuth so non-RequireAuth IOUs do not
+                    // fail with TecNoLine when a share holder has no trust line (xrpld Legacy parity).
+                    require_auth_iou(view, &currency, &issuer, account, AuthType::WeakAuth)?
                 }
-                Issue::Mpt { mpt_id } => require_auth_mpt(view, &mpt_id, account, auth, depth + 1)?,
+                Issue::Mpt { mpt_id } => {
+                    // MPT underlying vault assets preserve `auth` (StrongAuth still requires an
+                    // underlying MPToken entry, matching xrpld's AuthType::Legacy behavior).
+                    require_auth_mpt(view, &mpt_id, account, auth, depth + 1)?
+                }
             };
             if !err.is_tes_success() {
                 return Ok(err);

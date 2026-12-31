@@ -1224,10 +1224,14 @@ fn account_delete_gates_obligations_non_obligation_cleanup_and_sweep() {
 
         // Bump OwnerCount by +5 for items 5..=9.
         xrpl_tx_engine::adjust_owner_count(&mut sb, &alice, 5).unwrap();
+        let mut setup_tx = STObject::new();
+        setup_tx
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet.as_u16())
+            .unwrap();
         sb.into_commit()
             .apply_to_open_view(
                 &mut view,
-                &STObject::new(),
+                &setup_tx,
                 Hash256([0x77; 32]),
                 TER::TesSuccess,
                 None,

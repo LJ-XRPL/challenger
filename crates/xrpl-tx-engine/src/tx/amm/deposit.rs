@@ -192,24 +192,26 @@ impl Transactor for AMMDeposit {
         // Check auth & freeze on deposited assets. With `featureAMMClawback` or
         // `fixCleanup3_3_0`, `AMMDeposit` is disallowed if either pool asset is
         // frozen or unauthorized, even for single-asset deposits (`AMMDeposit.cpp`).
+        let deposited_assets: Vec<Issue> = match sub_tx {
+            TF_LP_TOKEN | TF_TWO_ASSET | TF_TWO_ASSET_IF_EMPTY => vec![asset1, asset2],
+            _ => {
+                if let Some(amt) = ctx.tx.get_amount(&sf::AMOUNT) {
+                    vec![amt.issue()]
+                } else {
+                    vec![asset1, asset2]
+                }
+            }
+        };
         let assets_to_check: Vec<Issue> = if ctx.view.rules().enabled(&feature_ids::AMM_CLAWBACK)
             || ctx.view.rules().enabled(&feature_ids::FIX_CLEANUP3_3_0)
         {
             vec![asset1, asset2]
         } else {
-            match sub_tx {
-                TF_LP_TOKEN | TF_TWO_ASSET | TF_TWO_ASSET_IF_EMPTY => vec![asset1, asset2],
-                _ => {
-                    if let Some(amt) = ctx.tx.get_amount(&sf::AMOUNT) {
-                        vec![amt.issue()]
-                    } else {
-                        vec![asset1, asset2]
-                    }
-                }
-            }
+            deposited_assets.clone()
         };
         for iss in &assets_to_check {
-            match check_asset_auth_for_deposit(ctx.view, iss, &account, &amm_acct) {
+            let is_deposited = deposited_assets.contains(iss);
+            match check_asset_auth_for_deposit(ctx.view, iss, &account, &amm_acct, is_deposited) {
                 Ok(TER::TesSuccess) => {}
                 Ok(err) => return err,
                 Err(_) => return TER::TefInternal,

@@ -2070,6 +2070,176 @@ fn amm_mpt_create_deposit_withdraw_and_clawback() {
     assert!(read_account(&view, &amm_acct).unwrap().is_none());
 }
 
+/// Regressions for findings #3, #4, #5, #8a:
+/// - #8a: `AMMCreate::preclaim` rejects non-transferable MPT (`LSF_MPT_CAN_TRADE` without
+///   `LSF_MPT_CAN_TRANSFER`) with `TecNoAuth`.
+/// - #3 & #4: `AMMDeposit` single-asset XRP deposit by Bob (who has NO MPToken for `mpt_id`)
+///   succeeds under `AMM_CLAWBACK` + `FIX_CLEANUP3_3_0` (`WeakAuth` + `can_mpt_transfer` gated
+///   on `is_deposited`).
+/// - #5: `AMMWithdraw` of MPT by Bob (who has NO MPToken for `mpt_id`, non-RequireAuth) succeeds
+///   under `WeakAuth` and creates Bob's MPToken.
+#[test]
+fn amm_mpt_weak_auth_and_create_transfer_regressions() {
+    let (_gw_pk, _gw_sk, gw) = keypair(95);
+    let (alice_pk, alice_sk, alice) = keypair(96);
+    let (bob_pk, bob_sk, bob) = keypair(97);
+    let mut rules = amm_rules();
+    rules.enable(feature_ids::MP_TOKENS_V1);
+    rules.enable(feature_ids::MP_TOKENS_V2);
+    rules.enable(feature_ids::FIX_CLEANUP3_3_0);
+
+    let mut view = setup_ledger(
+        &[
+            (gw, 5000 * XRP, 1),
+            (alice, 5000 * XRP, 1),
+            (bob, 5000 * XRP, 1),
+        ],
+        rules,
+    );
+
+    // 1) Non-transferable MPT (`CAN_TRADE` only, no `CAN_TRANSFER`): AMMCreate must fail TecNoAuth.
+    let mut non_xfer_id = [0u8; 24];
+    non_xfer_id[0..4].copy_from_slice(&1u32.to_be_bytes());
+    non_xfer_id[4..24].copy_from_slice(&gw.0);
+    let non_xfer_iss_k = Keylet::mptoken_issuance(&non_xfer_id);
+    let mut non_xfer_iss = STObject::new();
+    non_xfer_iss
+        .set_u16(
+            sf::LEDGER_ENTRY_TYPE,
+            LedgerEntryType::MPTokenIssuance.as_u16(),
+        )
+        .unwrap();
+    non_xfer_iss.set_account(sf::ISSUER, gw).unwrap();
+    non_xfer_iss.set_u32(sf::SEQUENCE, 1).unwrap();
+    non_xfer_iss.set_u32(sf::FLAGS, LSF_MPT_CAN_TRADE).unwrap();
+    non_xfer_iss
+        .set_u64(sf::OUTSTANDING_AMOUNT, 100_000)
+        .unwrap();
+    view.raw_insert(non_xfer_iss_k.key, &non_xfer_iss).unwrap();
+
+    let mut alice_nx = STObject::new();
+    alice_nx
+        .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::MPToken.as_u16())
+        .unwrap();
+    alice_nx.set_account(sf::ACCOUNT, alice).unwrap();
+    alice_nx
+        .set_h192(sf::MPTOKEN_ISSUANCE_ID, Hash192(non_xfer_id))
+        .unwrap();
+    alice_nx.set_u64(sf::MPT_AMOUNT, 100_000).unwrap();
+    view.raw_insert(Keylet::mptoken(&non_xfer_iss_k.key, &alice).key, &alice_nx)
+        .unwrap();
+
+    let inc = view.fees().reserve_increment_drops;
+    let mut bad_create = base_tx(
+        TransactionType::AMMCreate,
+        alice,
+        next_seq(&view, &alice),
+        inc,
+    );
+    bad_create
+        .set_amount(sf::AMOUNT, STAmount::xrp(100 * XRP).unwrap())
+        .unwrap();
+    bad_create
+        .set_amount(
+            sf::AMOUNT2,
+            STAmount::mpt(100_000, false, non_xfer_id).unwrap(),
+        )
+        .unwrap();
+    bad_create.set_u16(sf::TRADING_FEE, 200).unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(bad_create, &alice_pk, &alice_sk)).ter,
+        TER::TecNoAuth,
+        "AMMCreate with non-transferable MPT must fail preclaim with TecNoAuth"
+    );
+
+    // 2) Transferable, tradeable, non-RequireAuth MPT: Alice creates XRP/MPT AMM.
+    let mut mpt_id = [0u8; 24];
+    mpt_id[0..4].copy_from_slice(&2u32.to_be_bytes());
+    mpt_id[4..24].copy_from_slice(&gw.0);
+    let iss_k = Keylet::mptoken_issuance(&mpt_id);
+    let mut iss_sle = STObject::new();
+    iss_sle
+        .set_u16(
+            sf::LEDGER_ENTRY_TYPE,
+            LedgerEntryType::MPTokenIssuance.as_u16(),
+        )
+        .unwrap();
+    iss_sle.set_account(sf::ISSUER, gw).unwrap();
+    iss_sle.set_u32(sf::SEQUENCE, 2).unwrap();
+    iss_sle
+        .set_u32(sf::FLAGS, LSF_MPT_CAN_TRADE | LSF_MPT_CAN_TRANSFER)
+        .unwrap();
+    iss_sle.set_u64(sf::OUTSTANDING_AMOUNT, 500_000).unwrap();
+    view.raw_insert(iss_k.key, &iss_sle).unwrap();
+
+    let mut alice_tok = STObject::new();
+    alice_tok
+        .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::MPToken.as_u16())
+        .unwrap();
+    alice_tok.set_account(sf::ACCOUNT, alice).unwrap();
+    alice_tok
+        .set_h192(sf::MPTOKEN_ISSUANCE_ID, Hash192(mpt_id))
+        .unwrap();
+    alice_tok.set_u64(sf::MPT_AMOUNT, 500_000).unwrap();
+    view.raw_insert(Keylet::mptoken(&iss_k.key, &alice).key, &alice_tok)
+        .unwrap();
+
+    let mpt_issue = Issue::Mpt { mpt_id };
+    let mut create = base_tx(
+        TransactionType::AMMCreate,
+        alice,
+        next_seq(&view, &alice),
+        inc,
+    );
+    create
+        .set_amount(sf::AMOUNT, STAmount::xrp(100 * XRP).unwrap())
+        .unwrap();
+    create
+        .set_amount(sf::AMOUNT2, STAmount::mpt(100_000, false, mpt_id).unwrap())
+        .unwrap();
+    create.set_u16(sf::TRADING_FEE, 200).unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(create, &alice_pk, &alice_sk)).ter,
+        TER::TesSuccess
+    );
+
+    // 3) Bob has NO MPToken for `mpt_id`. Single-asset XRP deposit must succeed (`WeakAuth` +
+    //    `can_mpt_transfer` gated on `is_deposited`).
+    let mut dep = base_tx(TransactionType::AMMDeposit, bob, next_seq(&view, &bob), 10);
+    dep.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_SINGLE_ASSET)
+        .unwrap();
+    dep.set_issue(sf::ASSET, Issue::Xrp).unwrap();
+    dep.set_issue(sf::ASSET2, mpt_issue).unwrap();
+    dep.set_amount(sf::AMOUNT, STAmount::xrp(50 * XRP).unwrap())
+        .unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(dep, &bob_pk, &bob_sk)).ter,
+        TER::TesSuccess,
+        "single-asset XRP deposit into XRP/MPT AMM must succeed without depositor MPToken"
+    );
+
+    // 4) Bob (still with NO MPToken for `mpt_id`) withdraws 10_000 MPT -> must succeed under
+    //    `WeakAuth` and create Bob's MPToken!
+    let mut w = base_tx(TransactionType::AMMWithdraw, bob, next_seq(&view, &bob), 10);
+    w.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_SINGLE_ASSET)
+        .unwrap();
+    w.set_issue(sf::ASSET, Issue::Xrp).unwrap();
+    w.set_issue(sf::ASSET2, mpt_issue).unwrap();
+    w.set_amount(sf::AMOUNT, STAmount::mpt(10_000, false, mpt_id).unwrap())
+        .unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(w, &bob_pk, &bob_sk)).ter,
+        TER::TesSuccess,
+        "AMMWithdraw of non-RequireAuth MPT must succeed without pre-existing MPToken"
+    );
+    assert!(
+        view.read(&Keylet::mptoken(&iss_k.key, &bob))
+            .unwrap()
+            .is_some(),
+        "Bob's MPToken should be created by AMMWithdraw"
+    );
+}
+
 #[test]
 fn amm_withdraw_over_512_trustlines_returns_tec_incomplete_and_persists_cleanup() {
     let (gw_pk, gw_sk, gw) = keypair(100);

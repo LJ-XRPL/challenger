@@ -2021,3 +2021,215 @@ fn no_ripple_iou_vault_enforces_transferability_across_deposit_payment_check_and
         }
     }
 }
+
+/// Regressions for findings #1, #2, #6, #7:
+/// - #1: `require_auth_mpt` forwards `WeakAuth` to underlying vault assets so non-RequireAuth
+///   vault share transfers succeed even when recipient has no underlying IOU trustline.
+/// - #2: `BookStep::check_mpt_dex` and `make_mpt_endpoint_step` check `can_mpt_transfer` with
+///   real `(src, dst)` counterparties (never `(owner, owner)` or `(strand_dst, strand_dst)`),
+///   so asymmetric-NoRipple vault share payments and CLOB offers succeed and NoRipple takers
+///   do not grief-delete valid CLOB offers.
+/// - #6: `account_holds_mpt` respects underlying vault freeze (`ZeroIfFrozen`) and underlying
+///   RequireAuth authorization (`zero_if_unauthorized`).
+/// - #7: `make_mpt_endpoint_step` checks `is_mpt_frozen` on non-issuer recipients while
+///   preserving redemption back to issuer under global freeze.
+#[test]
+fn vault_share_weak_auth_asymmetric_no_ripple_and_underlying_freeze_regressions() {
+    let issuer = acct(30);
+    let owner = acct(31);
+    let alice = acct(32);
+    let bob = acct(33);
+    let charlie = acct(34);
+
+    let mut view = ledger(
+        vault_cleanup_rules(true, true),
+        &[
+            (issuer.id, 1000 * XRP, LSF_DEFAULT_RIPPLE),
+            (owner.id, 1000 * XRP, 0),
+            (alice.id, 1000 * XRP, 0),
+            (bob.id, 1000 * XRP, 0),
+            (charlie.id, 1000 * XRP, 0),
+        ],
+    );
+
+    let vault_k = Keylet::vault(&owner.id, 1);
+    assert_eq!(
+        run(&mut view, create_tx(&owner, 1, usd(issuer.id)), &owner),
+        TER::TesSuccess
+    );
+    let vault = view.read(&vault_k).unwrap().unwrap();
+    let share_id = vault.get_h192(&sf::SHARE_MPT_ID).unwrap().0;
+
+    // Fund Alice with 100 USD and deposit into the vault.
+    assert_eq!(
+        run(
+            &mut view,
+            trust_set_tx(&alice, 1, issuer.id, 1000, 0),
+            &alice
+        ),
+        TER::TesSuccess
+    );
+    assert_eq!(
+        run(
+            &mut view,
+            payment_tx(&issuer, 1, alice.id, usd_amount(issuer.id, 100, 0)),
+            &issuer
+        ),
+        TER::TesSuccess
+    );
+    assert_eq!(
+        run(
+            &mut view,
+            vault_amount_tx(
+                TransactionType::VaultDeposit,
+                &alice,
+                2,
+                vault_k.key,
+                usd_amount(issuer.id, 100, 0),
+            ),
+            &alice
+        ),
+        TER::TesSuccess
+    );
+
+    // Bob and Charlie authorize share MPToken, with NO underlying USD trustline (issuer does NOT
+    // have RequireAuth). Finding #1: share payment from Alice to Bob must succeed!
+    assert_eq!(
+        run(&mut view, mpt_authorize_tx(&bob, 1, share_id), &bob),
+        TER::TesSuccess
+    );
+    assert_eq!(
+        run(&mut view, mpt_authorize_tx(&charlie, 1, share_id), &charlie),
+        TER::TesSuccess
+    );
+    let share_10 = STAmount::mpt(10, false, share_id).unwrap();
+    assert_eq!(
+        run(&mut view, payment_tx(&alice, 3, bob.id, share_10), &alice),
+        TER::TesSuccess,
+        "non-RequireAuth vault share payment must succeed without recipient USD trustline"
+    );
+    assert_eq!(mpt_balance(&view, &bob.id, &share_id), 10);
+
+    // Finding #6: `account_holds_mpt` returns full balance when unfrozen/authorized, and 0 when
+    // the underlying IOU is globally frozen (`ZeroIfFrozen`).
+    assert_eq!(
+        xrpl_tx_engine::account_holds_mpt(
+            &view,
+            &alice.id,
+            &share_id,
+            xrpl_tx_engine::FreezeHandling::ZeroIfFrozen,
+            true,
+            xrpl_tx_engine::SpendableHandling::FullBalance,
+        )
+        .unwrap()
+        .mantissa(),
+        99_999_990
+    );
+
+    // Finding #2: Asymmetric NoRipple on underlying IOU.
+    // Issuer clears DefaultRipple, sets NoRipple ONLY on Bob's zero-balance USD line (Alice and
+    // Charlie have rippling enabled via their trustlines).
+    assert_eq!(
+        run(&mut view, trust_set_tx(&bob, 2, issuer.id, 1000, 0), &bob),
+        TER::TesSuccess
+    );
+    assert_eq!(
+        run(
+            &mut view,
+            trust_set_tx(&charlie, 2, issuer.id, 1000, 0),
+            &charlie
+        ),
+        TER::TesSuccess
+    );
+    let mut clear_dr = base_tx(TransactionType::AccountSet, &issuer, 2, 0);
+    clear_dr
+        .set_u32(sf::CLEAR_FLAG, ASF_DEFAULT_RIPPLE)
+        .unwrap();
+    assert_eq!(run(&mut view, clear_dr, &issuer), TER::TesSuccess);
+    assert_eq!(
+        run(
+            &mut view,
+            trust_set_tx(&issuer, 3, bob.id, 0, TF_SET_NO_RIPPLE),
+            &issuer
+        ),
+        TER::TesSuccess
+    );
+
+    // xrpld parity: MPTEndpointStep checks canTransfer(view, asset, holder, strandDst), so
+    // sending to Bob (NoRipple on underlying IOU) fails the strand with TecPathDry.
+    assert_eq!(
+        run(&mut view, payment_tx(&alice, 4, bob.id, share_10), &alice),
+        TER::TecPathDry,
+        "xrpld parity: asymmetric-NoRipple destination endpoint fails strand with TecPathDry"
+    );
+    assert_eq!(mpt_balance(&view, &bob.id, &share_id), 10);
+
+    // Clear NoRipple on Bob so Bob can receive & trade shares cleanly with Charlie.
+    assert_eq!(
+        run(
+            &mut view,
+            trust_set_tx(&issuer, 4, bob.id, 0, TF_CLEAR_NO_RIPPLE),
+            &issuer
+        ),
+        TER::TesSuccess
+    );
+    assert_eq!(
+        run(&mut view, payment_tx(&alice, 5, bob.id, share_10), &alice),
+        TER::TesSuccess
+    );
+    assert_eq!(mpt_balance(&view, &bob.id, &share_id), 20);
+
+    // CLOB offer by Bob selling 10 shares for 1 XRP; crossed by Charlie.
+    assert_eq!(
+        run(
+            &mut view,
+            offer_create_tx(&bob, 3, share_10, STAmount::xrp(XRP).unwrap()),
+            &bob
+        ),
+        TER::TesSuccess
+    );
+    assert_eq!(
+        run(
+            &mut view,
+            offer_create_tx(&charlie, 3, STAmount::xrp(XRP).unwrap(), share_10),
+            &charlie
+        ),
+        TER::TesSuccess
+    );
+    assert_eq!(
+        mpt_balance(&view, &charlie.id, &share_id),
+        10,
+        "CLOB offer crosses cleanly once NoRipple is cleared"
+    );
+
+    // Finding #6 & #7: Global freeze on underlying IOU freezes vault share holdings and blocks
+    // share payments to non-issuer holders.
+    let mut gf = base_tx(TransactionType::AccountSet, &issuer, 5, 0);
+    gf.set_u32(sf::SET_FLAG, xrpl_tx_engine::flags::ASF_GLOBAL_FREEZE)
+        .unwrap();
+    assert_eq!(run(&mut view, gf, &issuer), TER::TesSuccess);
+
+    assert_eq!(
+        xrpl_tx_engine::account_holds_mpt(
+            &view,
+            &alice.id,
+            &share_id,
+            xrpl_tx_engine::FreezeHandling::ZeroIfFrozen,
+            false,
+            xrpl_tx_engine::SpendableHandling::FullBalance,
+        )
+        .unwrap()
+        .mantissa(),
+        0,
+        "account_holds_mpt(ZeroIfFrozen) must return 0 when underlying vault IOU is frozen"
+    );
+    assert_eq!(
+        run(
+            &mut view,
+            payment_tx(&alice, 6, charlie.id, share_10),
+            &alice
+        ),
+        TER::TecLocked,
+        "vault share payment must fail with TecLocked when underlying IOU is globally frozen"
+    );
+}

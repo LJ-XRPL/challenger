@@ -1753,6 +1753,7 @@ impl InvariantCheck for ValidMPTTransfer {
                 && !waives_can_transfer
                 && !sender_accts.is_empty()
                 && !receiver_accts.is_empty()
+                && (sender_accts.len() == 1 || receiver_accts.len() == 1)
                 && rules.enabled(&feature_ids::FIX_CLEANUP3_2_0)
                 && sle_iss.contains(&sf::REFERENCE_HOLDING)
             {
@@ -4302,5 +4303,46 @@ mod tests {
         view.raw_replace(bob_line_k, &make_line(bob, false))
             .unwrap();
         assert!(inv.finalize(&pay_tx, TER::TesSuccess, 0, &view));
+
+        // Finding #8c: Multi-hop / multi-offer DEX with 2 senders x 2 receivers where real edges
+        // (alice[NoRipple] -> bob[Ripple], carol[Ripple] -> dave[NoRipple]) are valid, while the
+        // non-existent cross-edge (alice[NoRipple] -> dave[NoRipple]) would fail can_transfer.
+        let carol = AccountId([5u8; 20]);
+        let dave = AccountId([6u8; 20]);
+        for id in [carol, dave] {
+            view.raw_insert(
+                Keylet::account(&id).key,
+                &create_account_root(id, 100_000_000, 1).unwrap(),
+            )
+            .unwrap();
+        }
+        view.raw_insert(
+            Keylet::ripple_state(&carol, &iou_issuer, &currency).key,
+            &make_line(carol, false),
+        )
+        .unwrap();
+        view.raw_insert(
+            Keylet::ripple_state(&dave, &iou_issuer, &currency).key,
+            &make_line(dave, true),
+        )
+        .unwrap();
+        let carol_mpt_k = Keylet::mptoken(&iss_k.key, &carol).key;
+        let dave_mpt_k = Keylet::mptoken(&iss_k.key, &dave).key;
+        let carol_before = make_mpt(carol, 100);
+        let carol_after = make_mpt(carol, 60);
+        let dave_before = make_mpt(dave, 0);
+        let dave_after = make_mpt(dave, 40);
+        view.raw_insert(carol_mpt_k, &carol_after).unwrap();
+        view.raw_insert(dave_mpt_k, &dave_after).unwrap();
+
+        let mut multi_inv = ValidMPTTransfer::default();
+        multi_inv.visit_entry_keyed(alice_mpt_k, false, Some(&alice_before), Some(&alice_after));
+        multi_inv.visit_entry_keyed(bob_mpt_k, false, Some(&bob_before), Some(&bob_after));
+        multi_inv.visit_entry_keyed(carol_mpt_k, false, Some(&carol_before), Some(&carol_after));
+        multi_inv.visit_entry_keyed(dave_mpt_k, false, Some(&dave_before), Some(&dave_after));
+        assert!(
+            multi_inv.finalize(&pay_tx, TER::TesSuccess, 0, &view),
+            "2x2 multi-hop transfer must not false-positive on non-existent cross-edges"
+        );
     }
 }

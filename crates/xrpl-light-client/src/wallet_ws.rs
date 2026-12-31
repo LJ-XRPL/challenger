@@ -18,7 +18,7 @@
 //!   cache, periodic WS Ping + 90s idle timeout + 10s send timeout + 20s RPC timeout.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -264,6 +264,7 @@ impl WalletRateLimiter {
     }
 
     pub(crate) fn check(&self, ip: IpAddr, command: &str, now: Instant) -> bool {
+        let ip = normalize_client_ip(ip);
         let mut guard = self.clients.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.contains_key(&ip) && guard.len() >= self.max_ips {
             // First evict idle entries past TTL.
@@ -285,8 +286,66 @@ impl WalletRateLimiter {
     }
 }
 
-/// Infallible extractor for the peer's IP address (falls back to loopback in unit tests
-/// that invoke the router directly without `ConnectInfo`).
+/// Returns `true` when the peer socket address is loopback (`127.0.0.1`, `::1`, or
+/// IPv4-mapped loopback `::ffff:127.0.0.1`).
+fn is_loopback_peer(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.is_loopback()
+            } else {
+                v6.is_loopback()
+            }
+        }
+    }
+}
+
+/// Normalizes a client IP for rate-limit bucketing:
+/// - Unwraps IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to IPv4.
+/// - Masks non-loopback IPv6 addresses to their `/64` prefix so direct IPv6 clients
+///   cannot rotate interface IDs within a `/64` to bypass per-IP rate limits.
+fn normalize_client_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                IpAddr::V4(v4)
+            } else if v6.is_loopback() {
+                IpAddr::V6(v6)
+            } else {
+                let s = v6.segments();
+                IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        }
+    }
+}
+
+/// Extracts the normalized client IP for rate limiting.
+///
+/// Trusts the rightmost non-loopback `X-Forwarded-For` entry ONLY when the peer socket is
+/// loopback (`127.0.0.1` / `::1`); `CF-Connecting-IP` is intentionally ignored without opt-in
+/// so clients behind non-Cloudflare loopback proxies (Caddy/nginx) cannot spoof it.
+fn extract_client_ip(headers: &HeaderMap, peer_ip: IpAddr) -> IpAddr {
+    if is_loopback_peer(peer_ip) {
+        for hdr_val in headers.get_all("x-forwarded-for").iter().rev() {
+            let Ok(raw) = hdr_val.to_str() else {
+                continue;
+            };
+            for part in raw.rsplit(',') {
+                if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                    if !is_loopback_peer(ip) {
+                        return normalize_client_ip(ip);
+                    }
+                }
+            }
+        }
+    }
+    normalize_client_ip(peer_ip)
+}
+
+/// Infallible extractor for the peer's normalized IP address (falls back to loopback in
+/// unit tests that invoke the router directly without `ConnectInfo`).
 struct ClientIp(IpAddr);
 
 #[axum::async_trait]
@@ -297,12 +356,12 @@ where
     type Rejection = std::convert::Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let ip = parts
+        let peer_ip = parts
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|ci| ci.0.ip())
             .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
-        Ok(Self(ip))
+        Ok(Self(extract_client_ip(&parts.headers, peer_ip)))
     }
 }
 
@@ -2202,5 +2261,75 @@ mod tests {
             assert!(limiter.tracked_ip_count() <= 4);
         }
         assert_eq!(limiter.tracked_ip_count(), 4);
+    }
+
+    #[test]
+    fn client_ip_trusts_forwarded_headers_only_from_loopback_and_buckets_ipv6_by_64() {
+        let loopback_v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let loopback_v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let public_peer: IpAddr = "203.0.113.50".parse().unwrap();
+
+        // 1. CF-Connecting-IP is ignored without explicit opt-in (even from loopback proxies).
+        let mut cf_headers = HeaderMap::new();
+        cf_headers.insert("cf-connecting-ip", "198.51.100.7".parse().unwrap());
+        assert_eq!(
+            extract_client_ip(&cf_headers, loopback_v4),
+            loopback_v4,
+            "CF-Connecting-IP must not be trusted without explicit opt-in"
+        );
+        assert_eq!(
+            extract_client_ip(&cf_headers, loopback_v6),
+            loopback_v6,
+            "CF-Connecting-IP must not be trusted without explicit opt-in"
+        );
+        assert_eq!(
+            extract_client_ip(&cf_headers, public_peer),
+            public_peer,
+            "CF-Connecting-IP must be ignored for non-loopback peers"
+        );
+
+        // 2. X-Forwarded-For uses rightmost non-loopback entry from loopback, ignored otherwise.
+        let mut xff_headers = HeaderMap::new();
+        xff_headers.insert(
+            "x-forwarded-for",
+            "1.2.3.4, 198.51.100.99, 127.0.0.1".parse().unwrap(),
+        );
+        assert_eq!(
+            extract_client_ip(&xff_headers, loopback_v4),
+            "198.51.100.99".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            extract_client_ip(&xff_headers, public_peer),
+            public_peer,
+            "X-Forwarded-For must be ignored for non-loopback peers"
+        );
+
+        // 3. Two IPv6 addresses in the same /64 share one rate-limit bucket.
+        let v6_a: IpAddr = "2001:db8:abcd:1234::1".parse().unwrap();
+        let v6_b: IpAddr = "2001:db8:abcd:1234:dead:beef:cafe:9999".parse().unwrap();
+        let v6_other: IpAddr = "2001:db8:abcd:5678::1".parse().unwrap();
+        let expected_bucket: IpAddr = "2001:db8:abcd:1234::".parse().unwrap();
+
+        assert_eq!(extract_client_ip(&HeaderMap::new(), v6_a), expected_bucket);
+        assert_eq!(extract_client_ip(&HeaderMap::new(), v6_b), expected_bucket);
+        assert_ne!(
+            extract_client_ip(&HeaderMap::new(), v6_other),
+            expected_bucket
+        );
+
+        // Exhaust expensive tx_set bucket (cost 5, capacity 10 => 2 calls) using v6_a and v6_b:
+        // the 3rd call from v6_b must be rate-limited because both share one /64 bucket.
+        let limiter = WalletRateLimiter::new(16);
+        let t0 = Instant::now();
+        assert!(limiter.check(v6_a, "tx_set", t0));
+        assert!(limiter.check(v6_b, "tx_set", t0));
+        assert!(
+            !limiter.check(v6_b, "tx_set", t0),
+            "second IPv6 address in same /64 must share the same rate-limit bucket"
+        );
+        assert_eq!(limiter.tracked_ip_count(), 1);
+        // A different /64 gets its own bucket.
+        assert!(limiter.check(v6_other, "tx_set", t0));
+        assert_eq!(limiter.tracked_ip_count(), 2);
     }
 }

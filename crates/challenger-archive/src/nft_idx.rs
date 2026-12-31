@@ -201,12 +201,15 @@ pub fn extract_nft_index_from_pack(
         .checked_sub(dir_bytes)
         .ok_or_else(|| "CHALPACK directory out of bounds".to_string())?;
 
-    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut spans: Vec<(u32, usize, usize)> = Vec::new();
     for (idx, slot) in footer.slots.iter().enumerate() {
         if slot.len == 0 {
             continue;
         }
-        let seq = footer.base_seq.saturating_add(idx as u32);
+        let seq = footer
+            .base_seq
+            .checked_add(idx as u32)
+            .ok_or_else(|| "CHALPACK slot sequence overflow".to_string())?;
         if seq < XLS20_ACTIVATION_LEDGER {
             continue;
         }
@@ -218,12 +221,12 @@ pub fn extract_nft_index_from_pack(
         if end > dir_start {
             return Err("CHALPACK slot range out of bounds".into());
         }
-        spans.push((start, end));
+        spans.push((seq, start, end));
     }
 
-    spans.sort_unstable_by_key(|&(start, _)| start);
+    spans.sort_unstable_by_key(|&(_, start, _)| start);
     for w in spans.windows(2) {
-        if w[1].0 < w[0].1 {
+        if w[1].1 < w[0].2 {
             return Err("CHALPACK overlapping slot ranges".into());
         }
     }
@@ -237,7 +240,7 @@ pub fn extract_nft_index_from_pack(
     type LedgerNftBatch = Vec<(u32, BTreeSet<[u8; 32]>)>;
     let per_ledger: Result<LedgerNftBatch, String> = spans
         .par_iter()
-        .map(|&(start, end)| {
+        .map(|&(expected_seq, start, end)| {
             let comp = &pack_bytes[start..end];
             let raw = if version == PACK_VERSION_GZIP {
                 let dec = flate2::read::GzDecoder::new(comp);
@@ -254,8 +257,11 @@ pub fn extract_nft_index_from_pack(
                 read_bounded_slot(dec, &total_decompressed)?
             };
             let bl = decode_binary_ledger(&raw)?;
-            if bl.seq < XLS20_ACTIVATION_LEDGER {
-                return Ok((bl.seq, BTreeSet::new()));
+            if bl.seq != expected_seq {
+                return Err(format!(
+                    "CHALPACK slot sequence mismatch: directory expected ledger {expected_seq}, payload contains ledger {}",
+                    bl.seq
+                ));
             }
             let mut seen = BTreeSet::new();
             for (tx_idx, (tx_b, meta_b)) in bl.txs.iter().enumerate() {
@@ -809,6 +815,38 @@ mod tests {
         assert_eq!(
             idx.get(id.as_bytes()).unwrap().iter().collect::<Vec<_>>(),
             vec![75_443_458]
+        );
+    }
+
+    #[test]
+    fn extract_nft_index_from_pack_rejects_slot_sequence_mismatch() {
+        let id = nft_id(0xCD);
+        let mut tx = STObject::new();
+        tx.insert(sf::NFTOKEN_ID, STValue::Hash256(id)).unwrap();
+        let tx_bytes = serialize(&tx).unwrap();
+        let meta_bytes = serialize(&STObject::new()).unwrap();
+
+        // Directory slot is for ledger 75_443_458, but payload claims ledger 75_443_459.
+        let spoofed_bl = BinaryLedger {
+            seq: 75_443_459,
+            header: vec![0u8; 118],
+            txs: vec![(tx_bytes, meta_bytes)],
+        };
+        let pack = encode_pack(
+            75_443_000,
+            1000,
+            &[PackEntry {
+                seq: 75_443_458,
+                json_bytes: encode_binary_ledger(&spoofed_bl),
+            }],
+            1,
+        )
+        .unwrap();
+
+        let err = extract_nft_index_from_pack(&pack, None).unwrap_err();
+        assert!(
+            err.contains("75443458") && err.contains("75443459"),
+            "expected slot sequence mismatch error naming expected and payload seqs, got: {err}"
         );
     }
 }

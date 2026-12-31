@@ -315,6 +315,23 @@ const MAX_BULK_OVERLAY_QUEUE_BYTES: usize = 28 * 1024 * 1024;
 const SUBSECOND_MAX_BULK_OVERLAY_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum consecutive bulk overlay events processed before re-checking higher-priority lanes.
 const MAX_BULK_OVERLAY_BURST: usize = 16;
+/// Maximum number of already-signature-verified transactions buffered in
+/// `verified_tx_requeue` across elapsed-time admission slice yields.
+const MAX_VERIFIED_TX_REQUEUE: usize = 1024;
+/// Maximum aggregate raw transaction bytes buffered in `verified_tx_requeue`.
+const MAX_VERIFIED_TX_REQUEUE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Already-signature-verified inbound transaction yielded when an admission slice
+/// hits its elapsed-time budget. Stored strictly in-memory on `NodeRuntime` (never
+/// serialized to or trusted from the wire) so subsequent ticks admit it with
+/// `ApplyFlags::PREVERIFIED_SIG` without re-verifying signatures.
+pub(crate) struct VerifiedRequeuedTx {
+    pub(crate) peer_id: PeerId,
+    pub(crate) tx_id: Hash256,
+    pub(crate) tx_msg: TMTransaction,
+    pub(crate) tx_obj: xrpl_codec::STObject,
+    pub(crate) rules_fingerprint: Option<u64>,
+}
 /// Maximum transactions admitted to the open/deferred transaction pool per round.
 pub(crate) const MAX_OPEN_TXS: usize = 1024;
 /// Expanded open/deferred transaction pool cap in sub-second high-TPS mode.
@@ -794,6 +811,8 @@ impl ValidatorNode {
                 ledger_data_q_bytes,
             ),
             bulk_overlay_queue: BoundedEventQueue::new(MAX_BULK_OVERLAY_QUEUE, bulk_q_bytes),
+            verified_tx_requeue: VecDeque::new(),
+            verified_tx_requeue_bytes: 0,
             pending_submit_batches: VecDeque::new(),
             get_ledger_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_GET_LEDGER_READS)),
             cmd_rx,
@@ -1075,6 +1094,8 @@ pub(crate) struct NodeRuntime {
     consensus_overlay_queue: BoundedEventQueue,
     ledger_data_overlay_queue: BoundedEventQueue,
     bulk_overlay_queue: BoundedEventQueue,
+    pub(crate) verified_tx_requeue: VecDeque<VerifiedRequeuedTx>,
+    pub(crate) verified_tx_requeue_bytes: usize,
     pub(crate) pending_submit_batches: VecDeque<PendingSubmitBatch>,
     get_ledger_semaphore: Arc<Semaphore>,
     cmd_rx: mpsc::Receiver<QueuedCommand>,
@@ -1948,6 +1969,14 @@ impl NodeRuntime {
                 }
             }
             if bulk_burst < MAX_BULK_OVERLAY_BURST {
+                if self.bootstrap.is_none() && !self.verified_tx_requeue.is_empty() {
+                    bulk_burst += 1;
+                    let started = Instant::now();
+                    let budget = self.tx_batch_admit_budget();
+                    let _ = self.drain_verified_tx_requeue_with_budget(budget).await;
+                    self.record_handler_elapsed("overlay_bulk_verified_requeue", started);
+                    continue;
+                }
                 if let Some(ev) = self.bulk_overlay_queue.pop_front() {
                     bulk_burst += 1;
                     let started = Instant::now();
@@ -2158,10 +2187,40 @@ impl NodeRuntime {
         }
     }
 
+    fn push_verified_tx_requeue(
+        &mut self,
+        peer_id: PeerId,
+        tx_id: Hash256,
+        tx_msg: TMTransaction,
+        tx_obj: xrpl_codec::STObject,
+        flags: ApplyFlags,
+    ) {
+        let raw_len = tx_msg.raw_transaction.len();
+        if self.verified_tx_requeue.len() >= MAX_VERIFIED_TX_REQUEUE
+            || self.verified_tx_requeue_bytes.saturating_add(raw_len)
+                > MAX_VERIFIED_TX_REQUEUE_BYTES
+        {
+            if !self.seen_txs.contains(&tx_id) {
+                self.overlay.unmark_tx_seen(tx_id.0);
+            }
+            return;
+        }
+        let rules_fingerprint = flags
+            .contains(ApplyFlags::PREVERIFIED_SIG)
+            .then(|| self.open_view.rules().fingerprint());
+        self.verified_tx_requeue_bytes = self.verified_tx_requeue_bytes.saturating_add(raw_len);
+        self.verified_tx_requeue.push_back(VerifiedRequeuedTx {
+            peer_id,
+            tx_id,
+            tx_msg,
+            tx_obj,
+            rules_fingerprint,
+        });
+    }
+
     pub(crate) async fn admit_verified_tx_slice_with_budget(
         &mut self,
         peer_id: PeerId,
-        public_key: NodePublicKey,
         verified: Vec<(Hash256, TMTransaction, xrpl_codec::STObject, ApplyFlags)>,
         budget: Duration,
     ) -> usize {
@@ -2170,20 +2229,48 @@ impl NodeRuntime {
         let mut iter = verified.into_iter();
         while let Some((tx_id, tx_msg, tx_obj, flags)) = iter.next() {
             if admitted > 0 && started.elapsed() >= budget {
-                let mut remaining = Vec::with_capacity(1 + iter.len());
-                remaining.push(tx_msg);
-                remaining.extend(iter.map(|(_, m, _, _)| m));
-                self.bulk_overlay_queue.push_front(OverlayEvent::Message {
-                    peer_id,
-                    public_key,
-                    message: PeerMessage::Transactions(xrpl_overlay::TMTransactions {
-                        transactions: remaining,
-                    }),
-                });
+                self.push_verified_tx_requeue(peer_id, tx_id, tx_msg, tx_obj, flags);
+                for (rem_id, rem_msg, rem_obj, rem_flags) in iter {
+                    self.push_verified_tx_requeue(peer_id, rem_id, rem_msg, rem_obj, rem_flags);
+                }
                 break;
             }
             self.handle_inbound_transaction_decoded(Some(peer_id), tx_id, tx_msg, tx_obj, flags)
                 .await;
+            admitted += 1;
+        }
+        admitted
+    }
+
+    pub(crate) async fn drain_verified_tx_requeue_with_budget(
+        &mut self,
+        budget: Duration,
+    ) -> usize {
+        let started = Instant::now();
+        let mut admitted = 0usize;
+        while !self.verified_tx_requeue.is_empty() {
+            if admitted > 0 && started.elapsed() >= budget {
+                break;
+            }
+            let Some(item) = self.verified_tx_requeue.pop_front() else {
+                break;
+            };
+            self.verified_tx_requeue_bytes = self
+                .verified_tx_requeue_bytes
+                .saturating_sub(item.tx_msg.raw_transaction.len());
+            let flags = if item.rules_fingerprint == Some(self.open_view.rules().fingerprint()) {
+                ApplyFlags::PREVERIFIED_SIG
+            } else {
+                ApplyFlags::NONE
+            };
+            self.handle_inbound_transaction_decoded(
+                Some(item.peer_id),
+                item.tx_id,
+                item.tx_msg,
+                item.tx_obj,
+                flags,
+            )
+            .await;
             admitted += 1;
         }
         admitted
@@ -2996,7 +3083,7 @@ impl NodeRuntime {
                     }
                     let budget = self.tx_batch_admit_budget();
                     let _ = self
-                        .admit_verified_tx_slice_with_budget(peer_id, public_key, verified, budget)
+                        .admit_verified_tx_slice_with_budget(peer_id, verified, budget)
                         .await;
                 } else {
                     let budget = self.tx_batch_admit_budget();
@@ -3520,6 +3607,25 @@ impl NodeRuntime {
                     self.tx_queue
                         .preflight_eligibility(&self.open_view, id, tx, raw.len())
                 {
+                    if !flags.contains(ApplyFlags::PREVERIFIED_SIG)
+                        && !self.ledger_mgr.is_sig_verified(&id, self.open_view.rules())
+                    {
+                        let sig_ter = xrpl_tx_engine::check_preflight_signatures(
+                            tx,
+                            flags,
+                            self.open_view.rules(),
+                        );
+                        if !sig_ter.is_tes_success() {
+                            return Ok(ApplyResult {
+                                ter: TER::TemBadSignature,
+                                applied: false,
+                                meta: None,
+                                tx_id: id,
+                            });
+                        }
+                        self.ledger_mgr
+                            .record_verified_sig(id, self.open_view.rules());
+                    }
                     return Ok(ApplyResult {
                         ter,
                         applied: false,
@@ -4078,7 +4184,9 @@ impl NodeRuntime {
 
             match action {
                 ConsensusAction::ShareTxSet(tx_set) => {
+                    let id = tx_set.id();
                     self.ledger_mgr.insert_tx_set(tx_set);
+                    self.ledger_mgr.pin_tx_set(id);
                 }
                 ConsensusAction::AcquireTxSet(hash) => {
                     if hash.is_zero() {
@@ -6325,6 +6433,8 @@ mod tests {
                 MAX_BULK_OVERLAY_QUEUE,
                 MAX_BULK_OVERLAY_QUEUE_BYTES,
             ),
+            verified_tx_requeue: VecDeque::new(),
+            verified_tx_requeue_bytes: 0,
             pending_submit_batches: VecDeque::new(),
             get_ledger_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_GET_LEDGER_READS)),
             cmd_rx,
@@ -10406,9 +10516,9 @@ mod tests {
             TER::TerQueued
         );
 
-        // Build an underpriced replacement for seq 3 and CORRUPT its signature so that
-        // `engine.probe()` would return `TemBadSignature`. Because `preflight_eligibility`
-        // runs BEFORE `engine.probe()`, it must short-circuit with `TelCanNotQueueFee`.
+        // 1. An underpriced replacement for seq 3 with a FORGED signature must NOT skip
+        //    signature verification: it must return `TemBadSignature` (so `record_peer_bad_tx`
+        //    strikes the peer) rather than `TelCanNotQueueFee`.
         let dst2 = Seed::from_passphrase("dst-preflight-elig-2")
             .derive_account_keypair(KeyType::Secp256k1)
             .unwrap()
@@ -10425,12 +10535,48 @@ mod tests {
             .unwrap();
         assert_eq!(
             res.ter,
-            TER::TelCanNotQueueFee,
-            "underpriced replacement must be rejected by preflight_eligibility BEFORE engine.probe()"
+            TER::TemBadSignature,
+            "forged-signature underpriced replacement must return TemBadSignature for peer strike"
+        );
+        assert!(
+            !rt.ledger_mgr
+                .is_sig_verified(&bad_sig_id, rt.open_view.rules()),
+            "forged signature must not be cached as verified"
         );
 
-        // Also verify per-account cap excess (seq 4 when max_per_account == 1) with a bad sig
-        // is rejected with TelCanNotQueueFull BEFORE engine.probe().
+        // 2. A VALIDLY SIGNED underpriced replacement whose payment semantics would fail
+        //    `engine.probe()` (self-payment -> `TemRedundant`) must STILL short-circuit
+        //    with `TelCanNotQueueFee` without running `engine.probe()`, and cache its verified sig.
+        let master_acct = Seed::from_passphrase("masterpassphrase")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id();
+        let (valid_rep_id, valid_rep_raw) =
+            make_signed_payment("masterpassphrase", master_acct, 10_000_000, 3);
+        let valid_rep_obj = xrpl_codec::deserialize(&valid_rep_raw).unwrap();
+        let valid_rep_res = rt
+            .admit_transaction(
+                valid_rep_id,
+                &valid_rep_raw,
+                &valid_rep_obj,
+                ApplyFlags::NONE,
+            )
+            .unwrap();
+        assert_eq!(
+            valid_rep_res.ter,
+            TER::TelCanNotQueueFee,
+            "validly signed underpriced replacement must return TelCanNotQueueFee without running engine.probe()"
+        );
+        assert!(
+            rt.ledger_mgr
+                .is_sig_verified(&valid_rep_id, rt.open_view.rules()),
+            "validly signed preflight-rejected tx must record verified sig in cache"
+        );
+
+        // 3. Per-account cap excess (seq 4 when max_per_account == 1): forged sig returns
+        //    `TemBadSignature`, while a validly signed self-payment returns `TelCanNotQueueFull`
+        //    without running `engine.probe()`.
         let (_orig_id4, orig_raw4) = make_signed_payment("masterpassphrase", dst2, 10_000_000, 4);
         let mut bad_sig_obj4 = xrpl_codec::deserialize(&orig_raw4).unwrap();
         let _ = bad_sig_obj4.set_vl(xrpl_codec::sf::TXN_SIGNATURE, vec![0xAD; 64]);
@@ -10442,8 +10588,25 @@ mod tests {
             .unwrap();
         assert_eq!(
             res4.ter,
+            TER::TemBadSignature,
+            "forged-signature per-account cap excess must return TemBadSignature"
+        );
+
+        let (valid_cap_id, valid_cap_raw) =
+            make_signed_payment("masterpassphrase", master_acct, 10_000_000, 4);
+        let valid_cap_obj = xrpl_codec::deserialize(&valid_cap_raw).unwrap();
+        let valid_cap_res = rt
+            .admit_transaction(
+                valid_cap_id,
+                &valid_cap_raw,
+                &valid_cap_obj,
+                ApplyFlags::NONE,
+            )
+            .unwrap();
+        assert_eq!(
+            valid_cap_res.ter,
             TER::TelCanNotQueueFull,
-            "per-account cap excess must be rejected by preflight_eligibility BEFORE engine.probe()"
+            "validly signed per-account cap excess must return TelCanNotQueueFull without running engine.probe()"
         );
 
         rt.overlay.shutdown().await;
@@ -10464,7 +10627,12 @@ mod tests {
         let mut verified = Vec::new();
         for seq in 1..=5u32 {
             let (id, raw) = make_signed_payment("masterpassphrase", dst, 10_000_000, seq);
-            let obj = xrpl_codec::deserialize(&raw).unwrap();
+            let mut obj = xrpl_codec::deserialize(&raw).unwrap();
+            // Corrupt TXN_SIGNATURE on seqs 2..=5 while keeping `ApplyFlags::PREVERIFIED_SIG`
+            // so draining proves signatures are NOT re-verified across requeue yields.
+            if seq >= 2 {
+                let _ = obj.set_vl(xrpl_codec::sf::TXN_SIGNATURE, vec![0xEE; 64]);
+            }
             let tx_msg = TMTransaction {
                 raw_transaction: raw,
                 status: TransactionStatus::TsCurrent,
@@ -10475,33 +10643,60 @@ mod tests {
         }
 
         let peer_id = PeerId(42);
-        let pub_key = rt.overlay.local_public_key();
+        let expected_fp = Some(rt.open_view.rules().fingerprint());
 
         // With a zero elapsed-time budget, the loop admits 1 tx for forward progress,
-        // then yields and requeues the remaining 4 txs at the front of `bulk_overlay_queue`.
+        // then yields and pushes the remaining 4 already-verified txs onto `verified_tx_requeue`
+        // (NOT back onto raw `bulk_overlay_queue`).
         let admitted = rt
-            .admit_verified_tx_slice_with_budget(peer_id, pub_key, verified, Duration::ZERO)
+            .admit_verified_tx_slice_with_budget(peer_id, verified, Duration::ZERO)
             .await;
         assert_eq!(
             admitted, 1,
             "slice budget must admit at least 1 tx then yield"
         );
-        assert_eq!(rt.bulk_overlay_queue.len(), 1);
-        match rt.bulk_overlay_queue.pop_front().unwrap() {
-            OverlayEvent::Message {
-                peer_id: p,
-                message: PeerMessage::Transactions(rem),
-                ..
-            } => {
-                assert_eq!(p, peer_id);
-                assert_eq!(
-                    rem.transactions.len(),
-                    4,
-                    "remaining 4 txs must be requeued onto bulk_overlay_queue"
-                );
-            }
-            other => panic!("expected requeued PeerMessage::Transactions, got {other:?}"),
-        }
+        assert_eq!(
+            rt.bulk_overlay_queue.len(),
+            0,
+            "already-verified remainder must not be pushed back onto raw bulk_overlay_queue"
+        );
+        assert_eq!(
+            rt.verified_tx_requeue.len(),
+            4,
+            "remaining 4 verified txs must be queued in verified_tx_requeue"
+        );
+        assert!(rt.verified_tx_requeue_bytes > 0);
+        assert!(
+            rt.verified_tx_requeue
+                .iter()
+                .all(|item| item.peer_id == peer_id && item.rules_fingerprint == expected_fp),
+            "requeued items must preserve peer_id and pre-verified rules fingerprint"
+        );
+
+        // Draining with a zero budget admits 1 more tx for forward progress without re-verifying sigs.
+        let drained_one = rt
+            .drain_verified_tx_requeue_with_budget(Duration::ZERO)
+            .await;
+        assert_eq!(drained_one, 1);
+        assert_eq!(rt.verified_tx_requeue.len(), 3);
+        assert_eq!(
+            rt.deferred_txs.len(),
+            2,
+            "seq 2 with corrupted sig must succeed via PREVERIFIED_SIG without re-verification"
+        );
+
+        // Draining with full budget completes the remaining 3 without re-verifying signatures.
+        let drained_rest = rt
+            .drain_verified_tx_requeue_with_budget(Duration::from_secs(5))
+            .await;
+        assert_eq!(drained_rest, 3);
+        assert!(rt.verified_tx_requeue.is_empty());
+        assert_eq!(rt.verified_tx_requeue_bytes, 0);
+        assert_eq!(
+            rt.deferred_txs.len(),
+            5,
+            "all 5 txs must be admitted cleanly across slice yields without re-verifying signatures"
+        );
 
         rt.overlay.shutdown().await;
         let _ = std::fs::remove_dir_all(db_dir);

@@ -195,23 +195,25 @@ impl Transactor for AMMCreate {
                     let Ok(issuer) = mpt_issuer(mpt_id) else {
                         return TER::TemBadMpt;
                     };
-                    if ctx.view.rules().enabled(&feature_ids::SINGLE_ASSET_VAULT) {
-                        if pseudo_account_address(ctx.view, &amm_kl.key)
-                            .ok()
-                            .flatten()
-                            .is_none()
-                        {
-                            return TER::TerAddressCollision;
-                        }
-                        if read_account(ctx.view, &issuer)
+                    let Some(amm_acct) =
+                        pseudo_account_address(ctx.view, &amm_kl.key).ok().flatten()
+                    else {
+                        return TER::TerAddressCollision;
+                    };
+                    if ctx.view.rules().enabled(&feature_ids::SINGLE_ASSET_VAULT)
+                        && read_account(ctx.view, &issuer)
                             .ok()
                             .flatten()
                             .is_some_and(|s| is_pseudo_account(&s))
-                        {
-                            return TER::TecWrongAsset;
-                        }
+                    {
+                        return TER::TecWrongAsset;
                     }
                     match can_mpt_trade(ctx.view, mpt_id) {
+                        Ok(TER::TesSuccess) => {}
+                        Ok(err) => return err,
+                        Err(_) => return TER::TefInternal,
+                    }
+                    match can_mpt_transfer(ctx.view, mpt_id, &account, &amm_acct) {
                         Ok(TER::TesSuccess) => {}
                         Ok(err) => return err,
                         Err(_) => return TER::TefInternal,

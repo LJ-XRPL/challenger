@@ -328,7 +328,7 @@ fn require_auth_asset(
             }
             Ok(TER::TecNoAuth)
         }
-        Issue::Mpt { mpt_id } => is_mpt_authorized(view, account, mpt_id, false),
+        Issue::Mpt { mpt_id } => is_mpt_authorized(view, account, mpt_id, true),
     }
 }
 
@@ -368,6 +368,7 @@ fn check_asset_auth_for_deposit(
     issue: &Issue,
     depositor: &AccountId,
     amm_acct: &AccountId,
+    is_deposited: bool,
 ) -> Result<TER, TxEngineError> {
     match issue {
         Issue::Xrp => Ok(TER::TesSuccess),
@@ -383,11 +384,13 @@ fn check_asset_auth_for_deposit(
             if t1 != TER::TesSuccess {
                 return Ok(t1);
             }
-            let t2 = can_mpt_transfer(view, mpt_id, depositor, amm_acct)?;
-            if t2 != TER::TesSuccess {
-                return Ok(t2);
+            if is_deposited {
+                let t2 = can_mpt_transfer(view, mpt_id, depositor, amm_acct)?;
+                if t2 != TER::TesSuccess {
+                    return Ok(t2);
+                }
             }
-            is_mpt_authorized(view, depositor, mpt_id, false)
+            is_mpt_authorized(view, depositor, mpt_id, true)
         }
     }
 }

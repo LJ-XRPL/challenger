@@ -2013,10 +2013,14 @@ fn retry_applies_persistent_tec_killed_and_oversize_and_discards_non_persistent_
         let cur_oc = owner_sle.get_u32(&sf::OWNER_COUNT).unwrap_or(0);
         owner_sle.set_u32(sf::OWNER_COUNT, cur_oc + 1).unwrap();
         sb.update(Keylet::account(&owner).key, owner_sle).unwrap();
+        let mut setup_tx = STObject::new();
+        setup_tx
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::OfferCreate.as_u16())
+            .unwrap();
         sb.into_commit()
             .apply_to_open_view(
                 view,
-                &STObject::new(),
+                &setup_tx,
                 Hash256([seq as u8; 32]),
                 TER::TesSuccess,
                 None,

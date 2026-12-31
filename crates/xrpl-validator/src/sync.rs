@@ -46,21 +46,64 @@ const SYNC_MAX_MISSING_BATCH: usize = 128;
 const SYNC_MAX_ATTEMPTS: u32 = 32;
 const MAX_PENDING_SYNCS: usize = 64;
 /// Maximum total serialized transaction bytes permitted in a single acquired candidate `TxSet`
-/// (64 MiB). Matches the 350ms Alphanet high-TPS open-ledger ceiling (`node.rs`) while preventing
-/// a single Byzantine UNL validator from exhausting memory via oversized candidate `TxSet`s.
-pub(crate) const MAX_CANDIDATE_TX_SET_BYTES: usize = 64 * 1024 * 1024;
-/// Maximum number of transactions permitted in a single acquired candidate `TxSet` (32,768).
-pub(crate) const MAX_CANDIDATE_TX_SET_TXNS: usize = 32_768;
+/// (68 MiB). Exceeds the 350ms Alphanet 64 MiB open-ledger ceiling with headroom for pseudo-txs
+/// while preventing a single Byzantine UNL validator from exhausting memory.
+pub(crate) const MAX_CANDIDATE_TX_SET_BYTES: usize = 68 * 1024 * 1024;
+/// Maximum number of transactions permitted in a single acquired candidate `TxSet` (33,792 =
+/// 32,768 Alphanet max open txs + 1,024 headroom for pseudo-txs/disputes).
+pub(crate) const MAX_CANDIDATE_TX_SET_TXNS: usize = 33_792;
+/// Maximum number of rejected oversized candidate `TxSet` hashes remembered to prevent
+/// repeated 64 MiB re-download loops for the same malicious hash.
+const MAX_REJECTED_OVERSIZED_TX_SETS: usize = 256;
 
-/// Counts loaded transaction leaves and total serialized leaf bytes in a candidate `TxSet` `SHAMap`.
-fn tx_set_map_stats(map: &SHAMap) -> (usize, usize) {
-    let mut count = 0usize;
-    let mut bytes = 0usize;
-    for (_key, payload) in map.iter() {
-        count = count.saturating_add(1);
-        bytes = bytes.saturating_add(payload.len());
+/// Applies a `TMLedgerData` reply to a syncing candidate `TxSet` `SHAMap` while incrementally
+/// tracking newly inserted leaf count and serialized transaction byte total, avoiding an
+/// `O(N)` full-map rescan on every reply packet.
+fn apply_tx_set_reply_incremental(
+    ldata: &TMLedgerData,
+    map: &mut SHAMap,
+    leaf_count: &mut usize,
+    leaf_bytes: &mut usize,
+) -> Result<usize, xrpl_overlay::OverlayError> {
+    let mut resolved = Vec::with_capacity(ldata.nodes.len());
+    for node in &ldata.nodes {
+        let id = node.resolve_node_id()?.ok_or_else(|| {
+            xrpl_overlay::OverlayError::InvalidRequest(
+                "SHAMap node missing nodeid/id/depth reference".to_owned(),
+            )
+        })?;
+        resolved.push((id, node.nodedata.as_slice()));
     }
-    (count, bytes)
+    resolved.sort_by_key(|(id, _)| id.depth());
+    let mut applied = 0usize;
+    for (id, data) in resolved {
+        if id.is_root() {
+            if map.is_empty() && map.add_root_node_wire(data).is_ok() {
+                applied += 1;
+            }
+            continue;
+        }
+        let was_unloaded = matches!(
+            map.slot_at(id.depth(), id.node_id()),
+            Ok(xrpl_shamap::SHAMapSlotView::Unloaded { .. })
+        );
+        if !was_unloaded {
+            continue;
+        }
+        if map.add_known_node_wire(&id, data).is_ok() {
+            applied += 1;
+            if data.last().copied() == Some(xrpl_shamap::WIRE_TYPE_TRANSACTION) {
+                *leaf_count = leaf_count.saturating_add(1);
+                *leaf_bytes = leaf_bytes.saturating_add(data.len().saturating_sub(1));
+                if *leaf_count > MAX_CANDIDATE_TX_SET_TXNS
+                    || *leaf_bytes > MAX_CANDIDATE_TX_SET_BYTES
+                {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(applied)
 }
 /// How long a node request may sit unanswered before its ids can be asked again.
 /// Under Bonneville `ExternalBase`, applying a reply takes <2ms, so 2.5s avoids
@@ -413,6 +456,8 @@ struct TxSetInFlight {
 #[derive(Debug)]
 struct PendingTxSetSync {
     map: SHAMap,
+    leaf_count: usize,
+    leaf_bytes: usize,
     last_request_ms: u64,
     attempts: u32,
     /// Monotonic frontier generation; incremented whenever a reply applies or grafts nodes
@@ -440,6 +485,11 @@ pub struct SyncEngine {
     fetch: FetchHandle,
     pending_ledgers: HashMap<Hash256, PendingLedgerSync>,
     pending_tx_sets: HashMap<Hash256, PendingTxSetSync>,
+    /// Bounded FIFO set of candidate `TxSet` hashes rejected for exceeding
+    /// `MAX_CANDIDATE_TX_SET_TXNS` or `MAX_CANDIDATE_TX_SET_BYTES`, so repeated
+    /// proposals for the same oversized hash are skipped immediately.
+    rejected_oversized_tx_sets: HashSet<Hash256>,
+    rejected_oversized_tx_sets_order: VecDeque<Hash256>,
     /// Peers that announced `TMHaveSet(TsHave)` for a `TxSet` hash (even before acquisition starts).
     have_set_peers: HashMap<Hash256, Vec<PeerId>>,
     /// Global per-peer in-flight slot for bulk `LiAsNode` / `LiTxNode` requests.
@@ -498,6 +548,8 @@ impl SyncEngine {
             fetch: FetchHandle::start(options),
             pending_ledgers: HashMap::new(),
             pending_tx_sets: HashMap::new(),
+            rejected_oversized_tx_sets: HashSet::new(),
+            rejected_oversized_tx_sets_order: VecDeque::new(),
             have_set_peers: HashMap::new(),
             peer_slots: HashMap::new(),
             base_slots: HashMap::new(),
@@ -1043,7 +1095,7 @@ impl SyncEngine {
     /// Records a peer that explicitly announced `TMHaveSet(TsHave)` for `tx_set_hash`.
     /// Stored even before acquisition starts so initial hedged fetches prioritize it.
     pub fn record_have_tx_set(&mut self, tx_set_hash: Hash256, peer: PeerId) {
-        if tx_set_hash.is_zero() {
+        if tx_set_hash.is_zero() || self.rejected_oversized_tx_sets.contains(&tx_set_hash) {
             return;
         }
         if !self.have_set_peers.contains_key(&tx_set_hash)
@@ -1089,6 +1141,20 @@ impl SyncEngine {
         self.have_set_peers.clear();
     }
 
+    fn record_rejected_oversized_tx_set(&mut self, hash: Hash256) {
+        if self.rejected_oversized_tx_sets.contains(&hash) {
+            return;
+        }
+        while self.rejected_oversized_tx_sets.len() >= MAX_REJECTED_OVERSIZED_TX_SETS {
+            let Some(oldest) = self.rejected_oversized_tx_sets_order.pop_front() else {
+                break;
+            };
+            self.rejected_oversized_tx_sets.remove(&oldest);
+        }
+        self.rejected_oversized_tx_sets.insert(hash);
+        self.rejected_oversized_tx_sets_order.push_back(hash);
+    }
+
     /// Initiates (or adds a peer hint to) acquisition of a candidate [`TxSet`].
     pub async fn start_acquire_tx_set_with_peer(
         &mut self,
@@ -1098,6 +1164,13 @@ impl SyncEngine {
         overlay: &OverlayHandle,
     ) {
         if tx_set_hash.is_zero() {
+            return;
+        }
+        if self.rejected_oversized_tx_sets.contains(&tx_set_hash) {
+            debug!(
+                %tx_set_hash,
+                "skipping acquisition of previously rejected oversized candidate TxSet"
+            );
             return;
         }
         if let Some(existing) = self.pending_tx_sets.get_mut(&tx_set_hash) {
@@ -1132,6 +1205,8 @@ impl SyncEngine {
             tx_set_hash,
             PendingTxSetSync {
                 map,
+                leaf_count: 0,
+                leaf_bytes: 0,
                 last_request_ms: now_ms,
                 attempts: 0,
                 frontier_gen: 0,
@@ -2041,29 +2116,72 @@ impl SyncEngine {
             }
             return Ok(None);
         }
-        let applied_res = ldata.apply_to_shamap(&mut entry.map);
+        let applied_res = apply_tx_set_reply_incremental(
+            ldata,
+            &mut entry.map,
+            &mut entry.leaf_count,
+            &mut entry.leaf_bytes,
+        );
         let applied = applied_res.as_ref().copied().unwrap_or(0);
-        let grafted = if !entry.map.is_complete() {
-            ledger_mgr.graft_tx_set(&mut entry.map)
+        let mut oversized = entry.leaf_count > MAX_CANDIDATE_TX_SET_TXNS
+            || entry.leaf_bytes > MAX_CANDIDATE_TX_SET_BYTES;
+        let grafted = if !oversized && !entry.map.is_complete() {
+            let missing_before = entry
+                .map
+                .missing_nodes(MAX_CANDIDATE_TX_SET_TXNS.saturating_add(1));
+            if entry.leaf_count.saturating_add(missing_before.len()) > MAX_CANDIDATE_TX_SET_TXNS {
+                oversized = true;
+                0
+            } else {
+                let g = ledger_mgr.graft_tx_set(&mut entry.map);
+                if g > 0 {
+                    for (id, _) in &missing_before {
+                        match entry.map.slot_at(id.depth(), id.node_id()) {
+                            Ok(xrpl_shamap::SHAMapSlotView::Leaf { data, .. }) => {
+                                entry.leaf_count = entry.leaf_count.saturating_add(1);
+                                entry.leaf_bytes = entry.leaf_bytes.saturating_add(data.len());
+                            }
+                            Ok(xrpl_shamap::SHAMapSlotView::Inner { .. }) => {
+                                let _ = entry.map.visit_subtree_leaves(
+                                    id.depth(),
+                                    id.node_id(),
+                                    &mut |_k, data| {
+                                        entry.leaf_count = entry.leaf_count.saturating_add(1);
+                                        entry.leaf_bytes =
+                                            entry.leaf_bytes.saturating_add(data.len());
+                                    },
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    if entry.leaf_count > MAX_CANDIDATE_TX_SET_TXNS
+                        || entry.leaf_bytes > MAX_CANDIDATE_TX_SET_BYTES
+                    {
+                        oversized = true;
+                    }
+                }
+                g
+            }
         } else {
             0
         };
-        if applied > 0 || grafted > 0 {
-            let (leaf_count, leaf_bytes) = tx_set_map_stats(&entry.map);
-            if leaf_count > MAX_CANDIDATE_TX_SET_TXNS || leaf_bytes > MAX_CANDIDATE_TX_SET_BYTES {
-                warn!(
-                    %hash,
-                    ?peer_id,
-                    leaf_count,
-                    leaf_bytes,
-                    max_txns = MAX_CANDIDATE_TX_SET_TXNS,
-                    max_bytes = MAX_CANDIDATE_TX_SET_BYTES,
-                    "aborting oversized candidate TxSet acquisition"
-                );
-                self.pending_tx_sets.remove(&hash);
-                self.have_set_peers.remove(&hash);
-                return Ok(None);
-            }
+        if oversized {
+            let leaf_count = entry.leaf_count;
+            let leaf_bytes = entry.leaf_bytes;
+            warn!(
+                %hash,
+                ?peer_id,
+                leaf_count,
+                leaf_bytes,
+                max_txns = MAX_CANDIDATE_TX_SET_TXNS,
+                max_bytes = MAX_CANDIDATE_TX_SET_BYTES,
+                "aborting oversized candidate TxSet acquisition"
+            );
+            self.pending_tx_sets.remove(&hash);
+            self.have_set_peers.remove(&hash);
+            self.record_rejected_oversized_tx_set(hash);
+            return Ok(None);
         }
         let rtt_ms = now_ms.saturating_sub(req.sent_ms);
         let (is_complete, rtt_sample, is_duplicate_hedge) = if applied > 0 || grafted > 0 {
@@ -5764,6 +5882,146 @@ mod tests {
             "when parent seq 2 is retained, must not prune tip-only subtree that differs from seq 2"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn oversized_candidate_tx_set_is_remembered_and_not_reacquired() {
+        use xrpl_crypto::{KeyType, Seed};
+        use xrpl_overlay::{OverlayConfig, OverlayManager};
+
+        let (local_pk, local_sk) = Seed::from_passphrase("oversized-txset-local")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (overlay, _local_rx) = OverlayManager::start(OverlayConfig::new(
+            local_pk,
+            local_sk,
+            "127.0.0.1:0".parse().unwrap(),
+        ))
+        .await
+        .unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "xrpl-sync-oversized-txset-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = crate::config::ValidatorConfig::default_for_standalone();
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.start_fresh = true;
+        let mut mgr = LedgerManager::open_or_init(&cfg).unwrap();
+
+        // Build a valid candidate TxSet exceeding MAX_CANDIDATE_TX_SET_BYTES:
+        // (MAX_CANDIDATE_TX_SET_BYTES / 1 MiB + 1) leaves of 1 MiB each.
+        let leaf_len = 1024 * 1024;
+        let leaf_count = (MAX_CANDIDATE_TX_SET_BYTES / leaf_len) + 1;
+        let mut src_map = SHAMap::new(SHAMapKind::TransactionNoMeta);
+        for i in 0..leaf_count {
+            let b = i as u8;
+            let mut payload = vec![b; leaf_len];
+            payload[0] = b;
+            payload[1] = b.wrapping_mul(7);
+            src_map.insert_tx(payload).unwrap();
+        }
+        src_map.set_immutable();
+        let tx_set_hash = src_map.root_hash256();
+
+        let mut sync = SyncEngine::new();
+        let peer_id = PeerId(42);
+        sync.start_acquire_tx_set(tx_set_hash, 1_000, &overlay)
+            .await;
+        assert!(sync.pending_tx_sets.contains_key(&tx_set_hash));
+
+        // Feed missing nodes in bounded chunks (16 node IDs per reply) so the oversized
+        // TxSet arrives across multiple rounds, verifying incremental leaf_count/leaf_bytes
+        // tracking on intermediate rounds and eventual abort once 64 MiB is exceeded.
+        let mut saw_intermediate_leaves = false;
+        let mut cookie = 100u32;
+        let mut now_ms = 1_000u64;
+        for _round in 0..32 {
+            let Some(entry) = sync.pending_tx_sets.get_mut(&tx_set_hash) else {
+                break;
+            };
+            if entry.leaf_count > 0 {
+                assert_eq!(entry.leaf_bytes, entry.leaf_count * leaf_len);
+                saw_intermediate_leaves = true;
+            }
+            let missing: Vec<xrpl_shamap::SHAMapNodeID> = entry
+                .map
+                .missing_nodes(16)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            assert!(!missing.is_empty());
+            cookie += 1;
+            now_ms += 10;
+            let fgen = entry.frontier_gen;
+            entry.in_flight_requests.insert(
+                cookie,
+                TxSetInFlight {
+                    peer: peer_id,
+                    sent_ms: now_ms,
+                    frontier_gen: fgen,
+                },
+            );
+            let reply = TMLedgerData::from_shamap_nodes(
+                tx_set_hash,
+                0,
+                TMLedgerInfoType::LiTsCandidate,
+                &src_map,
+                &missing,
+                0,
+                true,
+            )
+            .unwrap()
+            .with_request_cookie(Some(cookie));
+            assert!(sync
+                .handle_ledger_data(peer_id, reply, now_ms + 5, &mut mgr, &overlay)
+                .await
+                .unwrap()
+                .is_none());
+        }
+
+        assert!(
+            saw_intermediate_leaves,
+            "expected at least one intermediate reply with incrementally tracked leaves"
+        );
+        // Must have aborted, removed from pending_tx_sets, and remembered in rejected set.
+        assert!(!sync.pending_tx_sets.contains_key(&tx_set_hash));
+        assert!(sync.rejected_oversized_tx_sets.contains(&tx_set_hash));
+
+        // Subsequent acquisition attempts for the same oversized hash must be skipped immediately.
+        let sent_before = sync.sent_get_ledger_count();
+        sync.start_acquire_tx_set(tx_set_hash, 2_000, &overlay)
+            .await;
+        assert!(
+            !sync.pending_tx_sets.contains_key(&tx_set_hash),
+            "rejected oversized TxSet must not be re-added to pending_tx_sets"
+        );
+        assert_eq!(sync.sent_get_ledger_count(), sent_before);
+
+        // Verify FIFO cap of MAX_REJECTED_OVERSIZED_TX_SETS (256).
+        for idx in 0..300u32 {
+            let h = Hash256(xrpl_crypto::sha512_half(&idx.to_be_bytes()));
+            sync.record_rejected_oversized_tx_set(h);
+        }
+        assert_eq!(
+            sync.rejected_oversized_tx_sets.len(),
+            MAX_REJECTED_OVERSIZED_TX_SETS
+        );
+        assert_eq!(
+            sync.rejected_oversized_tx_sets_order.len(),
+            MAX_REJECTED_OVERSIZED_TX_SETS
+        );
+        assert!(
+            !sync.rejected_oversized_tx_sets.contains(&tx_set_hash),
+            "oldest rejected hash should be FIFO-evicted once cap is exceeded"
+        );
+
+        overlay.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

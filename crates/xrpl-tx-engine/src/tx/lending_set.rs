@@ -579,8 +579,8 @@ fn originate(
             if !matches!(ter, TER::TesSuccess | TER::TecDuplicate) {
                 return Ok(ter);
             }
+            check!(require_auth(view, &asset, &recipient, AuthType::StrongAuth));
         }
-        check!(require_auth(view, &asset, &recipient, AuthType::StrongAuth));
     }
     check!(send_loan_proceeds(
         view,

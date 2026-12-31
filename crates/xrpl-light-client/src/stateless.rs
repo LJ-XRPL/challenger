@@ -112,7 +112,7 @@ pub(crate) fn validate_user_tx_preflight(
         None => return Err("temBAD_SRC_ACCOUNT: missing canonical 20-byte Account".to_owned()),
     }
 
-    let is_set_regular_key = tx_type == xrpl_codec::TxType::SetRegularKey;
+    let is_set_regular_key = tt == xrpl_codec::TransactionType::SetRegularKey;
     match tx_obj.get_amount(&xrpl_codec::sf::FEE) {
         Some(xrpl_codec::STAmount::Xrp { drops, negative })
             if !negative
@@ -478,6 +478,7 @@ impl StatelessProposer {
     /// 3. Applies `mutations` (`Upsert` / `Remove`) in order.
     /// 4. Recomputes the exact post-state `account_hash` and checks it against
     ///    `expected_post_account_hash`.
+    #[cfg(test)]
     pub fn verify_state_transition_witness(
         &mut self,
         base_account_hash: [u8; 32],

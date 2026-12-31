@@ -177,7 +177,7 @@ impl Transactor for AMMWithdraw {
                     Err(_) => return TER::TefInternal,
                 },
                 Issue::Mpt { mpt_id } => {
-                    match is_mpt_authorized(ctx.view, &account, &mpt_id, false) {
+                    match is_mpt_authorized(ctx.view, &account, &mpt_id, true) {
                         Ok(TER::TesSuccess) => {}
                         Ok(err) => return err,
                         Err(_) => return TER::TefInternal,
