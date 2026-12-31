@@ -1697,8 +1697,8 @@ impl InvariantCheck for ValidMPTTransfer {
             let can_trade = sle_iss.is_flag(LSF_MPT_CAN_TRADE);
             let req_auth = sle_iss.is_flag(LSF_MPT_REQUIRE_AUTH);
 
-            let mut senders = 0u32;
-            let mut receivers = 0u32;
+            let mut sender_accts = Vec::new();
+            let mut receiver_accts = Vec::new();
             let mut invalid_transfer = false;
 
             for (acct, ch) in holders {
@@ -1706,9 +1706,9 @@ impl InvariantCheck for ValidMPTTransfer {
                     let before = ch.before.unwrap_or(0);
                     if before != after {
                         if ch.before.is_none() || after > before {
-                            receivers += 1;
+                            receiver_accts.push(*acct);
                         } else {
-                            senders += 1;
+                            sender_accts.push(*acct);
                         }
                         if !invalid_transfer {
                             let exempt_from_freeze = loan_default
@@ -1749,14 +1749,39 @@ impl InvariantCheck for ValidMPTTransfer {
                 }
             }
 
+            if !invalid_transfer
+                && !waives_can_transfer
+                && !sender_accts.is_empty()
+                && !receiver_accts.is_empty()
+                && rules.enabled(&feature_ids::FIX_CLEANUP3_2_0)
+                && sle_iss.contains(&sf::REFERENCE_HOLDING)
+            {
+                let mpt_issue = Issue::Mpt { mpt_id: *mpt_id };
+                'check_underlying_transfer: for sender in &sender_accts {
+                    for receiver in &receiver_accts {
+                        if !crate::tx::lending_assets::can_transfer(
+                            view, &mpt_issue, sender, receiver,
+                        )
+                        .is_ok_and(|t| t.is_tes_success())
+                        {
+                            invalid_transfer = true;
+                            break 'check_underlying_transfer;
+                        }
+                    }
+                }
+            }
+
             if (invalid_transfer || !can_transfer || (is_dex && !can_trade))
-                && senders > 0
-                && receivers > 0
+                && !sender_accts.is_empty()
+                && !receiver_accts.is_empty()
             {
                 error!("Invariant failed: invalid MPToken transfer between holders");
                 return !enforce;
             }
-            if fix340 && !result.is_tes_success() && (senders > 0 || receivers > 0) {
+            if fix340
+                && !result.is_tes_success()
+                && (!sender_accts.is_empty() || !receiver_accts.is_empty())
+            {
                 error!("Invariant failed: MPToken balance changed on failure");
                 return !enforce;
             }
@@ -4130,5 +4155,152 @@ mod tests {
         vl_bad_sched.visit_entry_keyed(broker_id, false, Some(&b_before), Some(&b_repay));
         vl_bad_sched.visit_entry_keyed(vault_id, false, Some(&v_before), Some(&v_after));
         assert!(!vl_bad_sched.finalize(&tx, TER::TesSuccess, 0, &view_enabled));
+    }
+
+    #[test]
+    fn valid_mpt_transfer_checks_underlying_reference_holding_transferability() {
+        use crate::flags::lsf_ripple_state::{LSF_HIGH_NO_RIPPLE, LSF_LOW_NO_RIPPLE};
+
+        let mut rules_enforced = Rules::mainnet_defaults();
+        rules_enforced.enable(feature_ids::SINGLE_ASSET_VAULT);
+        rules_enforced.enable(feature_ids::MP_TOKENS_V1);
+        rules_enforced.enable(feature_ids::FIX_CLEANUP3_2_0);
+        rules_enforced.enable(feature_ids::FIX_CLEANUP3_4_0);
+
+        let mut view = OpenView::genesis(rules_enforced, FeeSettings::default(), false);
+        let iou_issuer = AccountId([1u8; 20]);
+        let vault_pseudo = AccountId([2u8; 20]);
+        let alice = AccountId([3u8; 20]);
+        let bob = AccountId([4u8; 20]);
+        let vault_id = Hash256([0xAA; 32]);
+        let currency = xrpl_codec::Currency::from_iso("USD").unwrap();
+
+        // IOU issuer WITHOUT LSF_DEFAULT_RIPPLE (so missing/NoRipple trustlines block transfer).
+        let issuer_root = create_account_root(iou_issuer, 100_000_000, 1).unwrap();
+        let mut pseudo_root = create_account_root(vault_pseudo, 0, 1).unwrap();
+        pseudo_root.set_h256(sf::VAULT_ID, vault_id).unwrap();
+        let alice_root = create_account_root(alice, 100_000_000, 1).unwrap();
+        let bob_root = create_account_root(bob, 100_000_000, 1).unwrap();
+        for (id, sle) in [
+            (iou_issuer, issuer_root),
+            (vault_pseudo, pseudo_root),
+            (alice, alice_root),
+            (bob, bob_root),
+        ] {
+            view.raw_insert(Keylet::account(&id).key, &sle).unwrap();
+        }
+
+        // Vault object pointing to USD(iou_issuer).
+        let mut vault = STObject::new();
+        vault
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Vault.as_u16())
+            .unwrap();
+        vault.set_account(sf::ACCOUNT, vault_pseudo).unwrap();
+        vault
+            .set_issue(
+                sf::ASSET,
+                Issue::Iou {
+                    currency,
+                    issuer: iou_issuer,
+                },
+            )
+            .unwrap();
+        view.raw_insert(vault_id, &vault).unwrap();
+
+        let make_line = |holder: AccountId, issuer_no_ripple: bool| {
+            let (low, high) = if holder < iou_issuer {
+                (holder, iou_issuer)
+            } else {
+                (iou_issuer, holder)
+            };
+            let mut line = STObject::new();
+            line.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+                .unwrap();
+            let flag = if issuer_no_ripple {
+                if iou_issuer > holder {
+                    LSF_HIGH_NO_RIPPLE
+                } else {
+                    LSF_LOW_NO_RIPPLE
+                }
+            } else {
+                0
+            };
+            line.set_u32(sf::FLAGS, flag).unwrap();
+            line.set_amount(
+                sf::LOW_LIMIT,
+                STAmount::iou_from_u64(1000, 0, false, currency, low).unwrap(),
+            )
+            .unwrap();
+            line.set_amount(
+                sf::HIGH_LIMIT,
+                STAmount::iou_from_u64(1000, 0, false, currency, high).unwrap(),
+            )
+            .unwrap();
+            line.set_amount(
+                sf::BALANCE,
+                STAmount::iou_from_u64(0, 0, false, currency, iou_issuer).unwrap(),
+            )
+            .unwrap();
+            line
+        };
+
+        let ref_holding_k = Keylet::ripple_state(&vault_pseudo, &iou_issuer, &currency).key;
+        view.raw_insert(ref_holding_k, &make_line(vault_pseudo, true))
+            .unwrap();
+        let alice_line_k = Keylet::ripple_state(&alice, &iou_issuer, &currency).key;
+        let bob_line_k = Keylet::ripple_state(&bob, &iou_issuer, &currency).key;
+        view.raw_insert(alice_line_k, &make_line(alice, true))
+            .unwrap();
+        view.raw_insert(bob_line_k, &make_line(bob, true)).unwrap();
+
+        let share_id = Keylet::make_mpt_id(1, &vault_pseudo);
+        let iss_k = Keylet::mptoken_issuance(&share_id);
+        let mut iss = STObject::new();
+        iss.set_u16(
+            sf::LEDGER_ENTRY_TYPE,
+            LedgerEntryType::MPTokenIssuance.as_u16(),
+        )
+        .unwrap();
+        iss.set_account(sf::ISSUER, vault_pseudo).unwrap();
+        iss.set_u32(sf::FLAGS, LSF_MPT_CAN_TRANSFER).unwrap();
+        iss.set_h256(sf::REFERENCE_HOLDING, ref_holding_k).unwrap();
+        view.raw_insert(iss_k.key, &iss).unwrap();
+
+        let make_mpt = |holder: AccountId, amt: u64| {
+            let mut t = STObject::new();
+            t.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::MPToken.as_u16())
+                .unwrap();
+            t.set_account(sf::ACCOUNT, holder).unwrap();
+            t.set_h192(sf::MPTOKEN_ISSUANCE_ID, xrpl_codec::Hash192(share_id))
+                .unwrap();
+            t.set_u64(sf::MPT_AMOUNT, amt).unwrap();
+            t
+        };
+
+        let alice_before = make_mpt(alice, 100);
+        let alice_after = make_mpt(alice, 60);
+        let bob_before = make_mpt(bob, 0);
+        let bob_after = make_mpt(bob, 40);
+        let alice_mpt_k = Keylet::mptoken(&iss_k.key, &alice).key;
+        let bob_mpt_k = Keylet::mptoken(&iss_k.key, &bob).key;
+        view.raw_insert(alice_mpt_k, &alice_after).unwrap();
+        view.raw_insert(bob_mpt_k, &bob_after).unwrap();
+
+        let mut pay_tx = STObject::new();
+        pay_tx
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+            .unwrap();
+        pay_tx.set_account(sf::ACCOUNT, alice).unwrap();
+
+        let mut inv = ValidMPTTransfer::default();
+        inv.visit_entry_keyed(alice_mpt_k, false, Some(&alice_before), Some(&alice_after));
+        inv.visit_entry_keyed(bob_mpt_k, false, Some(&bob_before), Some(&bob_after));
+        // Underlying IOU has NoRipple on both alice and bob -> invariant must FAIL.
+        assert!(!inv.finalize(&pay_tx, TER::TesSuccess, 0, &view));
+
+        // Once rippling is enabled on bob's trust line, underlying can_transfer succeeds -> PASS.
+        view.raw_replace(bob_line_k, &make_line(bob, false))
+            .unwrap();
+        assert!(inv.finalize(&pay_tx, TER::TesSuccess, 0, &view));
     }
 }

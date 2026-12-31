@@ -1161,40 +1161,12 @@ pub fn is_mpt_authorized(
     mpt_id: &[u8; 24],
     weak_auth: bool,
 ) -> Result<TER, TxEngineError> {
-    let issuance_k = Keylet::mptoken_issuance(mpt_id);
-    let Some(sle_issuance) = view.read(&issuance_k)? else {
-        return Ok(TER::TecObjectNotFound);
+    let auth = if weak_auth {
+        crate::tx::lending_assets::AuthType::WeakAuth
+    } else {
+        crate::tx::lending_assets::AuthType::StrongAuth
     };
-    if sle_issuance.get_account(&sf::ISSUER) == Some(*holder) {
-        return Ok(TER::TesSuccess);
-    }
-    if (view.rules().enabled(&feature_ids::SINGLE_ASSET_VAULT)
-        || view.rules().enabled(&feature_ids::MP_TOKENS_V2))
-        && read_account(view, holder)?.is_some_and(|sle| is_pseudo_account(&sle))
-    {
-        return Ok(TER::TesSuccess);
-    }
-
-    let sle_token = view.read(&Keylet::mptoken(&issuance_k.key, holder))?;
-    if sle_token.is_none() && !weak_auth {
-        return Ok(TER::TecNoAuth);
-    }
-    if let Some(domain_id) = sle_issuance.get_h256(&sf::DOMAIN_ID) {
-        if has_domain_credential(view, holder, domain_id)? {
-            return Ok(TER::TesSuccess);
-        }
-        if sle_token.is_none() {
-            return Ok(TER::TecNoAuth);
-        }
-    }
-    if sle_issuance.is_flag(LSF_MPT_REQUIRE_AUTH)
-        && sle_token
-            .as_ref()
-            .is_none_or(|sle| !sle.is_flag(LSF_MPT_AUTHORIZED))
-    {
-        return Ok(TER::TecNoAuth);
-    }
-    Ok(TER::TesSuccess)
+    crate::tx::lending_assets::require_auth(view, &Issue::Mpt { mpt_id: *mpt_id }, holder, auth)
 }
 
 /// Checks whether `mpt_id` can be transferred from `src` to `dst` (`MPTokenHelpers::canTransfer`).
@@ -1204,17 +1176,7 @@ pub fn can_mpt_transfer(
     src: &AccountId,
     dst: &AccountId,
 ) -> Result<TER, TxEngineError> {
-    let Some(sle_issuance) = view.read(&Keylet::mptoken_issuance(mpt_id))? else {
-        return Ok(TER::TecObjectNotFound);
-    };
-    let issuer = sle_issuance.get_account(&sf::ISSUER);
-    if issuer == Some(*src) || issuer == Some(*dst) {
-        return Ok(TER::TesSuccess);
-    }
-    if !sle_issuance.is_flag(LSF_MPT_CAN_TRANSFER) {
-        return Ok(TER::TecNoAuth);
-    }
-    Ok(TER::TesSuccess)
+    crate::tx::lending_assets::can_transfer(view, &Issue::Mpt { mpt_id: *mpt_id }, src, dst)
 }
 
 /// Checks whether `mpt_id` permits DEX trading (`lsfMPTCanTrade`, `MPTokenHelpers::canTrade`).

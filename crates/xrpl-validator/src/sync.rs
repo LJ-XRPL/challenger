@@ -45,6 +45,23 @@ const MAX_TX_SET_IN_FLIGHT_REQUESTS: usize = 32;
 const SYNC_MAX_MISSING_BATCH: usize = 128;
 const SYNC_MAX_ATTEMPTS: u32 = 32;
 const MAX_PENDING_SYNCS: usize = 64;
+/// Maximum total serialized transaction bytes permitted in a single acquired candidate `TxSet`
+/// (64 MiB). Matches the 350ms Alphanet high-TPS open-ledger ceiling (`node.rs`) while preventing
+/// a single Byzantine UNL validator from exhausting memory via oversized candidate `TxSet`s.
+pub(crate) const MAX_CANDIDATE_TX_SET_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum number of transactions permitted in a single acquired candidate `TxSet` (32,768).
+pub(crate) const MAX_CANDIDATE_TX_SET_TXNS: usize = 32_768;
+
+/// Counts loaded transaction leaves and total serialized leaf bytes in a candidate `TxSet` `SHAMap`.
+fn tx_set_map_stats(map: &SHAMap) -> (usize, usize) {
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    for (_key, payload) in map.iter() {
+        count = count.saturating_add(1);
+        bytes = bytes.saturating_add(payload.len());
+    }
+    (count, bytes)
+}
 /// How long a node request may sit unanswered before its ids can be asked again.
 /// Under Bonneville `ExternalBase`, applying a reply takes <2ms, so 2.5s avoids
 /// re-asking in-flight work while cutting worst-case peer-stall recovery by 3.2x.
@@ -2005,6 +2022,25 @@ impl SyncEngine {
             self.send_tx_set_requests(hash, now_ms, overlay).await;
             return Ok(None);
         }
+        let reply_bytes: usize = ldata
+            .nodes
+            .iter()
+            .fold(0usize, |acc, n| acc.saturating_add(n.nodedata.len()));
+        if reply_bytes > MAX_CANDIDATE_TX_SET_BYTES.saturating_mul(2) {
+            warn!(
+                %hash,
+                ?peer_id,
+                reply_bytes,
+                max_bytes = MAX_CANDIDATE_TX_SET_BYTES,
+                "rejecting oversized TxSet reply packet"
+            );
+            if !is_stale_frontier {
+                entry.failed_peers.insert(peer_id);
+                entry.asked_peers.insert(peer_id);
+                self.send_tx_set_requests(hash, now_ms, overlay).await;
+            }
+            return Ok(None);
+        }
         let applied_res = ldata.apply_to_shamap(&mut entry.map);
         let applied = applied_res.as_ref().copied().unwrap_or(0);
         let grafted = if !entry.map.is_complete() {
@@ -2012,6 +2048,23 @@ impl SyncEngine {
         } else {
             0
         };
+        if applied > 0 || grafted > 0 {
+            let (leaf_count, leaf_bytes) = tx_set_map_stats(&entry.map);
+            if leaf_count > MAX_CANDIDATE_TX_SET_TXNS || leaf_bytes > MAX_CANDIDATE_TX_SET_BYTES {
+                warn!(
+                    %hash,
+                    ?peer_id,
+                    leaf_count,
+                    leaf_bytes,
+                    max_txns = MAX_CANDIDATE_TX_SET_TXNS,
+                    max_bytes = MAX_CANDIDATE_TX_SET_BYTES,
+                    "aborting oversized candidate TxSet acquisition"
+                );
+                self.pending_tx_sets.remove(&hash);
+                self.have_set_peers.remove(&hash);
+                return Ok(None);
+            }
+        }
         let rtt_ms = now_ms.saturating_sub(req.sent_ms);
         let (is_complete, rtt_sample, is_duplicate_hedge) = if applied > 0 || grafted > 0 {
             let rtt_sample = (applied > 0).then_some(rtt_ms);

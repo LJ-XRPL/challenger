@@ -6,9 +6,10 @@ use xrpl_codec::{
 };
 use xrpl_crypto::{AccountId, Hash256, KeyType, PublicKey, SecretKey, Seed};
 use xrpl_tx_engine::flags::{
-    ApplyFlags, LSF_ALLOW_TRUST_LINE_CLAWBACK, LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH,
-    LSF_DISABLE_MASTER, LSF_GLOBAL_FREEZE, LSF_MPT_CAN_ESCROW, LSF_MPT_CAN_TRADE,
-    LSF_MPT_CAN_TRANSFER, LSF_MPT_REQUIRE_AUTH, TF_FULLY_CANONICAL_SIG,
+    ApplyFlags, ASF_DEFAULT_RIPPLE, LSF_ALLOW_TRUST_LINE_CLAWBACK, LSF_DEFAULT_RIPPLE,
+    LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_GLOBAL_FREEZE, LSF_MPT_CAN_ESCROW, LSF_MPT_CAN_TRADE,
+    LSF_MPT_CAN_TRANSFER, LSF_MPT_REQUIRE_AUTH, LSF_REQUIRE_AUTH, TF_CLEAR_NO_RIPPLE,
+    TF_FULLY_CANONICAL_SIG, TF_SET_F_AUTH, TF_SET_NO_RIPPLE,
 };
 use xrpl_tx_engine::tx::vault::{LSF_VAULT_PRIVATE, TF_VAULT_PRIVATE};
 use xrpl_tx_engine::{
@@ -1445,4 +1446,578 @@ fn vault_clawback_clamps_excess_amount_to_holder_shares() {
             .map_or(0, |n| n.mantissa),
         0
     );
+}
+
+// ---------------------------------------------------------------------------
+// Security regression tests: vault share auth & transferability enforcement
+// ---------------------------------------------------------------------------
+
+fn vault_cleanup_rules(fix340: bool, mpt_v2: bool) -> Rules {
+    let mut r = vault_rules(true);
+    r.enable(feature_ids::MP_TOKENS_V1);
+    r.enable(feature_ids::FIX_CLEANUP3_2_0);
+    if mpt_v2 {
+        r.enable(feature_ids::MP_TOKENS_V2);
+    } else {
+        r.disable(&feature_ids::MP_TOKENS_V2);
+    }
+    if fix340 {
+        r.enable(feature_ids::FIX_CLEANUP3_4_0);
+    } else {
+        r.disable(&feature_ids::FIX_CLEANUP3_4_0);
+    }
+    r
+}
+
+fn trust_set_tx(
+    acct: &Acct,
+    seq: u32,
+    counterparty: AccountId,
+    limit: u64,
+    flags: u32,
+) -> STObject {
+    let mut tx = base_tx(TransactionType::TrustSet, acct, seq, flags);
+    tx.set_amount(sf::LIMIT_AMOUNT, usd_amount(counterparty, limit as i64, 0))
+        .unwrap();
+    tx
+}
+
+fn payment_tx(from: &Acct, seq: u32, to: AccountId, amount: STAmount) -> STObject {
+    let mut tx = base_tx(TransactionType::Payment, from, seq, 0);
+    tx.set_account(sf::DESTINATION, to).unwrap();
+    tx.set_amount(sf::AMOUNT, amount).unwrap();
+    tx
+}
+
+fn mpt_authorize_tx(holder: &Acct, seq: u32, mpt_id: [u8; 24]) -> STObject {
+    let mut tx = base_tx(TransactionType::MPTokenAuthorize, holder, seq, 0);
+    tx.set_h192(sf::MPTOKEN_ISSUANCE_ID, xrpl_codec::Hash192(mpt_id))
+        .unwrap();
+    tx
+}
+
+fn check_create_tx(from: &Acct, seq: u32, to: AccountId, send_max: STAmount) -> STObject {
+    let mut tx = base_tx(TransactionType::CheckCreate, from, seq, 0);
+    tx.set_account(sf::DESTINATION, to).unwrap();
+    tx.set_amount(sf::SEND_MAX, send_max).unwrap();
+    tx
+}
+
+fn check_cash_tx(casher: &Acct, seq: u32, check_id: Hash256, amount: STAmount) -> STObject {
+    let mut tx = base_tx(TransactionType::CheckCash, casher, seq, 0);
+    tx.set_h256(sf::CHECK_ID, check_id).unwrap();
+    tx.set_amount(sf::AMOUNT, amount).unwrap();
+    tx
+}
+
+fn offer_create_tx(owner: &Acct, seq: u32, taker_gets: STAmount, taker_pays: STAmount) -> STObject {
+    let mut tx = base_tx(TransactionType::OfferCreate, owner, seq, 0);
+    tx.set_amount(sf::TAKER_GETS, taker_gets).unwrap();
+    tx.set_amount(sf::TAKER_PAYS, taker_pays).unwrap();
+    tx
+}
+
+fn mpt_balance(view: &dyn ReadView, holder: &AccountId, mpt_id: &[u8; 24]) -> u64 {
+    let iss_k = Keylet::mptoken_issuance(mpt_id);
+    view.read(&Keylet::mptoken(&iss_k.key, holder))
+        .unwrap()
+        .and_then(|sle| sle.get_u64(&sf::MPT_AMOUNT))
+        .unwrap_or(0)
+}
+
+/// Regression (a): RequireAuth IOU vault must enforce underlying issuer RequireAuth across
+/// VaultDeposit, Payment, CheckCash, and OfferCreate under SingleAssetVault + fixCleanup3_2_0,
+/// both with and without fixCleanup3_4_0, returning clean transactor codes (never TesSuccess or
+/// TecInvariantFailed).
+#[test]
+fn require_auth_iou_vault_enforces_auth_across_deposit_payment_check_and_offer() {
+    for (fix340, mpt_v2) in [(false, false), (true, false), (false, true), (true, true)] {
+        let issuer = acct(10);
+        let owner = acct(11);
+        let alice = acct(12);
+        let bob = acct(13);
+        let unauth = acct(14);
+
+        let mut view = ledger(
+            vault_cleanup_rules(fix340, mpt_v2),
+            &[
+                (issuer.id, 1000 * XRP, LSF_REQUIRE_AUTH | LSF_DEFAULT_RIPPLE),
+                (owner.id, 1000 * XRP, 0),
+                (alice.id, 1000 * XRP, 0),
+                (bob.id, 1000 * XRP, 0),
+                (unauth.id, 1000 * XRP, 0),
+            ],
+        );
+
+        // Public vault over RequireAuth USD.
+        let vault_k = Keylet::vault(&owner.id, 1);
+        assert_eq!(
+            run(&mut view, create_tx(&owner, 1, usd(issuer.id)), &owner),
+            TER::TesSuccess,
+            "fix340={fix340}: VaultCreate"
+        );
+        let vault = view.read(&vault_k).unwrap().unwrap();
+        let share_id = vault.get_h192(&sf::SHARE_MPT_ID).unwrap().0;
+
+        // Authorize and fund Alice with 100 USD.
+        assert_eq!(
+            run(
+                &mut view,
+                trust_set_tx(&alice, 1, issuer.id, 1000, 0),
+                &alice
+            ),
+            TER::TesSuccess
+        );
+        assert_eq!(
+            run(
+                &mut view,
+                trust_set_tx(&issuer, 1, alice.id, 0, TF_SET_F_AUTH),
+                &issuer
+            ),
+            TER::TesSuccess
+        );
+        assert_eq!(
+            run(
+                &mut view,
+                payment_tx(&issuer, 2, alice.id, usd_amount(issuer.id, 100, 0)),
+                &issuer
+            ),
+            TER::TesSuccess
+        );
+
+        // VaultDeposit by unauth with NO trust line -> TecNoLine (not TesSuccess/TecInvariantFailed).
+        let dep_no_line = vault_amount_tx(
+            TransactionType::VaultDeposit,
+            &unauth,
+            1,
+            vault_k.key,
+            usd_amount(issuer.id, 10, 0),
+        );
+        assert_eq!(
+            run(&mut view, dep_no_line, &unauth),
+            TER::TecNoLine,
+            "fix340={fix340}: VaultDeposit without trust line"
+        );
+
+        // VaultDeposit by unauth with UNAUTHORIZED trust line -> TecNoAuth.
+        assert_eq!(
+            run(
+                &mut view,
+                trust_set_tx(&unauth, 2, issuer.id, 1000, 0),
+                &unauth
+            ),
+            TER::TesSuccess
+        );
+        let dep_unauth = vault_amount_tx(
+            TransactionType::VaultDeposit,
+            &unauth,
+            3,
+            vault_k.key,
+            usd_amount(issuer.id, 10, 0),
+        );
+        assert_eq!(
+            run(&mut view, dep_unauth, &unauth),
+            TER::TecNoAuth,
+            "fix340={fix340}: VaultDeposit with unauthorized trust line"
+        );
+
+        // Authorized Alice deposits 50 USD and receives vault shares.
+        let dep_alice = vault_amount_tx(
+            TransactionType::VaultDeposit,
+            &alice,
+            2,
+            vault_k.key,
+            usd_amount(issuer.id, 50, 0),
+        );
+        assert_eq!(
+            run(&mut view, dep_alice, &alice),
+            TER::TesSuccess,
+            "fix340={fix340}: authorized Alice VaultDeposit"
+        );
+        let alice_shares = mpt_balance(&view, &alice.id, &share_id);
+        assert!(alice_shares >= 20, "fix340={fix340}: alice minted shares");
+
+        // Bob opts into the share MPT, but has NO USD trust line.
+        assert_eq!(
+            run(&mut view, mpt_authorize_tx(&bob, 1, share_id), &bob),
+            TER::TesSuccess
+        );
+
+        // 1) Payment of vault shares from Alice to Bob without USD line -> TecNoLine.
+        let share_amt = STAmount::mpt(10, false, share_id).unwrap();
+        assert_eq!(
+            run(&mut view, payment_tx(&alice, 3, bob.id, share_amt), &alice),
+            TER::TecNoLine,
+            "fix340={fix340}: Payment of shares to Bob with no USD line"
+        );
+
+        // Bob opens an UNAUTHORIZED USD trust line.
+        assert_eq!(
+            run(&mut view, trust_set_tx(&bob, 2, issuer.id, 1000, 0), &bob),
+            TER::TesSuccess
+        );
+
+        // 2) Payment of vault shares from Alice to unauthorized Bob -> TecNoAuth.
+        assert_eq!(
+            run(&mut view, payment_tx(&alice, 4, bob.id, share_amt), &alice),
+            TER::TecNoAuth,
+            "fix340={fix340}: Payment of shares to unauthorized Bob"
+        );
+
+        // 3) OfferCreate by unauthorized Bob to buy vault shares -> TecNoAuth (requires MPTokensV2).
+        let mut check_id = None;
+        if mpt_v2 {
+            assert_eq!(
+                run(
+                    &mut view,
+                    offer_create_tx(&bob, 3, STAmount::xrp(XRP).unwrap(), share_amt),
+                    &bob
+                ),
+                TER::TecNoAuth,
+                "fix340={fix340}: OfferCreate for shares by unauthorized Bob"
+            );
+
+            // 4) CheckCreate (Alice -> Bob) + CheckCash by unauthorized Bob -> TecNoAuth.
+            assert_eq!(
+                run(
+                    &mut view,
+                    check_create_tx(&alice, 5, bob.id, share_amt),
+                    &alice
+                ),
+                TER::TesSuccess
+            );
+            let cid = Keylet::check_entry(&alice.id, 5).key;
+            assert_eq!(
+                run(&mut view, check_cash_tx(&bob, 4, cid, share_amt), &bob),
+                TER::TecNoAuth,
+                "fix340={fix340}: CheckCash of shares by unauthorized Bob"
+            );
+            check_id = Some(cid);
+        }
+        assert_eq!(mpt_balance(&view, &bob.id, &share_id), 0);
+
+        // Once issuer authorizes Bob's USD trust line, Payment, CheckCash, and OfferCreate succeed.
+        assert_eq!(
+            run(
+                &mut view,
+                trust_set_tx(&issuer, 3, bob.id, 0, TF_SET_F_AUTH),
+                &issuer
+            ),
+            TER::TesSuccess
+        );
+        let alice_pay_seq = if mpt_v2 { 6 } else { 5 };
+        assert_eq!(
+            run(
+                &mut view,
+                payment_tx(&alice, alice_pay_seq, bob.id, share_amt),
+                &alice
+            ),
+            TER::TesSuccess,
+            "fix340={fix340}: Payment of shares succeeds after USD auth"
+        );
+        if let Some(cid) = check_id {
+            assert_eq!(
+                run(&mut view, check_cash_tx(&bob, 5, cid, share_amt), &bob),
+                TER::TesSuccess,
+                "fix340={fix340}: CheckCash of shares succeeds after USD auth"
+            );
+            assert_eq!(
+                run(
+                    &mut view,
+                    offer_create_tx(&bob, 6, STAmount::xrp(XRP).unwrap(), share_amt),
+                    &bob
+                ),
+                TER::TesSuccess,
+                "fix340={fix340}: OfferCreate for shares succeeds after USD auth"
+            );
+            assert_eq!(mpt_balance(&view, &bob.id, &share_id), 20);
+        } else {
+            assert_eq!(mpt_balance(&view, &bob.id, &share_id), 10);
+        }
+    }
+}
+
+/// Regression (b): NoRipple IOU vault must enforce underlying IOU transferability across
+/// VaultDeposit, Payment, CheckCreate/CheckCash, and OfferCreate crossing under
+/// SingleAssetVault + fixCleanup3_2_0, both with and without fixCleanup3_4_0, returning
+/// TerNoRipple (never TesSuccess or TecInvariantFailed).
+#[test]
+fn no_ripple_iou_vault_enforces_transferability_across_deposit_payment_check_and_offer() {
+    for (fix340, mpt_v2) in [(false, false), (true, false), (false, true), (true, true)] {
+        let issuer = acct(20);
+        let owner = acct(21);
+        let alice = acct(22);
+        let bob = acct(23);
+
+        let mut view = ledger(
+            vault_cleanup_rules(fix340, mpt_v2),
+            &[
+                (issuer.id, 1000 * XRP, LSF_DEFAULT_RIPPLE),
+                (owner.id, 1000 * XRP, 0),
+                (alice.id, 1000 * XRP, 0),
+                (bob.id, 1000 * XRP, 0),
+            ],
+        );
+
+        // Create vault while DefaultRipple is enabled (sets sfReferenceHolding under fix320).
+        let vault_k = Keylet::vault(&owner.id, 1);
+        assert_eq!(
+            run(&mut view, create_tx(&owner, 1, usd(issuer.id)), &owner),
+            TER::TesSuccess
+        );
+        let vault = view.read(&vault_k).unwrap().unwrap();
+        let pseudo = vault.get_account(&sf::ACCOUNT).unwrap();
+        let share_id = vault.get_h192(&sf::SHARE_MPT_ID).unwrap().0;
+
+        // Set NoRipple on the vault pseudo-account's USD line while its balance is 0.
+        assert_eq!(
+            run(
+                &mut view,
+                trust_set_tx(&issuer, 1, pseudo, 0, TF_SET_NO_RIPPLE),
+                &issuer
+            ),
+            TER::TesSuccess
+        );
+
+        // Fund Alice with 100 USD and let Bob open a USD line + share MPToken.
+        assert_eq!(
+            run(
+                &mut view,
+                trust_set_tx(&alice, 1, issuer.id, 1000, 0),
+                &alice
+            ),
+            TER::TesSuccess
+        );
+        assert_eq!(
+            run(&mut view, trust_set_tx(&bob, 1, issuer.id, 1000, 0), &bob),
+            TER::TesSuccess
+        );
+        assert_eq!(
+            run(
+                &mut view,
+                payment_tx(&issuer, 2, alice.id, usd_amount(issuer.id, 100, 0)),
+                &issuer
+            ),
+            TER::TesSuccess
+        );
+        assert_eq!(
+            run(&mut view, mpt_authorize_tx(&bob, 2, share_id), &bob),
+            TER::TesSuccess
+        );
+
+        // Alice deposits all 100 USD (succeeds because Alice's line has rippling enabled) and
+        // receives vault shares, leaving Alice's USD balance at 0 so issuer can set NoRipple.
+        assert_eq!(
+            run(
+                &mut view,
+                vault_amount_tx(
+                    TransactionType::VaultDeposit,
+                    &alice,
+                    2,
+                    vault_k.key,
+                    usd_amount(issuer.id, 100, 0),
+                ),
+                &alice
+            ),
+            TER::TesSuccess
+        );
+        let share_amt = STAmount::mpt(10, false, share_id).unwrap();
+
+        // Create a check from Alice to Bob BEFORE NoRipple is set so we can test CheckCash too.
+        let mut alice_seq = 3u32;
+        let mut bob_seq = 3u32;
+        let check_id = if mpt_v2 {
+            assert_eq!(
+                run(
+                    &mut view,
+                    check_create_tx(&alice, alice_seq, bob.id, share_amt),
+                    &alice
+                ),
+                TER::TesSuccess
+            );
+            let cid = Keylet::check_entry(&alice.id, alice_seq).key;
+            alice_seq += 1;
+            Some(cid)
+        } else {
+            None
+        };
+
+        // Issuer disables DefaultRipple and sets NoRipple on Alice's and Bob's zero-balance lines.
+        let mut clear_dr = base_tx(TransactionType::AccountSet, &issuer, 3, 0);
+        clear_dr
+            .set_u32(sf::CLEAR_FLAG, ASF_DEFAULT_RIPPLE)
+            .unwrap();
+        assert_eq!(run(&mut view, clear_dr, &issuer), TER::TesSuccess);
+        assert_eq!(
+            run(
+                &mut view,
+                trust_set_tx(&issuer, 4, alice.id, 0, TF_SET_NO_RIPPLE),
+                &issuer
+            ),
+            TER::TesSuccess
+        );
+        assert_eq!(
+            run(
+                &mut view,
+                trust_set_tx(&issuer, 5, bob.id, 0, TF_SET_NO_RIPPLE),
+                &issuer
+            ),
+            TER::TesSuccess
+        );
+        // Fund Alice with 20 USD directly from issuer (issuer-direct payment bypasses NoRipple).
+        assert_eq!(
+            run(
+                &mut view,
+                payment_tx(&issuer, 6, alice.id, usd_amount(issuer.id, 20, 0)),
+                &issuer
+            ),
+            TER::TesSuccess
+        );
+
+        // 1) VaultDeposit by Alice while both Alice and vault pseudo have NoRipple -> TerNoRipple.
+        assert_eq!(
+            run(
+                &mut view,
+                vault_amount_tx(
+                    TransactionType::VaultDeposit,
+                    &alice,
+                    alice_seq,
+                    vault_k.key,
+                    usd_amount(issuer.id, 10, 0),
+                ),
+                &alice
+            ),
+            TER::TerNoRipple,
+            "fix340={fix340}: VaultDeposit with NoRipple"
+        );
+
+        // 2) Payment of vault shares from Alice to Bob -> TerNoRipple (direct pre-MPTokensV2 path)
+        // or TecPathDry (flow path under MPTokensV2, where Payment maps isTerRetry -> TecPathDry).
+        let expected_pay_ter = if mpt_v2 {
+            TER::TecPathDry
+        } else {
+            TER::TerNoRipple
+        };
+        assert_eq!(
+            run(
+                &mut view,
+                payment_tx(&alice, alice_seq, bob.id, share_amt),
+                &alice
+            ),
+            expected_pay_ter,
+            "fix340={fix340}, mpt_v2={mpt_v2}: Payment of shares with NoRipple"
+        );
+        if mpt_v2 {
+            // TecPathDry claims fee and consumes sequence.
+            alice_seq += 1;
+        }
+
+        if let Some(cid) = check_id {
+            // 3) CheckCreate of vault shares from Alice to Bob -> TerNoRipple.
+            assert_eq!(
+                run(
+                    &mut view,
+                    check_create_tx(&alice, alice_seq, bob.id, share_amt),
+                    &alice
+                ),
+                TER::TerNoRipple,
+                "fix340={fix340}: CheckCreate of shares with NoRipple"
+            );
+
+            // 4) CheckCash of previously created check by Bob -> TerNoRipple.
+            assert_eq!(
+                run(
+                    &mut view,
+                    check_cash_tx(&bob, bob_seq, cid, share_amt),
+                    &bob
+                ),
+                TER::TerNoRipple,
+                "fix340={fix340}: CheckCash of shares with NoRipple"
+            );
+
+            // 5) OfferCreate crossing: Alice offers shares for XRP, Bob bids XRP for shares.
+            // Because underlying IOU has NoRipple on both sides, the offers must NOT cross.
+            assert_eq!(
+                run(
+                    &mut view,
+                    offer_create_tx(&alice, alice_seq, share_amt, STAmount::xrp(XRP).unwrap()),
+                    &alice
+                ),
+                TER::TesSuccess
+            );
+            alice_seq += 1;
+            assert_eq!(
+                run(
+                    &mut view,
+                    offer_create_tx(&bob, bob_seq, STAmount::xrp(XRP).unwrap(), share_amt),
+                    &bob
+                ),
+                TER::TesSuccess
+            );
+            bob_seq += 1;
+            assert_eq!(
+                mpt_balance(&view, &bob.id, &share_id),
+                0,
+                "fix340={fix340}: OfferCreate must not cross shares when underlying IOU has NoRipple"
+            );
+        }
+
+        // Once issuer clears NoRipple on Bob's and pseudo's lines, VaultDeposit, Payment, and
+        // CheckCash succeed.
+        assert_eq!(
+            run(
+                &mut view,
+                trust_set_tx(&issuer, 7, bob.id, 0, TF_CLEAR_NO_RIPPLE),
+                &issuer
+            ),
+            TER::TesSuccess
+        );
+        assert_eq!(
+            run(
+                &mut view,
+                trust_set_tx(&issuer, 8, pseudo, 0, TF_CLEAR_NO_RIPPLE),
+                &issuer
+            ),
+            TER::TesSuccess
+        );
+        assert_eq!(
+            run(
+                &mut view,
+                vault_amount_tx(
+                    TransactionType::VaultDeposit,
+                    &alice,
+                    alice_seq,
+                    vault_k.key,
+                    usd_amount(issuer.id, 10, 0),
+                ),
+                &alice
+            ),
+            TER::TesSuccess,
+            "fix340={fix340}: VaultDeposit succeeds after clearing NoRipple"
+        );
+        alice_seq += 1;
+        assert_eq!(
+            run(
+                &mut view,
+                payment_tx(&alice, alice_seq, bob.id, share_amt),
+                &alice
+            ),
+            TER::TesSuccess,
+            "fix340={fix340}: Payment of shares succeeds after clearing NoRipple"
+        );
+        if let Some(cid) = check_id {
+            assert_eq!(
+                run(
+                    &mut view,
+                    check_cash_tx(&bob, bob_seq, cid, share_amt),
+                    &bob
+                ),
+                TER::TesSuccess,
+                "fix340={fix340}: CheckCash of shares succeeds after clearing NoRipple"
+            );
+            assert_eq!(mpt_balance(&view, &bob.id, &share_id), 20);
+        } else {
+            assert_eq!(mpt_balance(&view, &bob.id, &share_id), 10);
+        }
+    }
 }

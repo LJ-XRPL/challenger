@@ -2729,6 +2729,26 @@ pub(crate) fn format_ledger_tx_entry_versioned(
     }
 }
 
+/// Maximum serialized JSON byte size for an expanded `ledger` RPC response (16 MiB).
+pub(crate) const MAX_LEDGER_EXPAND_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Computes the exact UTF-8 JSON serialized byte length of `val` without allocating a buffer.
+pub(crate) fn json_value_byte_len(val: &Value) -> usize {
+    struct ByteCounter(usize);
+    impl std::io::Write for ByteCounter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = ByteCounter(0);
+    let _ = serde_json::to_writer(&mut counter, val);
+    counter.0
+}
+
 pub(crate) fn format_ledger_with_txs(
     header: &LedgerHeader,
     tx_map: &SHAMap,
@@ -2838,13 +2858,14 @@ fn format_ledger_with_txs_inner(
             return Err(RpcError::lgr_not_found("ledgerNotFound"));
         };
         let mut txs_json = Vec::new();
+        let mut approx_bytes: usize = 2048;
         for (key, payload) in tx_map.iter() {
             if txs_json.len() >= MAX_LEDGER_INLINE_TXS {
                 return Err(RpcError::invalid_params(
                     "ledger has too many transactions for inline expansion; query by tx hash or ledger_data",
                 ));
             }
-            txs_json.push(format_ledger_tx_entry_versioned(
+            let entry = format_ledger_tx_entry_versioned(
                 key,
                 payload,
                 tx_map.kind(),
@@ -2855,7 +2876,16 @@ fn format_ledger_with_txs_inner(
                 binary,
                 api_version,
                 network_id,
-            )?);
+            )?;
+            approx_bytes = approx_bytes
+                .saturating_add(json_value_byte_len(&entry))
+                .saturating_add(1);
+            if approx_bytes > MAX_LEDGER_EXPAND_RESPONSE_BYTES {
+                return Err(RpcError::invalid_params(
+                    "ledger response exceeds maximum inline byte limit; query by tx hash or ledger_data",
+                ));
+            }
+            txs_json.push(entry);
         }
         ledger_map.insert("transactions".to_owned(), Value::Array(txs_json));
     }
@@ -2870,7 +2900,13 @@ fn format_ledger_with_txs_inner(
         res.insert("ledger_hash".to_owned(), Value::String(hash_hex));
     }
     res.insert("ledger".to_owned(), Value::Object(ledger_map));
-    Ok(Value::Object(res))
+    let out = Value::Object(res);
+    if (transactions || expand) && json_value_byte_len(&out) > MAX_LEDGER_EXPAND_RESPONSE_BYTES {
+        return Err(RpcError::invalid_params(
+            "ledger response exceeds maximum inline byte limit; query by tx hash or ledger_data",
+        ));
+    }
+    Ok(out)
 }
 
 /// Pure-RAM `ledger(transactions: true)` served from [`RecentTxCache`]. Returns `None` on miss.

@@ -411,11 +411,9 @@ impl VaultDeposit {
         let pseudo = vault
             .get_account(&sf::ACCOUNT)
             .ok_or(TxEngineError::MissingField("Account"))?;
-        if let Issue::Mpt { mpt_id } = asset {
-            let ter = can_mpt_transfer(ctx.view, &mpt_id, &account, &pseudo)?;
-            if !ter.is_tes_success() {
-                return Ok(ter);
-            }
+        let ter = rails::can_transfer(ctx.view, &asset, &account, &pseudo)?;
+        if !ter.is_tes_success() {
+            return Ok(ter);
         }
         let share_id = vault
             .get_h192(&sf::SHARE_MPT_ID)
@@ -467,11 +465,9 @@ impl VaultDeposit {
                 }
             }
         }
-        if let Issue::Mpt { mpt_id } = asset {
-            let ter = is_mpt_authorized(ctx.view, &account, &mpt_id, false)?;
-            if !ter.is_tes_success() {
-                return Ok(ter);
-            }
+        let ter = rails::require_auth(ctx.view, &asset, &account, rails::AuthType::StrongAuth)?;
+        if !ter.is_tes_success() {
+            return Ok(ter);
         }
         if ctx
             .view

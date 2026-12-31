@@ -1,6 +1,7 @@
 //! On-loop JSON-RPC and [`NodeCommand`] handlers for [`NodeRuntime`].
 
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use xrpl_codec::{deserialize, sf, stobject_to_json, transaction_id};
@@ -73,6 +74,11 @@ enum ResolvedStateTarget {
         validated: bool,
     },
 }
+
+/// Minimum interval between `OpenView::clone()` refreshes for the same open ledger sequence
+/// when public `ledger_index="current"` requests arrive during high-TPS mutation bursts.
+/// Ledger sequence changes still invalidate and refresh immediately.
+pub(crate) const OPEN_VIEW_SNAPSHOT_THROTTLE: Duration = Duration::from_millis(75);
 
 fn open_view_cache_key(view: &OpenView, mutation_epoch: u64) -> (u64, u32, usize, u64) {
     (
@@ -1354,14 +1360,32 @@ impl NodeRuntime {
     }
 
     pub(crate) fn cached_open_view_snapshot(&mut self) -> Arc<OpenView> {
+        self.cached_open_view_snapshot_at(Instant::now())
+    }
+
+    pub(crate) fn cached_open_view_snapshot_at(&mut self, now: Instant) -> Arc<OpenView> {
         let key = open_view_cache_key(&self.open_view, self.open_view_epoch);
-        if let Some((cached_key, cached_view)) = &self.open_view_snapshot_cache {
-            if *cached_key == key {
-                return Arc::clone(cached_view);
+        let current_seq = self.open_view.header().ledger_seq;
+        if let Some(cached) = &self.open_view_snapshot_cache {
+            if cached.key == key {
+                return Arc::clone(&cached.view);
+            }
+            // Coalesce rapid per-tx `open_view_epoch` bumps within the same ledger sequence
+            // so public `ledger_index="current"` bursts never trigger per-tx O(N)
+            // `OpenView::clone()` on the consensus event loop.
+            if cached.ledger_seq == current_seq
+                && now.saturating_duration_since(cached.captured_at) < OPEN_VIEW_SNAPSHOT_THROTTLE
+            {
+                return Arc::clone(&cached.view);
             }
         }
         let snap = Arc::new(self.open_view.clone());
-        self.open_view_snapshot_cache = Some((key, Arc::clone(&snap)));
+        self.open_view_snapshot_cache = Some(crate::node::CachedOpenViewSnapshot {
+            key,
+            ledger_seq: current_seq,
+            captured_at: now,
+            view: Arc::clone(&snap),
+        });
         snap
     }
 
@@ -1830,14 +1854,18 @@ impl NodeRuntime {
 
         match target {
             None => {
-                // Clone open ledger header + tx_map and format off the consensus event loop.
-                let header = self.open_view.header().clone();
-                let tx_map = self.open_view.tx_map().clone();
+                // Reuse the throttled cached open view snapshot so `ledger_index="current"`
+                // never clones `tx_map` per request on the consensus event loop.
+                let view = self.cached_open_view_snapshot();
+                let header = view.header().clone();
                 let net_id = self.cfg.network_id.unwrap_or(0);
                 tokio::task::spawn_blocking(move || {
                     let _permit = expand_permit;
                     let _ = reply.send(crate::rpc::history::format_open_ledger_with_txs(
-                        &header, &tx_map, net_id, &params,
+                        &header,
+                        view.tx_map(),
+                        net_id,
+                        &params,
                     ));
                 });
             }
@@ -2785,6 +2813,7 @@ fn format_ledger_accounts_response(
         }
     }
 
+    let mut approx_bytes: usize = 2048;
     if transactions {
         let mut txs_json = Vec::new();
         if let Some(tx_map) = tx_map {
@@ -2794,7 +2823,7 @@ fn format_ledger_accounts_response(
                         "ledger has too many transactions for inline expansion; query by tx hash or ledger_data",
                     ));
                 }
-                txs_json.push(crate::rpc::history::format_ledger_tx_entry_versioned(
+                let entry = crate::rpc::history::format_ledger_tx_entry_versioned(
                     key,
                     payload,
                     tx_map.kind(),
@@ -2805,7 +2834,16 @@ fn format_ledger_accounts_response(
                     binary,
                     api_version,
                     net_id,
-                )?);
+                )?;
+                approx_bytes = approx_bytes
+                    .saturating_add(crate::rpc::history::tx::json_value_byte_len(&entry))
+                    .saturating_add(1);
+                if approx_bytes > crate::rpc::history::tx::MAX_LEDGER_EXPAND_RESPONSE_BYTES {
+                    return Err(RpcError::invalid_params(
+                        "ledger response exceeds maximum inline byte limit; query by tx hash or ledger_data",
+                    ));
+                }
+                txs_json.push(entry);
             }
         } else if !is_open && header.tx_hash != [0u8; 32] {
             return Err(RpcError::lgr_not_found("ledger transactions not found"));
@@ -2816,13 +2854,13 @@ fn format_ledger_accounts_response(
     let mut accts_json = Vec::with_capacity(leaves.len());
     for (key, payload) in leaves {
         let key_hex = hex::encode_upper(key);
-        if !expand {
-            accts_json.push(Value::String(key_hex));
+        let entry = if !expand {
+            Value::String(key_hex)
         } else if binary {
-            accts_json.push(json!({
+            json!({
                 "index": key_hex,
                 "data": hex::encode_upper(payload),
-            }));
+            })
         } else {
             let sle = deserialize(payload).map_err(|e| RpcError::bad_syntax(e.to_string()))?;
             let mut sle_json =
@@ -2830,8 +2868,17 @@ fn format_ledger_accounts_response(
             if let Some(m) = sle_json.as_object_mut() {
                 m.insert("index".to_owned(), Value::String(key_hex));
             }
-            accts_json.push(sle_json);
+            sle_json
+        };
+        approx_bytes = approx_bytes
+            .saturating_add(crate::rpc::history::tx::json_value_byte_len(&entry))
+            .saturating_add(1);
+        if approx_bytes > crate::rpc::history::tx::MAX_LEDGER_EXPAND_RESPONSE_BYTES {
+            return Err(RpcError::invalid_params(
+                "ledger response exceeds maximum inline byte limit; query by tx hash or ledger_data",
+            ));
         }
+        accts_json.push(entry);
     }
     ledger_map.insert("accountState".to_owned(), Value::Array(accts_json));
 

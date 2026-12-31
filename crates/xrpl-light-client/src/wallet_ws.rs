@@ -17,15 +17,16 @@
 //!   `proof_sem`), `JoinSet` auto-abort on disconnect, 60s singleflight `FeeSettings`
 //!   cache, periodic WS Ping + 90s idle timeout + 10s send timeout + 20s RPC timeout.
 
-use std::collections::HashSet;
-use std::net::SocketAddr;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use axum::body::to_bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, State};
+use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -41,9 +42,8 @@ use xrpl_tx_engine::Keylet;
 
 use crate::{
     fetch_verified_proof_from_peers, handle_account_info, handle_ledger, handle_ledger_entry,
-    handle_server_info, handle_submit, handle_tx, handle_tx_set, handle_verify_witness,
-    parse_ledger_selector, resolve_state_target_ledger, rpc_err, unix_now_secs, ClientState,
-    PeerProofFailure,
+    handle_server_info, handle_submit, handle_tx, handle_tx_set, parse_ledger_selector,
+    resolve_state_target_ledger, rpc_err, unix_now_secs, ClientState, PeerProofFailure,
 };
 
 /// Default bind address for `--wallet-ws`.
@@ -158,6 +158,154 @@ impl LedgerClosedEvent {
     }
 }
 
+/// Maximum distinct client IPs tracked by the `--wallet-ws` rate limiter (prevents OOM).
+const MAX_RATE_LIMIT_IPS: usize = 4096;
+
+/// Idle eviction TTL for tracked IP rate-limit buckets.
+const RATE_LIMIT_IP_TTL: Duration = Duration::from_secs(300);
+
+/// General command burst capacity (tokens) and refill rate (tokens/sec) per IP / connection.
+const GENERAL_BUCKET_CAPACITY: f64 = 60.0;
+const GENERAL_BUCKET_REFILL_PER_SEC: f64 = 30.0;
+
+/// Expensive command (`submit`, `tx_set`, `account_objects`, `account_lines`) burst capacity
+/// and refill rate per IP / connection.
+const EXPENSIVE_BUCKET_CAPACITY: f64 = 10.0;
+const EXPENSIVE_BUCKET_REFILL_PER_SEC: f64 = 2.0;
+
+/// Simple token bucket for per-IP and per-connection rate limiting.
+#[derive(Clone, Debug)]
+struct TokenBucket {
+    tokens: f64,
+    capacity: f64,
+    refill_per_sec: f64,
+    last_refill: Instant,
+}
+
+impl TokenBucket {
+    fn new(capacity: f64, refill_per_sec: f64, now: Instant) -> Self {
+        Self {
+            tokens: capacity,
+            capacity,
+            refill_per_sec,
+            last_refill: now,
+        }
+    }
+
+    fn try_consume(&mut self, cost: f64, now: Instant) -> bool {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        if elapsed > 0.0 {
+            self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+            self.last_refill = now;
+        }
+        if self.tokens >= cost {
+            self.tokens -= cost;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ClientRateState {
+    general: TokenBucket,
+    expensive: TokenBucket,
+    last_seen: Instant,
+}
+
+impl ClientRateState {
+    fn new(now: Instant) -> Self {
+        Self {
+            general: TokenBucket::new(GENERAL_BUCKET_CAPACITY, GENERAL_BUCKET_REFILL_PER_SEC, now),
+            expensive: TokenBucket::new(
+                EXPENSIVE_BUCKET_CAPACITY,
+                EXPENSIVE_BUCKET_REFILL_PER_SEC,
+                now,
+            ),
+            last_seen: now,
+        }
+    }
+
+    fn check_command(&mut self, command: &str, now: Instant) -> bool {
+        self.last_seen = now;
+        let expensive_cost = expensive_command_cost(command);
+        if expensive_cost > 0.0 && !self.expensive.try_consume(expensive_cost, now) {
+            return false;
+        }
+        self.general.try_consume(1.0, now)
+    }
+}
+
+/// Returns the expensive-bucket token cost for high-cost wallet RPC commands.
+fn expensive_command_cost(command: &str) -> f64 {
+    match command {
+        "tx_set" => 5.0,
+        "submit" | "account_objects" | "account_lines" => 2.0,
+        "tx" => 1.0,
+        _ => 0.0,
+    }
+}
+
+/// Bounded per-IP rate limiter for `--wallet-ws` HTTP POST and WebSocket traffic.
+pub(crate) struct WalletRateLimiter {
+    max_ips: usize,
+    clients: StdMutex<HashMap<IpAddr, ClientRateState>>,
+}
+
+impl WalletRateLimiter {
+    pub(crate) fn new(max_ips: usize) -> Self {
+        Self {
+            max_ips: max_ips.max(1),
+            clients: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn check(&self, ip: IpAddr, command: &str, now: Instant) -> bool {
+        let mut guard = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.contains_key(&ip) && guard.len() >= self.max_ips {
+            // First evict idle entries past TTL.
+            guard.retain(|_, st| now.saturating_duration_since(st.last_seen) < RATE_LIMIT_IP_TTL);
+            // If still at capacity, evict the least-recently-seen IP to bound memory strictly.
+            if guard.len() >= self.max_ips {
+                if let Some((&oldest_ip, _)) = guard.iter().min_by_key(|(_, st)| st.last_seen) {
+                    guard.remove(&oldest_ip);
+                }
+            }
+        }
+        let entry = guard.entry(ip).or_insert_with(|| ClientRateState::new(now));
+        entry.check_command(command, now)
+    }
+
+    #[cfg(test)]
+    fn tracked_ip_count(&self) -> usize {
+        self.clients.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+/// Infallible extractor for the peer's IP address (falls back to loopback in unit tests
+/// that invoke the router directly without `ConnectInfo`).
+struct ClientIp(IpAddr);
+
+#[axum::async_trait]
+impl<S> FromRequestParts<S> for ClientIp
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0.ip())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        Ok(Self(ip))
+    }
+}
+
 /// Shared state for the wallet WebSocket server.
 #[derive(Clone)]
 pub(crate) struct WalletWsState {
@@ -166,6 +314,7 @@ pub(crate) struct WalletWsState {
     pub allow_any_origin: bool,
     pub conn_limit: Arc<Semaphore>,
     pub http_limit: Arc<Semaphore>,
+    pub rate_limiter: Arc<WalletRateLimiter>,
 }
 
 /// Builds the axum `Router` for the rippled-compatible wallet WebSocket server.
@@ -180,6 +329,7 @@ pub(crate) fn build_wallet_ws_router(
         allow_any_origin,
         conn_limit: Arc::new(Semaphore::new(MAX_WS_CONNECTIONS)),
         http_limit: Arc::new(Semaphore::new(MAX_WALLET_HTTP_INFLIGHT)),
+        rate_limiter: Arc::new(WalletRateLimiter::new(MAX_RATE_LIMIT_IPS)),
     };
     Router::new()
         .route("/", get(ws_upgrade_handler).post(wallet_http_rpc_handler))
@@ -350,6 +500,7 @@ fn is_allowed_wallet_origin(origin: &str) -> bool {
 async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
     State(ws_state): State<WalletWsState>,
+    ClientIp(client_ip): ClientIp,
     headers: HeaderMap,
 ) -> Response {
     if let Err((code, msg)) = validate_wallet_ws_headers(
@@ -360,6 +511,16 @@ async fn ws_upgrade_handler(
     ) {
         return (code, msg).into_response();
     }
+    if !ws_state
+        .rate_limiter
+        .check(client_ip, "ws_upgrade", Instant::now())
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "wallet WebSocket rate limit exceeded",
+        )
+            .into_response();
+    }
     let Ok(permit) = ws_state.conn_limit.clone().try_acquire_owned() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -367,16 +528,18 @@ async fn ws_upgrade_handler(
         )
             .into_response();
     };
+    let rate_limiter = Arc::clone(&ws_state.rate_limiter);
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
-            handle_ws_connection(socket, ws_state.client).await;
+            handle_ws_connection(socket, ws_state.client, rate_limiter, client_ip).await;
         })
 }
 
 async fn wallet_http_rpc_handler(
     State(ws_state): State<WalletWsState>,
+    ClientIp(client_ip): ClientIp,
     headers: HeaderMap,
     body: String,
 ) -> Response {
@@ -399,6 +562,12 @@ async fn wallet_http_rpc_handler(
         .or_else(|| req_val.get("command"))
         .and_then(Value::as_str)
         .unwrap_or("");
+    if !ws_state
+        .rate_limiter
+        .check(client_ip, method, Instant::now())
+    {
+        return rpc_err("slowDown", "rate limit exceeded; slow down");
+    }
     let param = req_val
         .get("params")
         .and_then(Value::as_array)
@@ -435,7 +604,12 @@ async fn send_ws_timed(socket: &mut WebSocket, msg: Message) -> bool {
     )
 }
 
-async fn handle_ws_connection(mut socket: WebSocket, state: Arc<ClientState>) {
+async fn handle_ws_connection(
+    mut socket: WebSocket,
+    state: Arc<ClientState>,
+    rate_limiter: Arc<WalletRateLimiter>,
+    client_ip: IpAddr,
+) {
     // Lazy subscription: only subscribe to ledger_tx when client explicitly subscribes to "ledger".
     let mut ledger_rx: Option<broadcast::Receiver<LedgerClosedEvent>> = None;
     let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
@@ -443,8 +617,9 @@ async fn handle_ws_connection(mut socket: WebSocket, state: Arc<ClientState>) {
     // Consume immediate first tick.
     ping_interval.tick().await;
     let mut last_activity = Instant::now();
+    let mut conn_rate = ClientRateState::new(Instant::now());
 
-    debug!("wallet WebSocket client connected");
+    debug!(ip = %client_ip, "wallet WebSocket client connected");
 
     loop {
         tokio::select! {
@@ -511,6 +686,21 @@ async fn handle_ws_connection(mut socket: WebSocket, state: Arc<ClientState>) {
                             .or_else(|| req.get("method"))
                             .and_then(Value::as_str)
                             .unwrap_or("");
+
+                        let now = Instant::now();
+                        if !conn_rate.check_command(command, now)
+                            || !rate_limiter.check(client_ip, command, now)
+                        {
+                            let err = ws_error_frame(
+                                id,
+                                "slowDown",
+                                "rate limit exceeded; slow down",
+                            );
+                            if !send_ws_timed(&mut socket, Message::Text(err.to_string())).await {
+                                break;
+                            }
+                            continue;
+                        }
 
                         state.rpc_requests.fetch_add(1, Ordering::Relaxed);
                         let inner_res = match command {
@@ -708,12 +898,11 @@ pub(crate) async fn dispatch_wallet_command(
         "submit" => response_to_result(handle_submit(state, param).await).await,
         "tx" => response_to_result(handle_tx(state, param).await).await,
         "tx_set" => response_to_result(handle_tx_set(state, param).await).await,
-        "verify_witness" => response_to_result(handle_verify_witness(state, param).await).await,
         other => json!({
             "status": "error",
             "error": "unknownCmd",
             "error_message": format!(
-                "unsupported command '{other}' (supported: ping, fee, server_info, server_state, ledger, ledger_closed, ledger_current, account_info, account_objects, account_lines, ledger_entry, submit, tx, tx_set, subscribe, unsubscribe, verify_witness)"
+                "unsupported command '{other}' (supported: ping, fee, server_info, server_state, ledger, ledger_closed, ledger_current, account_info, account_objects, account_lines, ledger_entry, submit, tx, tx_set, subscribe, unsubscribe)"
             )
         }),
     }
@@ -1678,7 +1867,12 @@ pub(crate) async fn spawn_wallet_ws_server(
         "rippled-compatible wallet WebSocket server ready"
     );
     tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, router).await {
+        if let Err(e) = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        {
             warn!(error = %e, "wallet WebSocket server exited");
         }
     });
@@ -1966,5 +2160,47 @@ mod tests {
         assert_eq!(state_objs.len(), 1);
         assert_eq!(state_objs[0]["LedgerEntryType"], "RippleState");
         assert!(!state_trunc);
+    }
+
+    #[test]
+    fn wallet_ws_rate_limiter_rejects_bursts_and_bounds_ip_map() {
+        let limiter = WalletRateLimiter::new(4);
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let t0 = Instant::now();
+
+        // Expensive `submit` costs 2 tokens out of 10 capacity => 5 allowed, 6th rejected.
+        for i in 0..5 {
+            assert!(
+                limiter.check(ip, "submit", t0),
+                "submit #{i} within burst should be allowed"
+            );
+        }
+        assert!(
+            !limiter.check(ip, "submit", t0),
+            "6th immediate submit must be rate-limited"
+        );
+
+        // After 1 second (refill 2.0/sec), one more submit is allowed.
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(limiter.check(ip, "submit", t1));
+        assert!(!limiter.check(ip, "submit", t1));
+
+        // Expensive `tx_set` costs 5 tokens out of 10 capacity => 2 allowed, 3rd rejected.
+        let ip2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        assert!(limiter.check(ip2, "tx_set", t0));
+        assert!(limiter.check(ip2, "tx_set", t0));
+        assert!(!limiter.check(ip2, "tx_set", t0));
+
+        // Bounded IP map capacity: inserting 20 distinct IPs never exceeds max_ips (4).
+        for octet in 10u8..30u8 {
+            let distinct = IpAddr::V4(Ipv4Addr::new(192, 168, 1, octet));
+            let _ = limiter.check(
+                distinct,
+                "ping",
+                t0 + Duration::from_millis(u64::from(octet)),
+            );
+            assert!(limiter.tracked_ip_count() <= 4);
+        }
+        assert_eq!(limiter.tracked_ip_count(), 4);
     }
 }

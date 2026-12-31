@@ -53,6 +53,14 @@ const MAX_IN_MEMORY_SNAPSHOTS: usize = 16;
 /// so recent fork/reorg switches hit RAM; deeper historical backfill ledgers stay disk-only.
 const ACQUIRED_TIP_CACHE_WINDOW: u32 = 4;
 const MAX_TX_SET_CACHE: usize = 128;
+/// Maximum total estimated bytes across all cached candidate `TxSet`s (256 MiB).
+const MAX_TX_SET_CACHE_BYTES: usize = 256 * 1024 * 1024;
+
+fn tx_set_approx_bytes(tx_set: &TxSet) -> usize {
+    tx_set.iter().fold(0usize, |acc, (_, raw)| {
+        acc.saturating_add(raw.len()).saturating_add(64)
+    })
+}
 /// Bounded cache of `(LedgerHeader, tx_map)` for Bonneville-backed ledgers so recent
 /// headers and tx trees stay resident in RAM (~50 KB each) without holding 20M-node `SHAMap`s.
 const MAX_FLAT_TX_CACHE: usize = 64;
@@ -928,7 +936,9 @@ pub struct LedgerManager {
     fees: FeeSettings,
     network_id: Option<u32>,
     tx_sets_cache: HashMap<Hash256, TxSet>,
-    tx_sets_order: VecDeque<Hash256>,
+    tx_sets_order: VecDeque<(Hash256, usize)>,
+    tx_sets_bytes: usize,
+    tx_sets_max_bytes: usize,
     tx_set_node_cache: SHAMapNodeCache,
     validated_meta_path: Option<PathBuf>,
     store_metrics: Arc<StorageMetrics>,
@@ -1042,6 +1052,8 @@ impl LedgerManager {
                     network_id: cfg.network_id,
                     tx_sets_cache: HashMap::new(),
                     tx_sets_order: VecDeque::new(),
+                    tx_sets_bytes: 0,
+                    tx_sets_max_bytes: MAX_TX_SET_CACHE_BYTES,
                     tx_set_node_cache: SHAMapNodeCache::new(SHAMapKind::TransactionNoMeta, 8_192),
                     validated_meta_path,
                     store_metrics: Arc::new(StorageMetrics::default()),
@@ -1188,6 +1200,8 @@ impl LedgerManager {
             network_id,
             tx_sets_cache: HashMap::new(),
             tx_sets_order: VecDeque::new(),
+            tx_sets_bytes: 0,
+            tx_sets_max_bytes: MAX_TX_SET_CACHE_BYTES,
             tx_set_node_cache: SHAMapNodeCache::new(SHAMapKind::TransactionNoMeta, 8_192),
             validated_meta_path,
             store_metrics,
@@ -1552,6 +1566,8 @@ impl LedgerManager {
             network_id,
             tx_sets_cache: HashMap::new(),
             tx_sets_order: VecDeque::new(),
+            tx_sets_bytes: 0,
+            tx_sets_max_bytes: MAX_TX_SET_CACHE_BYTES,
             tx_set_node_cache: SHAMapNodeCache::new(SHAMapKind::TransactionNoMeta, 8_192),
             validated_meta_path,
             store_metrics,
@@ -3387,18 +3403,34 @@ impl LedgerManager {
     /// subtrees into the `O(1)` content-addressed node cache for local grafting.
     pub fn insert_tx_set(&mut self, tx_set: TxSet) {
         let id = tx_set.id();
-        self.tx_set_node_cache.index_map(tx_set.shamap());
         if self.tx_sets_cache.contains_key(&id) {
+            self.tx_set_node_cache.index_map(tx_set.shamap());
             return;
         }
-        while self.tx_sets_cache.len() >= MAX_TX_SET_CACHE {
-            let Some(evict_key) = self.tx_sets_order.pop_front() else {
+        let approx_bytes = tx_set_approx_bytes(&tx_set);
+        if approx_bytes > self.tx_sets_max_bytes {
+            tracing::warn!(
+                %id,
+                approx_bytes,
+                max_bytes = self.tx_sets_max_bytes,
+                "skipping tx_sets_cache insert for TxSet exceeding total cache byte budget"
+            );
+            return;
+        }
+        self.tx_set_node_cache.index_map(tx_set.shamap());
+        while self.tx_sets_cache.len() >= MAX_TX_SET_CACHE
+            || self.tx_sets_bytes.saturating_add(approx_bytes) > self.tx_sets_max_bytes
+        {
+            let Some((evict_key, evict_bytes)) = self.tx_sets_order.pop_front() else {
                 break;
             };
-            self.tx_sets_cache.remove(&evict_key);
+            if self.tx_sets_cache.remove(&evict_key).is_some() {
+                self.tx_sets_bytes = self.tx_sets_bytes.saturating_sub(evict_bytes);
+            }
         }
         self.tx_sets_cache.insert(id, tx_set);
-        self.tx_sets_order.push_back(id);
+        self.tx_sets_order.push_back((id, approx_bytes));
+        self.tx_sets_bytes = self.tx_sets_bytes.saturating_add(approx_bytes);
     }
 
     /// Looks up a cached candidate `TxSet`.
@@ -4725,6 +4757,65 @@ mod h8_tests {
             3
         );
         assert_eq!(flat.lock().unwrap().root_at(3), Some(fork_root3));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tx_sets_cache_enforces_total_byte_budget_and_fifo_eviction() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrpl-rs-txset-budget-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.start_fresh = true;
+        let mut mgr = LedgerManager::open_or_init(&cfg).unwrap();
+
+        // Build three ~1 KiB TxSets (1 tx of 1000 bytes + 64-byte leaf overhead = 1064 bytes each).
+        let make_set = |tag: u8, payload_len: usize| {
+            let mut set = TxSet::new();
+            let key = Hash256(xrpl_crypto::sha512_half(&[tag]));
+            set.insert(key, vec![tag; payload_len]).unwrap();
+            set
+        };
+        let s1 = make_set(1, 1000);
+        let s2 = make_set(2, 1000);
+        let s3 = make_set(3, 1000);
+        let s_huge = make_set(4, 3000);
+
+        let entry_bytes = tx_set_approx_bytes(&s1);
+        assert_eq!(entry_bytes, 1064);
+        // Budget fits exactly 2 entries (2128 bytes), well below MAX_TX_SET_CACHE (128).
+        mgr.tx_sets_max_bytes = entry_bytes * 2;
+
+        mgr.insert_tx_set(s1.clone());
+        mgr.insert_tx_set(s2.clone());
+        assert_eq!(mgr.tx_sets_cache.len(), 2);
+        assert_eq!(mgr.tx_sets_bytes, entry_bytes * 2);
+        assert!(mgr.get_tx_set_cached(&s1.id()).is_some());
+        assert!(mgr.get_tx_set_cached(&s2.id()).is_some());
+
+        // Inserting s3 must FIFO-evict s1 so total bytes stay within budget.
+        mgr.insert_tx_set(s3.clone());
+        assert_eq!(mgr.tx_sets_cache.len(), 2);
+        assert_eq!(mgr.tx_sets_bytes, entry_bytes * 2);
+        assert!(
+            mgr.get_tx_set_cached(&s1.id()).is_none(),
+            "oldest TxSet s1 must be FIFO-evicted when byte budget is exceeded"
+        );
+        assert!(mgr.get_tx_set_cached(&s2.id()).is_some());
+        assert!(mgr.get_tx_set_cached(&s3.id()).is_some());
+
+        // A single TxSet exceeding the entire byte budget must be skipped without evicting s2/s3.
+        mgr.insert_tx_set(s_huge.clone());
+        assert!(mgr.get_tx_set_cached(&s_huge.id()).is_none());
+        assert_eq!(mgr.tx_sets_cache.len(), 2);
+        assert!(mgr.get_tx_set_cached(&s2.id()).is_some());
+        assert!(mgr.get_tx_set_cached(&s3.id()).is_some());
 
         let _ = fs::remove_dir_all(&dir);
     }

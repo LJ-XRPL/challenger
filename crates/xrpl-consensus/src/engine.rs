@@ -206,6 +206,10 @@ struct RoundState {
     compares: BTreeSet<Hash256>,
     /// Persistent per-proposer count of non-`in_ours` disputes introduced in this round.
     disputes_added_by_peer: BTreeMap<[u8; 20], usize>,
+    /// `(proposer_id, tx_set_id)` pairs that hit the proposer's external dispute cap during
+    /// `create_disputes`. Suppresses repeated `O(N)` `compare()` retries for that capped
+    /// proposer while still allowing uncapped honest proposers to create disputes for `tx_set_id`.
+    capped_peer_compares: BTreeSet<([u8; 20], Hash256)>,
     round_time: ConsensusTimer,
     state: ConsensusState,
     consensus_fail: bool,
@@ -2031,6 +2035,8 @@ impl ConsensusEngine {
             if let Some(round) = self.phase_state.round_mut() {
                 round.disputes.clear();
                 round.compares.clear();
+                round.disputes_added_by_peer.clear();
+                round.capped_peer_compares.clear();
             }
             self.curr_peer_positions.clear();
             self.raw_close_times.peers.clear();
@@ -2182,6 +2188,7 @@ impl ConsensusEngine {
             disputes: BTreeMap::new(),
             compares: BTreeSet::new(),
             disputes_added_by_peer: BTreeMap::new(),
+            capped_peer_compares: BTreeSet::new(),
             round_time,
             state: ConsensusState::No,
             consensus_fail: false,
@@ -2653,7 +2660,11 @@ impl ConsensusEngine {
         let Some(round) = self.phase_state.round_mut() else {
             return;
         };
-        if round.compares.contains(&other.id()) {
+        if round.compares.contains(&other.id())
+            || round
+                .capped_peer_compares
+                .contains(&(proposer_id, other.id()))
+        {
             return;
         }
         if round.txns.id() == other.id() {
@@ -2712,10 +2723,15 @@ impl ConsensusEngine {
             }
         }
         round.disputes_added_by_peer.insert(proposer_id, peer_used);
-        // Mark `other.id()` compared unless the global cap was hit (not merely one proposer's cap)
-        // so a single capped proposer cannot trigger repeated O(N) compare() loops on retries.
-        if !cap_hit || peer_capped {
+        // Only mark `other.id()` globally compared when neither the global cap nor this
+        // proposer's per-validator cap skipped external disputes. Otherwise, a single capped
+        // Byzantine proposer adopting an honest TxSet hash could poison `round.compares` and
+        // permanently suppress honest proposers of the same TxSet. Track per-proposer
+        // suppression separately so capped proposers cannot re-trigger `O(N)` compare loops.
+        if !cap_hit && !peer_capped {
             round.compares.insert(other.id());
+        } else if peer_capped {
+            round.capped_peer_compares.insert((proposer_id, other.id()));
         }
     }
 
@@ -2725,10 +2741,10 @@ impl ConsensusEngine {
         other: &TxSet,
         actions: &mut Vec<ConsensusAction>,
     ) {
-        let needs_create = self
-            .phase_state
-            .round()
-            .is_some_and(|r| !r.compares.contains(&other.id()));
+        let needs_create = self.phase_state.round().is_some_and(|r| {
+            !r.compares.contains(&other.id())
+                && !r.capped_peer_compares.contains(&(node_id, other.id()))
+        });
         if needs_create {
             self.create_disputes(node_id, other, actions);
         }
@@ -7118,6 +7134,158 @@ mod tests {
                 .iter()
                 .any(|a| matches!(a, ConsensusAction::RelayProposal(_))),
             "70th hop proposal must still be accepted and relayed"
+        );
+    }
+
+    #[test]
+    fn capped_byzantine_proposer_cannot_poison_round_compares_for_honest_tx_set() {
+        let v_key = make_key("compares-poison-honest-v");
+        let k1 = make_key("compares-poison-peer-1");
+        let k2 = make_key("compares-poison-peer-2");
+        // Ensure Byzantine proposer B has strictly smaller node_id than honest proposer H so
+        // `got_tx_set` iterates `curr_peer_positions` (BTreeMap) with B before H.
+        let (b_key, h_key) = if k1.0.node_id() < k2.0.node_id() {
+            (k1, k2)
+        } else {
+            (k2, k1)
+        };
+        assert!(b_key.0.node_id() < h_key.0.node_id());
+
+        let now_s = 7_000u32;
+        let l1 = make_genesis();
+        let mut engine = ConsensusEngine::new(
+            ConsensusConfig {
+                validator_keys: Some(v_key.clone()),
+                parms: ConsensusParms::rippled_modern(),
+                trusted_unl: vec![v_key.0, b_key.0, h_key.0],
+                proposing: true,
+                require_trusted_proposals: true,
+                validation_cookie: 42,
+                quorum_override: None,
+            },
+            l1.clone(),
+            now_s,
+            0,
+        );
+        let _ = engine.start_round(now_s, 0, l1.hash256(), l1.clone(), &[], true);
+        // Transition V from Open -> Establish with an empty local TxSet.
+        let open_close_ms = engine.parms().ledger_max_consensus_ms + 100;
+        let _ = engine.timer_entry(now_s + 5, open_close_ms);
+        assert_eq!(engine.phase(), ConsensusPhase::Establish);
+
+        // Step 1: Byzantine proposer B exhausts `per_validator_ext_cap` (8192 / 4 = 2048) via spam TxSet J.
+        let per_validator_ext_cap = MAX_DISPUTES_PER_ROUND / 4;
+        let mut spam_set = TxSet::new();
+        for i in 0..(per_validator_ext_cap + 16) {
+            let tx_id = Hash256(xrpl_crypto::sha512_half(format!("spam-tx-{i}").as_bytes()));
+            spam_set.insert(tx_id, vec![0xAA; 16]).unwrap();
+        }
+        let spam_hash = spam_set.id();
+        let b_prop_spam = PeerProposal::sign_new(
+            Proposal::new_initial(
+                b_key.0.node_id(),
+                l1.hash256(),
+                spam_hash,
+                now_s + 5,
+                now_s + 5,
+            ),
+            &b_key.0,
+            &b_key.1,
+        )
+        .unwrap();
+        let _ = engine.peer_proposal(now_s + 5, b_prop_spam).unwrap();
+        let _ = engine.got_tx_set(now_s + 5, spam_set);
+        {
+            let round = engine.phase_state.round().unwrap();
+            assert_eq!(
+                round
+                    .disputes_added_by_peer
+                    .get(&b_key.0.node_id())
+                    .copied(),
+                Some(per_validator_ext_cap),
+                "B must have exhausted its per-validator external dispute cap"
+            );
+            assert!(
+                !round.compares.contains(&spam_hash),
+                "capped spam TxSet J must not be marked globally compared"
+            );
+            assert!(
+                round
+                    .capped_peer_compares
+                    .contains(&(b_key.0.node_id(), spam_hash)),
+                "(B, J) must be recorded in capped_peer_compares"
+            );
+        }
+
+        // Step 2: Both B (with node_id < H) and honest H propose S_honest containing tx X
+        // BEFORE `got_tx_set(S_honest)` arrives.
+        let mut honest_set = TxSet::new();
+        let tx_x_raw = make_valid_tx(7, 1);
+        let tx_x_id = honest_set.insert_raw(tx_x_raw).unwrap();
+        let honest_hash = honest_set.id();
+
+        let mut b_pos_honest = Proposal::new_initial(
+            b_key.0.node_id(),
+            l1.hash256(),
+            honest_hash,
+            now_s + 5,
+            now_s + 6,
+        );
+        b_pos_honest.propose_seq = 1;
+        let b_prop_honest = PeerProposal::sign_new(b_pos_honest, &b_key.0, &b_key.1).unwrap();
+        let _ = engine.peer_proposal(now_s + 6, b_prop_honest).unwrap();
+
+        let h_prop_honest = PeerProposal::sign_new(
+            Proposal::new_initial(
+                h_key.0.node_id(),
+                l1.hash256(),
+                honest_hash,
+                now_s + 5,
+                now_s + 6,
+            ),
+            &h_key.0,
+            &h_key.1,
+        )
+        .unwrap();
+        let _ = engine.peer_proposal(now_s + 6, h_prop_honest).unwrap();
+
+        // Step 3: `got_tx_set(S_honest)` iterates [B, H]. B is capped and skips X, but must NOT
+        // poison `round.compares`; H must still create a DisputedTx for X.
+        let got_actions = engine.got_tx_set(now_s + 6, honest_set);
+        assert!(
+            got_actions.iter().any(|a| matches!(
+                a,
+                ConsensusAction::ShareDisputedTx { tx_id, .. } if *tx_id == tx_x_id
+            )),
+            "honest proposer H must create DisputedTx for tx X despite B being capped"
+        );
+        {
+            let round = engine.phase_state.round().unwrap();
+            assert!(
+                round.disputes.contains_key(&tx_x_id),
+                "round.disputes must contain tx X"
+            );
+            assert!(
+                round.compares.contains(&honest_hash),
+                "S_honest must be marked globally compared once uncapped H completes"
+            );
+        }
+
+        // Step 4: Advance establish timer so V updates its position to include X and converge to S_honest.
+        let mut converged = false;
+        for step in 1..=20u64 {
+            let t_ms = open_close_ms + step * 500;
+            let _ = engine.timer_entry(now_s + 6 + (step as u32), t_ms);
+            if let Some(round) = engine.phase_state.round() {
+                if round.position.position == honest_hash {
+                    converged = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            converged,
+            "honest validator V must converge its position to S_honest"
         );
     }
 }

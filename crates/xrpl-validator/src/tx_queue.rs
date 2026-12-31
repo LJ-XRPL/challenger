@@ -404,41 +404,26 @@ impl TxQueue {
         self.enqueue_with_evicted(view, id, tx, raw).0
     }
 
-    pub(crate) fn enqueue_with_evicted(
-        &mut self,
-        view: &OpenView,
-        id: Hash256,
-        tx: &STObject,
-        raw: Vec<u8>,
-    ) -> (TER, Vec<Hash256>) {
-        self.refresh_fee_levels_if_changed(view);
-        if self.txs.contains_key(&id) {
-            return (TER::TerQueued, Vec::new());
-        }
-        let Some((identity, level)) = Self::identity(tx).zip(Self::fee_level(view, tx)) else {
-            return (TER::TelCanNotQueue, Vec::new());
-        };
-        if tx
-            .get_u32(&sf::LAST_LEDGER_SEQUENCE)
-            .is_some_and(|seq| seq <= view.seq())
-        {
-            return (TER::TelCanNotQueue, Vec::new());
-        }
-        let new_len = raw.len();
+    fn plan_enqueue(
+        &self,
+        identity: (AccountId, SeqProxy),
+        level: u128,
+        new_len: usize,
+    ) -> Result<(Option<Hash256>, Vec<Hash256>), TER> {
         if new_len > self.max_bytes {
-            return (TER::TelCanNotQueueFull, Vec::new());
+            return Err(TER::TelCanNotQueueFull);
         }
         let replaced_id = self.by_identity.get(&identity).copied();
         let replaced_len = if let Some(old_id) = replaced_id {
             let old = &self.txs[&old_id];
             if level <= old.level.saturating_mul(125) / 100 {
-                return (TER::TelCanNotQueueFee, Vec::new());
+                return Err(TER::TelCanNotQueueFee);
             }
             old.raw.len()
         } else {
             let acct_count = self.per_account.get(&identity.0).copied().unwrap_or(0);
             if acct_count >= self.max_per_account {
-                return (TER::TelCanNotQueueFull, Vec::new());
+                return Err(TER::TelCanNotQueueFull);
             }
             0
         };
@@ -450,7 +435,7 @@ impl TxQueue {
         }
         .min(self.max_bytes);
         if new_len > single_tx_cap {
-            return (TER::TelCanNotQueueFull, Vec::new());
+            return Err(TER::TelCanNotQueueFull);
         }
 
         let cap = self.capacity();
@@ -504,7 +489,7 @@ impl TxQueue {
                 }
                 victim_levels = victim_levels.saturating_add(cand_level);
                 if level <= victim_levels.saturating_mul(125) / 100 {
-                    return (TER::TelCanNotQueueFull, Vec::new());
+                    return Err(TER::TelCanNotQueueFull);
                 }
                 to_evict.push(cand_id);
                 projected_len = projected_len.saturating_sub(1);
@@ -522,9 +507,57 @@ impl TxQueue {
                 }
             }
             if projected_len > cap || projected_bytes > self.max_bytes {
-                return (TER::TelCanNotQueueFull, Vec::new());
+                return Err(TER::TelCanNotQueueFull);
             }
         }
+        Ok((replaced_id, to_evict))
+    }
+
+    /// Cheap read-only eligibility check executed BEFORE `TransactionEngine::probe()` under
+    /// fee escalation so ineligible/underpriced replacement variants, per-account cap excess,
+    /// oversized blobs, and full-queue low-fee transactions are rejected in microseconds
+    /// without running expensive preclaim/range-proof verification.
+    pub(crate) fn preflight_eligibility(
+        &self,
+        view: &OpenView,
+        id: Hash256,
+        tx: &STObject,
+        raw_len: usize,
+    ) -> Result<(), TER> {
+        if self.txs.contains_key(&id) {
+            return Err(TER::TerQueued);
+        }
+        let Some((identity, level)) = Self::identity(tx).zip(Self::fee_level(view, tx)) else {
+            // Let `engine.probe()` produce the exact `tem*` error for malformed fields.
+            return Ok(());
+        };
+        self.plan_enqueue(identity, level, raw_len).map(|_| ())
+    }
+
+    pub(crate) fn enqueue_with_evicted(
+        &mut self,
+        view: &OpenView,
+        id: Hash256,
+        tx: &STObject,
+        raw: Vec<u8>,
+    ) -> (TER, Vec<Hash256>) {
+        self.refresh_fee_levels_if_changed(view);
+        if self.txs.contains_key(&id) {
+            return (TER::TerQueued, Vec::new());
+        }
+        let Some((identity, level)) = Self::identity(tx).zip(Self::fee_level(view, tx)) else {
+            return (TER::TelCanNotQueue, Vec::new());
+        };
+        if tx
+            .get_u32(&sf::LAST_LEDGER_SEQUENCE)
+            .is_some_and(|seq| seq <= view.seq())
+        {
+            return (TER::TelCanNotQueue, Vec::new());
+        }
+        let (replaced_id, to_evict) = match self.plan_enqueue(identity, level, raw.len()) {
+            Ok(plan) => plan,
+            Err(ter) => return (ter, Vec::new()),
+        };
 
         let mut evicted = Vec::with_capacity(to_evict.len() + usize::from(replaced_id.is_some()));
         if let Some(old_id) = replaced_id {

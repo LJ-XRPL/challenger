@@ -24,11 +24,32 @@ use xrpl_shamap::{SHAMap, SHAMapKind, SparseSHAMap};
 /// Maximum number of raw transactions retained in the on-device mempool.
 const MAX_MEMPOOL_TXS: usize = 2048;
 
-/// Maximum raw transaction size accepted into the on-device mempool (1 MiB).
-const MAX_TX_BYTES: usize = 1024 * 1024;
+/// Maximum raw transaction size accepted into the on-device mempool (64 KiB).
+const MAX_TX_BYTES: usize = 64 * 1024;
 
 /// Maximum total byte footprint of the on-device mempool (16 MiB).
 const MAX_MEMPOOL_BYTES: usize = 16 * 1024 * 1024;
+
+/// Minimum native XRP transaction fee in drops accepted during stateless preflight.
+const MIN_PREFLIGHT_FEE_DROPS: u64 = 10;
+
+/// Inner batch transaction flag (`tfInnerBatchTxn`); invalid on standalone P2P/submitted txs.
+const TF_INNER_BATCH_TXN: u32 = 0x4000_0000;
+
+/// Maximum number of SHAMap proof paths accepted in a single witness verification request.
+pub(crate) const MAX_WITNESS_PROOFS: usize = 128;
+
+/// Maximum number of state mutations accepted in a single witness verification request.
+pub(crate) const MAX_WITNESS_MUTATIONS: usize = 128;
+
+/// Maximum SHAMap proof path depth (64 nibbles for a 256-bit key).
+pub(crate) const MAX_WITNESS_PATH_DEPTH: usize = 64;
+
+/// Maximum serialized byte size of a single proof path node (64 KiB).
+pub(crate) const MAX_WITNESS_NODE_BYTES: usize = 64 * 1024;
+
+/// Maximum serialized byte size of a single mutation payload (64 KiB).
+pub(crate) const MAX_WITNESS_MUTATION_BYTES: usize = 64 * 1024;
 
 /// A single state mutation applied to a [`SparseSHAMap`] during witness verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,22 +78,93 @@ pub struct StatelessProposer {
 }
 
 /// Validates stateless admission rules for a P2P/submitted transaction:
-/// rejects system pseudo-transactions, enforces `NetworkID` rules, and verifies
-/// canonical single-sig or multi-sig cryptographic signatures.
+/// enforces valid non-pseudo `TransactionType`, canonical non-zero 20-byte `Account`,
+/// positive XRP drops `Fee` (>= 10 drops), valid `Sequence`/`TicketSequence`,
+/// `NetworkID` rules, allowed non-signing fields, and canonical single-sig or
+/// multi-sig cryptographic signatures.
 pub(crate) fn validate_user_tx_preflight(
     tx_obj: &xrpl_codec::STObject,
     network_id: Option<u32>,
 ) -> Result<(), String> {
+    let Some(raw_tt) = tx_obj.get_u16(&xrpl_codec::sf::TRANSACTION_TYPE) else {
+        return Err("temMALFORMED: missing TransactionType".to_owned());
+    };
+    let Some(tt) = xrpl_codec::TransactionType::from_u16(raw_tt) else {
+        return Err(format!(
+            "temUNKNOWN: unrecognized TransactionType ({raw_tt})"
+        ));
+    };
     if xrpl_tx_engine::is_pseudo_tx(tx_obj) {
         return Err(
             "pseudo-transactions (EnableAmendment, SetFee, UNLModify) cannot be submitted or proposed from P2P"
                 .to_owned(),
         );
     }
+    if (tx_obj.flags() & TF_INNER_BATCH_TXN) != 0 {
+        return Err(
+            "temINVALID_FLAG: inner batch transactions cannot be submitted standalone".to_owned(),
+        );
+    }
+
+    match tx_obj.get_account(&xrpl_codec::sf::ACCOUNT) {
+        Some(acct) if !acct.is_zero() => {}
+        Some(_) => return Err("temBAD_SRC_ACCOUNT: zero Account is invalid".to_owned()),
+        None => return Err("temBAD_SRC_ACCOUNT: missing canonical 20-byte Account".to_owned()),
+    }
+
+    let is_set_regular_key = tx_type == xrpl_codec::TxType::SetRegularKey;
+    match tx_obj.get_amount(&xrpl_codec::sf::FEE) {
+        Some(xrpl_codec::STAmount::Xrp { drops, negative })
+            if !negative
+                && (drops >= MIN_PREFLIGHT_FEE_DROPS || (is_set_regular_key && drops == 0))
+                && drops <= xrpl_codec::K_MAX_NATIVE_N => {}
+        Some(xrpl_codec::STAmount::Xrp { negative: true, .. }) => {
+            return Err("temBAD_FEE: Fee must not be negative".to_owned());
+        }
+        Some(xrpl_codec::STAmount::Xrp { drops, .. }) if drops < MIN_PREFLIGHT_FEE_DROPS => {
+            return Err(format!(
+                "temBAD_FEE: Fee ({drops} drops) must be at least {MIN_PREFLIGHT_FEE_DROPS} drops"
+            ));
+        }
+        Some(xrpl_codec::STAmount::Xrp { .. }) => {
+            return Err("temBAD_FEE: Fee exceeds maximum XRP supply".to_owned());
+        }
+        Some(_) => {
+            return Err("temBAD_FEE: Fee must be native XRP drops, not IOU/MPT".to_owned());
+        }
+        None => {
+            return Err("temBAD_FEE: missing Fee".to_owned());
+        }
+    }
+
+    let Some(seq) = tx_obj.get_u32(&xrpl_codec::sf::SEQUENCE) else {
+        return Err("temMALFORMED: missing Sequence".to_owned());
+    };
+    if tx_obj.contains(&xrpl_codec::sf::TICKET_SEQUENCE) {
+        let Some(ticket_seq) = tx_obj.get_u32(&xrpl_codec::sf::TICKET_SEQUENCE) else {
+            return Err("temMALFORMED: invalid TicketSequence".to_owned());
+        };
+        if seq != 0 {
+            return Err(
+                "temSEQ_AND_TICKET: Sequence must be 0 when TicketSequence is set".to_owned(),
+            );
+        }
+        if ticket_seq == 0 {
+            return Err("temMALFORMED: TicketSequence must be > 0".to_owned());
+        }
+        if tx_obj.contains(&xrpl_codec::sf::ACCOUNT_TXN_ID) {
+            return Err(
+                "temINVALID: AccountTxnID cannot be combined with TicketSequence".to_owned(),
+            );
+        }
+    } else if seq == 0 {
+        return Err("temMALFORMED: Sequence must be > 0 unless TicketSequence is set".to_owned());
+    }
+
     if let Some(node_nid) = network_id {
         let tx_nid = tx_obj.get_u32(&xrpl_codec::sf::NETWORK_ID);
         if node_nid <= 1024 {
-            if tx_nid.is_some() {
+            if tx_nid.is_some() || tx_obj.contains(&xrpl_codec::sf::NETWORK_ID) {
                 return Err(
                     "telNETWORK_ID_MAKES_TX_NON_CANONICAL: NetworkID must be omitted on networks <= 1024"
                         .to_owned(),
@@ -94,6 +186,52 @@ pub(crate) fn validate_user_tx_preflight(
             }
         }
     }
+
+    // Reject disallowed or oversized non-signing fields that are omitted from the signing hash
+    // and could otherwise pad blobs or cause TemMalformed disconnects on upstream peers.
+    for (field, val) in tx_obj.iter() {
+        if !field.is_signing {
+            if *field == xrpl_codec::sf::TXN_SIGNATURE {
+                if matches!(val, xrpl_codec::STValue::Vl(b) if b.len() > 4096) {
+                    return Err("temMALFORMED: oversized TxnSignature".to_owned());
+                }
+            } else if *field == xrpl_codec::sf::SIGNERS {
+                // Validated below by check_preflight_signatures.
+            } else if *field == xrpl_codec::sf::SIGNATURE {
+                if tt != xrpl_codec::TransactionType::PaymentChannelClaim {
+                    return Err(
+                        "temMALFORMED: unexpected Signature field on transaction".to_owned()
+                    );
+                }
+                if matches!(val, xrpl_codec::STValue::Vl(b) if b.len() > 128) {
+                    return Err("temMALFORMED: oversized Signature field".to_owned());
+                }
+            } else if *field == xrpl_codec::sf::BATCH_SIGNERS {
+                if tt != xrpl_codec::TransactionType::Batch {
+                    return Err("temMALFORMED: unexpected BatchSigners field".to_owned());
+                }
+            } else if *field == xrpl_codec::sf::COUNTERPARTY_SIGNATURE {
+                if tt != xrpl_codec::TransactionType::LoanSet {
+                    return Err("temMALFORMED: unexpected CounterpartySignature field".to_owned());
+                }
+            } else if *field == xrpl_codec::sf::SPONSOR_SIGNATURE {
+                if !tx_obj.contains(&xrpl_codec::sf::SPONSOR) {
+                    return Err("temMALFORMED: SponsorSignature without Sponsor".to_owned());
+                }
+            } else {
+                return Err(format!(
+                    "temMALFORMED: disallowed non-signing field '{}'",
+                    field.name
+                ));
+            }
+        }
+    }
+
+    match xrpl_codec::transaction_id(tx_obj) {
+        Ok(id) if !id.is_zero() => {}
+        _ => return Err("temINVALID: failed to compute non-zero transaction ID".to_owned()),
+    }
+
     let sig_ter = xrpl_tx_engine::transactor::check_preflight_signatures(
         tx_obj,
         xrpl_tx_engine::ApplyFlags::NONE,
@@ -105,6 +243,90 @@ pub(crate) fn validate_user_tx_preflight(
         ));
     }
     Ok(())
+}
+
+/// Verifies a stateless state-transition witness using [`SparseSHAMap`] without requiring
+/// any shared [`StatelessProposer`] mutex lock.
+///
+/// Enforces strict bounds on proof count, path depth, node payload size, mutation count,
+/// and mutation payload size before performing CPU-bound SHAMap verification.
+pub fn verify_state_transition_witness(
+    base_account_hash: [u8; 32],
+    proofs: &[([u8; 32], Vec<Vec<u8>>)],
+    mutations: &[StateMutation],
+    expected_post_account_hash: [u8; 32],
+) -> Result<[u8; 32], String> {
+    if proofs.len() > MAX_WITNESS_PROOFS {
+        return Err(format!(
+            "too many witness proofs: {} exceeds maximum {MAX_WITNESS_PROOFS}",
+            proofs.len()
+        ));
+    }
+    if mutations.len() > MAX_WITNESS_MUTATIONS {
+        return Err(format!(
+            "too many witness mutations: {} exceeds maximum {MAX_WITNESS_MUTATIONS}",
+            mutations.len()
+        ));
+    }
+    for (key, path) in proofs {
+        if path.len() > MAX_WITNESS_PATH_DEPTH {
+            return Err(format!(
+                "witness proof path depth {} for {} exceeds maximum {MAX_WITNESS_PATH_DEPTH}",
+                path.len(),
+                hex::encode(key)
+            ));
+        }
+        for node in path {
+            if node.len() > MAX_WITNESS_NODE_BYTES {
+                return Err(format!(
+                    "witness proof node size {} for {} exceeds maximum {MAX_WITNESS_NODE_BYTES}",
+                    node.len(),
+                    hex::encode(key)
+                ));
+            }
+        }
+    }
+    for m in mutations {
+        if let StateMutation::Upsert(k, data) = m {
+            if data.len() > MAX_WITNESS_MUTATION_BYTES {
+                return Err(format!(
+                    "witness mutation size {} for {} exceeds maximum {MAX_WITNESS_MUTATION_BYTES}",
+                    data.len(),
+                    hex::encode(k)
+                ));
+            }
+        }
+    }
+
+    let mut sparse = SparseSHAMap::new(SHAMapKind::State, base_account_hash);
+    for (key, path) in proofs {
+        sparse
+            .ingest_verified_proof(key, path)
+            .map_err(|e| format!("witness proof failed for {}: {e}", hex::encode(key)))?;
+    }
+    for m in mutations {
+        match m {
+            StateMutation::Upsert(k, data) => {
+                sparse
+                    .upsert(*k, data.clone())
+                    .map_err(|e| format!("witness upsert failed for {}: {e}", hex::encode(k)))?;
+            }
+            StateMutation::Remove(k) => {
+                sparse
+                    .remove(k)
+                    .map_err(|e| format!("witness remove failed for {}: {e}", hex::encode(k)))?;
+            }
+        }
+    }
+    let computed = sparse.root_hash();
+    if computed != expected_post_account_hash {
+        return Err(format!(
+            "post-state account_hash mismatch: computed {} != expected {}",
+            hex::encode(computed),
+            hex::encode(expected_post_account_hash)
+        ));
+    }
+    Ok(computed)
 }
 
 impl StatelessProposer {
@@ -263,34 +485,12 @@ impl StatelessProposer {
         mutations: &[StateMutation],
         expected_post_account_hash: [u8; 32],
     ) -> Result<[u8; 32], String> {
-        let mut sparse = SparseSHAMap::new(SHAMapKind::State, base_account_hash);
-        for (key, path) in proofs {
-            sparse
-                .ingest_verified_proof(key, path)
-                .map_err(|e| format!("witness proof failed for {}: {e}", hex::encode(key)))?;
-        }
-        for m in mutations {
-            match m {
-                StateMutation::Upsert(k, data) => {
-                    sparse.upsert(*k, data.clone()).map_err(|e| {
-                        format!("witness upsert failed for {}: {e}", hex::encode(k))
-                    })?;
-                }
-                StateMutation::Remove(k) => {
-                    sparse.remove(k).map_err(|e| {
-                        format!("witness remove failed for {}: {e}", hex::encode(k))
-                    })?;
-                }
-            }
-        }
-        let computed = sparse.root_hash();
-        if computed != expected_post_account_hash {
-            return Err(format!(
-                "post-state account_hash mismatch: computed {} != expected {}",
-                hex::encode(computed),
-                hex::encode(expected_post_account_hash)
-            ));
-        }
+        let computed = verify_state_transition_witness(
+            base_account_hash,
+            proofs,
+            mutations,
+            expected_post_account_hash,
+        )?;
         self.witness_verifications = self.witness_verifications.saturating_add(1);
         Ok(computed)
     }
@@ -488,5 +688,137 @@ mod tests {
         assert!(proposer
             .verify_state_transition_witness(base_root, &proofs, &mutations, tampered)
             .is_err());
+    }
+
+    #[test]
+    fn standalone_witness_verifier_enforces_proof_and_mutation_caps() {
+        let base_root = [0u8; 32];
+        // Valid empty witness runs standalone without touching StatelessProposer.
+        assert_eq!(
+            verify_state_transition_witness(base_root, &[], &[], base_root).unwrap(),
+            base_root
+        );
+
+        // Oversized proofs array is rejected before SHAMap work.
+        let too_many_proofs: Vec<([u8; 32], Vec<Vec<u8>>)> = (0..=MAX_WITNESS_PROOFS)
+            .map(|i| ([i as u8; 32], Vec::new()))
+            .collect();
+        let err = verify_state_transition_witness(base_root, &too_many_proofs, &[], base_root)
+            .unwrap_err();
+        assert!(err.contains("too many witness proofs"), "got: {err}");
+
+        // Oversized mutations array is rejected before SHAMap work.
+        let too_many_mutations: Vec<StateMutation> = (0..=MAX_WITNESS_MUTATIONS)
+            .map(|i| StateMutation::Remove([i as u8; 32]))
+            .collect();
+        let err = verify_state_transition_witness(base_root, &[], &too_many_mutations, base_root)
+            .unwrap_err();
+        assert!(err.contains("too many witness mutations"), "got: {err}");
+
+        // Oversized proof path depth is rejected.
+        let deep_proof = vec![([1u8; 32], vec![vec![0u8; 32]; MAX_WITNESS_PATH_DEPTH + 1])];
+        let err =
+            verify_state_transition_witness(base_root, &deep_proof, &[], base_root).unwrap_err();
+        assert!(err.contains("path depth"), "got: {err}");
+    }
+
+    #[test]
+    fn preflight_rejects_missing_account_zero_fee_bad_seq_and_smuggled_non_signing_fields() {
+        let (pk, sk) = Seed::from_passphrase("preflight-hardening")
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap();
+        let (dest_pk, _) = Seed::from_passphrase("preflight-dest")
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap();
+
+        // 1. Self-signed transaction missing Account is rejected.
+        let mut no_acct = STObject::new();
+        no_acct
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+            .unwrap();
+        no_acct
+            .set_account(sf::DESTINATION, dest_pk.account_id())
+            .unwrap();
+        no_acct
+            .set_amount(sf::AMOUNT, STAmount::xrp(1_000_000).unwrap())
+            .unwrap();
+        no_acct
+            .set_amount(sf::FEE, STAmount::xrp(12).unwrap())
+            .unwrap();
+        no_acct.set_u32(sf::SEQUENCE, 1).unwrap();
+        sign_transaction(&mut no_acct, pk.as_public_key(), sk.as_secret_key()).unwrap();
+        let err = validate_user_tx_preflight(&no_acct, Some(0)).unwrap_err();
+        assert!(err.contains("Account"), "got: {err}");
+
+        // 2. Self-signed transaction with zero Fee is rejected.
+        let mut zero_fee = STObject::new();
+        zero_fee
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+            .unwrap();
+        zero_fee.set_account(sf::ACCOUNT, pk.account_id()).unwrap();
+        zero_fee
+            .set_account(sf::DESTINATION, dest_pk.account_id())
+            .unwrap();
+        zero_fee
+            .set_amount(sf::AMOUNT, STAmount::xrp(1_000_000).unwrap())
+            .unwrap();
+        zero_fee
+            .set_amount(sf::FEE, STAmount::xrp(0).unwrap())
+            .unwrap();
+        zero_fee.set_u32(sf::SEQUENCE, 1).unwrap();
+        sign_transaction(&mut zero_fee, pk.as_public_key(), sk.as_secret_key()).unwrap();
+        let err = validate_user_tx_preflight(&zero_fee, Some(0)).unwrap_err();
+        assert!(err.contains("Fee"), "got: {err}");
+
+        // 3. Self-signed transaction with Sequence == 0 and no TicketSequence is rejected.
+        let mut zero_seq = STObject::new();
+        zero_seq
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+            .unwrap();
+        zero_seq.set_account(sf::ACCOUNT, pk.account_id()).unwrap();
+        zero_seq
+            .set_account(sf::DESTINATION, dest_pk.account_id())
+            .unwrap();
+        zero_seq
+            .set_amount(sf::AMOUNT, STAmount::xrp(1_000_000).unwrap())
+            .unwrap();
+        zero_seq
+            .set_amount(sf::FEE, STAmount::xrp(12).unwrap())
+            .unwrap();
+        zero_seq.set_u32(sf::SEQUENCE, 0).unwrap();
+        sign_transaction(&mut zero_seq, pk.as_public_key(), sk.as_secret_key()).unwrap();
+        let err = validate_user_tx_preflight(&zero_seq, Some(0)).unwrap_err();
+        assert!(err.contains("Sequence"), "got: {err}");
+
+        // 4. Valid ticket-sequence transaction (Sequence=0, TicketSequence=42) is accepted.
+        let mut ticket_tx = STObject::new();
+        ticket_tx
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+            .unwrap();
+        ticket_tx.set_account(sf::ACCOUNT, pk.account_id()).unwrap();
+        ticket_tx
+            .set_account(sf::DESTINATION, dest_pk.account_id())
+            .unwrap();
+        ticket_tx
+            .set_amount(sf::AMOUNT, STAmount::xrp(1_000_000).unwrap())
+            .unwrap();
+        ticket_tx
+            .set_amount(sf::FEE, STAmount::xrp(12).unwrap())
+            .unwrap();
+        ticket_tx.set_u32(sf::SEQUENCE, 0).unwrap();
+        ticket_tx.set_u32(sf::TICKET_SEQUENCE, 42).unwrap();
+        sign_transaction(&mut ticket_tx, pk.as_public_key(), sk.as_secret_key()).unwrap();
+        assert!(validate_user_tx_preflight(&ticket_tx, Some(0)).is_ok());
+
+        // 5. Smuggled non-signing field (MasterSignature) on a validly signed Payment is rejected.
+        let mut smuggled = ticket_tx.clone();
+        smuggled
+            .insert(
+                sf::MASTER_SIGNATURE,
+                xrpl_codec::STValue::Vl(vec![0xAB; 64]),
+            )
+            .unwrap();
+        let err = validate_user_tx_preflight(&smuggled, Some(0)).unwrap_err();
+        assert!(err.contains("non-signing"), "got: {err}");
     }
 }

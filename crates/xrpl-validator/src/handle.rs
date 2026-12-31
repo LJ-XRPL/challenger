@@ -25,6 +25,10 @@ const MAX_INFLIGHT_RPC_WRITES: usize = 32;
 /// `transactions=true`/`expand=true` calls cannot saturate Tokio blocking threads or
 /// starve the consensus loop on shared workers.
 const MAX_CONCURRENT_LEDGER_TX_EXPANDS: usize = 8;
+/// Maximum concurrent off-loop blocking fast-path RPC reads (`ledger_data`, `book_offers`,
+/// `book_changes`, `transaction_entry`) so public floods cannot saturate Tokio's shared
+/// blocking thread pool and starve sub-second consensus.
+const MAX_CONCURRENT_RPC_BLOCKING_FASTPATHS: usize = 32;
 /// Broadcast ring capacity for validated transactions on Mainnet.
 pub(crate) const MAINNET_VALIDATED_TX_BROADCAST_CAP: usize = 16_384;
 /// Broadcast ring capacity for validated transactions in sub-second high-TPS mode
@@ -655,6 +659,7 @@ pub struct ValidatorHandle {
     rpc_read_sem: Arc<Semaphore>,
     rpc_write_sem: Arc<Semaphore>,
     ledger_expand_sem: Arc<Semaphore>,
+    rpc_blocking_fastpath_sem: Arc<Semaphore>,
     account_json_cache: Arc<AccountJsonCache>,
     recent_tx_cache: Arc<RecentTxCache>,
     local_peer_addr: SocketAddr,
@@ -689,6 +694,9 @@ impl ValidatorHandle {
             rpc_read_sem: Arc::new(Semaphore::new(MAX_INFLIGHT_RPC_READS)),
             rpc_write_sem: Arc::new(Semaphore::new(MAX_INFLIGHT_RPC_WRITES)),
             ledger_expand_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_LEDGER_TX_EXPANDS)),
+            rpc_blocking_fastpath_sem: Arc::new(Semaphore::new(
+                MAX_CONCURRENT_RPC_BLOCKING_FASTPATHS,
+            )),
             account_json_cache: Arc::new(AccountJsonCache::default()),
             recent_tx_cache,
             local_peer_addr,
@@ -696,6 +704,16 @@ impl ValidatorHandle {
             node_public_key,
             validator_public_key,
         }
+    }
+
+    fn try_acquire_blocking_fastpath_permit(
+        &self,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, RpcError> {
+        Arc::clone(&self.rpc_blocking_fastpath_sem)
+            .try_acquire_owned()
+            .map_err(|_| {
+                RpcError::too_busy("Server is busy; too many concurrent blocking RPC reads.")
+            })
     }
 
     pub(crate) fn set_rpc_addr(&mut self, addr: SocketAddr) {
@@ -1029,10 +1047,12 @@ impl ValidatorHandle {
             let Some(ledger_hash) = target_hash else {
                 return Err(RpcError::lgr_not_found("Ledger not found."));
             };
+            let fastpath_permit = self.try_acquire_blocking_fastpath_permit()?;
             let store = Arc::clone(&tip.tx_store);
             let tx_cache = Arc::clone(&self.recent_tx_cache);
             let params_owned = params;
             return tokio::task::spawn_blocking(move || {
+                let _fastpath_permit = fastpath_permit;
                 history_rpc::transaction_entry_from_store(
                     store.as_ref(),
                     tx_cache.as_ref(),
@@ -1107,9 +1127,11 @@ impl ValidatorHandle {
             let Some(ledger_hash) = target_hash else {
                 return Err(RpcError::lgr_not_found("Ledger not found."));
             };
+            let fastpath_permit = self.try_acquire_blocking_fastpath_permit()?;
             let store = Arc::clone(&tip.tx_store);
             let tx_cache = Arc::clone(&self.recent_tx_cache);
             let res = tokio::task::spawn_blocking(move || {
+                let _fastpath_permit = fastpath_permit;
                 history_rpc::book_changes_from_store(
                     store.as_ref(),
                     tx_cache.as_ref(),
@@ -1353,12 +1375,18 @@ impl ValidatorHandle {
                     } else {
                         None
                     };
+                    let fastpath_permit = if matches!(method, "ledger_data" | "book_offers") {
+                        Some(self.try_acquire_blocking_fastpath_permit()?)
+                    } else {
+                        None
+                    };
                     let method_owned = method.to_owned();
                     let params_owned = params;
                     let rules = tip.rules.clone();
                     let fees = tip.fees;
                     let network_id = tip.network_id;
                     return tokio::task::spawn_blocking(move || {
+                        let _fastpath_permit = fastpath_permit;
                         crate::rpc::niche::with_optional_directory_scan_permit(dir_permit, || {
                             match method_owned.as_str() {
                                 "account_info" => history_rpc::account_info_from_snapshot(
@@ -2419,5 +2447,82 @@ mod proposed_budget_tests {
             channels.proposed_tx_retained_bytes.load(Ordering::Acquire),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn blocking_fastpath_sem_rejects_too_busy_when_saturated() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrpl_handle_fastpath_sem_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = crate::config::ValidatorConfig::default_for_standalone();
+        cfg.node_db.path = Some(dir.clone());
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.peer_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.rpc_addr = None;
+
+        let running = crate::ValidatorNode::start(cfg).await.unwrap();
+        let handle = running.handle();
+
+        // Saturate rpc_blocking_fastpath_sem.
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_RPC_BLOCKING_FASTPATHS {
+            held.push(handle.rpc_blocking_fastpath_sem.try_acquire().unwrap());
+        }
+        assert!(handle.rpc_blocking_fastpath_sem.try_acquire().is_err());
+
+        let tx_hash_hex = "0".repeat(64);
+        let cases = [
+            (
+                "ledger_data",
+                json!({ "ledger_index": "validated", "limit": 1 }),
+            ),
+            (
+                "book_offers",
+                json!({
+                    "ledger_index": "validated",
+                    "taker_gets": { "currency": "XRP" },
+                    "taker_pays": {
+                        "currency": "USD",
+                        "issuer": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+                    }
+                }),
+            ),
+            ("book_changes", json!({ "ledger_index": "validated" })),
+            (
+                "transaction_entry",
+                json!({ "ledger_index": "validated", "tx_hash": tx_hash_hex }),
+            ),
+        ];
+
+        for (method, params) in &cases {
+            let err = handle
+                .call_rpc(method, params.clone())
+                .await
+                .expect_err("saturated rpc_blocking_fastpath_sem must reject with tooBusy");
+            assert_eq!(
+                err.error, "tooBusy",
+                "{method} must fail immediately with tooBusy when blocking fastpath sem is saturated"
+            );
+        }
+
+        // Release all permits: requests must proceed past the semaphore (not tooBusy).
+        drop(held);
+        for (method, params) in &cases {
+            let res = handle.call_rpc(method, params.clone()).await;
+            if let Err(err) = res {
+                assert_ne!(
+                    err.error, "tooBusy",
+                    "{method} must not return tooBusy after permits are released"
+                );
+            }
+        }
+
+        running.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

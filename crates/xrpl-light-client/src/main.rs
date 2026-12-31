@@ -694,6 +694,9 @@ async fn run_self_upgrade() -> Result<(), String> {
 
 type ProofKey = (Hash256, Hash256, TMLedgerMapType);
 
+/// Maximum concurrent CPU-bound `verify_witness` tasks.
+const WITNESS_MAX_CONCURRENT: usize = 4;
+
 struct StatelessVerifyStats {
     enabled: bool,
     in_flight: AtomicBool,
@@ -704,6 +707,8 @@ struct StatelessVerifyStats {
     last_verified_seq: AtomicU32,
     last_elapsed_ms: AtomicU64,
     last_witness_fetches: AtomicU64,
+    witness_verifications: AtomicU64,
+    witness_sem: Arc<tokio::sync::Semaphore>,
     last_error: Mutex<Option<String>>,
 }
 
@@ -719,6 +724,8 @@ impl StatelessVerifyStats {
             last_verified_seq: AtomicU32::new(0),
             last_elapsed_ms: AtomicU64::new(0),
             last_witness_fetches: AtomicU64::new(0),
+            witness_verifications: AtomicU64::new(0),
+            witness_sem: Arc::new(tokio::sync::Semaphore::new(WITNESS_MAX_CONCURRENT)),
             last_error: Mutex::new(None),
         }
     }
@@ -735,6 +742,7 @@ impl StatelessVerifyStats {
             "last_verified_seq": self.last_verified_seq.load(Ordering::Relaxed),
             "last_elapsed_ms": self.last_elapsed_ms.load(Ordering::Relaxed),
             "last_witness_fetches": self.last_witness_fetches.load(Ordering::Relaxed),
+            "witness_verifications": self.witness_verifications.load(Ordering::Relaxed),
             "last_error": last_err,
         })
     }
@@ -3147,30 +3155,62 @@ async fn handle_verify_witness(state: &Arc<ClientState>, param: &Value) -> Respo
 
     let mut proofs: Vec<([u8; 32], Vec<Vec<u8>>)> = Vec::new();
     if let Some(arr) = param.get("proofs").and_then(Value::as_array) {
+        if arr.len() > stateless::MAX_WITNESS_PROOFS {
+            return witness_err(
+                "invalidParams",
+                &format!(
+                    "proofs array length {} exceeds maximum {}",
+                    arr.len(),
+                    stateless::MAX_WITNESS_PROOFS
+                ),
+            );
+        }
+        proofs.reserve(arr.len());
         for item in arr {
             let Some(key_hex) = item.get("key").and_then(Value::as_str) else {
-                return rpc_err("invalidParams", "each proof requires 'key' hex");
+                return witness_err("invalidParams", "each proof requires 'key' hex");
             };
             let Ok(key_bytes) = hex::decode(key_hex) else {
-                return rpc_err("invalidParams", "invalid hex in proof 'key'");
+                return witness_err("invalidParams", "invalid hex in proof 'key'");
             };
             let Ok(key) = <[u8; 32]>::try_from(key_bytes) else {
-                return rpc_err("invalidParams", "proof 'key' must be 32 bytes");
+                return witness_err("invalidParams", "proof 'key' must be 32 bytes");
             };
             let Some(path_arr) = item.get("path").and_then(Value::as_array) else {
-                return rpc_err(
+                return witness_err(
                     "invalidParams",
                     "each proof requires 'path' array of hex nodes",
                 );
             };
+            if path_arr.len() > stateless::MAX_WITNESS_PATH_DEPTH {
+                return witness_err(
+                    "invalidParams",
+                    &format!(
+                        "proof path length {} exceeds maximum {}",
+                        path_arr.len(),
+                        stateless::MAX_WITNESS_PATH_DEPTH
+                    ),
+                );
+            }
             let mut path = Vec::with_capacity(path_arr.len());
             for node_val in path_arr {
                 let Some(hex_node) = node_val.as_str() else {
-                    return rpc_err("invalidParams", "proof path elements must be hex strings");
+                    return witness_err("invalidParams", "proof path elements must be hex strings");
                 };
+                if hex_node.len() > stateless::MAX_WITNESS_NODE_BYTES * 2 {
+                    return witness_err(
+                        "invalidParams",
+                        &format!(
+                            "proof path node exceeds maximum {} bytes",
+                            stateless::MAX_WITNESS_NODE_BYTES
+                        ),
+                    );
+                }
                 match hex::decode(hex_node) {
                     Ok(bytes) => path.push(bytes),
-                    Err(e) => return rpc_err("invalidParams", &format!("invalid path hex: {e}")),
+                    Err(e) => {
+                        return witness_err("invalidParams", &format!("invalid path hex: {e}"))
+                    }
                 }
             }
             proofs.push((key, path));
@@ -3179,32 +3219,52 @@ async fn handle_verify_witness(state: &Arc<ClientState>, param: &Value) -> Respo
 
     let mut mutations: Vec<stateless::StateMutation> = Vec::new();
     if let Some(arr) = param.get("mutations").and_then(Value::as_array) {
+        if arr.len() > stateless::MAX_WITNESS_MUTATIONS {
+            return witness_err(
+                "invalidParams",
+                &format!(
+                    "mutations array length {} exceeds maximum {}",
+                    arr.len(),
+                    stateless::MAX_WITNESS_MUTATIONS
+                ),
+            );
+        }
+        mutations.reserve(arr.len());
         for item in arr {
             let Some(key_hex) = item.get("key").and_then(Value::as_str) else {
-                return rpc_err("invalidParams", "each mutation requires 'key' hex");
+                return witness_err("invalidParams", "each mutation requires 'key' hex");
             };
             let Ok(key_bytes) = hex::decode(key_hex) else {
-                return rpc_err("invalidParams", "invalid hex in mutation 'key'");
+                return witness_err("invalidParams", "invalid hex in mutation 'key'");
             };
             let Ok(key) = <[u8; 32]>::try_from(key_bytes) else {
-                return rpc_err("invalidParams", "mutation 'key' must be 32 bytes");
+                return witness_err("invalidParams", "mutation 'key' must be 32 bytes");
             };
             let op = item.get("op").and_then(Value::as_str).unwrap_or("upsert");
             match op {
                 "upsert" => {
                     let Some(data_hex) = item.get("data").and_then(Value::as_str) else {
-                        return rpc_err("invalidParams", "upsert mutation requires 'data' hex");
+                        return witness_err("invalidParams", "upsert mutation requires 'data' hex");
                     };
+                    if data_hex.len() > stateless::MAX_WITNESS_MUTATION_BYTES * 2 {
+                        return witness_err(
+                            "invalidParams",
+                            &format!(
+                                "mutation data exceeds maximum {} bytes",
+                                stateless::MAX_WITNESS_MUTATION_BYTES
+                            ),
+                        );
+                    }
                     match hex::decode(data_hex) {
                         Ok(bytes) => mutations.push(stateless::StateMutation::Upsert(key, bytes)),
                         Err(e) => {
-                            return rpc_err("invalidParams", &format!("invalid data hex: {e}"));
+                            return witness_err("invalidParams", &format!("invalid data hex: {e}"));
                         }
                     }
                 }
                 "remove" => mutations.push(stateless::StateMutation::Remove(key)),
                 other => {
-                    return rpc_err(
+                    return witness_err(
                         "invalidParams",
                         &format!("unknown mutation op '{other}' (expected 'upsert' or 'remove')"),
                     );
@@ -3213,28 +3273,48 @@ async fn handle_verify_witness(state: &Arc<ClientState>, param: &Value) -> Respo
         }
     }
 
-    let res = state.proposer.lock().await.verify_state_transition_witness(
-        base_account_hash,
-        &proofs,
-        &mutations,
-        expected_post_account_hash,
-    );
+    let Ok(permit) = state.verify_stats.witness_sem.clone().try_acquire_owned() else {
+        return witness_err("tooBusy", "witness verification concurrency limit reached");
+    };
+
+    let proofs_len = proofs.len();
+    let mutations_len = mutations.len();
+    let res = match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        stateless::verify_state_transition_witness(
+            base_account_hash,
+            &proofs,
+            &mutations,
+            expected_post_account_hash,
+        )
+    })
+    .await
+    {
+        Ok(inner) => inner,
+        Err(e) => Err(format!("witness verification task failed: {e}")),
+    };
     match res {
-        Ok(post_root) => json_response(
-            StatusCode::OK,
-            json!({
-                "result": {
-                    "status": "success",
-                    "verified": true,
-                    "quorum_validated": true,
-                    "ledger_index": anchor_header.ledger_seq,
-                    "ledger_hash": hex::encode(anchor_header.hash).to_uppercase(),
-                    "post_account_hash": hex::encode(post_root).to_uppercase(),
-                    "proofs_ingested": proofs.len(),
-                    "mutations_applied": mutations.len(),
-                }
-            }),
-        ),
+        Ok(post_root) => {
+            state
+                .verify_stats
+                .witness_verifications
+                .fetch_add(1, Ordering::Relaxed);
+            json_response(
+                StatusCode::OK,
+                json!({
+                    "result": {
+                        "status": "success",
+                        "verified": true,
+                        "quorum_validated": true,
+                        "ledger_index": anchor_header.ledger_seq,
+                        "ledger_hash": hex::encode(anchor_header.hash).to_uppercase(),
+                        "post_account_hash": hex::encode(post_root).to_uppercase(),
+                        "proofs_ingested": proofs_len,
+                        "mutations_applied": mutations_len,
+                    }
+                }),
+            )
+        }
         Err(e) => witness_err("verificationFailed", &e),
     }
 }
@@ -5050,6 +5130,103 @@ mod tests {
             body_json(handle_submit(&state, &json!({ "tx_blob": hex::encode(&good_raw) })).await)
                 .await;
         assert_eq!(good_sig_res["result"]["error"], "noNetwork");
+
+        // 4b. handle_submit rejects self-signed txs missing Account or with zero Fee BEFORE peer broadcast.
+        let mut no_acct_tx = STObject::new();
+        no_acct_tx
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+            .unwrap();
+        no_acct_tx
+            .set_account(sf::DESTINATION, dest_pk.account_id())
+            .unwrap();
+        no_acct_tx
+            .set_amount(sf::AMOUNT, STAmount::xrp(1_000_000).unwrap())
+            .unwrap();
+        no_acct_tx
+            .set_amount(sf::FEE, STAmount::xrp(12).unwrap())
+            .unwrap();
+        no_acct_tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        sign_transaction(&mut no_acct_tx, pk.as_public_key(), sk.as_secret_key()).unwrap();
+        let no_acct_res = body_json(
+            handle_submit(
+                &state,
+                &json!({ "tx_blob": hex::encode(serialize(&no_acct_tx).unwrap()) }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(no_acct_res["result"]["error"], "invalidTransaction");
+
+        let mut zero_fee_tx = STObject::new();
+        zero_fee_tx
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+            .unwrap();
+        zero_fee_tx
+            .set_account(sf::ACCOUNT, pk.account_id())
+            .unwrap();
+        zero_fee_tx
+            .set_account(sf::DESTINATION, dest_pk.account_id())
+            .unwrap();
+        zero_fee_tx
+            .set_amount(sf::AMOUNT, STAmount::xrp(1_000_000).unwrap())
+            .unwrap();
+        zero_fee_tx
+            .set_amount(sf::FEE, STAmount::xrp(0).unwrap())
+            .unwrap();
+        zero_fee_tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        sign_transaction(&mut zero_fee_tx, pk.as_public_key(), sk.as_secret_key()).unwrap();
+        let zero_fee_res = body_json(
+            handle_submit(
+                &state,
+                &json!({ "tx_blob": hex::encode(serialize(&zero_fee_tx).unwrap()) }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(zero_fee_res["result"]["error"], "invalidTransaction");
+
+        // 4c. handle_verify_witness runs off-loop WITHOUT locking state.proposer and rejects oversized arrays.
+        {
+            let _held_proposer_guard = state.proposer.lock().await;
+            let unlocked_witness = tokio::time::timeout(
+                Duration::from_secs(2),
+                handle_verify_witness(
+                    &state,
+                    &json!({
+                        "ledger_hash": hex::encode(hdr.hash),
+                        "base_account_hash": "00".repeat(32),
+                        "expected_post_account_hash": "00".repeat(32),
+                        "proofs": [],
+                        "mutations": []
+                    }),
+                ),
+            )
+            .await
+            .expect("handle_verify_witness must not deadlock on state.proposer mutex");
+            let unlocked_json = body_json(unlocked_witness).await;
+            assert_eq!(unlocked_json["result"]["status"], "success");
+            assert_eq!(unlocked_json["result"]["verified"], true);
+
+            let oversized_proofs: Vec<Value> = (0..=stateless::MAX_WITNESS_PROOFS)
+                .map(|_| json!({ "key": "11".repeat(32), "path": [] }))
+                .collect();
+            let too_many_res = body_json(
+                handle_verify_witness(
+                    &state,
+                    &json!({
+                        "ledger_hash": hex::encode(hdr.hash),
+                        "base_account_hash": "00".repeat(32),
+                        "expected_post_account_hash": "00".repeat(32),
+                        "proofs": oversized_proofs,
+                        "mutations": []
+                    }),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(too_many_res["result"]["error"], "invalidParams");
+            assert_eq!(too_many_res["result"]["verified"], false);
+        }
 
         // 5. handle_tx on stale Tip returns noCurrent; with explicit ledger_hash & 0 peers returns proofUnavailable, NEVER txnNotFound!
         let tx_stale =

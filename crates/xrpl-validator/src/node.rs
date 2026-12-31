@@ -824,6 +824,7 @@ impl ValidatorNode {
             held_tx_accounts: HashMap::new(),
             held_per_account: HashMap::new(),
             peer_bad_tx_strikes: HashMap::new(),
+            tel_can_not_queue_dedup: HashMap::new(),
             seen_txs: RotatingSet::new(seen_txs_cap),
             rebroadcasted_txs: RotatingSet::new(seen_txs_cap),
             deferred_rebroadcast_budget: (0, 0),
@@ -1023,6 +1024,13 @@ impl BoundedEventQueue {
     }
 }
 
+pub(crate) struct CachedOpenViewSnapshot {
+    pub(crate) key: (u64, u32, usize, u64),
+    pub(crate) ledger_seq: u32,
+    pub(crate) captured_at: Instant,
+    pub(crate) view: Arc<xrpl_tx_engine::OpenView>,
+}
+
 pub(crate) struct NodeRuntime {
     pub(crate) cfg: ValidatorConfig,
     pub(crate) validator_list: ValidatorList,
@@ -1036,9 +1044,7 @@ pub(crate) struct NodeRuntime {
     pub(crate) engine: ConsensusEngine,
     pub(crate) open_view: OpenView,
     pub(crate) open_view_epoch: u64,
-    #[allow(clippy::type_complexity)]
-    pub(crate) open_view_snapshot_cache:
-        Option<((u64, u32, usize, u64), Arc<xrpl_tx_engine::OpenView>)>,
+    pub(crate) open_view_snapshot_cache: Option<CachedOpenViewSnapshot>,
     sync: SyncEngine,
     store_tx: Option<std::sync::mpsc::SyncSender<(Hash256, u32, PreparedLedgerStore)>>,
     store_rx: mpsc::Receiver<(
@@ -1097,6 +1103,7 @@ pub(crate) struct NodeRuntime {
     held_tx_accounts: HashMap<Hash256, AccountId>,
     held_per_account: HashMap<AccountId, usize>,
     peer_bad_tx_strikes: HashMap<PeerId, (Instant, u32)>,
+    pub(crate) tel_can_not_queue_dedup: HashMap<Hash256, Instant>,
     pub(crate) tx_queue: TxQueue,
     pub(crate) seen_txs: RotatingSet<Hash256>,
     rebroadcasted_txs: RotatingSet<Hash256>,
@@ -1483,6 +1490,18 @@ const OVERLAY_CLASSIFY_DRAIN_CAP: usize = 256;
 /// Max transactions processed from a single `TMTransactions` batch before yielding back
 /// to the event loop so consensus proposals/validations can preempt bulk tx floods.
 pub(crate) const TX_BATCH_SLICE_CAP: usize = 16;
+/// Wall-clock budget for admitting verified transactions from a single `TMTransactions`
+/// slice on Mainnet before yielding and requeuing the remainder.
+pub(crate) const TX_BATCH_ADMIT_BUDGET_MAINNET: Duration = Duration::from_millis(80);
+/// Wall-clock budget for admitting verified transactions from a single `TMTransactions`
+/// slice in sub-second high-TPS mode before yielding and requeuing the remainder.
+pub(crate) const TX_BATCH_ADMIT_BUDGET_SUBSECOND: Duration = Duration::from_millis(25);
+/// Short-TTL negative dedup window for `telCAN_NOT_QUEUE*` rejections so peers cannot
+/// replay identical rejected transactions in tight loops for free (scaled by mode).
+pub(crate) const TEL_CAN_NOT_QUEUE_DEDUP_TTL: Duration = Duration::from_secs(2);
+pub(crate) const TEL_CAN_NOT_QUEUE_DEDUP_TTL_SUBSECOND: Duration = Duration::from_millis(500);
+/// Hard cap on tracked short-TTL `telCAN_NOT_QUEUE*` negative dedup entries.
+pub(crate) const MAX_TEL_CAN_NOT_QUEUE_DEDUP_ENTRIES: usize = 4_096;
 /// Maximum number of ledger sequence advancements a transaction may remain in `deferred_txs`
 /// without being included in a validated ledger before expiring cleanly from the local open view.
 const DEFERRED_TX_TTL_LEDGERS: u32 = 8;
@@ -2063,9 +2082,111 @@ impl NodeRuntime {
         Ok(())
     }
 
-    fn bump_open_view_epoch(&mut self) {
+    pub(crate) fn bump_open_view_epoch(&mut self) {
+        self.open_view_epoch = self.open_view_epoch.wrapping_add(1);
+    }
+
+    fn reset_open_view_epoch(&mut self) {
         self.open_view_epoch = self.open_view_epoch.wrapping_add(1);
         self.open_view_snapshot_cache = None;
+    }
+
+    fn tel_can_not_queue_dedup_ttl(&self) -> Duration {
+        if self.is_subsecond() {
+            TEL_CAN_NOT_QUEUE_DEDUP_TTL_SUBSECOND
+        } else {
+            TEL_CAN_NOT_QUEUE_DEDUP_TTL
+        }
+    }
+
+    pub(crate) fn is_tel_can_not_queue_deduped(&self, tx_id: &Hash256) -> bool {
+        let ttl = self.tel_can_not_queue_dedup_ttl();
+        self.tel_can_not_queue_dedup
+            .get(tx_id)
+            .is_some_and(|ts| ts.elapsed() < ttl)
+    }
+
+    fn record_tel_can_not_queue_dedup(&mut self, tx_id: Hash256, now: Instant) {
+        if !self.deferred_txs.contains_key(&tx_id) && !self.held_txs.contains_key(&tx_id) {
+            self.seen_txs.remove(&tx_id);
+            self.rebroadcasted_txs.remove(&tx_id);
+        }
+        if self.tel_can_not_queue_dedup.len() >= MAX_TEL_CAN_NOT_QUEUE_DEDUP_ENTRIES
+            && !self.tel_can_not_queue_dedup.contains_key(&tx_id)
+        {
+            self.prune_tel_can_not_queue_dedup_at(now);
+            if self.tel_can_not_queue_dedup.len() >= MAX_TEL_CAN_NOT_QUEUE_DEDUP_ENTRIES {
+                if let Some((&oldest_id, _)) = self
+                    .tel_can_not_queue_dedup
+                    .iter()
+                    .min_by_key(|(_, ts)| *ts)
+                {
+                    self.tel_can_not_queue_dedup.remove(&oldest_id);
+                    self.overlay.unmark_tx_seen(oldest_id.0);
+                }
+            }
+        }
+        self.tel_can_not_queue_dedup.insert(tx_id, now);
+    }
+
+    pub(crate) fn prune_tel_can_not_queue_dedup_at(&mut self, now: Instant) {
+        if self.tel_can_not_queue_dedup.is_empty() {
+            return;
+        }
+        let ttl = self.tel_can_not_queue_dedup_ttl();
+        let mut expired = Vec::new();
+        self.tel_can_not_queue_dedup.retain(|&tx_id, &mut ts| {
+            if now.saturating_duration_since(ts) >= ttl {
+                expired.push(tx_id);
+                false
+            } else {
+                true
+            }
+        });
+        for tx_id in expired {
+            if !self.deferred_txs.contains_key(&tx_id) && !self.held_txs.contains_key(&tx_id) {
+                self.overlay.unmark_tx_seen(tx_id.0);
+            }
+        }
+    }
+
+    pub(crate) fn tx_batch_admit_budget(&self) -> Duration {
+        if self.is_subsecond() {
+            TX_BATCH_ADMIT_BUDGET_SUBSECOND
+        } else {
+            TX_BATCH_ADMIT_BUDGET_MAINNET
+        }
+    }
+
+    pub(crate) async fn admit_verified_tx_slice_with_budget(
+        &mut self,
+        peer_id: PeerId,
+        public_key: NodePublicKey,
+        verified: Vec<(Hash256, TMTransaction, xrpl_codec::STObject, ApplyFlags)>,
+        budget: Duration,
+    ) -> usize {
+        let started = Instant::now();
+        let mut admitted = 0usize;
+        let mut iter = verified.into_iter();
+        while let Some((tx_id, tx_msg, tx_obj, flags)) = iter.next() {
+            if admitted > 0 && started.elapsed() >= budget {
+                let mut remaining = Vec::with_capacity(1 + iter.len());
+                remaining.push(tx_msg);
+                remaining.extend(iter.map(|(_, m, _, _)| m));
+                self.bulk_overlay_queue.push_front(OverlayEvent::Message {
+                    peer_id,
+                    public_key,
+                    message: PeerMessage::Transactions(xrpl_overlay::TMTransactions {
+                        transactions: remaining,
+                    }),
+                });
+                break;
+            }
+            self.handle_inbound_transaction_decoded(Some(peer_id), tx_id, tx_msg, tx_obj, flags)
+                .await;
+            admitted += 1;
+        }
+        admitted
     }
 
     fn refresh_validator_list(&mut self) {
@@ -2118,6 +2239,7 @@ impl NodeRuntime {
 
     async fn on_tick(&mut self) {
         self.flush_store_queue();
+        self.prune_tel_can_not_queue_dedup_at(Instant::now());
         if self.ws_streams.server_status_tx.receiver_count() > 0 {
             let peer_count = self.overlay.peer_count().await;
             let val_seq = self.ledger_mgr.validated().0;
@@ -2447,7 +2569,7 @@ impl NodeRuntime {
         let seq = header.ledger_seq;
         let snapshot = self.ledger_mgr.anchor_bootstrap(hash, seq)?;
         self.open_view = self.ledger_mgr.new_open_view()?;
-        self.bump_open_view_epoch();
+        self.reset_open_view_epoch();
         self.tx_queue.refresh_fee_levels_if_changed(&self.open_view);
         let (tx_count, fee_levels) = closed_ledger_fee_levels(&snapshot.tx_map, &self.open_view);
         let evicted = self
@@ -2793,7 +2915,10 @@ impl NodeRuntime {
                             return None;
                         }
                         let tx_id = tx_msg.transaction_id();
-                        if self.seen_txs.contains(&tx_id) || !batch_seen.insert(tx_id) {
+                        if self.seen_txs.contains(&tx_id)
+                            || self.is_tel_can_not_queue_deduped(&tx_id)
+                            || !batch_seen.insert(tx_id)
+                        {
                             return None;
                         }
                         if projected_count >= max_open
@@ -2869,19 +2994,31 @@ impl NodeRuntime {
                     if bad_count > 0 {
                         self.record_peer_bad_tx(peer_id, bad_count).await;
                     }
-                    for (tx_id, tx_msg, tx_obj, flags) in verified {
-                        self.handle_inbound_transaction_decoded(
-                            Some(peer_id),
-                            tx_id,
-                            tx_msg,
-                            tx_obj,
-                            flags,
-                        )
+                    let budget = self.tx_batch_admit_budget();
+                    let _ = self
+                        .admit_verified_tx_slice_with_budget(peer_id, public_key, verified, budget)
                         .await;
-                    }
                 } else {
-                    for (_tx_id, tx_msg) in unseen {
+                    let budget = self.tx_batch_admit_budget();
+                    let started = Instant::now();
+                    let mut admitted = 0usize;
+                    let mut iter = unseen.into_iter();
+                    while let Some((_tx_id, tx_msg)) = iter.next() {
+                        if admitted > 0 && started.elapsed() >= budget {
+                            let mut remaining = Vec::with_capacity(1 + iter.len());
+                            remaining.push(tx_msg);
+                            remaining.extend(iter.map(|(_, m)| m));
+                            self.bulk_overlay_queue.push_front(OverlayEvent::Message {
+                                peer_id,
+                                public_key,
+                                message: PeerMessage::Transactions(xrpl_overlay::TMTransactions {
+                                    transactions: remaining,
+                                }),
+                            });
+                            break;
+                        }
                         self.handle_inbound_transaction(Some(peer_id), tx_msg).await;
+                        admitted += 1;
                     }
                 }
             }
@@ -3373,6 +3510,24 @@ impl NodeRuntime {
             engine = engine.with_network_id(nid);
         }
         if self.tx_queue.escalated(&self.open_view, tx) && !is_pseudo_tx(tx) {
+            // Cheap read-only queue eligibility preflight BEFORE `engine.probe()` so
+            // underpriced replacement variants, per-account cap excess, oversized blobs,
+            // and full-queue low-fee txs are rejected in microseconds without running
+            // expensive preclaim/range-proof verification.
+            if !flags.contains(ApplyFlags::FAIL_HARD) {
+                self.tx_queue.refresh_fee_levels_if_changed(&self.open_view);
+                if let Err(ter) =
+                    self.tx_queue
+                        .preflight_eligibility(&self.open_view, id, tx, raw.len())
+                {
+                    return Ok(ApplyResult {
+                        ter,
+                        applied: false,
+                        meta: None,
+                        tx_id: id,
+                    });
+                }
+            }
             // Check the normal fee floor, signature, balance and sequence on a disposable view.
             // A fee below the floor must not enter either queue.
             let probe = engine.probe(&mut self.open_view, tx, flags)?;
@@ -3456,7 +3611,7 @@ impl NodeRuntime {
             return;
         }
         let tx_id = tx_msg.transaction_id();
-        if self.seen_txs.contains(&tx_id) {
+        if self.seen_txs.contains(&tx_id) || self.is_tel_can_not_queue_deduped(&tx_id) {
             return;
         }
         let Ok(tx_obj) = tx_msg.decode_stobject() else {
@@ -3483,7 +3638,7 @@ impl NodeRuntime {
         tx_obj: xrpl_codec::STObject,
         apply_flags: ApplyFlags,
     ) {
-        if self.seen_txs.contains(&tx_id) {
+        if self.seen_txs.contains(&tx_id) || self.is_tel_can_not_queue_deduped(&tx_id) {
             return;
         }
         let is_open = self.engine.phase() == ConsensusPhase::Open;
@@ -3506,7 +3661,7 @@ impl NodeRuntime {
                     TER::TelCanNotQueue | TER::TelCanNotQueueFull | TER::TelCanNotQueueFee
                 ) =>
             {
-                self.cleanup_evicted_tx_queue_ids([tx_id]);
+                self.record_tel_can_not_queue_dedup(tx_id, Instant::now());
                 return;
             }
             Ok(r) if r.applied => {
@@ -4452,7 +4607,7 @@ impl NodeRuntime {
             u64::try_from(done.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         match close_res {
             Ok((outcome, prepared)) => {
-                self.bump_open_view_epoch();
+                self.reset_open_view_epoch();
                 let closed = outcome.header;
                 for tx_id in &outcome.applied_txs {
                     self.remove_deferred_tx(tx_id);
@@ -4680,7 +4835,7 @@ impl NodeRuntime {
         let current_epoch = self.lcl_advance_epoch;
         if let Ok(view) = self.ledger_mgr.new_open_view() {
             self.open_view = view;
-            self.bump_open_view_epoch();
+            self.reset_open_view_epoch();
             self.open_started = Instant::now();
             // Latch the latest adaptive cutover only when entering a new Open round so
             // admission boundaries remain strictly monotonic within each round (and are
@@ -4948,7 +5103,11 @@ impl NodeRuntime {
                             .record_verified_sig(cand.tx_id, self.open_view.rules());
                     }
                     if res.applied {
-                        self.bump_open_view_epoch();
+                        if cand.is_local_rpc {
+                            self.reset_open_view_epoch();
+                        } else {
+                            self.bump_open_view_epoch();
+                        }
                         let newly_seen = self.seen_txs.insert(cand.tx_id);
                         let _ = self.engine.submit_open_tx(cand.raw_tx.clone());
                         if cand.is_local_rpc && !cand.needs_initial_broadcast && self.is_subsecond()
@@ -6197,6 +6356,7 @@ mod tests {
             held_tx_accounts: HashMap::new(),
             held_per_account: HashMap::new(),
             peer_bad_tx_strikes: HashMap::new(),
+            tel_can_not_queue_dedup: HashMap::new(),
             seen_txs: RotatingSet::new(seen_txs_cap),
             rebroadcasted_txs: RotatingSet::new(seen_txs_cap),
             deferred_rebroadcast_budget: (0, 0),
@@ -9546,7 +9706,8 @@ mod tests {
         );
 
         // Peer A delivers a competing seq 3 tx (same fee -> <= 125% of queued id3) ->
-        // hits TelCanNotQueueFee -> must unmark overlay dedup filter.
+        // hits TelCanNotQueueFee -> must retain a short-TTL negative dedup entry (suppressing
+        // immediate replays) and unmark overlay dedup once the TTL expires.
         let dst2 = Seed::from_passphrase("dst-txq-dedup-2")
             .derive_account_keypair(KeyType::Secp256k1)
             .unwrap()
@@ -9579,6 +9740,17 @@ mod tests {
         .await
         .expect("timeout waiting for peer A tx");
         rt.handle_overlay_event(ev_a).await;
+        assert!(
+            rt.is_tel_can_not_queue_deduped(&id4),
+            "TelCanNotQueueFee must retain a short-TTL negative dedup entry"
+        );
+
+        // Once the short TTL elapses, pruning unmarks overlay dedup so Peer B can redeliver
+        // when queue capacity frees.
+        rt.prune_tel_can_not_queue_dedup_at(
+            Instant::now() + TEL_CAN_NOT_QUEUE_DEDUP_TTL + Duration::from_millis(1),
+        );
+        assert!(!rt.is_tel_can_not_queue_deduped(&id4));
 
         // Free queue capacity and relay the same tx from peer B: must NOT be suppressed by dedup!
         let _ = rt.tx_queue.drain(&rt.open_view);
@@ -9844,7 +10016,12 @@ mod tests {
 
         let snap = Arc::new(rt.open_view.clone());
         let weak = Arc::downgrade(&snap);
-        rt.open_view_snapshot_cache = Some(((1u64, 1, 0, 10), snap));
+        rt.open_view_snapshot_cache = Some(CachedOpenViewSnapshot {
+            key: (1u64, 1, 0, 10),
+            ledger_seq: 1,
+            captured_at: Instant::now(),
+            view: snap,
+        });
         assert!(weak.upgrade().is_some());
 
         let _ = rt.sync_open_view_to_engine();
@@ -10139,6 +10316,193 @@ mod tests {
         );
 
         drop(permits);
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn cached_open_view_snapshot_throttles_epoch_bumps_and_refreshes_on_seq_or_window() {
+        let mut rt = build_test_runtime(true).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+
+        let t0 = Instant::now();
+        let snap0 = rt.cached_open_view_snapshot_at(t0);
+
+        // Rapid same-ledger mutations & open_view_epoch bumps within the throttle window
+        // must reuse the cached Arc<OpenView> instead of cloning per tx on the consensus loop.
+        for i in 0u32..16 {
+            let mut key = [0u8; 32];
+            key[..4].copy_from_slice(&i.to_be_bytes());
+            rt.open_view
+                .raw_tx_insert(Hash256(key), &[0x11, 0x22], None)
+                .unwrap();
+            rt.bump_open_view_epoch();
+            let snap_throttled = rt.cached_open_view_snapshot_at(t0 + Duration::from_millis(10));
+            assert!(
+                Arc::ptr_eq(&snap0, &snap_throttled),
+                "rapid open_view_epoch bumps within throttle window must reuse cached Arc"
+            );
+        }
+
+        // Once the throttle window elapses, the next snapshot refreshes and exposes new txs.
+        let t1 = t0 + crate::rpc::handlers::OPEN_VIEW_SNAPSHOT_THROTTLE + Duration::from_millis(1);
+        let snap1 = rt.cached_open_view_snapshot_at(t1);
+        assert!(
+            !Arc::ptr_eq(&snap0, &snap1),
+            "snapshot must refresh after OPEN_VIEW_SNAPSHOT_THROTTLE elapses"
+        );
+        assert_eq!(snap1.tx_count(), 16);
+
+        // Ledger sequence change must immediately refresh even at the exact same timestamp `t1`.
+        rt.open_view.header_mut().ledger_seq += 1;
+        rt.bump_open_view_epoch();
+        let snap2 = rt.cached_open_view_snapshot_at(t1);
+        assert!(
+            !Arc::ptr_eq(&snap1, &snap2),
+            "ledger sequence change must immediately bypass throttle and refresh"
+        );
+        assert_eq!(snap2.header().ledger_seq, snap1.header().ledger_seq + 1);
+
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn tx_queue_preflight_rejects_underpriced_replacement_before_engine_probe() {
+        let mut rt = build_test_runtime(true).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+
+        let dst = Seed::from_passphrase("dst-preflight-elig")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id();
+
+        let tx_cfg = crate::config::TransactionQueueConfig {
+            minimum_txn_in_ledger: 1,
+            minimum_txn_in_ledger_standalone: 1,
+            maximum_txn_per_account: 1,
+            ..crate::config::TransactionQueueConfig::default()
+        };
+        rt.tx_queue = TxQueue::with_config_and_mode(true, &tx_cfg, false);
+
+        // Apply 2 txs so open_view.tx_count() > target (1) and fee escalation activates.
+        for seq in 1..=2u32 {
+            let (id, raw) = make_signed_payment("masterpassphrase", dst, 10_000_000, seq);
+            let obj = xrpl_codec::deserialize(&raw).unwrap();
+            let res = rt
+                .admit_transaction(id, &raw, &obj, ApplyFlags::NONE)
+                .unwrap();
+            assert!(res.applied);
+        }
+
+        // Enqueue seq 3 under fee escalation.
+        let (id3, raw3) = make_signed_payment("masterpassphrase", dst, 10_000_000, 3);
+        let obj3 = xrpl_codec::deserialize(&raw3).unwrap();
+        assert_eq!(
+            rt.admit_transaction(id3, &raw3, &obj3, ApplyFlags::NONE)
+                .unwrap()
+                .ter,
+            TER::TerQueued
+        );
+
+        // Build an underpriced replacement for seq 3 and CORRUPT its signature so that
+        // `engine.probe()` would return `TemBadSignature`. Because `preflight_eligibility`
+        // runs BEFORE `engine.probe()`, it must short-circuit with `TelCanNotQueueFee`.
+        let dst2 = Seed::from_passphrase("dst-preflight-elig-2")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id();
+        let (_orig_id, orig_raw) = make_signed_payment("masterpassphrase", dst2, 10_000_000, 3);
+        let mut bad_sig_obj = xrpl_codec::deserialize(&orig_raw).unwrap();
+        let _ = bad_sig_obj.set_vl(xrpl_codec::sf::TXN_SIGNATURE, vec![0xDE; 64]);
+        let bad_sig_raw = xrpl_codec::serialize(&bad_sig_obj).unwrap();
+        let bad_sig_id = xrpl_codec::transaction_id(&bad_sig_obj).unwrap();
+
+        let res = rt
+            .admit_transaction(bad_sig_id, &bad_sig_raw, &bad_sig_obj, ApplyFlags::NONE)
+            .unwrap();
+        assert_eq!(
+            res.ter,
+            TER::TelCanNotQueueFee,
+            "underpriced replacement must be rejected by preflight_eligibility BEFORE engine.probe()"
+        );
+
+        // Also verify per-account cap excess (seq 4 when max_per_account == 1) with a bad sig
+        // is rejected with TelCanNotQueueFull BEFORE engine.probe().
+        let (_orig_id4, orig_raw4) = make_signed_payment("masterpassphrase", dst2, 10_000_000, 4);
+        let mut bad_sig_obj4 = xrpl_codec::deserialize(&orig_raw4).unwrap();
+        let _ = bad_sig_obj4.set_vl(xrpl_codec::sf::TXN_SIGNATURE, vec![0xAD; 64]);
+        let bad_sig_raw4 = xrpl_codec::serialize(&bad_sig_obj4).unwrap();
+        let bad_sig_id4 = xrpl_codec::transaction_id(&bad_sig_obj4).unwrap();
+
+        let res4 = rt
+            .admit_transaction(bad_sig_id4, &bad_sig_raw4, &bad_sig_obj4, ApplyFlags::NONE)
+            .unwrap();
+        assert_eq!(
+            res4.ter,
+            TER::TelCanNotQueueFull,
+            "per-account cap excess must be rejected by preflight_eligibility BEFORE engine.probe()"
+        );
+
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn tm_transactions_verified_slice_yields_on_elapsed_budget_and_requeues_remainder() {
+        let mut rt = build_test_runtime(true).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+
+        let dst = Seed::from_passphrase("dst-slice-budget")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id();
+
+        let mut verified = Vec::new();
+        for seq in 1..=5u32 {
+            let (id, raw) = make_signed_payment("masterpassphrase", dst, 10_000_000, seq);
+            let obj = xrpl_codec::deserialize(&raw).unwrap();
+            let tx_msg = TMTransaction {
+                raw_transaction: raw,
+                status: TransactionStatus::TsCurrent,
+                receive_timestamp: None,
+                deferred: Some(false),
+            };
+            verified.push((id, tx_msg, obj, ApplyFlags::PREVERIFIED_SIG));
+        }
+
+        let peer_id = PeerId(42);
+        let pub_key = rt.overlay.local_public_key();
+
+        // With a zero elapsed-time budget, the loop admits 1 tx for forward progress,
+        // then yields and requeues the remaining 4 txs at the front of `bulk_overlay_queue`.
+        let admitted = rt
+            .admit_verified_tx_slice_with_budget(peer_id, pub_key, verified, Duration::ZERO)
+            .await;
+        assert_eq!(
+            admitted, 1,
+            "slice budget must admit at least 1 tx then yield"
+        );
+        assert_eq!(rt.bulk_overlay_queue.len(), 1);
+        match rt.bulk_overlay_queue.pop_front().unwrap() {
+            OverlayEvent::Message {
+                peer_id: p,
+                message: PeerMessage::Transactions(rem),
+                ..
+            } => {
+                assert_eq!(p, peer_id);
+                assert_eq!(
+                    rem.transactions.len(),
+                    4,
+                    "remaining 4 txs must be requeued onto bulk_overlay_queue"
+                );
+            }
+            other => panic!("expected requeued PeerMessage::Transactions, got {other:?}"),
+        }
+
         rt.overlay.shutdown().await;
         let _ = std::fs::remove_dir_all(db_dir);
     }
