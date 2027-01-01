@@ -9,10 +9,11 @@ plus fail-closed cross-mode sandwich isolation (`mainnet -> alphanet -> mainnet`
 proving zero unintended mode leakage.
 
 Hardening & Gating Features:
-- Optional `--sync-origin-main` (`git fetch --prune origin main` +
-  `git checkout -B main origin/main`) and explicit `--cargo-target-dir`
-  resolution so scheduled runs always benchmark the latest `origin/main` with
-  zero target-dir drift.
+- Optional destructive `--sync-origin-main` (dedicated automated clones ONLY:
+  runs `git fetch --prune origin main`, `git checkout -f -B main origin/main`,
+  `git reset --hard origin/main`, `git clean -fd`, and re-execs the updated
+  runner when `HEAD` changes or the tree was dirty) plus explicit
+  `--cargo-target-dir` resolution.
 - Fail-closed git & binary provenance verification (`--version-json` + every
   measured JSON envelope vs `git rev-parse HEAD` & `git status --porcelain`),
   forced `--locked` rebuilds on dirty trees, and strict clean baseline cohorts
@@ -36,6 +37,7 @@ import argparse
 import collections
 import dataclasses
 import json
+import math
 import os
 import platform
 import re
@@ -102,12 +104,14 @@ SECRET_KEY_KEYWORDS = (
     "auth",
 )
 IDENT_ASSIGN_RE = re.compile(
-    r"\b([A-Za-z_][A-Za-z0-9_]{0,127})(\s*=\s*)(\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;'\"&]+)"
+    r"\b([A-Za-z_][A-Za-z0-9_-]{0,127})(\s*[:=]\s*)(\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;'\"{}[\]]+)"
 )
 JSON_FIELD_RE = re.compile(
     r'"([A-Za-z0-9_.-]{1,128})"(\s*:\s*)"[^"\r\n]*"'
 )
-URI_CRED_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^\s/:@]+(?::[^\s/@]*)?@")
+URI_CRED_RE = re.compile(
+    r"([A-Za-z][A-Za-z0-9+.-]{0,31}://)[^\s/:@]*(?::[^\s/@]*)?@"
+)
 MAX_SCRUB_CHARS = 65_536
 
 PHASE_OPTIMIZATION_HINTS: dict[str, str] = {
@@ -580,15 +584,28 @@ def run_bench_invocation(
 
 def sync_origin_main(
     repo_root: Path = REPO_ROOT, *, deadline: float | None = None
-) -> tuple[str | None, str]:
-    """Hard-sync dedicated checkout cleanly to latest `origin/main` and return `(pre_sha, post_sha)`."""
+) -> tuple[str | None, bool, str]:
+    """Destructively hard-sync a dedicated automated clone to `origin/main`.
+
+    Runs `git fetch --prune origin main`, `git checkout -f -B main origin/main`,
+    `git reset --hard origin/main`, and `git clean -fd`.
+    Returns `(pre_sha, pre_dirty, post_sha)`.
+    """
     pre_sha: str | None = None
+    pre_dirty = False
     rc_pre, out_pre, _, _ = run_process_with_rusage(
         ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
         timeout=remaining_budget_sec(deadline, "git_sync", 10),
     )
     if rc_pre == 0 and out_pre.strip():
         pre_sha = out_pre.strip()
+
+    rc_pre_stat, out_pre_stat, _, _ = run_process_with_rusage(
+        ["git", "-C", str(repo_root), "status", "--porcelain"],
+        timeout=remaining_budget_sec(deadline, "git_sync", 10),
+    )
+    if rc_pre_stat == 0 and out_pre_stat.strip():
+        pre_dirty = True
 
     for label, git_args, cap in (
         ("fetch", ["fetch", "--prune", "origin", "main"], 90),
@@ -633,7 +650,7 @@ def sync_origin_main(
             f"{err_post.strip()}",
             return_code=rc_post,
         )
-    return pre_sha, post_sha
+    return pre_sha, pre_dirty, post_sha
 
 
 def _strip_sync_and_wall_args(raw_argv: list[str]) -> list[str]:
@@ -1793,8 +1810,8 @@ def fmt_delta(val: float | None) -> str:
 
 
 def _is_secret_key_name(key: str) -> bool:
-    low = key.lower()
-    return any(k in low for k in SECRET_KEY_KEYWORDS)
+    key_norm = key.lower().replace("-", "_")
+    return any(k in key_norm for k in SECRET_KEY_KEYWORDS)
 
 
 def _redact_ident_assign(match: re.Match[str]) -> str:
@@ -2373,7 +2390,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--sync-origin-main",
         action="store_true",
-        help="Run `git fetch --prune origin main && git checkout -B main origin/main` before building",
+        help=(
+            "DESTRUCTIVE (dedicated automated clones ONLY): runs "
+            "`git fetch --prune origin main`, `git checkout -f -B main origin/main`, "
+            "`git reset --hard origin/main`, and `git clean -fd`, then re-execs "
+            "the updated runner when HEAD changes or the tree was dirty"
+        ),
     )
     parser.add_argument(
         "--build",
@@ -2535,7 +2557,8 @@ def _measure_single_mode(
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     as_of = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    deadline = time.monotonic() + max(30, int(args.max_wall_seconds))
+    reexeced = os.environ.get("PERF_FACTORY_REEXECED") == "1"
+    deadline = time.monotonic() + int(args.max_wall_seconds)
     current_stage = "cli_validation"
 
     prev_sigterm = None
@@ -2573,246 +2596,185 @@ def main(argv: list[str] | None = None) -> int:
     seed_history_ok = False
 
     try:
-        current_stage = "cli_validation"
-        if not (1 <= args.runs <= MAX_RUNS):
-            raise ValueError(f"--runs must be in 1..={MAX_RUNS}, got {args.runs}")
-        if not (1 <= args.scale <= MAX_SCALE):
-            raise ValueError(f"--scale must be in 1..={MAX_SCALE}, got {args.scale}")
-        if args.warmup < 0 or args.warmup > 10:
-            raise ValueError(f"--warmup must be in 0..=10, got {args.warmup}")
-        if args.history_window < 1:
-            raise ValueError("--history-window must be >= 1")
-        if args.build_timeout < 10:
-            raise ValueError("--build-timeout must be >= 10")
-        if args.max_wall_seconds < 30:
-            raise ValueError("--max-wall-seconds must be >= 30")
-        if args.threads is not None and args.threads < 1:
-            raise ValueError("--threads must be >= 1")
+        try:
+            current_stage = "cli_validation"
+            if not (1 <= args.runs <= MAX_RUNS):
+                raise ValueError(f"--runs must be in 1..={MAX_RUNS}, got {args.runs}")
+            if not (1 <= args.scale <= MAX_SCALE):
+                raise ValueError(f"--scale must be in 1..={MAX_SCALE}, got {args.scale}")
+            if args.warmup < 0 or args.warmup > 10:
+                raise ValueError(f"--warmup must be in 0..=10, got {args.warmup}")
+            if args.history_window < 1:
+                raise ValueError("--history-window must be >= 1")
+            if args.build_timeout < 10:
+                raise ValueError("--build-timeout must be >= 10")
+            min_wall = 5 if reexeced else 30
+            if args.max_wall_seconds < min_wall:
+                raise ValueError(f"--max-wall-seconds must be >= {min_wall}")
+            if args.threads is not None and args.threads < 1:
+                raise ValueError("--threads must be >= 1")
 
-        args.output_dir.mkdir(parents=True, exist_ok=True)
+            args.output_dir.mkdir(parents=True, exist_ok=True)
 
-        if args.sync_origin_main:
-            current_stage = "git_sync"
-            pre_sha, post_sha = sync_origin_main(REPO_ROOT, deadline=deadline)
-            if (
-                pre_sha != post_sha
-                and os.environ.get("PERF_FACTORY_REEXECED") != "1"
-            ):
-                rem_wall = max(30, int(deadline - time.monotonic()))
-                raw_argv = list(argv) if argv is not None else list(sys.argv[1:])
-                reexec_argv = _strip_sync_and_wall_args(raw_argv) + [
-                    "--max-wall-seconds",
-                    str(rem_wall),
-                ]
-                updated_runner = (
-                    REPO_ROOT / "scripts" / "perf_factory" / "run_perf_factory.py"
+            if args.sync_origin_main:
+                current_stage = "git_sync"
+                pre_sha, pre_dirty, post_sha = sync_origin_main(
+                    REPO_ROOT, deadline=deadline
                 )
-                reexec_env = dict(os.environ)
-                reexec_env["PERF_FACTORY_REEXECED"] = "1"
-                child = subprocess.run(
-                    [sys.executable, str(updated_runner), *reexec_argv],
-                    env=reexec_env,
-                    check=False,
-                )
-                return int(child.returncode)
-
-        current_stage = "git_probe"
-        git_state = collect_git_state(
-            REPO_ROOT,
-            timeout=10,
-            deadline=deadline,
-        )
-        if git_state.dirty:
-            warnings.append(
-                {
-                    "code": "DIRTY_WORKING_TREE",
-                    "detail": (
-                        "git working tree is dirty; forced fresh rebuild and excluded run "
-                        "from clean history baselines"
-                    ),
-                }
-            )
-
-        current_stage = "pmc_probe"
-        perf_caps = probe_perf_capabilities(
-            timeout=remaining_budget_sec(deadline, "pmc_probe", 10)
-        )
-
-        current_stage = "host_probe"
-        host_info = collect_host_info(perf_caps)
-        observed_rayon_threads = args.threads or int(host_info.get("cpu_count") or 1)
-
-        if not perf_caps.hw_pmc_available:
-            warnings.append(
-                {
-                    "code": "PERF_PMC_FALLBACK",
-                    "detail": scrub_secrets(
-                        f"{perf_caps.fallback_reason or 'hardware PMCs unavailable'}; "
-                        "using kernel wait4() rusage + deterministic alloc_bytes/count telemetry"
-                    ),
-                }
-            )
-
-        current_stage = "cargo_build"
-        bench_bin, binary_provenance = ensure_bench_binary(
-            args.bench_bin,
-            cargo_target_dir=args.cargo_target_dir,
-            force_build=args.build,
-            git_state=git_state,
-            build_timeout=args.build_timeout,
-            deadline=deadline,
-        )
-
-        sandwich_mainnet_digest: str | None = None
-        sandwich_alphanet_digest: str | None = None
-
-        current_stage = "bench_exec"
-        warmup_count = max(args.warmup, 1 if args.mode == "both" else 0)
-        for w_idx in range(warmup_count):
-            payload, _ = run_bench_invocation(
-                bench_bin,
-                args.mode,
-                args.scale,
-                args.threads,
-                perf_caps,
-                expected_git_state=git_state,
-                timeout=remaining_budget_sec(deadline, "bench_exec", 180),
-                inject_regression_us=args.inject_regression_us,
-                inject_parity_flip=args.inject_parity_flip,
-            )
-            if isinstance(payload.get("rayon_threads"), int):
-                observed_rayon_threads = int(payload["rayon_threads"])
-            if args.mode == "both" and w_idx == warmup_count - 1:
-                isolation_report = payload.get("isolation")
-                p_modes = payload.get("modes", {})
-                if "mainnet_rippled_modern" in p_modes:
-                    sandwich_mainnet_digest = p_modes["mainnet_rippled_modern"][
-                        "state_digest"
+                if (post_sha != pre_sha or pre_dirty) and not reexeced:
+                    rem_wall = math.floor(deadline - time.monotonic())
+                    if rem_wall < 5:
+                        raise TimeoutError(
+                            "Insufficient remaining wall-clock budget after --sync-origin-main"
+                        )
+                    raw_argv = list(argv) if argv is not None else list(sys.argv[1:])
+                    reexec_argv = _strip_sync_and_wall_args(raw_argv) + [
+                        "--max-wall-seconds",
+                        str(rem_wall),
                     ]
-                if "alphanet_350ms" in p_modes:
-                    sandwich_alphanet_digest = p_modes["alphanet_350ms"]["state_digest"]
+                    updated_runner = (
+                        REPO_ROOT / "scripts" / "perf_factory" / "run_perf_factory.py"
+                    )
+                    reexec_env = dict(os.environ)
+                    reexec_env["PERF_FACTORY_REEXECED"] = "1"
+                    report_path = args.output_dir / "latest_report.json"
+                    pre_reexec_mtime = (
+                        report_path.stat().st_mtime_ns if report_path.exists() else None
+                    )
+                    child = subprocess.run(
+                        [sys.executable, str(updated_runner), *reexec_argv],
+                        env=reexec_env,
+                        check=False,
+                    )
+                    child_rep: dict[str, Any] | None = None
+                    fresh_report = False
+                    if report_path.exists():
+                        post_mtime = report_path.stat().st_mtime_ns
+                        if pre_reexec_mtime is None or post_mtime != pre_reexec_mtime:
+                            fresh_report = True
+                            try:
+                                parsed = json.loads(
+                                    report_path.read_text(encoding="utf-8")
+                                )
+                                if isinstance(parsed, dict):
+                                    child_rep = parsed
+                            except (OSError, json.JSONDecodeError):
+                                child_rep = None
 
-        target_modes = ["mainnet", "alphanet"] if args.mode == "both" else [args.mode]
-        mode_key_map = {
-            "mainnet": "mainnet_rippled_modern",
-            "alphanet": "alphanet_350ms",
-        }
-        reverse_cli_map = {v: k for k, v in mode_key_map.items()}
+                    if child.returncode in (EXIT_OK, EXIT_REGRESSION, EXIT_UNPINNED):
+                        if (
+                            fresh_report
+                            and child_rep is not None
+                            and (
+                                child_rep.get("git_full_sha") == post_sha
+                                or child_rep.get("git_sha") == post_sha[:7]
+                            )
+                        ):
+                            return int(child.returncode)
+                        raise SubprocessFailedError(
+                            f"Re-executed runner exited {child.returncode} without persisting matching report",
+                            return_code=int(child.returncode),
+                        )
 
-        for cli_mode in target_modes:
-            mode_id = mode_key_map[cli_mode]
-            agg_mode, mode_parity, obs_t = _measure_single_mode(
-                bench_bin=bench_bin,
-                cli_mode=cli_mode,
-                mode_id=mode_id,
-                runs=args.runs,
-                scale=args.scale,
-                threads=args.threads,
-                perf_caps=perf_caps,
-                git_state=git_state,
+                    if (
+                        child.returncode == EXIT_CRITICAL
+                        and fresh_report
+                        and child_rep is not None
+                        and str(child_rep.get("status", "")).startswith("CRITICAL_")
+                    ):
+                        return int(child.returncode)
+
+                    raise SubprocessFailedError(
+                        f"Re-executed runner exited {child.returncode} without persisting report",
+                        return_code=int(child.returncode),
+                    )
+
+            current_stage = "git_probe"
+            git_state = collect_git_state(
+                REPO_ROOT,
+                timeout=10,
                 deadline=deadline,
-                inject_regression_us=args.inject_regression_us,
-                inject_parity_flip=args.inject_parity_flip,
             )
-            if obs_t is not None:
-                observed_rayon_threads = obs_t
-            aggregated_modes[mode_id] = agg_mode
-            parity_divergences.extend(mode_parity)
-
-            if (
-                perf_caps.hw_pmc_available
-                and agg_mode["derived_counters"].get("instructions_per_op") is None
-            ):
+            if git_state.dirty:
                 warnings.append(
                     {
-                        "code": "PERF_INSTRUCTIONS_MISSING",
+                        "code": "DIRTY_WORKING_TREE",
                         "detail": (
-                            f"{mode_id}: perf reported hw_pmc_available=True but "
-                            "measured instructions counter was empty"
+                            "git working tree is dirty; forced fresh rebuild and excluded run "
+                            "from clean history baselines"
                         ),
                     }
                 )
 
-            if args.profile_stacks:
-                sp = capture_folded_stacks(
+            current_stage = "pmc_probe"
+            perf_caps = probe_perf_capabilities(
+                timeout=remaining_budget_sec(deadline, "pmc_probe", 10)
+            )
+
+            current_stage = "host_probe"
+            host_info = collect_host_info(perf_caps)
+            observed_rayon_threads = args.threads or int(host_info.get("cpu_count") or 1)
+
+            if not perf_caps.hw_pmc_available:
+                warnings.append(
+                    {
+                        "code": "PERF_PMC_FALLBACK",
+                        "detail": scrub_secrets(
+                            f"{perf_caps.fallback_reason or 'hardware PMCs unavailable'}; "
+                            "using kernel wait4() rusage + deterministic alloc_bytes/count telemetry"
+                        ),
+                    }
+                )
+
+            current_stage = "cargo_build"
+            bench_bin, binary_provenance = ensure_bench_binary(
+                args.bench_bin,
+                cargo_target_dir=args.cargo_target_dir,
+                force_build=args.build,
+                git_state=git_state,
+                build_timeout=args.build_timeout,
+                deadline=deadline,
+            )
+
+            sandwich_mainnet_digest: str | None = None
+            sandwich_alphanet_digest: str | None = None
+
+            current_stage = "bench_exec"
+            warmup_count = max(args.warmup, 1 if args.mode == "both" else 0)
+            for w_idx in range(warmup_count):
+                payload, _ = run_bench_invocation(
                     bench_bin,
-                    cli_mode,
+                    args.mode,
                     args.scale,
                     args.threads,
-                    args.output_dir,
                     perf_caps,
-                    deadline=deadline,
+                    expected_git_state=git_state,
+                    timeout=remaining_budget_sec(deadline, "bench_exec", 180),
+                    inject_regression_us=args.inject_regression_us,
+                    inject_parity_flip=args.inject_parity_flip,
                 )
-                stack_profiles[mode_id] = sp
-                for w in sp.get("warnings", []):
-                    warnings.append(
-                        {
-                            "code": w["code"],
-                            "detail": scrub_secrets(f"{mode_id}: {w['detail']}"),
-                        }
-                    )
+                if isinstance(payload.get("rayon_threads"), int):
+                    observed_rayon_threads = int(payload["rayon_threads"])
+                if args.mode == "both" and w_idx == warmup_count - 1:
+                    isolation_report = payload.get("isolation")
+                    p_modes = payload.get("modes", {})
+                    if "mainnet_rippled_modern" in p_modes:
+                        sandwich_mainnet_digest = p_modes["mainnet_rippled_modern"][
+                            "state_digest"
+                        ]
+                    if "alphanet_350ms" in p_modes:
+                        sandwich_alphanet_digest = p_modes["alphanet_350ms"]["state_digest"]
 
-        # Fail-closed standalone vs sandwich parity checks for BOTH modes
-        for mode_id, sandwich_digest in (
-            ("mainnet_rippled_modern", sandwich_mainnet_digest),
-            ("alphanet_350ms", sandwich_alphanet_digest),
-        ):
-            if mode_id in aggregated_modes and args.mode == "both":
-                if sandwich_digest is None:
-                    parity_divergences.append(
-                        {
-                            "code": "CRITICAL_PARITY_DIVERGENCE",
-                            "mode_id": mode_id,
-                            "reason": "missing_sandwich_digest_in_dual_mode",
-                        }
-                    )
-                elif aggregated_modes[mode_id]["state_digest"] != sandwich_digest:
-                    aggregated_modes[mode_id]["parity_ok"] = False
-                    parity_divergences.append(
-                        {
-                            "code": "CRITICAL_PARITY_DIVERGENCE",
-                            "mode_id": mode_id,
-                            "reason": "standalone_vs_sandwich_digest_mismatch",
-                            "expected_digest": sandwich_digest,
-                            "observed_digest": aggregated_modes[mode_id]["state_digest"],
-                        }
-                    )
-
-        current_stage = "history_compare"
-        history_path = args.output_dir / "history.jsonl"
-        history = load_history(history_path)
-        hard_regs, latency_candidates, hist_parity = compare_against_history(
-            aggregated_modes,
-            history,
-            scale=args.scale,
-            rayon_threads=observed_rayon_threads,
-            window=args.history_window,
-            hw_pmc_available=perf_caps.hw_pmc_available,
-            instructions_threshold_pct=args.instructions_threshold_pct,
-            alloc_threshold_pct=args.alloc_threshold_pct,
-            latency_threshold_pct=args.latency_threshold_pct,
-            vm_latency_threshold_pct=args.vm_latency_threshold_pct,
-            strict_wall_clock=args.strict_wall_clock,
-        )
-        regressions.extend(hard_regs)
-        parity_divergences.extend(hist_parity)
-
-        # Trigger 1 confirming re-run for any mode with wall-clock latency candidates
-        if latency_candidates:
-            current_stage = "confirming_rerun"
-            cands_by_mode: dict[str, list[dict[str, Any]]] = {}
-            for cand in latency_candidates:
-                cands_by_mode.setdefault(cand["mode_id"], []).append(cand)
-
-            alloc_reg_modes = {
-                r["mode_id"]
-                for r in regressions
-                if r["metric"] in ("alloc_bytes_per_tx", "alloc_count_per_tx")
+            target_modes = ["mainnet", "alphanet"] if args.mode == "both" else [args.mode]
+            mode_key_map = {
+                "mainnet": "mainnet_rippled_modern",
+                "alphanet": "alphanet_350ms",
             }
+            reverse_cli_map = {v: k for k, v in mode_key_map.items()}
 
-            for mode_id, init_cands in cands_by_mode.items():
-                cli_mode = reverse_cli_map[mode_id]
-                confirm_mode, confirm_parity, _ = _measure_single_mode(
+            for cli_mode in target_modes:
+                mode_id = mode_key_map[cli_mode]
+                agg_mode, mode_parity, obs_t = _measure_single_mode(
                     bench_bin=bench_bin,
                     cli_mode=cli_mode,
                     mode_id=mode_id,
@@ -2825,270 +2787,385 @@ def main(argv: list[str] | None = None) -> int:
                     inject_regression_us=args.inject_regression_us,
                     inject_parity_flip=args.inject_parity_flip,
                 )
-                parity_divergences.extend(confirm_parity)
-                if confirm_mode["state_digest"] != aggregated_modes[mode_id]["state_digest"]:
-                    parity_divergences.append(
+                if obs_t is not None:
+                    observed_rayon_threads = obs_t
+                aggregated_modes[mode_id] = agg_mode
+                parity_divergences.extend(mode_parity)
+
+                if (
+                    perf_caps.hw_pmc_available
+                    and agg_mode["derived_counters"].get("instructions_per_op") is None
+                ):
+                    warnings.append(
                         {
-                            "code": "CRITICAL_PARITY_DIVERGENCE",
-                            "mode_id": mode_id,
-                            "reason": "confirming_rerun_state_digest_mismatch",
-                            "expected_digest": aggregated_modes[mode_id]["state_digest"],
-                            "observed_digest": confirm_mode["state_digest"],
+                            "code": "PERF_INSTRUCTIONS_MISSING",
+                            "detail": (
+                                f"{mode_id}: perf reported hw_pmc_available=True but "
+                                "measured instructions counter was empty"
+                            ),
                         }
                     )
 
-                _, confirm_lat_cands, _ = compare_against_history(
-                    {mode_id: confirm_mode},
-                    history,
-                    scale=args.scale,
-                    rayon_threads=observed_rayon_threads,
-                    window=args.history_window,
-                    hw_pmc_available=perf_caps.hw_pmc_available,
-                    instructions_threshold_pct=args.instructions_threshold_pct,
-                    alloc_threshold_pct=args.alloc_threshold_pct,
-                    latency_threshold_pct=args.latency_threshold_pct,
-                    vm_latency_threshold_pct=args.vm_latency_threshold_pct,
-                    strict_wall_clock=args.strict_wall_clock,
-                )
+                if args.profile_stacks:
+                    sp = capture_folded_stacks(
+                        bench_bin,
+                        cli_mode,
+                        args.scale,
+                        args.threads,
+                        args.output_dir,
+                        perf_caps,
+                        deadline=deadline,
+                    )
+                    stack_profiles[mode_id] = sp
+                    for w in sp.get("warnings", []):
+                        warnings.append(
+                            {
+                                "code": w["code"],
+                                "detail": scrub_secrets(f"{mode_id}: {w['detail']}"),
+                            }
+                        )
 
-                lat_regs, lat_advs = classify_confirmed_latency(
-                    mode_id=mode_id,
-                    initial_candidates=init_cands,
-                    confirm_candidates=confirm_lat_cands,
-                    hw_pmc_available=perf_caps.hw_pmc_available,
-                    strict_wall_clock=args.strict_wall_clock,
-                    mode_has_alloc_regression=(mode_id in alloc_reg_modes),
-                )
-                regressions.extend(lat_regs)
-                warnings.extend(lat_advs)
-                bc = aggregated_modes[mode_id]["baseline_comparison"]
-                if isinstance(bc, dict):
-                    bc["confirming_rerun"] = {
-                        "rerun_ns_per_op": confirm_mode["ns_per_op"],
-                        "rerun_p99_us": confirm_mode["p99_us"],
-                        "cleared": (len(lat_regs) == 0 and len(lat_advs) == 0),
-                        "promoted_to_regression": len(lat_regs) > 0,
-                        "emitted_advisory": len(lat_advs) > 0,
-                    }
-                    if lat_regs:
-                        bc["status"] = "REGRESSION_DETECTED"
-
-        # Fail closed on missing, unchecked, or leaking isolation in `--mode both`
-        mode_leakage = False
-        if args.mode == "both":
-            if (
-                not isinstance(isolation_report, dict)
-                or isolation_report.get("checked") is not True
-                or isolation_report.get("zero_mode_leakage") is not True
+            # Fail-closed standalone vs sandwich parity checks for BOTH modes
+            for mode_id, sandwich_digest in (
+                ("mainnet_rippled_modern", sandwich_mainnet_digest),
+                ("alphanet_350ms", sandwich_alphanet_digest),
             ):
-                mode_leakage = True
+                if mode_id in aggregated_modes and args.mode == "both":
+                    if sandwich_digest is None:
+                        parity_divergences.append(
+                            {
+                                "code": "CRITICAL_PARITY_DIVERGENCE",
+                                "mode_id": mode_id,
+                                "reason": "missing_sandwich_digest_in_dual_mode",
+                            }
+                        )
+                    elif aggregated_modes[mode_id]["state_digest"] != sandwich_digest:
+                        aggregated_modes[mode_id]["parity_ok"] = False
+                        parity_divergences.append(
+                            {
+                                "code": "CRITICAL_PARITY_DIVERGENCE",
+                                "mode_id": mode_id,
+                                "reason": "standalone_vs_sandwich_digest_mismatch",
+                                "expected_digest": sandwich_digest,
+                                "observed_digest": aggregated_modes[mode_id]["state_digest"],
+                            }
+                        )
 
-        # Strict unpinned scale qualification (scale != 1 / expected_state_digest is None)
-        unpinned_modes = [
-            mid
-            for mid, m in aggregated_modes.items()
-            if m.get("expected_state_digest") is None
-        ]
-        unpinned_exploratory = False
-        if unpinned_modes:
-            all_matched_clean_history = all(
-                (aggregated_modes[mid].get("baseline_comparison") or {}).get(
-                    "baseline_samples", 0
-                )
-                >= 1
-                and (aggregated_modes[mid].get("baseline_comparison") or {}).get(
-                    "digest_matches_history"
-                )
-                is True
-                for mid in unpinned_modes
+            current_stage = "history_compare"
+            history_path = args.output_dir / "history.jsonl"
+            history = load_history(history_path)
+            hard_regs, latency_candidates, hist_parity = compare_against_history(
+                aggregated_modes,
+                history,
+                scale=args.scale,
+                rayon_threads=observed_rayon_threads,
+                window=args.history_window,
+                hw_pmc_available=perf_caps.hw_pmc_available,
+                instructions_threshold_pct=args.instructions_threshold_pct,
+                alloc_threshold_pct=args.alloc_threshold_pct,
+                latency_threshold_pct=args.latency_threshold_pct,
+                vm_latency_threshold_pct=args.vm_latency_threshold_pct,
+                strict_wall_clock=args.strict_wall_clock,
             )
-            if not (args.allow_unpinned and all_matched_clean_history):
-                unpinned_exploratory = True
-                warnings.append(
-                    {
-                        "code": "UNPINNED_EXPLORATORY",
-                        "detail": (
-                            f"modes {unpinned_modes} have no pinned expected_state_digest "
-                            f"(scale={args.scale}); pass --seed-unpinned-baseline once on a "
-                            "clean tree and --allow-unpinned thereafter to gate"
-                        ),
-                    }
+            regressions.extend(hard_regs)
+            parity_divergences.extend(hist_parity)
+
+            # Trigger 1 confirming re-run for any mode with wall-clock latency candidates
+            if latency_candidates:
+                current_stage = "confirming_rerun"
+                cands_by_mode: dict[str, list[dict[str, Any]]] = {}
+                for cand in latency_candidates:
+                    cands_by_mode.setdefault(cand["mode_id"], []).append(cand)
+
+                alloc_reg_modes = {
+                    r["mode_id"]
+                    for r in regressions
+                    if r["metric"] in ("alloc_bytes_per_tx", "alloc_count_per_tx")
+                }
+
+                for mode_id, init_cands in cands_by_mode.items():
+                    cli_mode = reverse_cli_map[mode_id]
+                    confirm_mode, confirm_parity, _ = _measure_single_mode(
+                        bench_bin=bench_bin,
+                        cli_mode=cli_mode,
+                        mode_id=mode_id,
+                        runs=args.runs,
+                        scale=args.scale,
+                        threads=args.threads,
+                        perf_caps=perf_caps,
+                        git_state=git_state,
+                        deadline=deadline,
+                        inject_regression_us=args.inject_regression_us,
+                        inject_parity_flip=args.inject_parity_flip,
+                    )
+                    parity_divergences.extend(confirm_parity)
+                    if confirm_mode["state_digest"] != aggregated_modes[mode_id]["state_digest"]:
+                        parity_divergences.append(
+                            {
+                                "code": "CRITICAL_PARITY_DIVERGENCE",
+                                "mode_id": mode_id,
+                                "reason": "confirming_rerun_state_digest_mismatch",
+                                "expected_digest": aggregated_modes[mode_id]["state_digest"],
+                                "observed_digest": confirm_mode["state_digest"],
+                            }
+                        )
+
+                    _, confirm_lat_cands, _ = compare_against_history(
+                        {mode_id: confirm_mode},
+                        history,
+                        scale=args.scale,
+                        rayon_threads=observed_rayon_threads,
+                        window=args.history_window,
+                        hw_pmc_available=perf_caps.hw_pmc_available,
+                        instructions_threshold_pct=args.instructions_threshold_pct,
+                        alloc_threshold_pct=args.alloc_threshold_pct,
+                        latency_threshold_pct=args.latency_threshold_pct,
+                        vm_latency_threshold_pct=args.vm_latency_threshold_pct,
+                        strict_wall_clock=args.strict_wall_clock,
+                    )
+
+                    lat_regs, lat_advs = classify_confirmed_latency(
+                        mode_id=mode_id,
+                        initial_candidates=init_cands,
+                        confirm_candidates=confirm_lat_cands,
+                        hw_pmc_available=perf_caps.hw_pmc_available,
+                        strict_wall_clock=args.strict_wall_clock,
+                        mode_has_alloc_regression=(mode_id in alloc_reg_modes),
+                    )
+                    regressions.extend(lat_regs)
+                    warnings.extend(lat_advs)
+                    bc = aggregated_modes[mode_id]["baseline_comparison"]
+                    if isinstance(bc, dict):
+                        bc["confirming_rerun"] = {
+                            "rerun_ns_per_op": confirm_mode["ns_per_op"],
+                            "rerun_p99_us": confirm_mode["p99_us"],
+                            "cleared": (len(lat_regs) == 0 and len(lat_advs) == 0),
+                            "promoted_to_regression": len(lat_regs) > 0,
+                            "emitted_advisory": len(lat_advs) > 0,
+                        }
+                        if lat_regs:
+                            bc["status"] = "REGRESSION_DETECTED"
+
+            # Fail closed on missing, unchecked, or leaking isolation in `--mode both`
+            mode_leakage = False
+            if args.mode == "both":
+                if (
+                    not isinstance(isolation_report, dict)
+                    or isolation_report.get("checked") is not True
+                    or isolation_report.get("zero_mode_leakage") is not True
+                ):
+                    mode_leakage = True
+
+            # Strict unpinned scale qualification (scale != 1 / expected_state_digest is None)
+            unpinned_modes = [
+                mid
+                for mid, m in aggregated_modes.items()
+                if m.get("expected_state_digest") is None
+            ]
+            unpinned_exploratory = False
+            if unpinned_modes:
+                all_matched_clean_history = all(
+                    (aggregated_modes[mid].get("baseline_comparison") or {}).get(
+                        "baseline_samples", 0
+                    )
+                    >= 1
+                    and (aggregated_modes[mid].get("baseline_comparison") or {}).get(
+                        "digest_matches_history"
+                    )
+                    is True
+                    for mid in unpinned_modes
                 )
+                if not (args.allow_unpinned and all_matched_clean_history):
+                    unpinned_exploratory = True
+                    warnings.append(
+                        {
+                            "code": "UNPINNED_EXPLORATORY",
+                            "detail": (
+                                f"modes {unpinned_modes} have no pinned expected_state_digest "
+                                f"(scale={args.scale}); pass --seed-unpinned-baseline once on a "
+                                "clean tree and --allow-unpinned thereafter to gate"
+                            ),
+                        }
+                    )
 
-        if parity_divergences:
-            status = "CRITICAL_PARITY_DIVERGENCE"
-            exit_code = EXIT_CRITICAL
-        elif mode_leakage:
-            status = "CRITICAL_MODE_LEAKAGE"
-            exit_code = EXIT_CRITICAL
-        elif regressions:
-            status = "REGRESSION_DETECTED"
-            exit_code = EXIT_REGRESSION
-        elif unpinned_exploratory:
-            status = "UNPINNED_EXPLORATORY"
-            exit_code = EXIT_UNPINNED
-        else:
-            status = "PASS"
-            exit_code = EXIT_OK
-
-        speedrunner_table = build_speedrunner_table(aggregated_modes)
-
-        # Never pollute clean baseline history with dirty trees, fault injections,
-        # VM advisories, or unpinned runs (unless explicitly seeding an unpinned clean baseline)
-        has_vm_advisory = any(w.get("code") == "VM_LATENCY_ADVISORY" for w in warnings)
-        if git_state.dirty and not args.record_dirty_history:
-            should_append_history = False
-        if has_vm_advisory:
-            should_append_history = False
-        if unpinned_exploratory:
-            if (
-                args.seed_unpinned_baseline
-                and not git_state.dirty
-                and not fault_injected
-                and not parity_divergences
-                and not mode_leakage
-                and not regressions
-                and not has_vm_advisory
-                and not args.no_history_append
-            ):
-                should_append_history = True
-                seed_history_ok = True
+            if parity_divergences:
+                status = "CRITICAL_PARITY_DIVERGENCE"
+                exit_code = EXIT_CRITICAL
+            elif mode_leakage:
+                status = "CRITICAL_MODE_LEAKAGE"
+                exit_code = EXIT_CRITICAL
+            elif regressions:
+                status = "REGRESSION_DETECTED"
+                exit_code = EXIT_REGRESSION
+            elif unpinned_exploratory:
+                status = "UNPINNED_EXPLORATORY"
+                exit_code = EXIT_UNPINNED
             else:
-                should_append_history = False
+                status = "PASS"
+                exit_code = EXIT_OK
 
-        report: dict[str, Any] = {
-            "schema_version": 4,
-            "ok": status == "PASS",
-            "status": status,
-            "as_of": as_of,
-            "git_sha": git_state.short_sha,
-            "git_full_sha": git_state.full_sha,
-            "git_dirty": git_state.dirty,
-            "binary_provenance": binary_provenance,
-            "runs": args.runs,
-            "scale": args.scale,
-            "rayon_threads": observed_rayon_threads,
-            "host": host_info,
-            "pmc_status": dataclasses.asdict(perf_caps),
-            "thresholds": {
-                "alloc_bytes_per_tx_pct": args.alloc_threshold_pct,
-                "alloc_count_per_tx_pct": args.alloc_threshold_pct,
-                "instructions_per_op_pct": args.instructions_threshold_pct,
-                "latency_ns_and_p99_pct": args.latency_threshold_pct,
-                "vm_latency_threshold_pct": args.vm_latency_threshold_pct,
-                "mad_cap_pct": MAX_MAD_THRESHOLD_CAP_PCT,
-                "history_window": args.history_window,
-            },
-            "modes": aggregated_modes,
-            "isolation": isolation_report,
-            "stack_profiles": stack_profiles if stack_profiles else None,
-            "regressions": regressions,
-            "parity_divergences": parity_divergences,
-            "warnings": warnings,
-            "speedrunner_table": speedrunner_table,
-            "telegram": {"mode": "none", "sent": False},
-        }
-    except (Exception, BenchTerminatedError) as exc:
-        # Ignore late SIGTERM while scrubbing & persisting CRITICAL_BENCH_FAILURE reports
+            speedrunner_table = build_speedrunner_table(aggregated_modes)
+
+            # Never pollute clean baseline history with dirty trees, fault injections,
+            # VM advisories, or unpinned runs (unless explicitly seeding an unpinned clean baseline)
+            has_vm_advisory = any(w.get("code") == "VM_LATENCY_ADVISORY" for w in warnings)
+            if git_state.dirty and not args.record_dirty_history:
+                should_append_history = False
+            if has_vm_advisory:
+                should_append_history = False
+            if unpinned_exploratory:
+                if (
+                    args.seed_unpinned_baseline
+                    and not git_state.dirty
+                    and not fault_injected
+                    and not parity_divergences
+                    and not mode_leakage
+                    and not regressions
+                    and not has_vm_advisory
+                    and not args.no_history_append
+                ):
+                    should_append_history = True
+                    seed_history_ok = True
+                else:
+                    should_append_history = False
+
+            report: dict[str, Any] = {
+                "schema_version": 4,
+                "ok": status == "PASS",
+                "status": status,
+                "as_of": as_of,
+                "git_sha": git_state.short_sha,
+                "git_full_sha": git_state.full_sha,
+                "git_dirty": git_state.dirty,
+                "binary_provenance": binary_provenance,
+                "runs": args.runs,
+                "scale": args.scale,
+                "rayon_threads": observed_rayon_threads,
+                "host": host_info,
+                "pmc_status": dataclasses.asdict(perf_caps),
+                "thresholds": {
+                    "alloc_bytes_per_tx_pct": args.alloc_threshold_pct,
+                    "alloc_count_per_tx_pct": args.alloc_threshold_pct,
+                    "instructions_per_op_pct": args.instructions_threshold_pct,
+                    "latency_ns_and_p99_pct": args.latency_threshold_pct,
+                    "vm_latency_threshold_pct": args.vm_latency_threshold_pct,
+                    "mad_cap_pct": MAX_MAD_THRESHOLD_CAP_PCT,
+                    "history_window": args.history_window,
+                },
+                "modes": aggregated_modes,
+                "isolation": isolation_report,
+                "stack_profiles": stack_profiles if stack_profiles else None,
+                "regressions": regressions,
+                "parity_divergences": parity_divergences,
+                "warnings": warnings,
+                "speedrunner_table": speedrunner_table,
+                "telegram": {"mode": "none", "sent": False},
+            }
+        except (Exception, BenchTerminatedError) as exc:
+            # Ignore late SIGTERM while scrubbing & persisting CRITICAL_BENCH_FAILURE reports
+            if sigterm_installed:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            safe_error = scrub_secrets(f"{type(exc).__name__}: {exc}")
+            status = "CRITICAL_BENCH_FAILURE"
+            exit_code = EXIT_CRITICAL
+            fail_stage = (
+                "deadline"
+                if isinstance(exc, TimeoutError) and "deadline" in str(exc).lower()
+                else current_stage
+            )
+            rc_val = (
+                exc.return_code
+                if isinstance(exc, SubprocessFailedError)
+                else None
+            )
+            should_append_history = False
+            # Preserve any already-computed measurements & regressions if failure occurred mid-run
+            partial_table = (
+                build_speedrunner_table(aggregated_modes) if aggregated_modes else []
+            )
+            report = {
+                "schema_version": 4,
+                "ok": False,
+                "status": status,
+                "as_of": as_of,
+                "git_sha": git_state.short_sha if git_state else "unknown",
+                "git_full_sha": git_state.full_sha if git_state else "unknown",
+                "git_dirty": git_state.dirty if git_state else True,
+                "binary_provenance": binary_provenance,
+                "runs": args.runs,
+                "scale": args.scale,
+                "rayon_threads": observed_rayon_threads,
+                "host": host_info,
+                "pmc_status": dataclasses.asdict(perf_caps) if perf_caps else {},
+                "error": safe_error,
+                "error_summary": {
+                    "stage": fail_stage,
+                    "error_category": type(exc).__name__,
+                    "return_code": rc_val,
+                    "report_path": str(args.output_dir / "latest_report.json"),
+                },
+                "modes": aggregated_modes,
+                "isolation": isolation_report,
+                "stack_profiles": stack_profiles if stack_profiles else None,
+                "regressions": regressions,
+                "parity_divergences": parity_divergences,
+                "warnings": warnings,
+                "speedrunner_table": partial_table,
+                "telegram": {"mode": "none", "sent": False},
+            }
+
+        # Keep SIGTERM ignored through atomic persistence and Telegram delivery
         if sigterm_installed:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        safe_error = scrub_secrets(f"{type(exc).__name__}: {exc}")
-        status = "CRITICAL_BENCH_FAILURE"
-        exit_code = EXIT_CRITICAL
-        fail_stage = (
-            "deadline"
-            if isinstance(exc, TimeoutError) and "deadline" in str(exc).lower()
-            else current_stage
+
+        # Always persist reports & history BEFORE attempting Telegram delivery
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        json_out, md_out = persist_reports_and_history(
+            args.output_dir,
+            report,
+            append_history=should_append_history,
+            seed_history_ok_override=seed_history_ok,
         )
-        rc_val = (
-            exc.return_code
-            if isinstance(exc, SubprocessFailedError)
-            else None
+        telegram_text, telegram_meta = deliver_telegram_post_persist(args, report, json_out)
+
+        print(
+            f"Challenger Performance Factory: {report['status']} "
+            f"(runs={args.runs}, scale={args.scale})"
         )
-        should_append_history = False
-        # Preserve any already-computed measurements & regressions if failure occurred mid-run
-        partial_table = (
-            build_speedrunner_table(aggregated_modes) if aggregated_modes else []
-        )
-        report = {
-            "schema_version": 4,
-            "ok": False,
-            "status": status,
-            "as_of": as_of,
-            "git_sha": git_state.short_sha if git_state else "unknown",
-            "git_full_sha": git_state.full_sha if git_state else "unknown",
-            "git_dirty": git_state.dirty if git_state else True,
-            "binary_provenance": binary_provenance,
-            "runs": args.runs,
-            "scale": args.scale,
-            "rayon_threads": observed_rayon_threads,
-            "host": host_info,
-            "pmc_status": dataclasses.asdict(perf_caps) if perf_caps else {},
-            "error": safe_error,
-            "error_summary": {
-                "stage": fail_stage,
-                "error_category": type(exc).__name__,
-                "return_code": rc_val,
-                "report_path": str(args.output_dir / "latest_report.json"),
-            },
-            "modes": aggregated_modes,
-            "isolation": isolation_report,
-            "stack_profiles": stack_profiles if stack_profiles else None,
-            "regressions": regressions,
-            "parity_divergences": parity_divergences,
-            "warnings": warnings,
-            "speedrunner_table": partial_table,
-            "telegram": {"mode": "none", "sent": False},
-        }
+        if report.get("error_summary"):
+            es = report["error_summary"]
+            print(
+                f"  error [stage={es['stage']} category={es['error_category']} "
+                f"rc={es.get('return_code')}]: see {json_out}"
+            )
+        for mode_id, m in (report.get("modes") or {}).items():
+            print(
+                f"  {mode_id}: {m['ns_per_op']:,.1f} ns/op | "
+                f"{m['ops_per_sec']:,.1f} ops/s | {m['tx_per_sec']:,.1f} tx/s | "
+                f"p99={m['p99_us']:,.1f} us | alloc={m['alloc_bytes_per_tx']:,.1f} B/tx | "
+                f"digest={m['state_digest'][:16]}"
+            )
+        if isinstance(report.get("isolation"), dict):
+            print(
+                f"  isolation: zero_mode_leakage={report['isolation'].get('zero_mode_leakage')}"
+            )
+        print(f"  reports: {json_out} | {md_out}")
+        if args.telegram_dry_run and telegram_text is not None:
+            tg_diag = telegram_meta.get("credentials", {})
+            print("\n--- Telegram Dry-Run Preview ---")
+            print(telegram_text)
+            print(
+                f"--- Credentials Check: env_exists={tg_diag.get('env_file_exists')} "
+                f"token={tg_diag.get('bot_token_present')} "
+                f"token_valid={tg_diag.get('bot_token_format_valid')} "
+                f"chat_id={tg_diag.get('chat_id_present')} "
+                f"(source={tg_diag.get('chat_id_source')}) ---"
+            )
+
+        return exit_code
     finally:
         if sigterm_installed:
             signal.signal(signal.SIGTERM, prev_sigterm)
-
-    # Always persist reports & history BEFORE attempting Telegram delivery
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    json_out, md_out = persist_reports_and_history(
-        args.output_dir,
-        report,
-        append_history=should_append_history,
-        seed_history_ok_override=seed_history_ok,
-    )
-    telegram_text, telegram_meta = deliver_telegram_post_persist(args, report, json_out)
-
-    print(
-        f"Challenger Performance Factory: {report['status']} "
-        f"(runs={args.runs}, scale={args.scale})"
-    )
-    if report.get("error_summary"):
-        es = report["error_summary"]
-        print(
-            f"  error [stage={es['stage']} category={es['error_category']} "
-            f"rc={es.get('return_code')}]: see {json_out}"
-        )
-    for mode_id, m in (report.get("modes") or {}).items():
-        print(
-            f"  {mode_id}: {m['ns_per_op']:,.1f} ns/op | "
-            f"{m['ops_per_sec']:,.1f} ops/s | {m['tx_per_sec']:,.1f} tx/s | "
-            f"p99={m['p99_us']:,.1f} us | alloc={m['alloc_bytes_per_tx']:,.1f} B/tx | "
-            f"digest={m['state_digest'][:16]}"
-        )
-    if isinstance(report.get("isolation"), dict):
-        print(
-            f"  isolation: zero_mode_leakage={report['isolation'].get('zero_mode_leakage')}"
-        )
-    print(f"  reports: {json_out} | {md_out}")
-    if args.telegram_dry_run and telegram_text is not None:
-        tg_diag = telegram_meta.get("credentials", {})
-        print("\n--- Telegram Dry-Run Preview ---")
-        print(telegram_text)
-        print(
-            f"--- Credentials Check: env_exists={tg_diag.get('env_file_exists')} "
-            f"token={tg_diag.get('bot_token_present')} "
-            f"token_valid={tg_diag.get('bot_token_format_valid')} "
-            f"chat_id={tg_diag.get('chat_id_present')} "
-            f"(source={tg_diag.get('chat_id_source')}) ---"
-        )
-
-    return exit_code
 
 
 if __name__ == "__main__":

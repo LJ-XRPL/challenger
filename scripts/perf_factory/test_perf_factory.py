@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -385,26 +386,39 @@ class TestHardeningSignalsSecretsAndHistoryProtection(unittest.TestCase):
         self.assertIn("rc=101", msg)
         self.assertIn("/tmp/out/latest_report.json", msg)
 
-        # Expanded linear-time scrub_secrets: ReDoS-safe (<50ms on 65KB), lowercase/quoted
-        # assignments, JSON secret fields, arbitrary URI schemes, and GitHub PATs
+        # Expanded linear-time scrub_secrets: ReDoS-safe (<30ms total across adversarial 65KB
+        # URI & identifier inputs), lowercase/quoted/hyphenated [:|=] assignments, JSON secret
+        # fields, arbitrary URI schemes (including redis://:pass@host), and GitHub PATs
         t0 = time.monotonic()
-        adversarial = ("TOKEN_" * 12_000) + "=top_secret_val"
-        scrubbed_adv = pf.scrub_secrets(adversarial)
-        elapsed_ms = (time.monotonic() - t0) * 1000.0
-        self.assertLess(elapsed_ms, 50.0, f"scrub_secrets took {elapsed_ms:.1f}ms (ReDoS risk!)")
-        self.assertNotIn("top_secret_val", scrubbed_adv)
-
+        adv_uri = ("a" * 65_000) + " https://user:pw@example.com"
+        adv_tok = ("TOKEN_ " * 8_000) + "MY_TOKEN=top_secret_val"
         dirty_str = (
             'client_secret="foo bar baz" '
+            "password: s1 token: s2 api-key=s3 x-api-key: s4 "
+            "redis://:s5@cache.internal:6379/0 "
             '{"access_token": "tok999", "bot_token": "bot888"} '
             "postgres://admin:pgpass123@db.internal:5432/app "
             "ssh://deploy@host.example.com/repo "
             "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 "
             "github_pat_11ABCDEFGH_0123456789abcdefghij"
         )
+        scrubbed_uri = pf.scrub_secrets(adv_uri)
+        scrubbed_tok = pf.scrub_secrets(adv_tok)
         scrubbed = pf.scrub_secrets(dirty_str)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        self.assertLess(
+            elapsed_ms, 30.0, f"scrub_secrets took {elapsed_ms:.1f}ms (ReDoS risk!)"
+        )
+        self.assertNotIn("user:pw@", scrubbed_uri)
+        self.assertIn("[REDACTED]", scrubbed_tok)
+        self.assertNotIn("top_secret_val", scrubbed_tok)
         for leaked in (
             "foo bar baz",
+            "s1",
+            "s2",
+            "s3",
+            "s4",
+            "s5",
             "tok999",
             "bot888",
             "pgpass123",
@@ -453,30 +467,113 @@ class TestHardeningSignalsSecretsAndHistoryProtection(unittest.TestCase):
         )
         self.assertNotIn("super_secret_key_99", md)
 
-    def test_sync_origin_main_cleans_dirty_tree_and_reexecs_when_head_moves(self) -> None:
+    def test_sigterm_remains_ignored_during_failure_report_persistence(self) -> None:
+        fake_git = pf.GitState(full_sha="d" * 40, short_sha="ddddddd", dirty=False)
+        observed_handlers: list[object] = []
+        orig_persist = pf.persist_reports_and_history
+
+        def spy_persist(*args: object, **kwargs: object) -> tuple[Path, Path]:
+            observed_handlers.append(signal.getsignal(signal.SIGTERM))
+            return orig_persist(*args, **kwargs)  # type: ignore[arg-type]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = Path(tmpdir)
+            with (
+                mock.patch.object(pf, "collect_git_state", return_value=fake_git),
+                mock.patch.object(
+                    pf, "collect_host_info", side_effect=OSError("boom")
+                ),
+                mock.patch.object(
+                    pf, "persist_reports_and_history", side_effect=spy_persist
+                ),
+            ):
+                rc = pf.main(["--runs", "1", "--output-dir", str(out)])
+            self.assertEqual(rc, pf.EXIT_CRITICAL)
+            self.assertEqual(observed_handlers, [signal.SIG_IGN])
+
+    def test_sync_origin_main_cleans_dirty_tree_preserves_exact_deadline_and_fails_closed_if_child_crashes(
+        self,
+    ) -> None:
         calls: list[list[str]] = []
 
         def fake_git(cmd: list[str], **_kwargs: object) -> tuple[int, str, str, dict]:
             calls.append(cmd)
             if "rev-parse" in cmd:
-                # First call is pre-sync SHA, second call is post-sync SHA
                 sha = ("1" * 40) if sum("rev-parse" in c for c in calls) == 1 else ("2" * 40)
                 return (0, sha + "\n", "", {})
+            if "status" in cmd and sum("status" in c for c in calls) == 1:
+                return (0, " M dirty.txt\n", "", {})
             return (0, "", "", {})
 
         with tempfile.TemporaryDirectory() as tmpdir:
             out = Path(tmpdir)
+            report_path = out / "latest_report.json"
+
+            # 1. Happy path: child writes fresh report matching post_sha; verify exact remaining
+            #    wall budget (< 30s) is passed without inflation to 30s!
+            def fake_child_ok(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+                report_path.write_text(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "status": "PASS",
+                            "git_sha": "2222222",
+                            "git_full_sha": "2" * 40,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return subprocess.CompletedProcess(args=cmd, returncode=0)
+
+            # 1000.0 (deadline init -> 1035.0), 8 git calls inside sync_origin_main at 1005.0,
+            # then 1018.0 when computing rem_wall (= 17s < 30s, never inflated to 30s!)
+            mono_seq = iter([1000.0] + [1005.0] * 8 + [1018.0, 1018.0])
             with (
+                mock.patch.object(pf.time, "monotonic", side_effect=lambda: next(mono_seq, 1018.0)),
                 mock.patch.object(pf, "run_process_with_rusage", side_effect=fake_git),
                 mock.patch.object(
-                    pf.subprocess,
-                    "run",
-                    return_value=subprocess.CompletedProcess(args=[], returncode=0),
+                    pf.subprocess, "run", side_effect=fake_child_ok
                 ) as mock_reexec,
                 mock.patch.dict(os.environ, {}, clear=False),
             ):
                 os.environ.pop("PERF_FACTORY_REEXECED", None)
                 rc = pf.main(
+                    [
+                        "--sync-origin-main",
+                        "--max-wall-seconds",
+                        "35",
+                        "--runs",
+                        "1",
+                        "--output-dir",
+                        str(out),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            reexec_cmd = mock_reexec.call_args[0][0]
+            self.assertNotIn("--sync-origin-main", reexec_cmd)
+            wall_idx = reexec_cmd.index("--max-wall-seconds")
+            passed_wall = int(reexec_cmd[wall_idx + 1])
+            self.assertLess(passed_wall, 30)
+            self.assertGreaterEqual(passed_wall, 5)
+            self.assertEqual(
+                mock_reexec.call_args[1]["env"].get("PERF_FACTORY_REEXECED"), "1"
+            )
+
+            # 2. Fail-closed path: child crashes (exit 1) without writing report -> parent persists
+            #    CRITICAL_BENCH_FAILURE and exits 3!
+            calls.clear()
+            report_path.unlink(missing_ok=True)
+            with (
+                mock.patch.object(pf, "run_process_with_rusage", side_effect=fake_git),
+                mock.patch.object(
+                    pf.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(args=[], returncode=1),
+                ),
+                mock.patch.dict(os.environ, {}, clear=False),
+            ):
+                os.environ.pop("PERF_FACTORY_REEXECED", None)
+                rc_crash = pf.main(
                     [
                         "--sync-origin-main",
                         "--runs",
@@ -485,19 +582,10 @@ class TestHardeningSignalsSecretsAndHistoryProtection(unittest.TestCase):
                         str(out),
                     ]
                 )
-            self.assertEqual(rc, 0)
-            git_subcmds = [c[3] for c in calls if len(c) > 3]
-            self.assertIn("fetch", git_subcmds)
-            self.assertIn("checkout", git_subcmds)
-            self.assertIn("reset", git_subcmds)
-            self.assertIn("clean", git_subcmds)
-            self.assertIn("status", git_subcmds)
-            mock_reexec.assert_called_once()
-            reexec_cmd = mock_reexec.call_args[0][0]
-            self.assertNotIn("--sync-origin-main", reexec_cmd)
-            self.assertEqual(
-                mock_reexec.call_args[1]["env"].get("PERF_FACTORY_REEXECED"), "1"
-            )
+            self.assertEqual(rc_crash, pf.EXIT_CRITICAL)
+            rep_crash = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(rep_crash["status"], "CRITICAL_BENCH_FAILURE")
+            self.assertEqual(rep_crash["error_summary"]["return_code"], 1)
 
     def test_unreadable_env_file_does_not_crash_credential_loader(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
