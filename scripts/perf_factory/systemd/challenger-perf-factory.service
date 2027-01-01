@@ -6,6 +6,7 @@ After=network-online.target
 [Service]
 Type=oneshot
 WorkingDirectory=%h/xrpl-rs
+Environment="PATH=%h/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 Environment=RUST_LOG=warn
 Environment=CARGO_TERM_COLOR=never
 Nice=10
@@ -14,7 +15,17 @@ IOSchedulingClass=best-effort
 IOSchedulingPriority=6
 NoNewPrivileges=true
 PrivateTmp=true
+ProtectSystem=strict
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/tmp %h/.local/share/challenger-perf-factory %h/xrpl-rs/bench/suite/target %h/.cargo
+MemoryMax=4G
+TasksMax=128
 ExecStart=/usr/bin/python3 %h/xrpl-rs/scripts/perf_factory/run_perf_factory.py \
+    --build \
     --runs 5 \
     --output-dir %h/.local/share/challenger-perf-factory \
     --alert-on-regression-only

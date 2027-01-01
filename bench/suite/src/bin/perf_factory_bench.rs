@@ -104,21 +104,69 @@ fn alloc_snapshot() -> (u64, u64) {
 }
 
 // ---------------------------------------------------------------------------
-// Pinned Deterministic Parity Digests (Scale = 1)
+// Build Provenance & Pinned Deterministic Parity Digests (Scale = 1)
 // ---------------------------------------------------------------------------
+const BUILD_GIT_SHA: &str = env!("PERF_FACTORY_BUILD_GIT_SHA");
+const BUILD_GIT_DIRTY_STR: &str = env!("PERF_FACTORY_BUILD_GIT_DIRTY");
+
+fn build_git_dirty() -> bool {
+    BUILD_GIT_DIRTY_STR == "true"
+}
+
 // Any unintended consensus/wire/state mutation triggers `parity_ok = false` ->
 // `CRITICAL_PARITY_DIVERGENCE`.
 const PINNED_MAINNET_DIGEST_SCALE_1: Option<&str> =
-    Some("982ecd9688d5a7a2c522906dae8c0bf02aa2b51ffb2cbd9a792e55449e1196eb");
+    Some("ee7cff56dfe554f4648c95777d0051bc5f88f66bb2a1323bfab002834c993ba5");
 const PINNED_ALPHANET_DIGEST_SCALE_1: Option<&str> =
-    Some("99cb9592a12ace3e7a8fa2ee7332c31947d67809c417af47454f7b9248bf4716");
+    Some("d41629b33a9839aa4b271c77f0756bec44709da1e8c2e6bfb4dcec08af2e7dbf");
 
 // ---------------------------------------------------------------------------
-// Mode Profiles & Adaptive Cutover Verification (Mirrors `xrpl-validator`)
+// Mode Profiles & Adaptive Cutover Verification (Mirrors `xrpl-validator` / `xrpl-overlay`)
 // ---------------------------------------------------------------------------
 
+// Mirrors `crates/xrpl-validator/src/node.rs:1166` and `node.rs:1169`.
 const ADAPTIVE_CUTOVER_MIN_OPEN_RUNWAY_MS: u64 = 45;
-const ADAPTIVE_CUTOVER_MAX_RTT_SAMPLE_MS: u64 = 500;
+const ADAPTIVE_CUTOVER_MAX_RTT_SAMPLE_MS: u64 = 1_000;
+
+// Mirrors `crates/xrpl-overlay/src/peer.rs:1061`, `peer.rs:1071`,
+// `crates/xrpl-validator/src/ledger_store.rs:1066`, and `crates/xrpl-validator/src/node.rs:78-84,484`.
+const MAINNET_TX_BATCH_LINGER_MS: u64 = 5;
+const ALPHANET_TX_BATCH_LINGER_MS: u64 = 2;
+const MAINNET_MAX_TX_ADMIT_PER_SEC: usize = 2_048;
+const ALPHANET_MAX_TX_ADMIT_PER_SEC: usize = 16_384;
+const MAINNET_TX_SET_NODE_CACHE_CAP: usize = 8_192;
+const ALPHANET_TX_SET_NODE_CACHE_CAP: usize = 32_768;
+const MAINNET_WRITE_QUEUE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const ALPHANET_WRITE_QUEUE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// RAII cleanup guard ensuring temporary Bonneville FlatState directories are always
+/// removed even if a benchmark step panics.
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn val_status_code(status: xrpl_consensus::ValStatus) -> u8 {
+    match status {
+        xrpl_consensus::ValStatus::Current => 1,
+        xrpl_consensus::ValStatus::Stale => 2,
+        xrpl_consensus::ValStatus::BadSeq => 3,
+        xrpl_consensus::ValStatus::Multiple => 4,
+        xrpl_consensus::ValStatus::Conflicting => 5,
+    }
+}
+
+fn encode_tx_with_meta_leaf(raw_tx: &[u8], meta_bytes: &[u8]) -> Vec<u8> {
+    let mut leaf = Vec::with_capacity(raw_tx.len() + meta_bytes.len() + 8);
+    xrpl_codec::vl::encode_vl_len(raw_tx.len(), &mut leaf).unwrap();
+    leaf.extend_from_slice(raw_tx);
+    xrpl_codec::vl::encode_vl_len(meta_bytes.len(), &mut leaf).unwrap();
+    leaf.extend_from_slice(meta_bytes);
+    leaf
+}
 
 /// Pure deterministic mirror of Challenger's `compute_adaptive_tx_cutover_ms` invariant:
 /// returns `0` when `configured_cutover_ms == 0` (Mainnet), and adapts to the 80% BFT
@@ -175,8 +223,13 @@ struct ModeConfigSummary {
 
 fn mainnet_rippled_modern_parms() -> ConsensusParms {
     let parms = ConsensusParms::rippled_modern();
-    assert!(!parms.is_subsecond(), "Mainnet rippled_modern must NOT be subsecond");
-    parms.validate().expect("Mainnet rippled_modern parms must validate");
+    assert!(
+        !parms.is_subsecond(),
+        "Mainnet rippled_modern must NOT be subsecond"
+    );
+    parms
+        .validate()
+        .expect("Mainnet rippled_modern parms must validate");
     parms
 }
 
@@ -195,8 +248,13 @@ fn alphanet_350ms_parms() -> ConsensusParms {
         av_min_rounds: 1,
         ..ConsensusParms::rippled_modern()
     };
-    assert!(parms.is_subsecond(), "Alphanet 350ms parms MUST be subsecond");
-    parms.validate().expect("Alphanet 350ms parms must validate");
+    assert!(
+        parms.is_subsecond(),
+        "Alphanet 350ms parms MUST be subsecond"
+    );
+    parms
+        .validate()
+        .expect("Alphanet 350ms parms must validate");
     parms
 }
 
@@ -208,12 +266,29 @@ fn summarize_mode_config(parms: &ConsensusParms, preset_name: &str) -> ModeConfi
     let effective_adaptive_cutover_ms =
         compute_adaptive_tx_cutover_ms(parms.tx_cutover_before_close_ms, open_floor, &wan_rtts_ms);
 
-    let (txrr2_enabled, tx_batch_linger_ms, max_tx_admit_per_sec, tx_set_node_cache_cap, write_queue_max_bytes) =
-        if is_sub {
-            (false, 2, 16_384, 32_768, 32 * 1024 * 1024)
-        } else {
-            (true, 0, 2_048, 2_048, 16 * 1024 * 1024)
-        };
+    let (
+        txrr2_enabled,
+        tx_batch_linger_ms,
+        max_tx_admit_per_sec,
+        tx_set_node_cache_cap,
+        write_queue_max_bytes,
+    ) = if is_sub {
+        (
+            false,
+            ALPHANET_TX_BATCH_LINGER_MS,
+            ALPHANET_MAX_TX_ADMIT_PER_SEC,
+            ALPHANET_TX_SET_NODE_CACHE_CAP,
+            ALPHANET_WRITE_QUEUE_MAX_BYTES,
+        )
+    } else {
+        (
+            true,
+            MAINNET_TX_BATCH_LINGER_MS,
+            MAINNET_MAX_TX_ADMIT_PER_SEC,
+            MAINNET_TX_SET_NODE_CACHE_CAP,
+            MAINNET_WRITE_QUEUE_MAX_BYTES,
+        )
+    };
 
     ModeConfigSummary {
         preset: preset_name.to_owned(),
@@ -287,15 +362,26 @@ struct IsolationReport {
     zero_mode_leakage: bool,
     mainnet_digest_before_alphanet: String,
     mainnet_digest_after_alphanet: String,
+    alphanet_digest: String,
     mainnet_config_untouched: bool,
     alphanet_subsecond_isolated: bool,
     codec_mantissa_scale_restored: bool,
+    codec_worker_threads_restored: bool,
     checks: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct VersionProvenance {
+    schema_version: u32,
+    build_git_sha: String,
+    build_git_dirty: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct FactoryBenchEnvelope {
     schema_version: u32,
+    build_git_sha: String,
+    build_git_dirty: bool,
     rayon_threads: usize,
     scale: usize,
     modes: BTreeMap<String, ModeBenchmarkReport>,
@@ -853,7 +939,7 @@ fn run_mainnet_workload(
         next_hdr.parent_close_time = running_header.close_time;
         next_hdr.close_time += 4;
 
-        let mut view = OpenView::new_open(&next_hdr, &running_state, rules.clone(), fees);
+        let mut view = OpenView::new_closing(&next_hdr, &running_state, rules.clone(), fees);
         let mut tx_tree = SHAMap::new(SHAMapKind::TransactionWithMeta);
         for item in &ordered {
             let tx = deserialize(&item.raw_tx).unwrap();
@@ -867,18 +953,22 @@ fn run_mainnet_workload(
                     ApplyFlags::PREVERIFIED_SIG,
                 )
                 .unwrap();
-            assert!(res.ter.is_tes_success(), "Mainnet Payment failed: {:?}", res.ter);
+            assert!(
+                res.ter.is_tes_success(),
+                "Mainnet Payment failed: {:?}",
+                res.ter
+            );
             let meta_bytes = res
                 .meta
                 .as_ref()
                 .and_then(|m| m.to_bytes().ok())
-                .unwrap_or_default();
-            let mut leaf = Vec::with_capacity(item.raw_tx.len() + meta_bytes.len() + 8);
-            xrpl_codec::vl::encode_vl_len(item.raw_tx.len(), &mut leaf).unwrap();
-            leaf.extend_from_slice(&item.raw_tx);
-            xrpl_codec::vl::encode_vl_len(meta_bytes.len(), &mut leaf).unwrap();
-            leaf.extend_from_slice(&meta_bytes);
-            tx_tree.insert(item.tx_id.0, leaf).unwrap();
+                .expect("closing ledger Mainnet Payment must emit TxMeta");
+            tx_tree
+                .insert(
+                    item.tx_id.0,
+                    encode_tx_with_meta_leaf(&item.raw_tx, &meta_bytes),
+                )
+                .unwrap();
             tx_ops += 1;
         }
         next_hdr.account_hash = view.state_map().root_hash();
@@ -902,7 +992,7 @@ fn run_mainnet_workload(
         next_hdr.parent_hash = running_header.hash;
         next_hdr.parent_close_time = running_header.close_time;
         next_hdr.close_time += 4;
-        let mut view = OpenView::new_open(&next_hdr, &running_state, rules, fees);
+        let mut view = OpenView::new_closing(&next_hdr, &running_state, rules, fees);
         let mut tx_tree = SHAMap::new(SHAMapKind::TransactionWithMeta);
 
         let tb_dex = Instant::now();
@@ -911,10 +1001,21 @@ fn run_mainnet_workload(
                 let res = engine
                     .apply(&mut view, offer, ApplyFlags::PREVERIFIED_SIG)
                     .unwrap();
-                assert!(res.ter.is_tes_success(), "DEX OfferCreate failed: {:?}", res.ter);
+                assert!(
+                    res.ter.is_tes_success(),
+                    "DEX OfferCreate failed: {:?}",
+                    res.ter
+                );
                 let raw = serialize(offer).unwrap();
+                let meta_bytes = res
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.to_bytes().ok())
+                    .expect("DEX OfferCreate must emit TxMeta");
                 let tx_id = xrpl_codec::transaction_id(offer).unwrap();
-                tx_tree.insert(tx_id.0, raw).unwrap();
+                tx_tree
+                    .insert(tx_id.0, encode_tx_with_meta_leaf(&raw, &meta_bytes))
+                    .unwrap();
                 tx_ops += 1;
             }
         }
@@ -929,8 +1030,15 @@ fn run_mainnet_workload(
                 .unwrap();
             assert!(res.ter.is_tes_success(), "AMM swap failed: {:?}", res.ter);
             let raw = serialize(sw).unwrap();
+            let meta_bytes = res
+                .meta
+                .as_ref()
+                .and_then(|m| m.to_bytes().ok())
+                .expect("AMM swap must emit TxMeta");
             let tx_id = xrpl_codec::transaction_id(sw).unwrap();
-            tx_tree.insert(tx_id.0, raw).unwrap();
+            tx_tree
+                .insert(tx_id.0, encode_tx_with_meta_leaf(&raw, &meta_bytes))
+                .unwrap();
             tx_ops += 1;
         }
         let dt_amm_us = tb_amm.elapsed().as_secs_f64() * 1_000_000.0;
@@ -1038,13 +1146,17 @@ fn run_mainnet_workload(
                 d.set_vote(*peer, (p_idx + r) % 4 != 0);
             }
         }
+        let mut dispute_bits = Vec::with_capacity(disputes.len() * 3);
         for d in &mut disputes {
-            black_box(d.update_vote(90, true, &parms));
+            let changed = black_box(d.update_vote(90, true, &parms));
+            dispute_bits.push(((d.our_vote() as u8) << 1) | (changed as u8));
+            dispute_bits.push(d.yays() as u8);
+            dispute_bits.push(d.nays() as u8);
         }
 
         mono_ms += 2_000;
         now_s += 2;
-        let _ = c_engine.simulate(now_s, mono_ms, Some(100));
+        let sim_actions = c_engine.simulate(now_s, mono_ms, Some(100));
 
         let mut closed = prev_hdr.clone();
         closed.ledger_seq += 1;
@@ -1074,6 +1186,7 @@ fn run_mainnet_workload(
             reserve_increment_drops: None,
             amendments: None,
         };
+        let mut peer_val_statuses = Vec::with_capacity(fix.unl_keys.len());
         for peer_idx in 1..fix.unl_keys.len() {
             let (pk, sk) = &fix.unl_keys[peer_idx];
             let sv = SignedValidation::build_and_sign(&val_payload, pk, sk).unwrap();
@@ -1081,14 +1194,34 @@ fn run_mainnet_workload(
             c_engine
                 .validation_tracker_mut()
                 .register_ledger_header(closed.clone());
-            let _ = c_engine.validation_tracker_mut().add(now_s, sv);
+            let st = c_engine.validation_tracker_mut().add(now_s, sv);
+            peer_val_statuses.push(val_status_code(st));
         }
-        let emitted_val = actions
+        let own_val_hash = actions
             .iter()
-            .any(|a| matches!(a, ConsensusAction::BroadcastValidation(v) if v.ledger_seq == closed.ledger_seq));
-        assert!(emitted_val, "Mainnet round {r} must emit BroadcastValidation");
+            .find_map(|a| match a {
+                ConsensusAction::BroadcastValidation(v) if v.ledger_seq == closed.ledger_seq => {
+                    Some(v.ledger_hash.0)
+                }
+                _ => None,
+            })
+            .expect("Mainnet round must emit BroadcastValidation");
+        let sim_close_count = sim_actions
+            .iter()
+            .filter(|a| matches!(a, ConsensusAction::CloseLedger(_)))
+            .count() as u8;
 
-        val_acc = sha512_half(&[val_acc.as_slice(), closed.hash.as_slice()].concat());
+        val_acc = sha512_half(
+            &[
+                val_acc.as_slice(),
+                closed.hash.as_slice(),
+                own_val_hash.as_slice(),
+                &[sim_close_count],
+                &dispute_bits,
+                &peer_val_statuses,
+            ]
+            .concat(),
+        );
         let _ = c_engine.start_round(now_s, mono_ms, closed.hash256(), closed.clone(), &[], true);
         prev_hdr = closed;
 
@@ -1252,8 +1385,14 @@ fn run_alphanet_workload(
     let parms = alphanet_350ms_parms();
     let cfg_summary = summarize_mode_config(&parms, "Alphanet 350ms ([consensus])");
     assert!(cfg_summary.is_subsecond);
-    assert!(!cfg_summary.txrr2_enabled, "Alphanet 350ms must disable txrr2 pull gossip");
-    assert_eq!(cfg_summary.tx_batch_linger_ms, 2, "Alphanet 350ms uses 2ms micro-batching");
+    assert!(
+        !cfg_summary.txrr2_enabled,
+        "Alphanet 350ms must disable txrr2 pull gossip"
+    );
+    assert_eq!(
+        cfg_summary.tx_batch_linger_ms, 2,
+        "Alphanet 350ms uses 2ms micro-batching"
+    );
     // Open floor = min(170, 166) = 166ms; max_safe = 166 - 45 = 121ms;
     // WAN RTTs [2, 88, 152, 186] -> 80% quorum across 5 validators is 3rd remote peer = 152ms -> 152/2 + 15 = 91 -> clamped to min_floor=95ms!
     assert_eq!(cfg_summary.effective_adaptive_cutover_ms, 95);
@@ -1283,7 +1422,10 @@ fn run_alphanet_workload(
         let all_sigs_valid = burst
             .par_iter()
             .all(|(_, tx, _)| verify_transaction_signature(tx).unwrap_or(false));
-        assert!(all_sigs_valid, "Alphanet parallel Ed25519 sig preverify failed");
+        assert!(
+            all_sigs_valid,
+            "Alphanet parallel Ed25519 sig preverify failed"
+        );
         preverified_count += burst.len();
 
         // Pack 2ms outbound eager-push micro-batches (16 txs per 2ms batch frame)
@@ -1309,8 +1451,13 @@ fn run_alphanet_workload(
         if inject_regression_us > 0 {
             std::thread::sleep(Duration::from_micros(inject_regression_us));
         }
-        batch_wire_digest =
-            sha512_half(&[batch_wire_digest.as_slice(), sha512_half(&wire_frame).as_slice()].concat());
+        batch_wire_digest = sha512_half(
+            &[
+                batch_wire_digest.as_slice(),
+                sha512_half(&wire_frame).as_slice(),
+            ]
+            .concat(),
+        );
         closing_tx_sets.push(round_tx_set);
 
         let dt_us = tb.elapsed().as_secs_f64() * 1_000_000.0;
@@ -1356,6 +1503,7 @@ fn run_alphanet_workload(
         "challenger-pf-alphanet-{}-{nonce}",
         std::process::id()
     ));
+    let _tmp_guard = TempDirGuard(tmp_dir.clone());
     let mut store_cfg = FlatStateConfig::new(&tmp_dir);
     store_cfg.sync = SyncMode::Never;
     let mut flat_store = FlatState::create(store_cfg).unwrap();
@@ -1387,7 +1535,7 @@ fn run_alphanet_workload(
         // 350ms cadence: ~3 ledgers per wall-clock second
         next_hdr.close_time = fix.header.close_time + (((r_idx as u32) + 1) * 350) / 1_000;
 
-        let mut view = OpenView::new_open(&next_hdr, &running_state, rules.clone(), fees);
+        let mut view = OpenView::new_closing(&next_hdr, &running_state, rules.clone(), fees);
         view.set_deferred_flush(true).unwrap();
 
         let mut tx_tree = SHAMap::new(SHAMapKind::TransactionWithMeta);
@@ -1411,13 +1559,13 @@ fn run_alphanet_workload(
                 .meta
                 .as_ref()
                 .and_then(|m| m.to_bytes().ok())
-                .unwrap_or_default();
-            let mut leaf = Vec::with_capacity(item.raw_tx.len() + meta_bytes.len() + 8);
-            xrpl_codec::vl::encode_vl_len(item.raw_tx.len(), &mut leaf).unwrap();
-            leaf.extend_from_slice(&item.raw_tx);
-            xrpl_codec::vl::encode_vl_len(meta_bytes.len(), &mut leaf).unwrap();
-            leaf.extend_from_slice(&meta_bytes);
-            tx_tree.insert(item.tx_id.0, leaf).unwrap();
+                .expect("closing ledger Alphanet tx must emit TxMeta");
+            tx_tree
+                .insert(
+                    item.tx_id.0,
+                    encode_tx_with_meta_leaf(&item.raw_tx, &meta_bytes),
+                )
+                .unwrap();
             executed_txs += 1;
         }
         view.flush_state().unwrap();
@@ -1474,7 +1622,7 @@ fn run_alphanet_workload(
         "adaptive cutover must execute 100% of preverified txs across rounds"
     );
     drop(flat_store);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    drop(_tmp_guard);
 
     let p2_elapsed = t_p2.elapsed();
     let (p2_b1, p2_c1) = alloc_snapshot();
@@ -1590,6 +1738,7 @@ fn run_alphanet_workload(
                 _ => None,
             })
             .expect("Alphanet 350ms validator must emit same-second BroadcastValidation");
+        let own_val_hash = own_val.ledger_hash.0;
         remote_tracker.register_ledger_header(closed.clone());
         let status = remote_tracker.add(now_s, own_val);
         assert_eq!(
@@ -1614,17 +1763,28 @@ fn run_alphanet_workload(
             reserve_increment_drops: None,
             amendments: None,
         };
+        let mut peer_val_statuses = Vec::with_capacity(fix.unl_keys.len());
         for peer_idx in 1..fix.unl_keys.len() {
             let (pk, sk) = &fix.unl_keys[peer_idx];
             let sv = SignedValidation::build_and_sign(&val_payload, pk, sk).unwrap();
             c_engine
                 .validation_tracker_mut()
                 .register_ledger_header(closed.clone());
-            let _ = c_engine.validation_tracker_mut().add(now_s, sv);
+            let st = c_engine.validation_tracker_mut().add(now_s, sv);
+            peer_val_statuses.push(val_status_code(st));
         }
 
-        subsec_val_digest =
-            sha512_half(&[subsec_val_digest.as_slice(), closed.hash.as_slice()].concat());
+        subsec_val_digest = sha512_half(
+            &[
+                subsec_val_digest.as_slice(),
+                closed.hash.as_slice(),
+                own_val_hash.as_slice(),
+                &close_req.close_time.to_le_bytes(),
+                &[close_req.close_time_resolution, val_status_code(status)],
+                &peer_val_statuses,
+            ]
+            .concat(),
+        );
         let _ = c_engine.start_round(now_s, mono_ms, closed.hash256(), closed.clone(), &[], true);
         prev = closed;
 
@@ -1723,6 +1883,15 @@ fn main() {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--version-json" => {
+                let prov = VersionProvenance {
+                    schema_version: 2,
+                    build_git_sha: BUILD_GIT_SHA.to_owned(),
+                    build_git_dirty: build_git_dirty(),
+                };
+                println!("{}", serde_json::to_string(&prov).unwrap());
+                return;
+            }
             "--mode" => {
                 i += 1;
                 run_mode = match args.get(i).map(String::as_str) {
@@ -1734,11 +1903,19 @@ fn main() {
             }
             "--scale" => {
                 i += 1;
-                scale = args[i].parse::<usize>().expect("valid --scale integer").max(1);
+                scale = args[i]
+                    .parse::<usize>()
+                    .expect("valid --scale integer")
+                    .max(1);
             }
             "--threads" => {
                 i += 1;
-                threads = Some(args[i].parse::<usize>().expect("valid --threads integer").max(1));
+                threads = Some(
+                    args[i]
+                        .parse::<usize>()
+                        .expect("valid --threads integer")
+                        .max(1),
+                );
             }
             "--json" => {
                 i += 1;
@@ -1762,10 +1939,17 @@ fn main() {
     }
 
     if let Some(n_threads) = threads {
-        let _ = rayon::ThreadPoolBuilder::new()
+        rayon::ThreadPoolBuilder::new()
             .num_threads(n_threads)
-            .build_global();
+            .build_global()
+            .expect("failed to configure Rayon global thread pool for --threads");
     }
+
+    let check_worker_scales = || {
+        rayon::broadcast(|_| current_codec_mantissa_scale())
+            .into_iter()
+            .all(|s| s == NumberMantissaScale::LargeLegacy)
+    };
 
     let mut modes = BTreeMap::new();
     let mut isolation = None;
@@ -1786,25 +1970,32 @@ fn main() {
             let al_fix = build_alphanet_fixtures(scale);
 
             let scale_before = current_codec_mantissa_scale();
-            let mn_cfg_before =
-                summarize_mode_config(&mainnet_rippled_modern_parms(), "ConsensusParms::rippled_modern");
+            let workers_before = check_worker_scales();
+            let mn_cfg_before = summarize_mode_config(
+                &mainnet_rippled_modern_parms(),
+                "ConsensusParms::rippled_modern",
+            );
 
             // 1. Run Mainnet before Alphanet
             let mn_before =
                 run_mainnet_workload(&mn_fix, scale, inject_regression_us, inject_parity_flip);
             let scale_mid = current_codec_mantissa_scale();
+            let workers_mid = check_worker_scales();
 
             // 2. Run Alphanet 350ms sub-second high-TPS mode
             let al_rep =
                 run_alphanet_workload(&al_fix, scale, inject_regression_us, inject_parity_flip);
             let scale_after_alpha = current_codec_mantissa_scale();
+            let workers_after_alpha = check_worker_scales();
 
             // 3. Re-evaluate Mainnet defaults & re-run Mainnet after Alphanet to prove zero mode leakage!
             let mn_parms_after = mainnet_rippled_modern_parms();
-            let mn_cfg_after = summarize_mode_config(&mn_parms_after, "ConsensusParms::rippled_modern");
+            let mn_cfg_after =
+                summarize_mode_config(&mn_parms_after, "ConsensusParms::rippled_modern");
             let mn_after =
                 run_mainnet_workload(&mn_fix, scale, inject_regression_us, inject_parity_flip);
             let scale_final = current_codec_mantissa_scale();
+            let workers_final = check_worker_scales();
 
             let digest_identical = mn_before.state_digest == mn_after.state_digest;
             let mainnet_config_untouched = mn_cfg_before == mn_cfg_after
@@ -1814,29 +2005,40 @@ fn main() {
                 && !mn_parms_after.allow_subsecond_validation_signing_time
                 && mn_parms_after.tx_cutover_before_close_ms == 0
                 && mn_cfg_after.txrr2_enabled
-                && mn_cfg_after.tx_batch_linger_ms == 0;
+                && mn_cfg_after.tx_batch_linger_ms == MAINNET_TX_BATCH_LINGER_MS
+                && mn_cfg_after.tx_set_node_cache_cap == MAINNET_TX_SET_NODE_CACHE_CAP;
             let alphanet_subsecond_isolated = al_rep.is_subsecond
                 && !al_rep.config_summary.txrr2_enabled
-                && al_rep.config_summary.tx_batch_linger_ms == 2
+                && al_rep.config_summary.tx_batch_linger_ms == ALPHANET_TX_BATCH_LINGER_MS
+                && al_rep.config_summary.tx_set_node_cache_cap == ALPHANET_TX_SET_NODE_CACHE_CAP
                 && al_rep.config_summary.effective_adaptive_cutover_ms == 95;
             let codec_mantissa_scale_restored = scale_before == NumberMantissaScale::LargeLegacy
                 && scale_mid == NumberMantissaScale::LargeLegacy
                 && scale_after_alpha == NumberMantissaScale::LargeLegacy
                 && scale_final == NumberMantissaScale::LargeLegacy;
+            let codec_worker_threads_restored =
+                workers_before && workers_mid && workers_after_alpha && workers_final;
 
             let zero_mode_leakage = digest_identical
                 && mainnet_config_untouched
                 && alphanet_subsecond_isolated
-                && codec_mantissa_scale_restored;
+                && codec_mantissa_scale_restored
+                && codec_worker_threads_restored;
 
             let checks = vec![
                 format!(
                     "mainnet_state_digest_sandwich_equal={digest_identical} ({})",
                     mn_after.state_digest
                 ),
+                format!("alphanet_state_digest={}", al_rep.state_digest),
                 format!("mainnet_rippled_modern_defaults_untouched={mainnet_config_untouched}"),
                 format!("alphanet_350ms_subsecond_tuning_isolated={alphanet_subsecond_isolated}"),
-                format!("codec_thread_local_mantissa_scale_restored={codec_mantissa_scale_restored}"),
+                format!(
+                    "codec_thread_local_mantissa_scale_restored={codec_mantissa_scale_restored}"
+                ),
+                format!(
+                    "codec_rayon_worker_threads_mantissa_scale_restored={codec_worker_threads_restored}"
+                ),
             ];
 
             isolation = Some(IsolationReport {
@@ -1844,9 +2046,11 @@ fn main() {
                 zero_mode_leakage,
                 mainnet_digest_before_alphanet: mn_before.state_digest.clone(),
                 mainnet_digest_after_alphanet: mn_after.state_digest.clone(),
+                alphanet_digest: al_rep.state_digest.clone(),
                 mainnet_config_untouched,
                 alphanet_subsecond_isolated,
                 codec_mantissa_scale_restored,
+                codec_worker_threads_restored,
                 checks,
             });
 
@@ -1856,7 +2060,9 @@ fn main() {
     }
 
     let envelope = FactoryBenchEnvelope {
-        schema_version: 1,
+        schema_version: 2,
+        build_git_sha: BUILD_GIT_SHA.to_owned(),
+        build_git_dirty: build_git_dirty(),
         rayon_threads: rayon::current_num_threads(),
         scale,
         modes,

@@ -5,16 +5,24 @@ Runs deterministic median-of-N benchmarks across BOTH operating modes of
 Challenger's unified binary:
   1. Mode A (`mainnet_rippled_modern`): traditional XRPL Mainnet parity
   2. Mode B (`alphanet_350ms`): sub-second 350ms high-TPS Alphanet mode
-plus cross-mode sandwich isolation verification (`mainnet -> alphanet -> mainnet`)
+plus fail-closed cross-mode sandwich isolation (`mainnet -> alphanet -> mainnet`)
 proving zero unintended mode leakage.
 
-Captures hardware/software `perf stat` counters (`instructions`, `cycles`,
-`branches`, `branch-misses`, `task-clock`, `page-faults`) with graceful
-kernel `wait4()` `rusage` fallback when PMCs are unavailable, optional
-`--profile-stacks` folded stack capture (`MISSING_KERNEL_FRAMES` /
-`MISSING_FRAME_POINTERS` checks), rolling `history.jsonl` regression &
-parity-divergence detection, AI-native JSON (`latest_report.json`), Brendan
-Gregg Speedrunner Ranked Table (`latest_report.md`), and safe Telegram alerts.
+Features:
+- Build provenance verification (`--version-json` vs `git rev-parse HEAD` & dirty)
+  with bounded automatic rebuild and fail-closed SHA enforcement.
+- Hardware/software `perf stat` counters (`instructions`, `cycles`, `branches`,
+  `branch-misses`, `task-clock`, `page-faults`) with graceful kernel `wait4()`
+  `rusage` fallback and process-group timeout termination.
+- Optional `--profile-stacks` folded stack capture with `MISSING_KERNEL_FRAMES`
+  and `MISSING_FRAME_POINTERS` diagnostic checks.
+- Cohort-keyed rolling `history.jsonl` regression detection (`alloc_bytes_per_tx`
+  0-jitter `>2.0%` gate, PMC `instructions/op >2.0%` gate, noise-aware MAD/VM
+  latency & p99 gates) and `CRITICAL_PARITY_DIVERGENCE` / `CRITICAL_MODE_LEAKAGE`
+  / `CRITICAL_BENCH_FAILURE` fail-closed reporting.
+- AI-native JSON (`latest_report.json`), Brendan Gregg Speedrunner Ranked Table
+  (`latest_report.md`), and secret-scrubbed Telegram delivery persisted AFTER
+  reports are atomically written to disk.
 """
 
 from __future__ import annotations
@@ -26,13 +34,14 @@ import os
 import platform
 import re
 import shutil
+import signal
 import socket
 import statistics
 import subprocess
 import sys
 import tempfile
 import threading
-import urllib.error
+import time
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -54,6 +63,10 @@ PERF_STAT_EVENTS = (
     "task-clock",
     "page-faults",
 )
+
+TELEGRAM_TOKEN_RE = re.compile(r"^\d+:[A-Za-z0-9_-]{20,}$")
+TELEGRAM_URL_SECRET_RE = re.compile(r"(api\.telegram\.org/bot)[^\s/]+")
+TELEGRAM_RAW_TOKEN_RE = re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b")
 
 # Canonical Speedrunner optimization hints keyed by phase name.
 PHASE_OPTIMIZATION_HINTS: dict[str, str] = {
@@ -96,6 +109,13 @@ class PerfCapabilities:
     fallback_reason: str | None
 
 
+@dataclasses.dataclass(frozen=True)
+class GitState:
+    full_sha: str
+    short_sha: str
+    dirty: bool
+
+
 def read_sysctl_int(path: str) -> int | None:
     try:
         return int(Path(path).read_text(encoding="utf-8").strip())
@@ -103,17 +123,26 @@ def read_sysctl_int(path: str) -> int | None:
         return None
 
 
+def kill_process_group(proc: subprocess.Popen[Any]) -> None:
+    """Terminate an isolated child session/process group cleanly."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
 def normalize_perf_event_name(raw_name: str) -> str:
     """Normalize Linux perf event names (including hybrid PMU names like cpu_core/instructions/)."""
     name = raw_name.strip()
     if not name:
         return ""
-    # Strip hybrid PMU prefix/suffix e.g. `cpu_core/instructions/u` -> `instructions`
     if "/" in name:
         parts = [p for p in name.split("/") if p]
         if len(parts) >= 2:
             name = parts[1]
-    # Strip modifier suffixes like `:u`, `:k`, `:uk`
     if ":" in name:
         name = name.split(":", 1)[0]
     mapping = {
@@ -142,7 +171,6 @@ def parse_perf_stat_csv(stderr_text: str) -> dict[str, float]:
             continue
         val_str, unit, event_raw = fields[0], fields[1], fields[2]
         if not val_str or val_str.startswith("<"):
-            # e.g. `<not supported>`, `<not counted>`
             continue
         try:
             val = float(val_str.replace(",", ""))
@@ -151,7 +179,6 @@ def parse_perf_stat_csv(stderr_text: str) -> dict[str, float]:
         key = normalize_perf_event_name(event_raw)
         if not key:
             continue
-        # perf reports task-clock in msec when unit == 'msec' (default)
         if key == "task_clock_ms" and unit == "sec":
             val *= 1000.0
         counters[key] = counters.get(key, 0.0) + val
@@ -185,14 +212,7 @@ def probe_perf_capabilities() -> PerfCapabilities:
         "/bin/true",
     ]
     try:
-        res = subprocess.run(
-            probe_cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=10,
-            check=False,
-        )
+        rc, _, stderr, _ = run_process_with_rusage(probe_cmd, timeout=10)
     except (OSError, subprocess.SubprocessError) as exc:
         return PerfCapabilities(
             perf_path=perf_path,
@@ -204,15 +224,9 @@ def probe_perf_capabilities() -> PerfCapabilities:
             fallback_reason=f"perf probe failed: {exc}",
         )
 
-    parsed = parse_perf_stat_csv(res.stderr)
-    hw_ok = (
-        res.returncode == 0
-        and "instructions" in parsed
-        and "cycles" in parsed
-    )
-    sw_ok = res.returncode == 0 and (
-        "task_clock_ms" in parsed or "page_faults" in parsed
-    )
+    parsed = parse_perf_stat_csv(stderr)
+    hw_ok = rc == 0 and "instructions" in parsed and "cycles" in parsed
+    sw_ok = rc == 0 and ("task_clock_ms" in parsed or "page_faults" in parsed)
 
     if hw_ok:
         return PerfCapabilities(
@@ -226,14 +240,14 @@ def probe_perf_capabilities() -> PerfCapabilities:
         )
 
     first_err = ""
-    for line in res.stderr.splitlines():
+    for line in stderr.splitlines():
         stripped = line.strip()
         if stripped and not stripped.startswith("<"):
             first_err = stripped
             break
     reasons = []
-    if res.returncode != 0:
-        reasons.append(first_err or f"perf exited with status {res.returncode}")
+    if rc != 0:
+        reasons.append(first_err or f"perf exited with status {rc}")
     else:
         reasons.append("hardware PMC events returned <not supported>/<not counted>")
     if paranoid is not None and paranoid > 1:
@@ -241,7 +255,7 @@ def probe_perf_capabilities() -> PerfCapabilities:
 
     return PerfCapabilities(
         perf_path=perf_path,
-        perf_runnable=(res.returncode == 0),
+        perf_runnable=(rc == 0),
         hw_pmc_available=False,
         sw_pmc_available=sw_ok,
         perf_event_paranoid=paranoid,
@@ -251,22 +265,28 @@ def probe_perf_capabilities() -> PerfCapabilities:
 
 
 def run_process_with_rusage(
-    cmd: list[str], *, timeout: int = 300
+    cmd: list[str],
+    *,
+    timeout: int = 300,
+    env: dict[str, str] | None = None,
 ) -> tuple[int, str, str, dict[str, float]]:
-    """Run a subprocess with timeout enforcement and collect child `wait4()` `rusage`."""
+    """Run a subprocess in its own process group with timeout & `wait4()` `rusage`."""
     timed_out = threading.Event()
     with (
         tempfile.TemporaryFile(mode="w+b") as out_f,
         tempfile.TemporaryFile(mode="w+b") as err_f,
     ):
-        proc = subprocess.Popen(cmd, stdout=out_f, stderr=err_f)
+        proc = subprocess.Popen(
+            cmd,
+            stdout=out_f,
+            stderr=err_f,
+            env=env,
+            start_new_session=True,
+        )
 
         def _kill_on_timeout() -> None:
             timed_out.set()
-            try:
-                proc.kill()
-            except OSError:
-                pass
+            kill_process_group(proc)
 
         timer = threading.Timer(timeout, _kill_on_timeout)
         timer.daemon = True
@@ -275,18 +295,21 @@ def run_process_with_rusage(
             _, status, rusage = os.wait4(proc.pid, 0)
         except BaseException:
             timer.cancel()
-            proc.kill()
-            proc.wait()
+            kill_process_group(proc)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.SubprocessError:
+                pass
             raise
         finally:
             timer.cancel()
+
         if os.WIFEXITED(status):
             rc = os.WEXITSTATUS(status)
         elif os.WIFSIGNALED(status):
             rc = -os.WTERMSIG(status)
         else:
             rc = 1
-        # Mark Popen completed to avoid ResourceWarning on GC
         proc.returncode = rc
         if timed_out.is_set():
             raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
@@ -315,6 +338,7 @@ def run_bench_invocation(
     threads: int | None,
     perf_caps: PerfCapabilities,
     *,
+    timeout: int = 300,
     inject_regression_us: int = 0,
     inject_parity_flip: bool = False,
 ) -> tuple[dict[str, Any], dict[str, float]]:
@@ -342,9 +366,8 @@ def run_bench_invocation(
         if inject_parity_flip:
             base_cmd.append("--inject-parity-flip")
 
-        use_perf = (
-            perf_caps.perf_path is not None
-            and (perf_caps.hw_pmc_available or perf_caps.sw_pmc_available)
+        use_perf = perf_caps.perf_path is not None and (
+            perf_caps.hw_pmc_available or perf_caps.sw_pmc_available
         )
         if use_perf:
             assert perf_caps.perf_path is not None
@@ -360,7 +383,7 @@ def run_bench_invocation(
         else:
             cmd = base_cmd
 
-        rc, stdout, stderr, rusage_metrics = run_process_with_rusage(cmd)
+        rc, stdout, stderr, rusage_metrics = run_process_with_rusage(cmd, timeout=timeout)
         if rc != 0:
             raise RuntimeError(
                 f"perf-factory-bench failed (mode={mode}, rc={rc}): "
@@ -381,12 +404,168 @@ def run_bench_invocation(
 
 
 # ---------------------------------------------------------------------------
+# Binary Provenance & Cargo Resolution
+# ---------------------------------------------------------------------------
+
+
+def collect_git_state(repo_root: Path = REPO_ROOT) -> GitState:
+    full_sha = "unknown"
+    short_sha = "unknown"
+    dirty = False
+    try:
+        r_full = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if r_full.returncode == 0 and r_full.stdout.strip():
+            full_sha = r_full.stdout.strip()
+            short_sha = full_sha[:7]
+        r_stat = subprocess.run(
+            ["git", "-C", str(repo_root), "status", "--porcelain"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if r_stat.returncode == 0:
+            dirty = bool(r_stat.stdout.strip())
+    except OSError:
+        pass
+    return GitState(full_sha=full_sha, short_sha=short_sha, dirty=dirty)
+
+
+def resolve_cargo_bin() -> tuple[str, dict[str, str]]:
+    """Locate `cargo` in PATH or `~/.cargo/bin/cargo` and return build env."""
+    env = dict(os.environ)
+    cargo_path = shutil.which("cargo")
+    if not cargo_path:
+        fallback = Path.home() / ".cargo" / "bin" / "cargo"
+        if fallback.exists() and os.access(fallback, os.X_OK):
+            cargo_path = str(fallback)
+    if not cargo_path:
+        raise FileNotFoundError(
+            "cargo executable not found in PATH or ~/.cargo/bin/cargo"
+        )
+    cargo_dir = str(Path(cargo_path).resolve().parent)
+    cur_path = env.get("PATH", "")
+    path_parts = [p for p in cur_path.split(os.pathsep) if p]
+    if cargo_dir not in path_parts:
+        env["PATH"] = f"{cargo_dir}{os.pathsep}{cur_path}" if cur_path else cargo_dir
+    return cargo_path, env
+
+
+def probe_binary_provenance(bench_bin: Path, *, timeout: int = 10) -> dict[str, Any]:
+    """Query `perf-factory-bench --version-json` for embedded git provenance."""
+    rc, stdout, stderr, _ = run_process_with_rusage(
+        [str(bench_bin), "--version-json"], timeout=timeout
+    )
+    if rc != 0:
+        raise RuntimeError(
+            f"{bench_bin} --version-json failed (rc={rc}): {stderr.strip() or stdout.strip()}"
+        )
+    try:
+        data = json.loads(stdout.strip())
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"invalid JSON from {bench_bin} --version-json: {exc}"
+        ) from exc
+    if not isinstance(data, dict) or "build_git_sha" not in data:
+        raise RuntimeError(f"missing build_git_sha in {bench_bin} --version-json output")
+    return {
+        "build_git_sha": str(data["build_git_sha"]),
+        "build_git_dirty": bool(data.get("build_git_dirty", False)),
+        "schema_version": int(data.get("schema_version", 0)),
+    }
+
+
+def ensure_bench_binary(
+    bench_bin: Path,
+    *,
+    force_build: bool,
+    git_state: GitState,
+    build_timeout: int = 600,
+) -> tuple[Path, dict[str, Any]]:
+    """Ensure `perf-factory-bench` exists and matches checkout provenance; fail closed."""
+    is_default = bench_bin.resolve() == DEFAULT_BENCH_BIN.resolve()
+    provenance: dict[str, Any] | None = None
+    needs_rebuild = force_build or not bench_bin.exists()
+
+    if bench_bin.exists() and not force_build:
+        try:
+            provenance = probe_binary_provenance(bench_bin)
+        except Exception:
+            if is_default:
+                needs_rebuild = True
+            else:
+                raise
+        else:
+            if git_state.full_sha != "unknown" and (
+                provenance["build_git_sha"] != git_state.full_sha
+                or provenance["build_git_dirty"] != git_state.dirty
+            ):
+                if is_default:
+                    needs_rebuild = True
+                else:
+                    raise RuntimeError(
+                        f"binary provenance mismatch for custom --bench-bin {bench_bin}: "
+                        f"binary={provenance['build_git_sha']} (dirty={provenance['build_git_dirty']}) "
+                        f"!= repo={git_state.full_sha} (dirty={git_state.dirty})"
+                    )
+
+    rebuilt = False
+    if needs_rebuild:
+        if not is_default and not force_build:
+            raise FileNotFoundError(f"benchmark binary not found: {bench_bin}")
+        cargo_path, build_env = resolve_cargo_bin()
+        # Force build.rs to re-evaluate git SHA & dirty status even for edits outside bench/suite
+        build_env["PERF_FACTORY_FORCE_REBUILD"] = str(time.time_ns())
+        cmd = [
+            cargo_path,
+            "build",
+            "--release",
+            "--manifest-path",
+            str(BENCH_MANIFEST),
+            "--bin",
+            "perf-factory-bench",
+        ]
+        rc, stdout, stderr, _ = run_process_with_rusage(
+            cmd, timeout=build_timeout, env=build_env
+        )
+        if rc != 0 or not DEFAULT_BENCH_BIN.exists():
+            raise RuntimeError(
+                f"cargo build --release failed (rc={rc}): "
+                f"{stderr.strip() or stdout.strip()}"
+            )
+        bench_bin = DEFAULT_BENCH_BIN
+        rebuilt = True
+        provenance = probe_binary_provenance(bench_bin)
+
+    assert provenance is not None
+    # Fail closed if compiled binary still does not match checkout HEAD SHA
+    if (
+        git_state.full_sha != "unknown"
+        and provenance["build_git_sha"] != git_state.full_sha
+    ):
+        raise RuntimeError(
+            f"fail-closed provenance mismatch after rebuild: "
+            f"binary build_git_sha={provenance['build_git_sha']} != repo HEAD={git_state.full_sha}"
+        )
+
+    provenance["rebuilt"] = rebuilt
+    provenance["binary_path"] = str(bench_bin)
+    return bench_bin, provenance
+
+
+# ---------------------------------------------------------------------------
 # Folded Stack Capture & Diagnostic Analysis (`--profile-stacks`)
 # ---------------------------------------------------------------------------
 
-PERF_SCRIPT_FRAME_RE = re.compile(
-    r"^\s+[0-9a-fA-F]+\s+(.+?)\s+\(([^)]*)\)\s*$"
-)
+PERF_SCRIPT_FRAME_RE = re.compile(r"^\s+[0-9a-fA-F]+\s+(.+?)\s+\(([^)]*)\)\s*$")
 
 
 def collapse_perf_script_stacks(script_text: str) -> dict[str, int]:
@@ -419,7 +598,6 @@ def collapse_perf_script_stacks(script_text: str) -> dict[str, int]:
         if m:
             sym = m.group(1).strip()
             dso = m.group(2).strip()
-            # Drop `+0x...` offset for cleaner aggregation
             if "+0x" in sym:
                 sym = sym.split("+0x", 1)[0]
             if dso == "[kernel.kallsyms]" or "vmlinux" in dso:
@@ -470,7 +648,6 @@ def analyze_folded_stacks(
 
     for stack, count in folded.items():
         frames = stack.split(";")
-        # Exclude process comm at index 0 when measuring call depth
         call_frames = frames[1:]
         depth = len(call_frames)
         weighted_depth += depth * count
@@ -488,8 +665,10 @@ def analyze_folded_stacks(
     shallow_ratio = round(shallow_samples / total_samples, 4)
     unknown_ratio = round(unknown_samples / total_samples, 4)
 
-    if kernel_samples == 0 or (kptr_restrict is not None and kptr_restrict > 0) or (
-        perf_event_paranoid is not None and perf_event_paranoid > 1
+    if (
+        kernel_samples == 0
+        or (kptr_restrict is not None and kptr_restrict > 0)
+        or (perf_event_paranoid is not None and perf_event_paranoid > 1)
     ):
         reasons = []
         if kernel_samples == 0:
@@ -550,12 +729,9 @@ def capture_folded_stacks(
                 "detail": perf_caps.fallback_reason or "perf unavailable on this host",
             }
         ]
-        if (
-            (perf_caps.kptr_restrict is not None and perf_caps.kptr_restrict > 0)
-            or (
-                perf_caps.perf_event_paranoid is not None
-                and perf_caps.perf_event_paranoid > 1
-            )
+        if (perf_caps.kptr_restrict is not None and perf_caps.kptr_restrict > 0) or (
+            perf_caps.perf_event_paranoid is not None
+            and perf_caps.perf_event_paranoid > 1
         ):
             warns.append(
                 {
@@ -606,52 +782,43 @@ def capture_folded_stacks(
             "--",
             *bench_cmd,
         ]
-        rec = subprocess.run(
-            rec_cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=180,
-            check=False,
-        )
-        if rec.returncode != 0:
+        rc, _, stderr, _ = run_process_with_rusage(rec_cmd, timeout=180)
+        if rc != 0:
             return {
                 "captured": False,
                 "folded_path": None,
                 "warnings": [
                     {
                         "code": "STACK_PROFILE_UNAVAILABLE",
-                        "detail": rec.stderr.strip() or f"perf record rc={rec.returncode}",
+                        "detail": stderr.strip() or f"perf record rc={rc}",
                     }
                 ],
             }
 
-        scr = subprocess.run(
-            [perf_caps.perf_path, "script", "-i", str(perf_data)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=180,
-            check=False,
+        scr_rc, scr_out, scr_err, _ = run_process_with_rusage(
+            [perf_caps.perf_path, "script", "-i", str(perf_data)], timeout=180
         )
-        if scr.returncode != 0:
+        if scr_rc != 0:
             return {
                 "captured": False,
                 "folded_path": None,
                 "warnings": [
                     {
                         "code": "STACK_PROFILE_UNAVAILABLE",
-                        "detail": scr.stderr.strip() or f"perf script rc={scr.returncode}",
+                        "detail": scr_err.strip() or f"perf script rc={scr_rc}",
                     }
                 ],
             }
 
-        folded = collapse_perf_script_stacks(scr.stdout)
+        folded = collapse_perf_script_stacks(scr_out)
         folded_lines = [
             f"{stack} {count}"
             for stack, count in sorted(folded.items(), key=lambda kv: (-kv[1], kv[0]))
         ]
-        folded_path.write_text("\n".join(folded_lines) + ("\n" if folded_lines else ""), encoding="utf-8")
+        atomic_write_text(
+            folded_path,
+            "\n".join(folded_lines) + ("\n" if folded_lines else ""),
+        )
         analysis = analyze_folded_stacks(
             folded,
             perf_event_paranoid=perf_caps.perf_event_paranoid,
@@ -666,12 +833,24 @@ def capture_folded_stacks(
 
 
 # ---------------------------------------------------------------------------
-# Aggregation, Rolling History Comparison & Speedrunner Table
+# Aggregation, Cohort-Keyed Rolling History & Speedrunner Table
 # ---------------------------------------------------------------------------
 
 
 def median_round(values: list[float], digits: int = 3) -> float:
     return round(float(statistics.median(values)), digits)
+
+
+def mad_pct(values: list[float]) -> float:
+    """Robust Median Absolute Deviation expressed as % of the median."""
+    if len(values) < 3:
+        return 0.0
+    med = float(statistics.median(values))
+    if med <= 0.0:
+        return 0.0
+    abs_devs = [abs(v - med) for v in values]
+    mad = float(statistics.median(abs_devs))
+    return round((mad / med) * 100.0, 3)
 
 
 def pct_delta(current: float, baseline: float) -> float | None:
@@ -685,7 +864,7 @@ def aggregate_mode_runs(
     run_reports: list[dict[str, Any]],
     run_counters: list[dict[str, float]],
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Aggregate N runs of one mode using median statistics and verify digest invariance."""
+    """Aggregate N runs of one mode using median statistics and fail-closed parity."""
     if not run_reports:
         raise ValueError(f"no runs collected for mode {mode_id}")
 
@@ -704,7 +883,8 @@ def aggregate_mode_runs(
         )
 
     first = run_reports[0]
-    if not all(r.get("parity_ok", True) for r in run_reports):
+    # Fail closed if any run reports parity_ok != True (including missing field)
+    if not all(r.get("parity_ok") is True for r in run_reports):
         parity_issues.append(
             {
                 "code": "CRITICAL_PARITY_DIVERGENCE",
@@ -722,7 +902,6 @@ def aggregate_mode_runs(
     stdev_ns = statistics.stdev(ns_per_op_samples) if len(ns_per_op_samples) > 1 else 0.0
     cv_pct = round((stdev_ns / mean_ns) * 100.0, 2) if mean_ns > 0 else 0.0
 
-    # Aggregate sub-phases
     phase_names = sorted(first["phases"].keys())
     agg_phases: dict[str, Any] = {}
     for pname in phase_names:
@@ -750,12 +929,13 @@ def aggregate_mode_runs(
             "p99_us": median_round([float(p["p99_us"]) for p in p_runs]),
             "max_us": median_round([float(p["max_us"]) for p in p_runs]),
             "alloc_bytes": p_alloc,
-            "alloc_count": int(round(statistics.median([float(p["alloc_count"]) for p in p_runs]))),
+            "alloc_count": int(
+                round(statistics.median([float(p["alloc_count"]) for p in p_runs]))
+            ),
             "alloc_bytes_per_op": round(p_alloc / p_ops, 3) if p_ops > 0 else 0.0,
             "digest": p_runs[0]["digest"],
         }
 
-    # Aggregate hardware & software counters
     all_counter_keys = sorted({k for c in run_counters for k in c.keys()})
     agg_counters: dict[str, float] = {}
     for k in all_counter_keys:
@@ -805,9 +985,15 @@ def aggregate_mode_runs(
         "p50_us": median_round([float(r["p50_us"]) for r in run_reports]),
         "p99_us": median_round([float(r["p99_us"]) for r in run_reports]),
         "max_us": median_round([float(r["max_us"]) for r in run_reports]),
-        "alloc_bytes": int(round(statistics.median([float(r["alloc_bytes"]) for r in run_reports]))),
-        "alloc_count": int(round(statistics.median([float(r["alloc_count"]) for r in run_reports]))),
-        "alloc_bytes_per_tx": median_round([float(r["alloc_bytes_per_tx"]) for r in run_reports]),
+        "alloc_bytes": int(
+            round(statistics.median([float(r["alloc_bytes"]) for r in run_reports]))
+        ),
+        "alloc_count": int(
+            round(statistics.median([float(r["alloc_count"]) for r in run_reports]))
+        ),
+        "alloc_bytes_per_tx": median_round(
+            [float(r["alloc_bytes_per_tx"]) for r in run_reports]
+        ),
         "state_digest": first["state_digest"],
         "expected_state_digest": first.get("expected_state_digest"),
         "parity_ok": len(parity_issues) == 0,
@@ -823,7 +1009,11 @@ def load_history(history_path: Path) -> list[dict[str, Any]]:
     if not history_path.exists():
         return []
     entries: list[dict[str, Any]] = []
-    for line in history_path.read_text(encoding="utf-8").splitlines():
+    try:
+        raw_text = history_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    for line in raw_text.splitlines():
         line = line.strip()
         if not line:
             continue
@@ -836,32 +1026,72 @@ def load_history(history_path: Path) -> list[dict[str, Any]]:
     return entries
 
 
+def _is_valid_baseline_mode_entry(entry: Any) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    required = ("ns_per_op", "p99_us", "ops_per_sec", "alloc_bytes_per_tx")
+    for k in required:
+        val = entry.get(k)
+        if not isinstance(val, (int, float)) or isinstance(val, bool):
+            return False
+    return True
+
+
 def compare_against_history(
     modes: dict[str, dict[str, Any]],
     history: list[dict[str, Any]],
     *,
     scale: int,
+    rayon_threads: int,
     window: int,
+    hw_pmc_available: bool,
     instructions_threshold_pct: float,
+    alloc_threshold_pct: float,
     latency_threshold_pct: float,
+    vm_latency_threshold_pct: float = 15.0,
+    vm_p99_hard_threshold_pct: float = 25.0,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Compare each mode's medians & state_digest against clean rolling history."""
+    """Compare each mode against clean cohort-keyed rolling history."""
+    if window < 1:
+        raise ValueError("history window must be >= 1")
+
     regressions: list[dict[str, Any]] = []
     parity_divergences: list[dict[str, Any]] = []
 
     for mode_id, current in modes.items():
-        clean_entries = [
-            h
-            for h in history
-            if h.get("ok") is True
-            and h.get("scale") == scale
-            and isinstance(h.get("modes"), dict)
-            and mode_id in h["modes"]
-        ][-window:]
+        curr_pin = current.get("expected_state_digest")
+
+        # Cohort key: (mode_id, scale, rayon_threads, expected_state_digest)
+        clean_entries: list[dict[str, Any]] = []
+        for h in history:
+            if h.get("ok") is not True or h.get("scale") != scale:
+                continue
+            h_threads = h.get("rayon_threads")
+            if h_threads is not None and h_threads != rayon_threads:
+                continue
+            h_modes = h.get("modes")
+            if not isinstance(h_modes, dict) or mode_id not in h_modes:
+                continue
+            m_entry = h_modes[mode_id]
+            if not _is_valid_baseline_mode_entry(m_entry):
+                continue
+            # If the pinned digest intentionally changed between releases, start a fresh cohort
+            h_pin = m_entry.get("expected_state_digest")
+            if curr_pin is not None and h_pin is not None and h_pin != curr_pin:
+                continue
+            clean_entries.append(h)
+
+        clean_entries = clean_entries[-window:]
 
         if not clean_entries:
             current["baseline_comparison"] = {
                 "baseline_samples": 0,
+                "cohort_key": {
+                    "mode_id": mode_id,
+                    "scale": scale,
+                    "rayon_threads": rayon_threads,
+                    "expected_state_digest": curr_pin,
+                },
                 "status": "NO_BASELINE",
             }
             continue
@@ -883,16 +1113,23 @@ def compare_against_history(
                 }
             )
 
-        base_ns_op = median_round([float(b["ns_per_op"]) for b in base_modes])
-        base_p99 = median_round([float(b["p99_us"]) for b in base_modes])
+        base_ns_vals = [float(b["ns_per_op"]) for b in base_modes]
+        base_p99_vals = [float(b["p99_us"]) for b in base_modes]
+        base_ns_op = median_round(base_ns_vals)
+        base_p99 = median_round(base_p99_vals)
         base_ops_sec = median_round([float(b["ops_per_sec"]) for b in base_modes])
         base_alloc_tx = median_round([float(b["alloc_bytes_per_tx"]) for b in base_modes])
+        base_ns_mad_pct = mad_pct(base_ns_vals)
+        base_p99_mad_pct = mad_pct(base_p99_vals)
 
         base_ins_vals = [
             float(b["derived_counters"]["instructions_per_op"])
             for b in base_modes
             if isinstance(b.get("derived_counters"), dict)
-            and b["derived_counters"].get("instructions_per_op") is not None
+            and isinstance(
+                b["derived_counters"].get("instructions_per_op"), (int, float)
+            )
+            and not isinstance(b["derived_counters"].get("instructions_per_op"), bool)
         ]
         base_ins_op = median_round(base_ins_vals) if base_ins_vals else None
         curr_ins_op = current["derived_counters"].get("instructions_per_op")
@@ -906,7 +1143,35 @@ def compare_against_history(
         )
         alloc_delta = pct_delta(current["alloc_bytes_per_tx"], base_alloc_tx)
 
+        # Noise-aware effective thresholds
+        if hw_pmc_available:
+            noise_mode = "hardware_pmc"
+            eff_ns_thresh = round(max(latency_threshold_pct, 3.0 * base_ns_mad_pct), 3)
+            eff_p99_thresh = round(max(latency_threshold_pct, 3.0 * base_p99_mad_pct), 3)
+        else:
+            noise_mode = "vm_fallback_noise_aware"
+            eff_ns_thresh = round(
+                max(vm_latency_threshold_pct, 3.0 * base_ns_mad_pct), 3
+            )
+            eff_p99_thresh = round(
+                max(vm_latency_threshold_pct, 3.0 * base_p99_mad_pct), 3
+            )
+
         mode_regs: list[dict[str, Any]] = []
+        # 1. Deterministic 0-jitter heap allocation gate (always active)
+        if alloc_delta is not None and alloc_delta > alloc_threshold_pct:
+            mode_regs.append(
+                {
+                    "code": "REGRESSION",
+                    "mode_id": mode_id,
+                    "metric": "alloc_bytes_per_tx",
+                    "current": current["alloc_bytes_per_tx"],
+                    "baseline": base_alloc_tx,
+                    "delta_pct": alloc_delta,
+                    "threshold_pct": alloc_threshold_pct,
+                }
+            )
+        # 2. Hardware PMC instruction count gate
         if ins_delta is not None and ins_delta > instructions_threshold_pct:
             mode_regs.append(
                 {
@@ -919,7 +1184,8 @@ def compare_against_history(
                     "threshold_pct": instructions_threshold_pct,
                 }
             )
-        if ns_delta is not None and ns_delta > latency_threshold_pct:
+        # 3. Median ns/op latency gate
+        if ns_delta is not None and ns_delta > eff_ns_thresh:
             mode_regs.append(
                 {
                     "code": "REGRESSION",
@@ -928,29 +1194,39 @@ def compare_against_history(
                     "current": current["ns_per_op"],
                     "baseline": base_ns_op,
                     "delta_pct": ns_delta,
-                    "threshold_pct": latency_threshold_pct,
+                    "threshold_pct": eff_ns_thresh,
                 }
             )
-        if p99_delta is not None and p99_delta > latency_threshold_pct:
-            mode_regs.append(
-                {
-                    "code": "REGRESSION",
-                    "mode_id": mode_id,
-                    "metric": "p99_us",
-                    "current": current["p99_us"],
-                    "baseline": base_p99,
-                    "delta_pct": p99_delta,
-                    "threshold_pct": latency_threshold_pct,
-                }
+        # 4. Tail p99 latency gate (in VM fallback mode, avoid isolated p99 scheduling blips
+        #    when median ns/op is flat unless p99 exceeds the hard cap)
+        if p99_delta is not None and p99_delta > eff_p99_thresh:
+            p99_confirmed = (
+                hw_pmc_available
+                or (ns_delta is not None and ns_delta > latency_threshold_pct)
+                or p99_delta > vm_p99_hard_threshold_pct
             )
+            if p99_confirmed:
+                mode_regs.append(
+                    {
+                        "code": "REGRESSION",
+                        "mode_id": mode_id,
+                        "metric": "p99_us",
+                        "current": current["p99_us"],
+                        "baseline": base_p99,
+                        "delta_pct": p99_delta,
+                        "threshold_pct": eff_p99_thresh,
+                    }
+                )
 
-        # Phase-level deltas for surgical root-cause attribution
         phase_deltas: dict[str, dict[str, float | None]] = {}
         for pname, pdata in current["phases"].items():
             bp_runs = [
                 b["phases"][pname]
                 for b in base_modes
-                if isinstance(b.get("phases"), dict) and pname in b["phases"]
+                if isinstance(b.get("phases"), dict)
+                and isinstance(b["phases"].get(pname), dict)
+                and isinstance(b["phases"][pname].get("ns_per_op"), (int, float))
+                and isinstance(b["phases"][pname].get("p99_us"), (int, float))
             ]
             if not bp_runs:
                 continue
@@ -966,6 +1242,21 @@ def compare_against_history(
         regressions.extend(mode_regs)
         current["baseline_comparison"] = {
             "baseline_samples": len(clean_entries),
+            "cohort_key": {
+                "mode_id": mode_id,
+                "scale": scale,
+                "rayon_threads": rayon_threads,
+                "expected_state_digest": curr_pin,
+            },
+            "noise_mode": noise_mode,
+            "effective_thresholds": {
+                "alloc_bytes_per_tx_pct": alloc_threshold_pct,
+                "instructions_per_op_pct": instructions_threshold_pct,
+                "ns_per_op_pct": eff_ns_thresh,
+                "p99_us_pct": eff_p99_thresh,
+                "baseline_ns_mad_pct": base_ns_mad_pct,
+                "baseline_p99_mad_pct": base_p99_mad_pct,
+            },
             "baseline_ns_per_op": base_ns_op,
             "delta_ns_per_op_pct": ns_delta,
             "baseline_ops_per_sec": base_ops_sec,
@@ -998,9 +1289,7 @@ def build_speedrunner_table(modes: dict[str, dict[str, Any]]) -> list[dict[str, 
 
     for mode_id, mdata in modes.items():
         mode_wall_ms = sum(float(p["elapsed_ms"]) for p in mdata["phases"].values())
-        phase_deltas = (
-            (mdata.get("baseline_comparison") or {}).get("phase_deltas") or {}
-        )
+        phase_deltas = (mdata.get("baseline_comparison") or {}).get("phase_deltas") or {}
         for pname, pdata in mdata["phases"].items():
             elapsed_ms = float(pdata["elapsed_ms"])
             delta_ns = (phase_deltas.get(pname) or {}).get("delta_ns_per_op_pct")
@@ -1040,7 +1329,7 @@ def build_speedrunner_table(modes: dict[str, dict[str, Any]]) -> list[dict[str, 
 
 
 # ---------------------------------------------------------------------------
-# Markdown Digest & Safe Telegram Alerts
+# Markdown Digest & Secret-Scrubbed Telegram Alerts
 # ---------------------------------------------------------------------------
 
 
@@ -1051,47 +1340,67 @@ def fmt_delta(val: float | None) -> str:
     return f"{sign}{val:.2f}%"
 
 
+def scrub_secrets(text: str, token: str | None = None) -> str:
+    """Scrub bot tokens and Telegram API URLs from any error or log string."""
+    out = text
+    if token:
+        out = out.replace(token, "<REDACTED>")
+    out = TELEGRAM_URL_SECRET_RE.sub(r"\1<REDACTED>", out)
+    out = TELEGRAM_RAW_TOKEN_RE.sub("<REDACTED_TOKEN>", out)
+    return out
+
+
 def render_markdown_report(report: dict[str, Any]) -> str:
     lines: list[str] = []
     status = report["status"]
     lines.append("# Challenger Dual-Mode Performance Factory Report")
     lines.append("")
-    lines.append(
-        f"- **Verdict:** `{status}` (`ok={report['ok']}`)"
-    )
+    lines.append(f"- **Verdict:** `{status}` (`ok={report['ok']}`)")
     lines.append(
         f"- **Timestamp (UTC):** `{report['as_of']}` | **Git SHA:** `{report['git_sha']}`"
     )
+    prov = report.get("binary_provenance")
+    if prov:
+        lines.append(
+            f"- **Binary Provenance:** `{prov['build_git_sha'][:12]}` "
+            f"(dirty=`{prov['build_git_dirty']}`, rebuilt=`{prov.get('rebuilt', False)}`)"
+        )
     host = report["host"]
     lines.append(
         f"- **Host:** `{host['hostname']}` (`{host['cpu_model']}`, {host['cpu_count']} CPUs, kernel `{host['kernel']}`)"
     )
     lines.append(
-        f"- **Sampling:** median-of-{report['runs']} (scale={report['scale']})"
+        f"- **Sampling:** median-of-{report['runs']} (scale={report['scale']}, threads={report.get('rayon_threads', 'auto')})"
     )
     lines.append("")
 
-    # Dual-Mode Summary Table
-    lines.append("## Dual-Mode Benchmark Summary")
-    lines.append("")
-    lines.append(
-        "| Mode | Sub-1s | ns/op | ops/s | tx/s | p50 (us) | p99 (us) | alloc B/tx | Δ ns/op | Δ p99 | State Digest |"
-    )
-    lines.append(
-        "| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |"
-    )
-    for mode_id, m in report["modes"].items():
-        bc = m.get("baseline_comparison") or {}
+    if report.get("error"):
+        lines.append("## CRITICAL Benchmark Failure")
+        lines.append("")
+        lines.append(f"- **Error:** `{report['error']}`")
+        lines.append("")
+
+    if report.get("modes"):
+        lines.append("## Dual-Mode Benchmark Summary")
+        lines.append("")
         lines.append(
-            f"| `{mode_id}` | `{m['is_subsecond']}` | "
-            f"{m['ns_per_op']:,.1f} | {m['ops_per_sec']:,.1f} | {m['tx_per_sec']:,.1f} | "
-            f"{m['p50_us']:,.1f} | {m['p99_us']:,.1f} | {m['alloc_bytes_per_tx']:,.1f} | "
-            f"{fmt_delta(bc.get('delta_ns_per_op_pct'))} | {fmt_delta(bc.get('delta_p99_us_pct'))} | "
-            f"`{m['state_digest'][:16]}...` |"
+            "| Mode | Sub-1s | ns/op | ops/s | tx/s | p50 (us) | p99 (us) | alloc B/tx | Δ ns/op | Δ p99 | Δ alloc | State Digest |"
         )
-    lines.append("")
+        lines.append(
+            "| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |"
+        )
+        for mode_id, m in report["modes"].items():
+            bc = m.get("baseline_comparison") or {}
+            lines.append(
+                f"| `{mode_id}` | `{m['is_subsecond']}` | "
+                f"{m['ns_per_op']:,.1f} | {m['ops_per_sec']:,.1f} | {m['tx_per_sec']:,.1f} | "
+                f"{m['p50_us']:,.1f} | {m['p99_us']:,.1f} | {m['alloc_bytes_per_tx']:,.1f} | "
+                f"{fmt_delta(bc.get('delta_ns_per_op_pct'))} | {fmt_delta(bc.get('delta_p99_us_pct'))} | "
+                f"{fmt_delta(bc.get('delta_alloc_bytes_per_tx_pct'))} | "
+                f"`{m['state_digest'][:16]}...` |"
+            )
+        lines.append("")
 
-    # Cross-Mode Isolation Section
     iso = report.get("isolation")
     if iso:
         lines.append("## Cross-Mode Isolation Gate (`mainnet -> alphanet -> mainnet`)")
@@ -1100,76 +1409,86 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"- **Zero Mode Leakage:** `{iso['zero_mode_leakage']}` "
             f"(mainnet defaults untouched=`{iso['mainnet_config_untouched']}`, "
             f"alphanet tuning isolated=`{iso['alphanet_subsecond_isolated']}`, "
-            f"codec mantissa scale restored=`{iso['codec_mantissa_scale_restored']}`)"
+            f"codec main/workers restored=`{iso['codec_mantissa_scale_restored']}`/"
+            f"`{iso.get('codec_worker_threads_restored', True)}`)"
         )
         for chk in iso.get("checks", []):
             lines.append(f"  - `{chk}`")
         lines.append("")
 
-    # Brendan Gregg Speedrunner Ranked Optimization Table
-    lines.append("## Brendan Gregg Speedrunner Ranked Optimization Table")
-    lines.append("")
-    lines.append(
-        "Ordered by wall-clock share (highest Amdahl's Law payoff first):"
-    )
-    lines.append("")
-    lines.append(
-        "| Rank | Mode | Phase | Global % | Mode % | Elapsed (ms) | ns/op | ops/s | p99 (us) | Alloc B/op | Δ ns/op | Optimization Lever |"
-    )
-    lines.append(
-        "| :---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |"
-    )
-    for row in report["speedrunner_table"]:
+    if report.get("speedrunner_table"):
+        lines.append("## Brendan Gregg Speedrunner Ranked Optimization Table")
+        lines.append("")
+        lines.append("Ordered by wall-clock share (highest Amdahl's Law payoff first):")
+        lines.append("")
         lines.append(
-            f"| #{row['rank']} | `{row['mode_id']}` | `{row['phase']}` | "
-            f"{row['global_share_pct']:.1f}% | {row['mode_share_pct']:.1f}% | "
-            f"{row['elapsed_ms']:.2f} | {row['ns_per_op']:,.1f} | {row['ops_per_sec']:,.1f} | "
-            f"{row['p99_us']:,.1f} | {row['alloc_bytes_per_op']:,.1f} | "
-            f"{fmt_delta(row['delta_ns_per_op_pct'])} | {row['optimization_lever']} |"
+            "| Rank | Mode | Phase | Global % | Mode % | Elapsed (ms) | ns/op | ops/s | p99 (us) | Alloc B/op | Δ ns/op | Optimization Lever |"
         )
-    lines.append("")
-
-    # Hardware/Software Counters
-    lines.append("## Hardware & Kernel Counter Telemetry")
-    lines.append("")
-    pmc = report["pmc_status"]
-    lines.append(
-        f"- **Hardware PMCs:** `{pmc['hw_pmc_available']}` | "
-        f"**Software PMCs:** `{pmc['sw_pmc_available']}` | "
-        f"`perf_event_paranoid={pmc['perf_event_paranoid']}` | "
-        f"`kptr_restrict={pmc['kptr_restrict']}`"
-    )
-    if pmc.get("fallback_reason"):
-        lines.append(f"- **Counter Mode:** `wait4() rusage fallback` ({pmc['fallback_reason']})")
-    lines.append("")
-    lines.append(
-        "| Mode | instructions/op | cycles/op | IPC | branch-miss % | task-clock (ms) | page-faults | max RSS (KB) |"
-    )
-    lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
-    for mode_id, m in report["modes"].items():
-        c = m["counters"]
-        d = m["derived_counters"]
-        ins_s = f"{d['instructions_per_op']:,.1f}" if d["instructions_per_op"] is not None else "n/a"
-        cyc_s = f"{d['cycles_per_op']:,.1f}" if d["cycles_per_op"] is not None else "n/a"
-        ipc_s = f"{d['ipc']:.3f}" if d["ipc"] is not None else "n/a"
-        bm_s = f"{d['branch_miss_pct']:.3f}%" if d["branch_miss_pct"] is not None else "n/a"
-        tc_s = f"{c['task_clock_ms']:,.2f}" if "task_clock_ms" in c else "n/a"
-        pf_s = f"{int(c['page_faults']):,}" if "page_faults" in c else "n/a"
-        rss_s = f"{int(c['max_rss_kb']):,}" if "max_rss_kb" in c else "n/a"
         lines.append(
-            f"| `{mode_id}` | {ins_s} | {cyc_s} | {ipc_s} | {bm_s} | {tc_s} | {pf_s} | {rss_s} |"
+            "| :---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |"
         )
-    lines.append("")
+        for row in report["speedrunner_table"]:
+            lines.append(
+                f"| #{row['rank']} | `{row['mode_id']}` | `{row['phase']}` | "
+                f"{row['global_share_pct']:.1f}% | {row['mode_share_pct']:.1f}% | "
+                f"{row['elapsed_ms']:.2f} | {row['ns_per_op']:,.1f} | {row['ops_per_sec']:,.1f} | "
+                f"{row['p99_us']:,.1f} | {row['alloc_bytes_per_op']:,.1f} | "
+                f"{fmt_delta(row['delta_ns_per_op_pct'])} | {row['optimization_lever']} |"
+            )
+        lines.append("")
 
-    # Findings & Warnings
-    if report["parity_divergences"]:
+    if report.get("modes"):
+        lines.append("## Hardware & Kernel Counter Telemetry")
+        lines.append("")
+        pmc = report["pmc_status"]
+        lines.append(
+            f"- **Hardware PMCs:** `{pmc['hw_pmc_available']}` | "
+            f"**Software PMCs:** `{pmc['sw_pmc_available']}` | "
+            f"`perf_event_paranoid={pmc['perf_event_paranoid']}` | "
+            f"`kptr_restrict={pmc['kptr_restrict']}`"
+        )
+        if pmc.get("fallback_reason"):
+            lines.append(
+                f"- **Counter Mode:** `wait4() rusage fallback` ({pmc['fallback_reason']})"
+            )
+        lines.append("")
+        lines.append(
+            "| Mode | instructions/op | cycles/op | IPC | branch-miss % | task-clock (ms) | page-faults | max RSS (KB) |"
+        )
+        lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for mode_id, m in report["modes"].items():
+            c = m["counters"]
+            d = m["derived_counters"]
+            ins_s = (
+                f"{d['instructions_per_op']:,.1f}"
+                if d["instructions_per_op"] is not None
+                else "n/a"
+            )
+            cyc_s = (
+                f"{d['cycles_per_op']:,.1f}" if d["cycles_per_op"] is not None else "n/a"
+            )
+            ipc_s = f"{d['ipc']:.3f}" if d["ipc"] is not None else "n/a"
+            bm_s = (
+                f"{d['branch_miss_pct']:.3f}%"
+                if d["branch_miss_pct"] is not None
+                else "n/a"
+            )
+            tc_s = f"{c['task_clock_ms']:,.2f}" if "task_clock_ms" in c else "n/a"
+            pf_s = f"{int(c['page_faults']):,}" if "page_faults" in c else "n/a"
+            rss_s = f"{int(c['max_rss_kb']):,}" if "max_rss_kb" in c else "n/a"
+            lines.append(
+                f"| `{mode_id}` | {ins_s} | {cyc_s} | {ipc_s} | {bm_s} | {tc_s} | {pf_s} | {rss_s} |"
+            )
+        lines.append("")
+
+    if report.get("parity_divergences"):
         lines.append("## CRITICAL Parity Divergences")
         lines.append("")
         for p in report["parity_divergences"]:
             lines.append(f"- **`{p['code']}`** (`{p['mode_id']}`): {p['reason']}")
         lines.append("")
 
-    if report["regressions"]:
+    if report.get("regressions"):
         lines.append("## Performance Regressions")
         lines.append("")
         for r in report["regressions"]:
@@ -1180,7 +1499,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             )
         lines.append("")
 
-    if report["warnings"]:
+    if report.get("warnings"):
         lines.append("## Mechanism & Profiler Warnings")
         lines.append("")
         for w in report["warnings"]:
@@ -1193,11 +1512,11 @@ def render_markdown_report(report: dict[str, Any]) -> str:
 def load_telegram_credentials(
     env_file: Path, chat_id_override: str | None = None
 ) -> tuple[str | None, str | None, dict[str, Any]]:
-    """Read Telegram bot credentials from env file without ever exposing secret values."""
+    """Read & validate Telegram credentials from env file without exposing secrets."""
     env_values: dict[str, str] = {}
     exists = env_file.exists()
     if exists:
-        for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+        for raw_line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
             line = raw_line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
@@ -1207,7 +1526,14 @@ def load_telegram_credentials(
             if k:
                 env_values[k] = v
 
-    token = env_values.get("TELEGRAM_BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or None
+    raw_token = (
+        env_values.get("TELEGRAM_BOT_TOKEN")
+        or os.environ.get("TELEGRAM_BOT_TOKEN")
+        or None
+    )
+    token_valid = bool(raw_token and TELEGRAM_TOKEN_RE.match(raw_token))
+    token = raw_token if token_valid else None
+
     chat_id: str | None = None
     chat_id_source = "none"
     if chat_id_override:
@@ -1219,16 +1545,12 @@ def load_telegram_credentials(
     elif env_values.get("TELEGRAM_HOME_CHANNEL"):
         chat_id = env_values["TELEGRAM_HOME_CHANNEL"]
         chat_id_source = "TELEGRAM_HOME_CHANNEL"
-    elif env_values.get("TELEGRAM_ALLOWED_USERS"):
-        first_user = env_values["TELEGRAM_ALLOWED_USERS"].split(",")[0].strip()
-        if first_user:
-            chat_id = first_user
-            chat_id_source = "TELEGRAM_ALLOWED_USERS"
 
     diagnostics = {
         "env_file_path": str(env_file),
         "env_file_exists": exists,
-        "bot_token_present": bool(token),
+        "bot_token_present": bool(raw_token),
+        "bot_token_format_valid": token_valid,
         "chat_id_present": bool(chat_id),
         "chat_id_source": chat_id_source,
     }
@@ -1243,6 +1565,7 @@ def format_telegram_alert(report: dict[str, Any]) -> str:
         "REGRESSION": "[REGRESSION]",
         "CRITICAL_PARITY_DIVERGENCE": "[CRITICAL PARITY]",
         "CRITICAL_MODE_LEAKAGE": "[CRITICAL LEAKAGE]",
+        "CRITICAL_BENCH_FAILURE": "[CRITICAL BENCH FAILURE]",
     }.get(status, f"[{status}]")
 
     lines = [
@@ -1250,30 +1573,32 @@ def format_telegram_alert(report: dict[str, Any]) -> str:
         f"Host: {report['host']['hostname']} | runs={report['runs']} scale={report['scale']}",
     ]
 
-    for mode_id, m in report["modes"].items():
+    if report.get("error"):
+        lines.append(f"! Error: {report['error']}")
+
+    for mode_id, m in report.get("modes", {}).items():
         bc = m.get("baseline_comparison") or {}
         delta_ns = fmt_delta(bc.get("delta_ns_per_op_pct"))
         delta_p99 = fmt_delta(bc.get("delta_p99_us_pct"))
+        delta_alloc = fmt_delta(bc.get("delta_alloc_bytes_per_tx_pct"))
         lines.append(
             f"- {mode_id}: {m['ns_per_op']:,.1f} ns/op ({m['ops_per_sec']:,.0f} ops/s, "
             f"{m['tx_per_sec']:,.0f} tx/s, p99 {m['p99_us']:,.0f}us) "
-            f"[Δns={delta_ns}, Δp99={delta_p99}] digest={m['state_digest'][:12]}"
+            f"[Δns={delta_ns}, Δp99={delta_p99}, Δalloc={delta_alloc}] digest={m['state_digest'][:12]}"
         )
 
     iso = report.get("isolation")
     if iso:
         lines.append(f"Isolation: zero_mode_leakage={iso['zero_mode_leakage']}")
 
-    if report["parity_divergences"]:
-        for p in report["parity_divergences"]:
-            lines.append(f"! {p['code']} ({p['mode_id']}): {p['reason']}")
+    for p in report.get("parity_divergences", []):
+        lines.append(f"! {p['code']} ({p['mode_id']}): {p['reason']}")
 
-    if report["regressions"]:
-        for r in report["regressions"]:
-            lines.append(
-                f"! REGRESSION {r['mode_id']}.{r['metric']}: "
-                f"+{r['delta_pct']:.2f}% (limit +{r['threshold_pct']:.1f}%)"
-            )
+    for r in report.get("regressions", []):
+        lines.append(
+            f"! REGRESSION {r['mode_id']}.{r['metric']}: "
+            f"+{r['delta_pct']:.2f}% (limit +{r['threshold_pct']:.1f}%)"
+        )
 
     top_rows = report.get("speedrunner_table", [])[:3]
     if top_rows:
@@ -1283,7 +1608,7 @@ def format_telegram_alert(report: dict[str, Any]) -> str:
         )
         lines.append(f"Top hotspots: {hot}")
 
-    if report["warnings"]:
+    if report.get("warnings"):
         codes = ", ".join(sorted({w["code"] for w in report["warnings"]}))
         lines.append(f"Warnings: {codes}")
 
@@ -1291,6 +1616,8 @@ def format_telegram_alert(report: dict[str, Any]) -> str:
 
 
 def send_telegram_message(token: str, chat_id: str, text: str) -> None:
+    if not TELEGRAM_TOKEN_RE.match(token):
+        raise ValueError("invalid Telegram bot token format")
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = json.dumps(
         {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
@@ -1305,14 +1632,13 @@ def send_telegram_message(token: str, chat_id: str, text: str) -> None:
         with urllib.request.urlopen(req, timeout=15) as resp:
             if resp.status != 200:
                 raise RuntimeError(f"Telegram API returned HTTP {resp.status}")
-    except urllib.error.URLError as exc:
-        # Never leak bot token in error text
-        safe_reason = str(exc.reason).replace(token, "<REDACTED>")
-        raise RuntimeError(f"Telegram delivery failed: {safe_reason}") from None
+    except Exception as exc:
+        safe_msg = scrub_secrets(f"{type(exc).__name__}: {exc}", token)
+        raise RuntimeError(f"Telegram delivery failed: {safe_msg}") from None
 
 
 # ---------------------------------------------------------------------------
-# Host & Build Helpers
+# Host & Atomic Persistence Helpers
 # ---------------------------------------------------------------------------
 
 
@@ -1336,43 +1662,6 @@ def collect_host_info(perf_caps: PerfCapabilities) -> dict[str, Any]:
     }
 
 
-def collect_git_sha() -> str:
-    try:
-        res = subprocess.run(
-            ["git", "-C", str(REPO_ROOT), "rev-parse", "--short", "HEAD"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            return res.stdout.strip()
-    except OSError:
-        pass
-    return "unknown"
-
-
-def ensure_bench_binary(bench_bin: Path, force_build: bool) -> Path:
-    if bench_bin.exists() and not force_build:
-        return bench_bin
-    if bench_bin != DEFAULT_BENCH_BIN and not force_build:
-        raise FileNotFoundError(f"benchmark binary not found: {bench_bin}")
-    cmd = [
-        "cargo",
-        "build",
-        "--release",
-        "--manifest-path",
-        str(BENCH_MANIFEST),
-        "--bin",
-        "perf-factory-bench",
-    ]
-    res = subprocess.run(cmd, check=False)
-    if res.returncode != 0 or not DEFAULT_BENCH_BIN.exists():
-        raise RuntimeError("failed to compile perf-factory-bench release binary")
-    return DEFAULT_BENCH_BIN
-
-
 def atomic_write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
@@ -1385,6 +1674,116 @@ def atomic_write_text(path: Path, content: str) -> None:
         tmp.write(content)
         tmp_path = Path(tmp.name)
     os.replace(tmp_path, path)
+
+
+def persist_reports_and_history(
+    output_dir: Path,
+    report: dict[str, Any],
+    *,
+    append_history: bool,
+) -> tuple[Path, Path]:
+    """Atomically persist JSON + Markdown reports and append rolling history."""
+    json_out = output_dir / "latest_report.json"
+    md_out = output_dir / "latest_report.md"
+    atomic_write_text(json_out, json.dumps(report, indent=2) + "\n")
+    atomic_write_text(md_out, render_markdown_report(report) + "\n")
+
+    if append_history:
+        history_path = output_dir / "history.jsonl"
+        history_record = {
+            "as_of": report["as_of"],
+            "git_sha": report["git_sha"],
+            "ok": report["ok"],
+            "status": report["status"],
+            "scale": report["scale"],
+            "runs": report["runs"],
+            "rayon_threads": report.get("rayon_threads"),
+            "modes": {
+                mid: {
+                    "ns_per_op": m["ns_per_op"],
+                    "ops_per_sec": m["ops_per_sec"],
+                    "ns_per_tx": m["ns_per_tx"],
+                    "tx_per_sec": m["tx_per_sec"],
+                    "p50_us": m["p50_us"],
+                    "p99_us": m["p99_us"],
+                    "alloc_bytes_per_tx": m["alloc_bytes_per_tx"],
+                    "state_digest": m["state_digest"],
+                    "expected_state_digest": m.get("expected_state_digest"),
+                    "derived_counters": m["derived_counters"],
+                    "phases": {
+                        pn: {
+                            "ns_per_op": pd["ns_per_op"],
+                            "p99_us": pd["p99_us"],
+                            "elapsed_ms": pd["elapsed_ms"],
+                        }
+                        for pn, pd in m["phases"].items()
+                    },
+                }
+                for mid, m in report.get("modes", {}).items()
+            },
+            "zero_mode_leakage": (
+                report["isolation"].get("zero_mode_leakage")
+                if isinstance(report.get("isolation"), dict)
+                else None
+            ),
+        }
+        with history_path.open("a", encoding="utf-8") as hf:
+            hf.write(json.dumps(history_record, separators=(",", ":")) + "\n")
+
+    return json_out, md_out
+
+
+def deliver_telegram_post_persist(
+    args: argparse.Namespace,
+    report: dict[str, Any],
+    json_out: Path,
+) -> tuple[str | None, dict[str, Any]]:
+    """Handle Telegram dry-run or live delivery AFTER reports are safely persisted."""
+    wants_dry_run = bool(args.telegram_dry_run)
+    wants_live = bool(args.telegram) or (
+        bool(args.alert_on_regression_only) and not report["ok"]
+    )
+
+    if not wants_dry_run and not wants_live:
+        return None, {"mode": "none", "sent": False}
+
+    telegram_text = format_telegram_alert(report)
+    token, chat_id, tg_diag = load_telegram_credentials(
+        args.env_file, args.telegram_chat_id
+    )
+    telegram_meta: dict[str, Any] = {
+        "mode": "dry_run" if wants_dry_run else "live",
+        "sent": False,
+        "credentials": tg_diag,
+    }
+
+    if wants_dry_run:
+        telegram_meta["preview"] = telegram_text
+    elif wants_live:
+        if not token or not chat_id:
+            err_msg = (
+                f"bot_token_present={tg_diag['bot_token_present']}, "
+                f"bot_token_format_valid={tg_diag['bot_token_format_valid']}, "
+                f"chat_id_present={tg_diag['chat_id_present']}"
+            )
+            telegram_meta["telegram_error"] = err_msg
+            report["warnings"].append(
+                {"code": "TELEGRAM_CREDENTIALS_MISSING", "detail": err_msg}
+            )
+        else:
+            try:
+                send_telegram_message(token, chat_id, telegram_text)
+                telegram_meta["sent"] = True
+            except Exception as exc:
+                safe_err = scrub_secrets(str(exc), token)
+                telegram_meta["telegram_error"] = safe_err
+                report["warnings"].append(
+                    {"code": "TELEGRAM_DELIVERY_FAILED", "detail": safe_err}
+                )
+
+    report["telegram"] = telegram_meta
+    atomic_write_text(json_out, json.dumps(report, indent=2) + "\n")
+    return telegram_text, telegram_meta
 
 
 # ---------------------------------------------------------------------------
@@ -1444,6 +1843,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Force cargo --release rebuild before benchmarking",
     )
     parser.add_argument(
+        "--build-timeout",
+        type=int,
+        default=600,
+        help="Timeout in seconds for cargo --release builds (default: 600)",
+    )
+    parser.add_argument(
         "--history-window",
         type=int,
         default=20,
@@ -1456,10 +1861,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Regression threshold for instructions/op increase %% (default: 2.0)",
     )
     parser.add_argument(
+        "--alloc-threshold-pct",
+        type=float,
+        default=2.0,
+        help="Deterministic regression threshold for alloc_bytes_per_tx increase %% (default: 2.0)",
+    )
+    parser.add_argument(
         "--latency-threshold-pct",
         type=float,
         default=5.0,
-        help="Regression threshold for ns/op and p99 increase %% (default: 5.0)",
+        help="Hardware-PMC regression threshold for ns/op and p99 increase %% (default: 5.0)",
+    )
+    parser.add_argument(
+        "--vm-latency-threshold-pct",
+        type=float,
+        default=15.0,
+        help="VM fallback noise-aware threshold for ns/op and p99 increase %% (default: 15.0)",
     )
     parser.add_argument(
         "--profile-stacks",
@@ -1479,7 +1896,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--alert-on-regression-only",
         action="store_true",
-        help="Send Telegram alert only if a regression, parity divergence, or leakage occurs",
+        help="Send Telegram alert only if a regression, parity divergence, or failure occurs",
     )
     parser.add_argument(
         "--telegram-chat-id",
@@ -1518,10 +1935,14 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError("--runs must be >= 1")
     if args.scale < 1:
         raise ValueError("--scale must be >= 1")
+    if args.history_window < 1:
+        raise ValueError("--history-window must be >= 1")
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    bench_bin = ensure_bench_binary(args.bench_bin, args.build)
     perf_caps = probe_perf_capabilities()
+    git_state = collect_git_state()
+    host_info = collect_host_info(perf_caps)
+    as_of = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     warnings: list[dict[str, str]] = []
     if not perf_caps.hw_pmc_available:
@@ -1530,255 +1951,262 @@ def main(argv: list[str] | None = None) -> int:
                 "code": "PERF_PMC_FALLBACK",
                 "detail": (
                     f"{perf_caps.fallback_reason or 'hardware PMCs unavailable'}; "
-                    "using kernel wait4() rusage + wall-clock/alloc telemetry"
+                    "using kernel wait4() rusage + deterministic alloc_bytes/tx telemetry"
                 ),
             }
         )
 
-    isolation_report: dict[str, Any] | None = None
-    sandwich_mainnet_digest: str | None = None
-
-    # Warmup (and for `both`, also runs the in-process sandwich cross-mode isolation check)
-    warmup_count = max(args.warmup, 1 if args.mode == "both" else 0)
-    for w_idx in range(warmup_count):
-        payload, _ = run_bench_invocation(
-            bench_bin,
-            args.mode,
-            args.scale,
-            args.threads,
-            perf_caps,
-            inject_regression_us=args.inject_regression_us,
-            inject_parity_flip=args.inject_parity_flip,
+    binary_provenance: dict[str, Any] | None = None
+    try:
+        bench_bin, binary_provenance = ensure_bench_binary(
+            args.bench_bin,
+            force_build=args.build,
+            git_state=git_state,
+            build_timeout=args.build_timeout,
         )
-        if args.mode == "both" and w_idx == warmup_count - 1:
-            isolation_report = payload.get("isolation")
-            if "mainnet_rippled_modern" in payload.get("modes", {}):
-                sandwich_mainnet_digest = payload["modes"]["mainnet_rippled_modern"][
-                    "state_digest"
-                ]
 
-    target_modes = (
-        ["mainnet", "alphanet"] if args.mode == "both" else [args.mode]
-    )
-    mode_key_map = {
-        "mainnet": "mainnet_rippled_modern",
-        "alphanet": "alphanet_350ms",
-    }
+        isolation_report: dict[str, Any] | None = None
+        sandwich_mainnet_digest: str | None = None
+        sandwich_alphanet_digest: str | None = None
+        observed_rayon_threads: int = args.threads or host_info["cpu_count"]
 
-    aggregated_modes: dict[str, dict[str, Any]] = {}
-    parity_divergences: list[dict[str, Any]] = []
-    stack_profiles: dict[str, Any] = {}
-
-    for cli_mode in target_modes:
-        mode_id = mode_key_map[cli_mode]
-        run_reports: list[dict[str, Any]] = []
-        run_counters: list[dict[str, float]] = []
-        for _ in range(args.runs):
-            payload, counters = run_bench_invocation(
+        warmup_count = max(args.warmup, 1 if args.mode == "both" else 0)
+        for w_idx in range(warmup_count):
+            payload, _ = run_bench_invocation(
                 bench_bin,
-                cli_mode,
+                args.mode,
                 args.scale,
                 args.threads,
                 perf_caps,
                 inject_regression_us=args.inject_regression_us,
                 inject_parity_flip=args.inject_parity_flip,
             )
-            run_reports.append(payload["modes"][mode_id])
-            run_counters.append(counters)
+            if isinstance(payload.get("rayon_threads"), int):
+                observed_rayon_threads = int(payload["rayon_threads"])
+            if args.mode == "both" and w_idx == warmup_count - 1:
+                isolation_report = payload.get("isolation")
+                p_modes = payload.get("modes", {})
+                if "mainnet_rippled_modern" in p_modes:
+                    sandwich_mainnet_digest = p_modes["mainnet_rippled_modern"][
+                        "state_digest"
+                    ]
+                if "alphanet_350ms" in p_modes:
+                    sandwich_alphanet_digest = p_modes["alphanet_350ms"]["state_digest"]
 
-        agg_mode, mode_parity = aggregate_mode_runs(mode_id, run_reports, run_counters)
-        aggregated_modes[mode_id] = agg_mode
-        parity_divergences.extend(mode_parity)
-
-        if args.profile_stacks:
-            sp = capture_folded_stacks(
-                bench_bin,
-                cli_mode,
-                args.scale,
-                args.threads,
-                args.output_dir,
-                perf_caps,
-            )
-            stack_profiles[mode_id] = sp
-            for w in sp.get("warnings", []):
-                warnings.append(
-                    {"code": w["code"], "detail": f"{mode_id}: {w['detail']}"}
-                )
-
-    # Verify standalone Mainnet digest also equals in-process sandwich Mainnet digest
-    if (
-        sandwich_mainnet_digest is not None
-        and "mainnet_rippled_modern" in aggregated_modes
-        and aggregated_modes["mainnet_rippled_modern"]["state_digest"]
-        != sandwich_mainnet_digest
-    ):
-        parity_divergences.append(
-            {
-                "code": "CRITICAL_PARITY_DIVERGENCE",
-                "mode_id": "mainnet_rippled_modern",
-                "reason": "standalone_vs_sandwich_digest_mismatch",
-                "expected_digest": sandwich_mainnet_digest,
-                "observed_digest": aggregated_modes["mainnet_rippled_modern"][
-                    "state_digest"
-                ],
-            }
-        )
-
-    # Compare against rolling history.jsonl
-    history_path = args.output_dir / "history.jsonl"
-    history = load_history(history_path)
-    regressions, hist_parity = compare_against_history(
-        aggregated_modes,
-        history,
-        scale=args.scale,
-        window=args.history_window,
-        instructions_threshold_pct=args.instructions_threshold_pct,
-        latency_threshold_pct=args.latency_threshold_pct,
-    )
-    parity_divergences.extend(hist_parity)
-
-    mode_leakage = bool(
-        isolation_report is not None
-        and isolation_report.get("checked")
-        and not isolation_report.get("zero_mode_leakage")
-    )
-
-    if parity_divergences:
-        status = "CRITICAL_PARITY_DIVERGENCE"
-        exit_code = EXIT_CRITICAL
-    elif mode_leakage:
-        status = "CRITICAL_MODE_LEAKAGE"
-        exit_code = EXIT_CRITICAL
-    elif regressions:
-        status = "REGRESSION"
-        exit_code = EXIT_REGRESSION
-    else:
-        status = "PASS"
-        exit_code = EXIT_OK
-
-    speedrunner_table = build_speedrunner_table(aggregated_modes)
-
-    report: dict[str, Any] = {
-        "schema_version": 1,
-        "ok": status == "PASS",
-        "status": status,
-        "as_of": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "git_sha": collect_git_sha(),
-        "runs": args.runs,
-        "scale": args.scale,
-        "host": collect_host_info(perf_caps),
-        "pmc_status": dataclasses.asdict(perf_caps),
-        "thresholds": {
-            "instructions_per_op_pct": args.instructions_threshold_pct,
-            "latency_ns_and_p99_pct": args.latency_threshold_pct,
-            "history_window": args.history_window,
-        },
-        "modes": aggregated_modes,
-        "isolation": isolation_report,
-        "stack_profiles": stack_profiles if stack_profiles else None,
-        "regressions": regressions,
-        "parity_divergences": parity_divergences,
-        "warnings": warnings,
-        "speedrunner_table": speedrunner_table,
-    }
-
-    telegram_text = format_telegram_alert(report)
-    token, chat_id, tg_diag = load_telegram_credentials(
-        args.env_file, args.telegram_chat_id
-    )
-    telegram_meta: dict[str, Any] = {
-        "mode": "none",
-        "sent": False,
-        "credentials": tg_diag,
-    }
-
-    if args.telegram_dry_run:
-        telegram_meta["mode"] = "dry_run"
-        telegram_meta["preview"] = telegram_text
-    elif args.telegram or (args.alert_on_regression_only and not report["ok"]):
-        telegram_meta["mode"] = "live"
-        if not token or not chat_id:
-            warnings.append(
-                {
-                    "code": "TELEGRAM_CREDENTIALS_MISSING",
-                    "detail": (
-                        f"bot_token_present={tg_diag['bot_token_present']}, "
-                        f"chat_id_present={tg_diag['chat_id_present']}"
-                    ),
-                }
-            )
-        else:
-            send_telegram_message(token, chat_id, telegram_text)
-            telegram_meta["sent"] = True
-
-    report["telegram"] = telegram_meta
-
-    # Write AI-native JSON and Markdown reports atomically
-    json_out = args.output_dir / "latest_report.json"
-    md_out = args.output_dir / "latest_report.md"
-    atomic_write_text(json_out, json.dumps(report, indent=2) + "\n")
-    atomic_write_text(md_out, render_markdown_report(report) + "\n")
-
-    # Append compact record to rolling history.jsonl
-    if not args.no_history_append:
-        history_record = {
-            "as_of": report["as_of"],
-            "git_sha": report["git_sha"],
-            "ok": report["ok"],
-            "status": report["status"],
-            "scale": report["scale"],
-            "runs": report["runs"],
-            "modes": {
-                mid: {
-                    "ns_per_op": m["ns_per_op"],
-                    "ops_per_sec": m["ops_per_sec"],
-                    "ns_per_tx": m["ns_per_tx"],
-                    "tx_per_sec": m["tx_per_sec"],
-                    "p50_us": m["p50_us"],
-                    "p99_us": m["p99_us"],
-                    "alloc_bytes_per_tx": m["alloc_bytes_per_tx"],
-                    "state_digest": m["state_digest"],
-                    "derived_counters": m["derived_counters"],
-                    "phases": {
-                        pn: {
-                            "ns_per_op": pd["ns_per_op"],
-                            "p99_us": pd["p99_us"],
-                            "elapsed_ms": pd["elapsed_ms"],
-                        }
-                        for pn, pd in m["phases"].items()
-                    },
-                }
-                for mid, m in aggregated_modes.items()
-            },
-            "zero_mode_leakage": (
-                isolation_report.get("zero_mode_leakage")
-                if isolation_report
-                else None
-            ),
+        target_modes = ["mainnet", "alphanet"] if args.mode == "both" else [args.mode]
+        mode_key_map = {
+            "mainnet": "mainnet_rippled_modern",
+            "alphanet": "alphanet_350ms",
         }
-        with history_path.open("a", encoding="utf-8") as hf:
-            hf.write(json.dumps(history_record, separators=(",", ":")) + "\n")
+
+        aggregated_modes: dict[str, dict[str, Any]] = {}
+        parity_divergences: list[dict[str, Any]] = []
+        stack_profiles: dict[str, Any] = {}
+
+        for cli_mode in target_modes:
+            mode_id = mode_key_map[cli_mode]
+            run_reports: list[dict[str, Any]] = []
+            run_counters: list[dict[str, float]] = []
+            for _ in range(args.runs):
+                payload, counters = run_bench_invocation(
+                    bench_bin,
+                    cli_mode,
+                    args.scale,
+                    args.threads,
+                    perf_caps,
+                    inject_regression_us=args.inject_regression_us,
+                    inject_parity_flip=args.inject_parity_flip,
+                )
+                if isinstance(payload.get("rayon_threads"), int):
+                    observed_rayon_threads = int(payload["rayon_threads"])
+                run_reports.append(payload["modes"][mode_id])
+                run_counters.append(counters)
+
+            agg_mode, mode_parity = aggregate_mode_runs(
+                mode_id, run_reports, run_counters
+            )
+            aggregated_modes[mode_id] = agg_mode
+            parity_divergences.extend(mode_parity)
+
+            if args.profile_stacks:
+                sp = capture_folded_stacks(
+                    bench_bin,
+                    cli_mode,
+                    args.scale,
+                    args.threads,
+                    args.output_dir,
+                    perf_caps,
+                )
+                stack_profiles[mode_id] = sp
+                for w in sp.get("warnings", []):
+                    warnings.append(
+                        {"code": w["code"], "detail": f"{mode_id}: {w['detail']}"}
+                    )
+
+        # Fail-closed standalone vs sandwich parity checks for BOTH modes
+        for mode_id, sandwich_digest in (
+            ("mainnet_rippled_modern", sandwich_mainnet_digest),
+            ("alphanet_350ms", sandwich_alphanet_digest),
+        ):
+            if mode_id in aggregated_modes and args.mode == "both":
+                if sandwich_digest is None:
+                    parity_divergences.append(
+                        {
+                            "code": "CRITICAL_PARITY_DIVERGENCE",
+                            "mode_id": mode_id,
+                            "reason": "missing_sandwich_digest_in_dual_mode",
+                        }
+                    )
+                elif aggregated_modes[mode_id]["state_digest"] != sandwich_digest:
+                    aggregated_modes[mode_id]["parity_ok"] = False
+                    parity_divergences.append(
+                        {
+                            "code": "CRITICAL_PARITY_DIVERGENCE",
+                            "mode_id": mode_id,
+                            "reason": "standalone_vs_sandwich_digest_mismatch",
+                            "expected_digest": sandwich_digest,
+                            "observed_digest": aggregated_modes[mode_id]["state_digest"],
+                        }
+                    )
+
+        # Compare against cohort-keyed rolling history.jsonl
+        history_path = args.output_dir / "history.jsonl"
+        history = load_history(history_path)
+        regressions, hist_parity = compare_against_history(
+            aggregated_modes,
+            history,
+            scale=args.scale,
+            rayon_threads=observed_rayon_threads,
+            window=args.history_window,
+            hw_pmc_available=perf_caps.hw_pmc_available,
+            instructions_threshold_pct=args.instructions_threshold_pct,
+            alloc_threshold_pct=args.alloc_threshold_pct,
+            latency_threshold_pct=args.latency_threshold_pct,
+            vm_latency_threshold_pct=args.vm_latency_threshold_pct,
+        )
+        parity_divergences.extend(hist_parity)
+
+        # Fail closed on missing, unchecked, or leaking isolation in `--mode both`
+        mode_leakage = False
+        if args.mode == "both":
+            if (
+                not isinstance(isolation_report, dict)
+                or isolation_report.get("checked") is not True
+                or isolation_report.get("zero_mode_leakage") is not True
+            ):
+                mode_leakage = True
+
+        if parity_divergences:
+            status = "CRITICAL_PARITY_DIVERGENCE"
+            exit_code = EXIT_CRITICAL
+        elif mode_leakage:
+            status = "CRITICAL_MODE_LEAKAGE"
+            exit_code = EXIT_CRITICAL
+        elif regressions:
+            status = "REGRESSION"
+            exit_code = EXIT_REGRESSION
+        else:
+            status = "PASS"
+            exit_code = EXIT_OK
+
+        speedrunner_table = build_speedrunner_table(aggregated_modes)
+
+        report: dict[str, Any] = {
+            "schema_version": 2,
+            "ok": status == "PASS",
+            "status": status,
+            "as_of": as_of,
+            "git_sha": git_state.short_sha,
+            "git_full_sha": git_state.full_sha,
+            "git_dirty": git_state.dirty,
+            "binary_provenance": binary_provenance,
+            "runs": args.runs,
+            "scale": args.scale,
+            "rayon_threads": observed_rayon_threads,
+            "host": host_info,
+            "pmc_status": dataclasses.asdict(perf_caps),
+            "thresholds": {
+                "alloc_bytes_per_tx_pct": args.alloc_threshold_pct,
+                "instructions_per_op_pct": args.instructions_threshold_pct,
+                "latency_ns_and_p99_pct": args.latency_threshold_pct,
+                "vm_latency_threshold_pct": args.vm_latency_threshold_pct,
+                "history_window": args.history_window,
+            },
+            "modes": aggregated_modes,
+            "isolation": isolation_report,
+            "stack_profiles": stack_profiles if stack_profiles else None,
+            "regressions": regressions,
+            "parity_divergences": parity_divergences,
+            "warnings": warnings,
+            "speedrunner_table": speedrunner_table,
+            "telegram": {"mode": "none", "sent": False},
+        }
+    except Exception as exc:
+        safe_error = scrub_secrets(f"{type(exc).__name__}: {exc}")
+        status = "CRITICAL_BENCH_FAILURE"
+        exit_code = EXIT_CRITICAL
+        report = {
+            "schema_version": 2,
+            "ok": False,
+            "status": status,
+            "as_of": as_of,
+            "git_sha": git_state.short_sha,
+            "git_full_sha": git_state.full_sha,
+            "git_dirty": git_state.dirty,
+            "binary_provenance": binary_provenance,
+            "runs": args.runs,
+            "scale": args.scale,
+            "rayon_threads": args.threads or host_info["cpu_count"],
+            "host": host_info,
+            "pmc_status": dataclasses.asdict(perf_caps),
+            "error": safe_error,
+            "modes": {},
+            "isolation": None,
+            "stack_profiles": None,
+            "regressions": [],
+            "parity_divergences": [],
+            "warnings": warnings,
+            "speedrunner_table": [],
+            "telegram": {"mode": "none", "sent": False},
+        }
+
+    # Always persist reports & history BEFORE attempting Telegram delivery
+    json_out, md_out = persist_reports_and_history(
+        args.output_dir,
+        report,
+        append_history=not args.no_history_append,
+    )
+    telegram_text, telegram_meta = deliver_telegram_post_persist(args, report, json_out)
 
     # Concise stdout summary
-    print(f"Challenger Performance Factory: {status} (runs={args.runs}, scale={args.scale})")
-    for mode_id, m in aggregated_modes.items():
+    print(
+        f"Challenger Performance Factory: {report['status']} "
+        f"(runs={args.runs}, scale={args.scale})"
+    )
+    if report.get("error"):
+        print(f"  error: {report['error']}")
+    for mode_id, m in report.get("modes", {}).items():
         print(
             f"  {mode_id}: {m['ns_per_op']:,.1f} ns/op | "
             f"{m['ops_per_sec']:,.1f} ops/s | {m['tx_per_sec']:,.1f} tx/s | "
-            f"p99={m['p99_us']:,.1f} us | digest={m['state_digest'][:16]}"
+            f"p99={m['p99_us']:,.1f} us | alloc={m['alloc_bytes_per_tx']:,.1f} B/tx | "
+            f"digest={m['state_digest'][:16]}"
         )
-    if isolation_report:
+    if isinstance(report.get("isolation"), dict):
         print(
-            f"  isolation: zero_mode_leakage={isolation_report['zero_mode_leakage']}"
+            f"  isolation: zero_mode_leakage={report['isolation'].get('zero_mode_leakage')}"
         )
     print(f"  reports: {json_out} | {md_out}")
-    if args.telegram_dry_run:
+    if args.telegram_dry_run and telegram_text is not None:
+        tg_diag = telegram_meta.get("credentials", {})
         print("\n--- Telegram Dry-Run Preview ---")
         print(telegram_text)
         print(
-            f"--- Credentials Check: env_exists={tg_diag['env_file_exists']} "
-            f"token={tg_diag['bot_token_present']} chat_id={tg_diag['chat_id_present']} "
-            f"(source={tg_diag['chat_id_source']}) ---"
+            f"--- Credentials Check: env_exists={tg_diag.get('env_file_exists')} "
+            f"token={tg_diag.get('bot_token_present')} "
+            f"token_valid={tg_diag.get('bot_token_format_valid')} "
+            f"chat_id={tg_diag.get('chat_id_present')} "
+            f"(source={tg_diag.get('chat_id_source')}) ---"
         )
 
     return exit_code

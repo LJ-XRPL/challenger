@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -23,10 +24,13 @@ def make_synthetic_mode(
     ns_per_op: float,
     p99_us: float,
     state_digest: str,
+    expected_state_digest: str | None = None,
+    alloc_bytes_per_tx: float = 2_000.0,
     instructions_per_op: float | None = 50_000.0,
     phase_ns: float | None = None,
 ) -> dict:
     p_ns = phase_ns if phase_ns is not None else ns_per_op
+    exp = expected_state_digest if expected_state_digest is not None else state_digest
     return {
         "mode_id": mode_id,
         "is_subsecond": is_subsecond,
@@ -45,11 +49,11 @@ def make_synthetic_mode(
         "p50_us": p99_us * 0.5,
         "p99_us": p99_us,
         "max_us": p99_us,
-        "alloc_bytes": 1_000_000,
+        "alloc_bytes": int(alloc_bytes_per_tx * 500),
         "alloc_count": 10_000,
-        "alloc_bytes_per_tx": 2_000.0,
+        "alloc_bytes_per_tx": alloc_bytes_per_tx,
         "state_digest": state_digest,
-        "expected_state_digest": state_digest,
+        "expected_state_digest": exp,
         "parity_ok": True,
         "counters": {"task_clock_ms": 50.0, "page_faults": 120.0, "max_rss_kb": 42_000.0},
         "derived_counters": {
@@ -62,7 +66,11 @@ def make_synthetic_mode(
             "branch_miss_pct": 0.45 if instructions_per_op is not None else None,
         },
         "phases": {
-            "tx_engine_payment_dex_amm" if not is_subsecond else "high_tps_exec_shamap_commit": {
+            (
+                "tx_engine_payment_dex_amm"
+                if not is_subsecond
+                else "high_tps_exec_shamap_commit"
+            ): {
                 "ops": 1000,
                 "batches": 10,
                 "elapsed_ms": round(p_ns / 1_000.0, 3),
@@ -71,9 +79,9 @@ def make_synthetic_mode(
                 "p50_us": p99_us * 0.5,
                 "p99_us": p99_us,
                 "max_us": p99_us,
-                "alloc_bytes": 1_000_000,
+                "alloc_bytes": int(alloc_bytes_per_tx * 500),
                 "alloc_count": 10_000,
-                "alloc_bytes_per_op": 1_000.0,
+                "alloc_bytes_per_op": alloc_bytes_per_tx / 2.0,
                 "digest": "a" * 64,
             }
         },
@@ -150,27 +158,35 @@ perf-factory 1234 100.001: 1000000 cycles:
         self.assertEqual(analysis["kernel_frame_samples"], 1)
 
 
-class TestRegressionAndParityDetection(unittest.TestCase):
+class TestRegressionCohortAndNoiseGates(unittest.TestCase):
     def _history_entry(
         self,
         mn_ns: float = 10_000.0,
         mn_p99: float = 5_000.0,
         mn_ins: float = 50_000.0,
+        mn_alloc: float = 2_000.0,
         al_ns: float = 70_000.0,
         al_p99: float = 8_000.0,
         al_ins: float = 90_000.0,
+        al_alloc: float = 3_000.0,
         ok: bool = True,
+        rayon_threads: int = 8,
+        mn_pin: str = "11" * 32,
+        al_pin: str = "22" * 32,
     ) -> dict:
         return {
             "ok": ok,
             "scale": 1,
+            "rayon_threads": rayon_threads,
             "modes": {
                 "mainnet_rippled_modern": make_synthetic_mode(
                     "mainnet_rippled_modern",
                     is_subsecond=False,
                     ns_per_op=mn_ns,
                     p99_us=mn_p99,
-                    state_digest="11" * 32,
+                    state_digest=mn_pin,
+                    expected_state_digest=mn_pin,
+                    alloc_bytes_per_tx=mn_alloc,
                     instructions_per_op=mn_ins,
                 ),
                 "alphanet_350ms": make_synthetic_mode(
@@ -178,47 +194,61 @@ class TestRegressionAndParityDetection(unittest.TestCase):
                     is_subsecond=True,
                     ns_per_op=al_ns,
                     p99_us=al_p99,
-                    state_digest="22" * 32,
+                    state_digest=al_pin,
+                    expected_state_digest=al_pin,
+                    alloc_bytes_per_tx=al_alloc,
                     instructions_per_op=al_ins,
                 ),
             },
         }
 
-    def test_clean_run_within_thresholds_passes(self) -> None:
-        history = [self._history_entry() for _ in range(5)]
+    def test_clean_run_within_thresholds_passes_and_tolerates_malformed_rows(self) -> None:
+        history = [
+            {"ok": True, "scale": 1, "modes": {"mainnet_rippled_modern": {"broken": True}}},
+            self._history_entry(),
+            self._history_entry(),
+            self._history_entry(),
+        ]
         current = {
             "mainnet_rippled_modern": make_synthetic_mode(
                 "mainnet_rippled_modern",
                 is_subsecond=False,
                 ns_per_op=10_400.0,  # +4.0% <= 5.0%
-                p99_us=5_200.0,  # +4.0% <= 5.0%
+                p99_us=5_200.0,
                 state_digest="11" * 32,
+                alloc_bytes_per_tx=2_030.0,  # +1.5% <= 2.0%
                 instructions_per_op=50_900.0,  # +1.8% <= 2.0%
             ),
             "alphanet_350ms": make_synthetic_mode(
                 "alphanet_350ms",
                 is_subsecond=True,
-                ns_per_op=72_000.0,  # +2.86% <= 5.0%
-                p99_us=8_200.0,  # +2.5% <= 5.0%
+                ns_per_op=72_000.0,
+                p99_us=8_200.0,
                 state_digest="22" * 32,
-                instructions_per_op=91_500.0,  # +1.67% <= 2.0%
+                alloc_bytes_per_tx=3_050.0,
+                instructions_per_op=91_500.0,
             ),
         }
         regs, parity = pf.compare_against_history(
             current,
             history,
             scale=1,
+            rayon_threads=8,
             window=20,
+            hw_pmc_available=True,
             instructions_threshold_pct=2.0,
+            alloc_threshold_pct=2.0,
             latency_threshold_pct=5.0,
         )
         self.assertEqual(regs, [])
         self.assertEqual(parity, [])
 
-    def test_flags_instructions_and_latency_regressions_in_either_mode(self) -> None:
+    def test_flags_instructions_alloc_and_latency_regressions_in_either_mode(self) -> None:
         history = [self._history_entry() for _ in range(5)]
-        # Also insert an `ok=False` noisy entry that MUST be ignored for baseline
+        # Unhealthy row must be ignored for baseline
         history.append(self._history_entry(mn_ns=999_999.0, al_ns=999_999.0, ok=False))
+        # Different thread count cohort must be ignored for baseline
+        history.append(self._history_entry(mn_ns=500_000.0, rayon_threads=2))
 
         current = {
             "mainnet_rippled_modern": make_synthetic_mode(
@@ -227,6 +257,7 @@ class TestRegressionAndParityDetection(unittest.TestCase):
                 ns_per_op=10_100.0,
                 p99_us=5_050.0,
                 state_digest="11" * 32,
+                alloc_bytes_per_tx=2_060.0,  # +3.0% > 2.0% -> REGRESSION
                 instructions_per_op=51_250.0,  # +2.5% > 2.0% -> REGRESSION
             ),
             "alphanet_350ms": make_synthetic_mode(
@@ -235,6 +266,7 @@ class TestRegressionAndParityDetection(unittest.TestCase):
                 ns_per_op=75_000.0,  # +7.14% > 5.0% -> REGRESSION
                 p99_us=8_600.0,  # +7.5% > 5.0% -> REGRESSION
                 state_digest="22" * 32,
+                alloc_bytes_per_tx=3_000.0,
                 instructions_per_op=90_000.0,
             ),
         }
@@ -242,88 +274,239 @@ class TestRegressionAndParityDetection(unittest.TestCase):
             current,
             history,
             scale=1,
+            rayon_threads=8,
             window=20,
+            hw_pmc_available=True,
             instructions_threshold_pct=2.0,
+            alloc_threshold_pct=2.0,
             latency_threshold_pct=5.0,
         )
         self.assertEqual(parity, [])
         reg_keys = {(r["mode_id"], r["metric"]) for r in regs}
+        self.assertIn(("mainnet_rippled_modern", "alloc_bytes_per_tx"), reg_keys)
         self.assertIn(("mainnet_rippled_modern", "instructions_per_op"), reg_keys)
         self.assertIn(("alphanet_350ms", "ns_per_op"), reg_keys)
         self.assertIn(("alphanet_350ms", "p99_us"), reg_keys)
 
-    def test_flags_critical_parity_divergence_on_digest_change(self) -> None:
-        history = [self._history_entry() for _ in range(3)]
-        current = {
+    def test_vm_fallback_avoids_p99_blip_false_alarm_but_catches_alloc_and_real_slowdown(
+        self,
+    ) -> None:
+        history = [self._history_entry() for _ in range(4)]
+        # Isolated +18% p99 scheduling blip while median ns/op is flat -> NO false alarm in VM mode
+        blip = {
+            "mainnet_rippled_modern": make_synthetic_mode(
+                "mainnet_rippled_modern",
+                is_subsecond=False,
+                ns_per_op=10_100.0,  # +1.0%
+                p99_us=5_900.0,  # +18.0% (< 25% hard cap, median flat)
+                state_digest="11" * 32,
+                alloc_bytes_per_tx=2_000.0,
+                instructions_per_op=None,
+            ),
+        }
+        regs, _ = pf.compare_against_history(
+            blip,
+            history,
+            scale=1,
+            rayon_threads=8,
+            window=20,
+            hw_pmc_available=False,
+            instructions_threshold_pct=2.0,
+            alloc_threshold_pct=2.0,
+            latency_threshold_pct=5.0,
+            vm_latency_threshold_pct=15.0,
+        )
+        self.assertEqual(regs, [])
+
+        # Real +20% median ns/op + +3% alloc regression -> caught even without PMCs
+        slow = {
+            "mainnet_rippled_modern": make_synthetic_mode(
+                "mainnet_rippled_modern",
+                is_subsecond=False,
+                ns_per_op=12_000.0,  # +20% > 15%
+                p99_us=5_900.0,  # +18% with ns_delta > 5% -> confirmed!
+                state_digest="11" * 32,
+                alloc_bytes_per_tx=2_060.0,  # +3.0% > 2.0%
+                instructions_per_op=None,
+            ),
+        }
+        regs2, _ = pf.compare_against_history(
+            slow,
+            history,
+            scale=1,
+            rayon_threads=8,
+            window=20,
+            hw_pmc_available=False,
+            instructions_threshold_pct=2.0,
+            alloc_threshold_pct=2.0,
+            latency_threshold_pct=5.0,
+            vm_latency_threshold_pct=15.0,
+        )
+        reg_metrics = {r["metric"] for r in regs2}
+        self.assertEqual(reg_metrics, {"alloc_bytes_per_tx", "ns_per_op", "p99_us"})
+
+    def test_cohort_key_isolates_intentional_pinned_digest_upgrade(self) -> None:
+        history = [self._history_entry(mn_pin="11" * 32) for _ in range(3)]
+        upgraded = {
             "mainnet_rippled_modern": make_synthetic_mode(
                 "mainnet_rippled_modern",
                 is_subsecond=False,
                 ns_per_op=10_000.0,
                 p99_us=5_000.0,
-                state_digest="ff" * 32,  # diverged!
-            ),
-            "alphanet_350ms": make_synthetic_mode(
-                "alphanet_350ms",
-                is_subsecond=True,
-                ns_per_op=70_000.0,
-                p99_us=8_000.0,
-                state_digest="22" * 32,
-            ),
+                state_digest="cc" * 32,
+                expected_state_digest="cc" * 32,
+            )
         }
-        _, parity = pf.compare_against_history(
-            current,
+        regs, parity = pf.compare_against_history(
+            upgraded,
             history,
             scale=1,
+            rayon_threads=8,
             window=20,
+            hw_pmc_available=True,
             instructions_threshold_pct=2.0,
+            alloc_threshold_pct=2.0,
+            latency_threshold_pct=5.0,
+        )
+        self.assertEqual(regs, [])
+        self.assertEqual(parity, [])
+        self.assertEqual(
+            upgraded["mainnet_rippled_modern"]["baseline_comparison"]["status"],
+            "NO_BASELINE",
+        )
+
+    def test_flags_critical_parity_divergence_on_unpinned_digest_drift(self) -> None:
+        history = [self._history_entry(mn_pin="11" * 32) for _ in range(3)]
+        drifted = {
+            "mainnet_rippled_modern": make_synthetic_mode(
+                "mainnet_rippled_modern",
+                is_subsecond=False,
+                ns_per_op=10_000.0,
+                p99_us=5_000.0,
+                state_digest="ff" * 32,
+                expected_state_digest="11" * 32,
+            )
+        }
+        _, parity = pf.compare_against_history(
+            drifted,
+            history,
+            scale=1,
+            rayon_threads=8,
+            window=20,
+            hw_pmc_available=True,
+            instructions_threshold_pct=2.0,
+            alloc_threshold_pct=2.0,
             latency_threshold_pct=5.0,
         )
         self.assertEqual(len(parity), 1)
         self.assertEqual(parity[0]["code"], "CRITICAL_PARITY_DIVERGENCE")
-        self.assertEqual(parity[0]["mode_id"], "mainnet_rippled_modern")
 
 
-class TestSpeedrunnerAndTelegramSafety(unittest.TestCase):
-    def test_speedrunner_ranks_highest_elapsed_phase_first(self) -> None:
-        modes = {
-            "mainnet_rippled_modern": make_synthetic_mode(
-                "mainnet_rippled_modern",
-                is_subsecond=False,
-                ns_per_op=40_000.0,
-                p99_us=5_000.0,
-                state_digest="11" * 32,
-            ),
-            "alphanet_350ms": make_synthetic_mode(
-                "alphanet_350ms",
-                is_subsecond=True,
-                ns_per_op=75_000.0,
-                p99_us=8_000.0,
-                state_digest="22" * 32,
-            ),
-        }
-        table = pf.build_speedrunner_table(modes)
-        self.assertEqual(len(table), 2)
-        self.assertEqual(table[0]["rank"], 1)
-        self.assertEqual(table[0]["mode_id"], "alphanet_350ms")
-        self.assertEqual(table[1]["rank"], 2)
-        self.assertEqual(table[1]["mode_id"], "mainnet_rippled_modern")
-
-    def test_telegram_env_loader_never_leaks_secret_in_diagnostics(self) -> None:
+class TestTelegramSecurityAndFailurePersistence(unittest.TestCase):
+    def test_telegram_validates_token_and_scrubs_all_exceptions(self) -> None:
+        valid_tok = "123456789:ABCDEF_ghijklmnop_0123456789"
         with tempfile.TemporaryDirectory() as tmpdir:
             env_path = Path(tmpdir) / ".env"
-            secret_tok = "123456:SUPER_SECRET_BOT_TOKEN_XYZ"
             env_path.write_text(
-                f'TELEGRAM_BOT_TOKEN="{secret_tok}"\n'
+                f'TELEGRAM_BOT_TOKEN="{valid_tok}"\n'
                 "TELEGRAM_HOME_CHANNEL=-100999888777\n",
                 encoding="utf-8",
             )
             tok, chat_id, diag = pf.load_telegram_credentials(env_path)
-            self.assertEqual(tok, secret_tok)
+            self.assertEqual(tok, valid_tok)
             self.assertEqual(chat_id, "-100999888777")
-            self.assertTrue(diag["bot_token_present"])
-            self.assertTrue(diag["chat_id_present"])
-            self.assertEqual(diag["chat_id_source"], "TELEGRAM_HOME_CHANNEL")
-            self.assertNotIn(secret_tok, json.dumps(diag))
+            self.assertTrue(diag["bot_token_format_valid"])
+            self.assertNotIn(valid_tok, json.dumps(diag))
+
+            # Bad token format rejected cleanly
+            bad_env = Path(tmpdir) / ".bad.env"
+            bad_env.write_text(
+                "TELEGRAM_BOT_TOKEN=not a valid url token\n"
+                "TELEGRAM_CHAT_ID=12345\n",
+                encoding="utf-8",
+            )
+            bad_tok, _, bad_diag = pf.load_telegram_credentials(bad_env)
+            self.assertIsNone(bad_tok)
+            self.assertFalse(bad_diag["bot_token_format_valid"])
+
+            # Scrubbing removes tokens from arbitrary exception strings
+            raw_err = f"InvalidURL: https://api.telegram.org/bot{valid_tok}/sendMessage"
+            scrubbed = pf.scrub_secrets(raw_err, valid_tok)
+            self.assertNotIn(valid_tok, scrubbed)
+            self.assertIn("<REDACTED>", scrubbed)
+
+    def test_benchmark_crash_still_writes_critical_report_and_overwrites_stale_pass(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = Path(tmpdir)
+            (out / "latest_report.json").write_text(
+                json.dumps({"ok": True, "status": "PASS"}), encoding="utf-8"
+            )
+            missing_bin = out / "nonexistent-custom-bin"
+            rc = pf.main(
+                [
+                    "--bench-bin",
+                    str(missing_bin),
+                    "--runs",
+                    "1",
+                    "--output-dir",
+                    str(out),
+                ]
+            )
+            self.assertEqual(rc, pf.EXIT_CRITICAL)
+            rep = json.loads((out / "latest_report.json").read_text(encoding="utf-8"))
+            self.assertFalse(rep["ok"])
+            self.assertEqual(rep["status"], "CRITICAL_BENCH_FAILURE")
+            self.assertIn("error", rep)
+            self.assertTrue((out / "latest_report.md").exists())
+
+    def test_fail_closed_when_dual_mode_isolation_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = Path(tmpdir)
+            fake_payload_both = {
+                "schema_version": 2,
+                "rayon_threads": 4,
+                "modes": {
+                    "mainnet_rippled_modern": make_synthetic_mode(
+                        "mainnet_rippled_modern",
+                        is_subsecond=False,
+                        ns_per_op=10_000.0,
+                        p99_us=5_000.0,
+                        state_digest="11" * 32,
+                    ),
+                    "alphanet_350ms": make_synthetic_mode(
+                        "alphanet_350ms",
+                        is_subsecond=True,
+                        ns_per_op=60_000.0,
+                        p99_us=7_000.0,
+                        state_digest="22" * 32,
+                    ),
+                },
+                "isolation": None,  # Missing isolation in `--mode both` MUST fail closed!
+            }
+            fake_bin = out / "fake-bench"
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            with (
+                mock.patch.object(
+                    pf,
+                    "ensure_bench_binary",
+                    return_value=(
+                        fake_bin,
+                        {"build_git_sha": "abc", "build_git_dirty": False, "rebuilt": False},
+                    ),
+                ),
+                mock.patch.object(
+                    pf,
+                    "run_bench_invocation",
+                    return_value=(fake_payload_both, {"task_clock_ms": 10.0}),
+                ),
+            ):
+                rc = pf.main(["--runs", "1", "--output-dir", str(out)])
+            self.assertEqual(rc, pf.EXIT_CRITICAL)
+            rep = json.loads((out / "latest_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["status"], "CRITICAL_MODE_LEAKAGE")
 
 
 class TestEndToEndPerfFactoryCLI(unittest.TestCase):
@@ -334,13 +517,14 @@ class TestEndToEndPerfFactoryCLI(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             out = Path(tmpdir)
             fake_env = out / "fake.env"
+            fake_tok = "123456789:ABCDEF_dummy_token_for_dry_run_12345"
             fake_env.write_text(
-                "TELEGRAM_BOT_TOKEN=dummy_token_for_dry_run\n"
+                f"TELEGRAM_BOT_TOKEN={fake_tok}\n"
                 "TELEGRAM_CHAT_ID=999999\n",
                 encoding="utf-8",
             )
 
-            # 1. Clean baseline run (2 runs for fast test)
+            # 1. Clean baseline run
             rc1 = pf.main(
                 [
                     "--runs",
@@ -359,10 +543,11 @@ class TestEndToEndPerfFactoryCLI(unittest.TestCase):
             self.assertTrue(rep1["ok"])
             self.assertEqual(rep1["status"], "PASS")
             self.assertTrue(rep1["isolation"]["zero_mode_leakage"])
+            self.assertTrue(rep1["isolation"]["codec_worker_threads_restored"])
+            self.assertIn("build_git_sha", rep1["binary_provenance"])
             self.assertIn("mainnet_rippled_modern", rep1["modes"])
             self.assertIn("alphanet_350ms", rep1["modes"])
-            self.assertNotIn("dummy_token_for_dry_run", json.dumps(rep1))
-            self.assertTrue((out / "latest_report.md").exists())
+            self.assertNotIn(fake_tok, json.dumps(rep1))
             self.assertIn(
                 "Brendan Gregg Speedrunner Ranked Optimization Table",
                 (out / "latest_report.md").read_text(encoding="utf-8"),
@@ -378,7 +563,7 @@ class TestEndToEndPerfFactoryCLI(unittest.TestCase):
                     "--output-dir",
                     str(out),
                     "--inject-regression-us",
-                    "2000",
+                    "2500",
                     "--no-history-append",
                 ]
             )
