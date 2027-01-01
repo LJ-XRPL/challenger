@@ -17,6 +17,60 @@ use crate::types::{
 };
 use crate::value::{STArray, STObject, STValue, MAX_DEPTH};
 
+/// Maps a Delegate `PermissionValue` to the name rippled renders it as. A transaction-level
+/// permission is `(TransactionType as u32) + 1` and renders as that transaction type's name; the
+/// granular permissions (rippled `Permissions.h`) render as their own names. Anything outside these
+/// ranges renders as the raw integer (returns `None`).
+fn permission_value_name(v: u32) -> Option<&'static str> {
+    match v {
+        65537 => Some("TrustlineAuthorize"),
+        65538 => Some("TrustlineFreeze"),
+        65539 => Some("TrustlineUnfreeze"),
+        65540 => Some("AccountDomainSet"),
+        65541 => Some("AccountEmailHashSet"),
+        65542 => Some("AccountMessageKeySet"),
+        65543 => Some("AccountTransferRateSet"),
+        65544 => Some("AccountTickSizeSet"),
+        65545 => Some("PaymentMint"),
+        65546 => Some("PaymentBurn"),
+        65547 => Some("MPTokenIssuanceLock"),
+        65548 => Some("MPTokenIssuanceUnlock"),
+        // transaction-level permission: value - 1 is the transaction type code.
+        1..=0x1_0000 => u16::try_from(v - 1)
+            .ok()
+            .and_then(TransactionType::from_u16)
+            .map(TransactionType::name),
+        _ => None,
+    }
+}
+
+/// Inverse of `permission_value_name`: maps a permission name back to its numeric value, so
+/// the name that `stvalue_to_json` emits parses back, and a client may supply the name on
+/// input as xrpld accepts. Granular names first, then transaction-level names (value = type
+/// code + 1). Returns `None` for an unknown name (numeric input is handled by the caller).
+fn permission_value_from_name(name: &str) -> Option<u32> {
+    let granular = match name {
+        "TrustlineAuthorize" => 65537,
+        "TrustlineFreeze" => 65538,
+        "TrustlineUnfreeze" => 65539,
+        "AccountDomainSet" => 65540,
+        "AccountEmailHashSet" => 65541,
+        "AccountMessageKeySet" => 65542,
+        "AccountTransferRateSet" => 65543,
+        "AccountTickSizeSet" => 65544,
+        "PaymentMint" => 65545,
+        "PaymentBurn" => 65546,
+        "MPTokenIssuanceLock" => 65547,
+        "MPTokenIssuanceUnlock" => 65548,
+        _ => 0,
+    };
+    if granular != 0 {
+        return Some(granular);
+    }
+    // Transaction-level: the name is a transaction type; its value is the type code + 1.
+    TransactionType::from_name(name).map(|t| u32::from(t.as_u16()) + 1)
+}
+
 /// Converts an `STObject` into its canonical `rippled` `serde_json::Value` object.
 pub fn stobject_to_json(obj: &STObject) -> Result<Value, CodecError> {
     stobject_to_json_inner(obj, 0)
@@ -83,7 +137,14 @@ fn stvalue_to_json(field: &SField, val: &STValue, depth: usize) -> Result<Value,
             }
             Ok(Value::Number((*v).into()))
         }
-        STValue::UInt32(v) => Ok(Value::Number((*v).into())),
+        STValue::UInt32(v) => {
+            if *field == sf::PERMISSION_VALUE {
+                if let Some(name) = permission_value_name(*v) {
+                    return Ok(Value::String(name.to_string()));
+                }
+            }
+            Ok(Value::Number((*v).into()))
+        }
         STValue::UInt64(v) => {
             if field.base10_json {
                 Ok(Value::String(v.to_string()))
@@ -204,6 +265,14 @@ fn stvalue_from_json(field: &SField, val: &Value, depth: usize) -> Result<STValu
             Ok(STValue::UInt16(v))
         }
         STType::UInt32 => {
+            if *field == sf::PERMISSION_VALUE {
+                if let Some(s) = val.as_str() {
+                    let v = permission_value_from_name(s).ok_or_else(|| {
+                        CodecError::InvalidJson(format!("unknown permission name '{s}'"))
+                    })?;
+                    return Ok(STValue::UInt32(v));
+                }
+            }
             let n = json_to_u64(val)?;
             let v =
                 u32::try_from(n).map_err(|_| CodecError::InvalidJson("UInt32 overflow".into()))?;
@@ -620,5 +689,56 @@ mod tests {
             obj = outer;
         }
         assert_eq!(stobject_to_json(&obj), Err(CodecError::MaxDepthExceeded));
+    }
+
+    // rippled renders a Delegate PermissionValue by name (Permissions.h / permissions.macro):
+    // the granular permissions 65537..=65548 by their own names, transaction-level permissions
+    // (value = transaction type code + 1) by the transaction type name, and anything outside
+    // those ranges as the raw integer. Fails on a tree that renders the raw integer for all.
+    #[test]
+    fn permission_value_renders_by_name() {
+        let render = |v: u32| {
+            let mut obj = STObject::new();
+            obj.set_u32(sf::PERMISSION_VALUE, v).unwrap();
+            stobject_to_json(&obj).unwrap()["PermissionValue"].clone()
+        };
+        // Granular (first and last of the 12 in rippled Permissions.h).
+        assert_eq!(render(65537), json!("TrustlineAuthorize"));
+        assert_eq!(render(65548), json!("MPTokenIssuanceUnlock"));
+        // Transaction-level: value = tx type code + 1 (ttPAYMENT=0, ttACCOUNT_SET=3, ttTRUST_SET=20).
+        assert_eq!(render(1), json!("Payment"));
+        assert_eq!(render(4), json!("AccountSet"));
+        assert_eq!(render(21), json!("TrustSet"));
+        // Outside both ranges: rendered as the raw integer (rippled getPermissionName returns none).
+        assert_eq!(render(0), json!(0));
+        assert_eq!(render(70000), json!(70000));
+    }
+
+    // Our own JSON output for sfPermissionValue must parse back to the same value, so a
+    // Delegate / DelegateSet that survived JSON and back before still does, and so a client
+    // may supply the name on input as xrpld accepts. Covers a granular and a transaction-level
+    // value. Fails if the parser does not accept the name we now emit.
+    #[test]
+    fn permission_value_name_round_trips_through_json() {
+        for v in [65537u32, 65548, 1, 4, 21] {
+            let mut obj = STObject::new();
+            obj.set_u32(sf::PERMISSION_VALUE, v).unwrap();
+            let j = stobject_to_json(&obj).unwrap();
+            let back = stobject_from_json(&j)
+                .unwrap_or_else(|e| panic!("emitted {j:?} did not parse back: {e:?}"));
+            assert_eq!(
+                back.get_u32(&sf::PERMISSION_VALUE),
+                Some(v),
+                "round-trip for {v}"
+            );
+        }
+        // A numeric PermissionValue must still parse (backward compatible).
+        let j = json!({ "PermissionValue": 65537 });
+        assert_eq!(
+            stobject_from_json(&j)
+                .unwrap()
+                .get_u32(&sf::PERMISSION_VALUE),
+            Some(65537)
+        );
     }
 }
