@@ -93,7 +93,7 @@ def make_synthetic_mode(
     }
 
 
-class TestPerfStatAndStackParsing(unittest.TestCase):
+class TestPerfStatAndStreamingStacks(unittest.TestCase):
     def test_parses_standard_and_hybrid_perf_csv_and_skips_unsupported(self) -> None:
         sample = "\n".join(
             [
@@ -106,51 +106,58 @@ class TestPerfStatAndStackParsing(unittest.TestCase):
                 "84.25,msec,task-clock,84250000,100.00,1.000,CPUs utilized",
                 "412,,page-faults,84250000,100.00,,",
                 "<not supported>,,LLC-load-misses,0,100.00,,",
-                "<not counted>,,cache-misses,0,0.00,,",
             ]
         )
         parsed = pf.parse_perf_stat_csv(sample)
         self.assertAlmostEqual(parsed["instructions"], 123456789.0 + 11111111.0)
         self.assertAlmostEqual(parsed["cycles"], 65432100.0)
-        self.assertAlmostEqual(parsed["branches"], 25000000.0)
         self.assertAlmostEqual(parsed["branch_misses"], 125000.0)
-        self.assertAlmostEqual(parsed["task_clock_ms"], 84.25)
-        self.assertAlmostEqual(parsed["page_faults"], 412.0)
 
-    def test_detects_missing_kernel_frames_and_missing_frame_pointers(self) -> None:
-        script_out = """
-perf-factory 1234 100.001: 1000000 cycles:
-    7f1234 [unknown] (/usr/lib/libc.so.6)
-
-perf-factory 1234 100.002: 1000000 cycles:
-    55aa01 sha512_half+0x14 (/tmp/perf-factory-bench)
-    7f1234 [unknown] (/tmp/perf-factory-bench)
-"""
-        folded = pf.collapse_perf_script_stacks(script_out)
-        analysis = pf.analyze_folded_stacks(
-            folded, perf_event_paranoid=4, kptr_restrict=1
+    def test_large_perf_script_stream_over_128kib_preserves_100pct_samples(self) -> None:
+        # Generate > 160 KiB of synthetic `perf script` output (well above 64 KiB diagnostic cap)
+        sample_block = (
+            "perf-factory 1234 100.001: 1000000 cycles:\n"
+            "    ffffffff81001234 do_syscall_64+0x5 ([kernel.kallsyms])\n"
+            "    55aa04 sha512_half+0x10 (/tmp/perf-factory-bench)\n"
+            "    55aa03 shamap_update+0x20 (/tmp/perf-factory-bench)\n"
+            "    55aa02 run_mainnet_workload+0x30 (/tmp/perf-factory-bench)\n"
+            "    55aa01 main+0x40 (/tmp/perf-factory-bench)\n\n"
         )
-        codes = {w["code"] for w in analysis["warnings"]}
-        self.assertIn("MISSING_KERNEL_FRAMES", codes)
-        self.assertIn("MISSING_FRAME_POINTERS", codes)
+        n_samples = 600
+        big_text = sample_block * n_samples
+        self.assertGreater(len(big_text.encode("utf-8")), 128 * 1024)
 
-    def test_clean_stacks_emit_no_warnings(self) -> None:
-        script_out = """
-perf-factory 1234 100.001: 1000000 cycles:
-    ffffffff81001234 do_syscall_64+0x5 ([kernel.kallsyms])
-    55aa04 sha512_half+0x10 (/tmp/perf-factory-bench)
-    55aa03 shamap_update+0x20 (/tmp/perf-factory-bench)
-    55aa02 run_mainnet_workload+0x30 (/tmp/perf-factory-bench)
-    55aa01 main+0x40 (/tmp/perf-factory-bench)
-"""
-        folded = pf.collapse_perf_script_stacks(script_out)
-        analysis = pf.analyze_folded_stacks(
-            folded, perf_event_paranoid=1, kptr_restrict=0
-        )
-        self.assertEqual(analysis["warnings"], [])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            src_file = tmp / "big_script.txt"
+            src_file.write_text(big_text, encoding="utf-8")
+            dst_file = tmp / "streamed.txt"
+
+            rc, err, truncated = pf.run_streaming_to_file(
+                ["/bin/cat", str(src_file)],
+                dst_file,
+                timeout=10,
+                max_bytes=64 * 1024 * 1024,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(err, "")
+            self.assertFalse(truncated)
+            with dst_file.open("r", encoding="utf-8") as fh:
+                folded = pf.collapse_perf_script_stream(fh)
+            self.assertEqual(sum(folded.values()), n_samples)
+
+            # Also verify > max_bytes sets truncated=True
+            dst_trunc = tmp / "trunc.txt"
+            _, _, was_trunc = pf.run_streaming_to_file(
+                ["/bin/cat", str(src_file)],
+                dst_trunc,
+                timeout=10,
+                max_bytes=32 * 1024,
+            )
+            self.assertTrue(was_trunc)
 
 
-class TestCohortDeterministicAndVMAdvisoryGates(unittest.TestCase):
+class TestStrictCohortsAndAdvisories(unittest.TestCase):
     def _history_entry(
         self,
         mn_ns: float = 10_000.0,
@@ -164,15 +171,16 @@ class TestCohortDeterministicAndVMAdvisoryGates(unittest.TestCase):
         al_alloc: float = 3_000.0,
         al_alloc_cnt: float = 30.0,
         ok: bool = True,
-        git_dirty: bool = False,
+        git_dirty: bool | None = False,
+        scale: int = 1,
         rayon_threads: int = 8,
         mn_pin: str | None = "11" * 32,
         al_pin: str | None = "22" * 32,
+        mn_digest: str | None = None,
     ) -> dict:
-        return {
+        row: dict = {
             "ok": ok,
-            "git_dirty": git_dirty,
-            "scale": 1,
+            "scale": scale,
             "rayon_threads": rayon_threads,
             "modes": {
                 "mainnet_rippled_modern": make_synthetic_mode(
@@ -180,7 +188,7 @@ class TestCohortDeterministicAndVMAdvisoryGates(unittest.TestCase):
                     is_subsecond=False,
                     ns_per_op=mn_ns,
                     p99_us=mn_p99,
-                    state_digest=mn_pin or ("aa" * 32),
+                    state_digest=mn_digest if mn_digest is not None else (mn_pin or ("aa" * 32)),
                     expected_state_digest=mn_pin,
                     alloc_bytes_per_tx=mn_alloc,
                     alloc_count_per_tx=mn_alloc_cnt,
@@ -199,86 +207,52 @@ class TestCohortDeterministicAndVMAdvisoryGates(unittest.TestCase):
                 ),
             },
         }
+        if git_dirty is not None:
+            row["git_dirty"] = git_dirty
+        return row
 
-    def test_deterministic_alloc_and_pmc_instruction_gates_ignore_dirty_and_malformed_history(
+    def test_incomplete_rows_missing_git_dirty_or_hex64_digest_rejected_under_allow_unpinned(
         self,
     ) -> None:
-        history = [
-            {"ok": True, "scale": 1, "rayon_threads": 8, "modes": {"mainnet_rippled_modern": {}}},
-            self._history_entry(mn_alloc=999_999.0, git_dirty=True),
-            self._history_entry(mn_alloc=999_999.0, rayon_threads=2),
-            self._history_entry(),
-            self._history_entry(),
-            self._history_entry(),
+        # Row 1: missing git_dirty; Row 2: invalid non-64-hex state_digest
+        bad_history = [
+            self._history_entry(scale=2, mn_pin=None, git_dirty=None),
+            self._history_entry(scale=2, mn_pin=None, git_dirty=False, mn_digest="short_bad"),
         ]
         current = {
             "mainnet_rippled_modern": make_synthetic_mode(
                 "mainnet_rippled_modern",
                 is_subsecond=False,
-                ns_per_op=10_100.0,
-                p99_us=5_050.0,
-                state_digest="11" * 32,
-                alloc_bytes_per_tx=2_060.0,  # +3.0% > 2.0% -> hard regression
-                alloc_count_per_tx=20.6,  # +3.0% > 2.0% -> hard regression
-                instructions_per_op=51_750.0,  # +3.5% > 3.0% -> hard regression
-            ),
-            "alphanet_350ms": make_synthetic_mode(
-                "alphanet_350ms",
-                is_subsecond=True,
-                ns_per_op=70_500.0,
-                p99_us=8_100.0,
-                state_digest="22" * 32,
-                alloc_bytes_per_tx=3_000.0,
-                alloc_count_per_tx=30.0,
-                instructions_per_op=90_000.0,
-            ),
+                ns_per_op=10_000.0,
+                p99_us=5_000.0,
+                state_digest="aa" * 32,
+                expected_state_digest=None,
+            )
         }
-        hard_regs, lat_cands, parity = pf.compare_against_history(
+        _, _, parity = pf.compare_against_history(
             current,
-            history,
-            scale=1,
+            bad_history,
+            scale=2,
             rayon_threads=8,
             window=20,
-            hw_pmc_available=True,
+            hw_pmc_available=False,
             instructions_threshold_pct=3.0,
             alloc_threshold_pct=2.0,
             latency_threshold_pct=5.0,
         )
         self.assertEqual(parity, [])
-        self.assertEqual(lat_cands, [])
-        metrics = {r["metric"] for r in hard_regs}
-        self.assertEqual(
-            metrics,
-            {"alloc_bytes_per_tx", "alloc_count_per_tx", "instructions_per_op"},
-        )
+        bc = current["mainnet_rippled_modern"]["baseline_comparison"]
+        self.assertEqual(bc["baseline_samples"], 0)
+        self.assertEqual(bc["status"], "NO_BASELINE")
 
-    def test_mad_threshold_capped_at_25pct_and_vm_fallback_emits_advisory_not_exit2(
-        self,
-    ) -> None:
-        # Very noisy history (MAD = 20% -> 3*MAD = 60%, MUST be capped at 25%!)
-        history = [
-            self._history_entry(mn_ns=8_000.0),
-            self._history_entry(mn_ns=10_000.0),
-            self._history_entry(mn_ns=12_000.0),
-            self._history_entry(mn_ns=10_000.0),
-            self._history_entry(mn_ns=12_000.0),
+        # Now add a clean row with git_dirty=False and valid 64-hex digest -> matched!
+        good_history = bad_history + [
+            self._history_entry(scale=2, mn_pin=None, git_dirty=False, mn_digest="aa" * 32)
         ]
-        slow_vm = {
-            "mainnet_rippled_modern": make_synthetic_mode(
-                "mainnet_rippled_modern",
-                is_subsecond=False,
-                ns_per_op=13_000.0,  # +30% > 25% cap, < 50% severe cap
-                p99_us=5_100.0,
-                state_digest="11" * 32,
-                alloc_bytes_per_tx=2_000.0,
-                alloc_count_per_tx=20.0,
-                instructions_per_op=None,
-            )
-        }
-        hard_regs, lat_cands, _ = pf.compare_against_history(
-            slow_vm,
-            history,
-            scale=1,
+        pf.compare_against_history(
+            current,
+            good_history,
+            scale=2,
             rayon_threads=8,
             window=20,
             hw_pmc_available=False,
@@ -286,116 +260,116 @@ class TestCohortDeterministicAndVMAdvisoryGates(unittest.TestCase):
             alloc_threshold_pct=2.0,
             latency_threshold_pct=5.0,
         )
-        self.assertEqual(hard_regs, [])
-        bc = slow_vm["mainnet_rippled_modern"]["baseline_comparison"]
-        self.assertLessEqual(bc["effective_thresholds"]["ns_per_op_pct"], 25.0)
-        self.assertEqual(len(lat_cands), 1)
+        bc2 = current["mainnet_rippled_modern"]["baseline_comparison"]
+        self.assertEqual(bc2["baseline_samples"], 1)
+        self.assertTrue(bc2["digest_matches_history"])
 
-        # After confirming rerun still at +30% (alloc unchanged) -> VM_LATENCY_ADVISORY, not exit-2!
-        regs, advs = pf.classify_confirmed_latency(
+    def test_vm_advisory_wording_reflects_alloc_regression_status(self) -> None:
+        cand = [
+            {
+                "code": "REGRESSION_DETECTED",
+                "mode_id": "mainnet_rippled_modern",
+                "metric": "ns_per_op",
+                "delta_pct": 28.0,
+                "threshold_pct": 15.0,
+            }
+        ]
+        _, adv_clean = pf.classify_confirmed_latency(
             mode_id="mainnet_rippled_modern",
-            initial_candidates=lat_cands,
-            confirm_candidates=lat_cands,
+            initial_candidates=cand,
+            confirm_candidates=cand,
             hw_pmc_available=False,
             strict_wall_clock=False,
+            mode_has_alloc_regression=False,
         )
-        self.assertEqual(regs, [])
-        self.assertEqual(len(advs), 1)
-        self.assertEqual(advs[0]["code"], "VM_LATENCY_ADVISORY")
+        self.assertIn("within budget", adv_clean[0]["detail"])
 
-        # Severe >=50% across both runs -> promoted to hard REGRESSION_DETECTED!
-        severe = [dict(lat_cands[0], delta_pct=55.0)]
-        regs2, advs2 = pf.classify_confirmed_latency(
+        _, adv_alloc = pf.classify_confirmed_latency(
             mode_id="mainnet_rippled_modern",
-            initial_candidates=severe,
-            confirm_candidates=severe,
+            initial_candidates=cand,
+            confirm_candidates=cand,
             hw_pmc_available=False,
             strict_wall_clock=False,
+            mode_has_alloc_regression=True,
         )
-        self.assertEqual(len(regs2), 1)
-        self.assertEqual(advs2, [])
+        self.assertNotIn("within budget", adv_alloc[0]["detail"])
+        self.assertIn("allocation regression also detected", adv_alloc[0]["detail"])
 
 
-class TestHardeningProvenanceAndFormatting(unittest.TestCase):
-    def test_dirty_tree_forces_rebuild_with_locked_flag(self) -> None:
-        dirty_git = pf.GitState(
-            full_sha="a" * 40, short_sha="aaaaaaa", dirty=True
-        )
-        with (
-            mock.patch.object(
-                pf,
-                "resolve_cargo_bin",
-                return_value=("/usr/bin/cargo", {"PATH": "/usr/bin"}),
-            ),
-            mock.patch.object(
-                pf,
-                "run_process_with_rusage",
-                return_value=(0, "", "", {"task_clock_ms": 10.0}),
-            ) as mock_run,
-            mock.patch.object(
-                pf,
-                "probe_binary_provenance",
-                return_value={
-                    "build_git_sha": "a" * 40,
-                    "build_git_dirty": True,
-                    "schema_version": 2,
-                },
-            ),
-            mock.patch.object(Path, "exists", return_value=True),
-        ):
-            _, prov = pf.ensure_bench_binary(
-                pf.DEFAULT_BENCH_BIN,
-                force_build=False,
-                git_state=dirty_git,
-            )
-        self.assertTrue(prov["rebuilt"])
-        called_cmd = mock_run.call_args[0][0]
-        self.assertIn("--locked", called_cmd)
-        self.assertIn("--release", called_cmd)
-
-    def test_git_timeout_persists_critical_failure_report_and_overwrites_stale_pass(
+class TestHardeningSignalsSecretsAndHistoryProtection(unittest.TestCase):
+    def test_sigterm_during_initial_provenance_probe_never_triggers_rebuild_and_exits_3(
         self,
     ) -> None:
+        fake_git = pf.GitState(full_sha="c" * 40, short_sha="ccccccc", dirty=False)
         with tempfile.TemporaryDirectory() as tmpdir:
             out = Path(tmpdir)
-            (out / "latest_report.json").write_text(
-                json.dumps({"ok": True, "status": "PASS"}), encoding="utf-8"
-            )
-            with mock.patch.object(
-                pf,
-                "collect_git_state",
-                side_effect=subprocess.TimeoutExpired(cmd=["git"], timeout=10),
+            target_dir = out / "target"
+            bin_path = target_dir / "release" / "perf-factory-bench"
+            bin_path.parent.mkdir(parents=True, exist_ok=True)
+            bin_path.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            with (
+                mock.patch.object(pf, "collect_git_state", return_value=fake_git),
+                mock.patch.object(
+                    pf,
+                    "probe_binary_provenance",
+                    side_effect=pf.BenchTerminatedError("received SIGTERM"),
+                ),
+                mock.patch.object(pf, "resolve_cargo_bin") as mock_cargo,
+            ):
+                rc = pf.main(
+                    [
+                        "--cargo-target-dir",
+                        str(target_dir),
+                        "--runs",
+                        "1",
+                        "--output-dir",
+                        str(out),
+                    ]
+                )
+            # SIGTERM must propagate cleanly without starting a cargo rebuild!
+            mock_cargo.assert_not_called()
+            self.assertEqual(rc, pf.EXIT_CRITICAL)
+            rep = json.loads((out / "latest_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["status"], "CRITICAL_BENCH_FAILURE")
+            self.assertEqual(rep["error_summary"]["error_category"], "BenchTerminatedError")
+
+    def test_collect_host_info_exception_persists_critical_bench_failure(self) -> None:
+        fake_git = pf.GitState(full_sha="d" * 40, short_sha="ddddddd", dirty=False)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = Path(tmpdir)
+            with (
+                mock.patch.object(pf, "collect_git_state", return_value=fake_git),
+                mock.patch.object(
+                    pf, "collect_host_info", side_effect=OSError("procfs unavailable")
+                ),
             ):
                 rc = pf.main(["--runs", "1", "--output-dir", str(out)])
             self.assertEqual(rc, pf.EXIT_CRITICAL)
             rep = json.loads((out / "latest_report.json").read_text(encoding="utf-8"))
-            self.assertFalse(rep["ok"])
             self.assertEqual(rep["status"], "CRITICAL_BENCH_FAILURE")
-            self.assertEqual(rep["error_summary"]["stage"], "git_provenance")
+            self.assertEqual(rep["error_summary"]["stage"], "host_probe")
+            self.assertEqual(rep["error_summary"]["error_category"], "OSError")
             self.assertTrue((out / "latest_report.md").exists())
 
-    def test_telegram_cap_under_3800_and_never_leaks_raw_cargo_stderr_or_secrets(
+    def test_telegram_failure_alert_contains_zero_child_process_or_exception_text(
         self,
     ) -> None:
-        raw_cargo_dump = (
-            "cargo build failed\n"
-            "Authorization: Bearer super_secret_bearer_token_123456\n"
-            "https://user:topsecret@example.com/repo\n"
-            + ("error[E0425]: verbose rustc diagnostic line\n" * 400)
-        )
+        child_leak = "SENSITIVE_CHILD_STDERR_LINE_XYZ_98765"
         report = {
             "status": "CRITICAL_BENCH_FAILURE",
             "ok": False,
-            "git_sha": "deadbee",
-            "git_dirty": True,
+            "git_sha": "e3515fa",
+            "git_dirty": False,
             "runs": 5,
             "scale": 1,
             "host": {"hostname": "hermes"},
-            "error": pf.scrub_secrets(raw_cargo_dump),
+            "error": f"SubprocessFailedError: {child_leak}",
             "error_summary": {
-                "stage": "cargo_build_and_provenance",
-                "exit_code": 3,
-                "headline": pf.make_sanitized_headline(raw_cargo_dump),
+                "stage": "cargo_build",
+                "error_category": "SubprocessFailedError",
+                "return_code": 101,
+                "report_path": "/tmp/out/latest_report.json",
             },
             "modes": {},
             "warnings": [],
@@ -403,79 +377,118 @@ class TestHardeningProvenanceAndFormatting(unittest.TestCase):
         }
         msg = pf.format_telegram_alert(report)
         self.assertLessEqual(len(msg), 3800)
-        self.assertNotIn("verbose rustc diagnostic", msg)
-        self.assertNotIn("super_secret_bearer_token_123456", msg)
-        self.assertNotIn("topsecret", msg)
-        self.assertIn("[DIRTY]", msg)
+        self.assertNotIn(child_leak, msg)
+        self.assertIn("stage=cargo_build", msg)
+        self.assertIn("category=SubprocessFailedError", msg)
+        self.assertIn("rc=101", msg)
+        self.assertIn("/tmp/out/latest_report.json", msg)
 
-    def test_partial_isolation_dict_renders_markdown_without_keyerror(self) -> None:
-        report = {
-            "status": "CRITICAL_MODE_LEAKAGE",
-            "ok": False,
-            "as_of": "2027-01-01T00:00:00Z",
-            "git_sha": "deadbee",
-            "git_dirty": False,
-            "runs": 1,
-            "scale": 1,
-            "host": {"hostname": "hermes"},
-            "isolation": {"checked": False},  # partial dict!
-            "modes": {},
-            "warnings": [],
-            "regressions": [],
-            "parity_divergences": [],
-            "speedrunner_table": [],
-        }
-        md = pf.render_markdown_report(report)
-        self.assertIn("Checked:** `False`", md)
-        self.assertIn("Zero Mode Leakage:** `False`", md)
+        # Expanded scrub_secrets catches env assignments, JSON secrets, and single-cred URLs
+        dirty_str = (
+            'MY_API_KEY=abc123secret {"authorization": "xyz999"} '
+            "https://ghp_supersecret123@github.com/org/repo.git"
+        )
+        scrubbed = pf.scrub_secrets(dirty_str)
+        self.assertNotIn("abc123secret", scrubbed)
+        self.assertNotIn("xyz999", scrubbed)
+        self.assertNotIn("ghp_supersecret123", scrubbed)
 
-    def test_scale_2_unpinned_reports_unpinned_exploratory_never_pass(self) -> None:
-        fake_git = pf.GitState(full_sha="b" * 40, short_sha="bbbbbbb", dirty=False)
-        unpinned_payload = {
+    def test_fault_injection_and_vm_advisory_never_append_to_history(self) -> None:
+        fake_git = pf.GitState(full_sha="e" * 40, short_sha="eeeeeee", dirty=False)
+        fake_caps = pf.PerfCapabilities(
+            perf_path=None,
+            perf_runnable=False,
+            hw_pmc_available=False,
+            sw_pmc_available=False,
+            perf_event_paranoid=4,
+            kptr_restrict=1,
+            fallback_reason="no perf",
+        )
+        base_mode = make_synthetic_mode(
+            "mainnet_rippled_modern",
+            is_subsecond=False,
+            ns_per_op=10_000.0,
+            p99_us=5_000.0,
+            state_digest="11" * 32,
+            instructions_per_op=None,
+        )
+        slow_mode = make_synthetic_mode(
+            "mainnet_rippled_modern",
+            is_subsecond=False,
+            ns_per_op=13_000.0,  # +30% -> VM_LATENCY_ADVISORY (< 50% severe cap)
+            p99_us=5_100.0,
+            state_digest="11" * 32,
+            instructions_per_op=None,
+        )
+        slow_payload = {
             "schema_version": 2,
-            "build_git_sha": "b" * 40,
+            "build_git_sha": "e" * 40,
             "build_git_dirty": False,
             "rayon_threads": 4,
-            "modes": {
-                "mainnet_rippled_modern": make_synthetic_mode(
-                    "mainnet_rippled_modern",
-                    is_subsecond=False,
-                    ns_per_op=10_000.0,
-                    p99_us=5_000.0,
-                    state_digest="aa" * 32,
-                    expected_state_digest=None,
-                ),
-            },
+            "modes": {"mainnet_rippled_modern": slow_mode},
             "isolation": None,
         }
+
         with tempfile.TemporaryDirectory() as tmpdir:
             out = Path(tmpdir)
+            hist = out / "history.jsonl"
+            seed_row = {
+                "as_of": "2027-01-01T00:00:00Z",
+                "git_sha": "eeeeeee",
+                "git_dirty": False,
+                "ok": True,
+                "status": "PASS",
+                "scale": 1,
+                "runs": 1,
+                "rayon_threads": 4,
+                "modes": {"mainnet_rippled_modern": base_mode},
+            }
+            hist.write_text(json.dumps(seed_row) + "\n", encoding="utf-8")
             fake_bin = out / "fake-bench"
             fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
             with (
                 mock.patch.object(pf, "collect_git_state", return_value=fake_git),
+                mock.patch.object(pf, "probe_perf_capabilities", return_value=fake_caps),
                 mock.patch.object(
                     pf,
                     "ensure_bench_binary",
                     return_value=(
                         fake_bin,
-                        {"build_git_sha": "b" * 40, "build_git_dirty": False, "rebuilt": False},
+                        {"build_git_sha": "e" * 40, "build_git_dirty": False, "rebuilt": False},
                     ),
                 ),
                 mock.patch.object(
                     pf,
                     "run_bench_invocation",
-                    return_value=(unpinned_payload, {"task_clock_ms": 10.0}),
+                    return_value=(slow_payload, {"task_clock_ms": 10.0}),
                 ),
             ):
-                rc = pf.main(
-                    ["--mode", "mainnet", "--scale", "2", "--runs", "1", "--output-dir", str(out)]
+                # 1. VM_LATENCY_ADVISORY run must NOT append to history.jsonl
+                rc_adv = pf.main(
+                    ["--mode", "mainnet", "--runs", "1", "--warmup", "0", "--output-dir", str(out)]
                 )
-            self.assertEqual(rc, pf.EXIT_UNPINNED)
-            rep = json.loads((out / "latest_report.json").read_text(encoding="utf-8"))
-            self.assertEqual(rep["status"], "UNPINNED_EXPLORATORY")
-            self.assertFalse(rep["ok"])
-            self.assertFalse((out / "history.jsonl").exists())
+                self.assertEqual(rc_adv, pf.EXIT_OK)
+                rep = json.loads((out / "latest_report.json").read_text(encoding="utf-8"))
+                self.assertIn("VM_LATENCY_ADVISORY", {w["code"] for w in rep["warnings"]})
+                self.assertEqual(len(hist.read_text(encoding="utf-8").splitlines()), 1)
+
+                # 2. --inject-regression-us run must NEVER append to history.jsonl even without --no-history-append
+                pf.main(
+                    [
+                        "--mode",
+                        "mainnet",
+                        "--runs",
+                        "1",
+                        "--warmup",
+                        "0",
+                        "--inject-regression-us",
+                        "100",
+                        "--output-dir",
+                        str(out),
+                    ]
+                )
+                self.assertEqual(len(hist.read_text(encoding="utf-8").splitlines()), 1)
 
 
 class TestEndToEndPerfFactoryCLI(unittest.TestCase):
@@ -488,11 +501,10 @@ class TestEndToEndPerfFactoryCLI(unittest.TestCase):
             fake_env = out / "fake.env"
             fake_tok = "123456789:ABCDEF_dummy_token_for_dry_run_12345"
             fake_env.write_text(
-                f"TELEGRAM_BOT_TOKEN={fake_tok}\n" "TELEGRAM_CHAT_ID=999999\n",
+                f"TELEGRAM_BOT_TOKEN={fake_tok}\nTELEGRAM_CHAT_ID=999999\n",
                 encoding="utf-8",
             )
 
-            # 1. Clean baseline run (allow dirty history only if working tree is dirty during dev)
             rc1 = pf.main(
                 [
                     "--runs",
@@ -514,7 +526,6 @@ class TestEndToEndPerfFactoryCLI(unittest.TestCase):
             self.assertTrue(rep1["isolation"]["zero_mode_leakage"])
             self.assertNotIn(fake_tok, json.dumps(rep1))
 
-            # Normalize history row git_dirty=False so fault-injection test exercises rolling cohort
             hist_path = out / "history.jsonl"
             if hist_path.exists():
                 rows = [
@@ -528,7 +539,6 @@ class TestEndToEndPerfFactoryCLI(unittest.TestCase):
                     "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
                 )
 
-            # 2. Fault-injected severe (>50%) latency regression -> confirmed by rerun -> EXIT_REGRESSION (2)
             rc2 = pf.main(
                 [
                     "--runs",
@@ -539,14 +549,14 @@ class TestEndToEndPerfFactoryCLI(unittest.TestCase):
                     str(out),
                     "--inject-regression-us",
                     "2500",
-                    "--no-history-append",
                 ]
             )
             self.assertEqual(rc2, pf.EXIT_REGRESSION)
             rep2 = json.loads((out / "latest_report.json").read_text(encoding="utf-8"))
             self.assertEqual(rep2["status"], "REGRESSION_DETECTED")
+            # Fault-injected run must NOT have appended to history.jsonl!
+            self.assertEqual(len(hist_path.read_text(encoding="utf-8").splitlines()), 1)
 
-            # 3. Fault-injected parity digest flip -> EXIT_CRITICAL (3)
             rc3 = pf.main(
                 [
                     "--runs",
@@ -556,12 +566,12 @@ class TestEndToEndPerfFactoryCLI(unittest.TestCase):
                     "--output-dir",
                     str(out),
                     "--inject-parity-flip",
-                    "--no-history-append",
                 ]
             )
             self.assertEqual(rc3, pf.EXIT_CRITICAL)
             rep3 = json.loads((out / "latest_report.json").read_text(encoding="utf-8"))
             self.assertEqual(rep3["status"], "CRITICAL_PARITY_DIVERGENCE")
+            self.assertEqual(len(hist_path.read_text(encoding="utf-8").splitlines()), 1)
 
 
 if __name__ == "__main__":

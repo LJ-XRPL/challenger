@@ -9,22 +9,25 @@ plus fail-closed cross-mode sandwich isolation (`mainnet -> alphanet -> mainnet`
 proving zero unintended mode leakage.
 
 Hardening & Gating Features:
+- Optional `--sync-origin-main` (`git fetch --prune origin main` +
+  `git checkout -B main origin/main`) and explicit `--cargo-target-dir`
+  resolution so scheduled runs always benchmark the latest `origin/main` with
+  zero target-dir drift.
 - Fail-closed git & binary provenance verification (`--version-json` + every
   measured JSON envelope vs `git rev-parse HEAD` & `git status --porcelain`),
-  forced `--locked` rebuilds on dirty trees, and zero dirty/unpinned baseline
-  contamination in `history.jsonl`.
+  forced `--locked` rebuilds on dirty trees, and strict clean baseline cohorts
+  (`git_dirty is False` + 64-hex `state_digest`).
 - Hardware/software `perf stat` counters with graceful kernel `wait4()` `rusage`
-  fallback, process-group timeout termination, bounded 64 KiB diagnostic capture,
-  overall monotonic wall-clock deadline (`--max-wall-seconds`), and `SIGTERM`
-  crash-safe report persistence (`CRITICAL_BENCH_FAILURE`).
+  fallback, 64 MiB streaming `perf script` folded-stack capture, process-group
+  timeout termination, bounded 64 KiB diagnostic capture, monotonic deadline
+  with 20s persistence reserve, and `SIGTERM` crash-safe report persistence.
 - Deterministic hard gates (`parity_ok`, `zero_mode_leakage`, `alloc_bytes_per_tx`
   `>2.0%`, `alloc_count_per_tx` `>2.0%`, PMC `instructions/op` `>3.0%`) plus
   confirming-rerun noise-aware latency gating (`min(25%, max(15%, 3*MAD))` ->
-  `VM_LATENCY_ADVISORY` on shared VMs without PMCs unless `--strict-wall-clock`
-  or `>=50%` slowdown across both batches).
+  `VM_LATENCY_ADVISORY` on shared VMs without PMCs).
 - AI-native JSON (`latest_report.json`), Brendan Gregg Speedrunner Ranked Table
-  (`latest_report.md`), and secret-scrubbed `<3800`-char Telegram alerts sent
-  ONLY AFTER atomic report persistence.
+  (`latest_report.md`), and controlled, secret-scrubbed `<3800`-char Telegram
+  alerts (zero raw exception/subprocess text) sent ONLY AFTER atomic persistence.
 """
 
 from __future__ import annotations
@@ -48,13 +51,12 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BENCH_MANIFEST = REPO_ROOT / "bench" / "suite" / "Cargo.toml"
-DEFAULT_BENCH_BIN = (
-    REPO_ROOT / "bench" / "suite" / "target" / "release" / "perf-factory-bench"
-)
+DEFAULT_CARGO_TARGET_DIR = REPO_ROOT / "bench" / "suite" / "target"
+DEFAULT_BENCH_BIN = DEFAULT_CARGO_TARGET_DIR / "release" / "perf-factory-bench"
 DEFAULT_OUTPUT_DIR = Path.home() / ".local" / "share" / "challenger-perf-factory"
 DEFAULT_ENV_FILE = Path.home() / ".hermes" / ".env"
 
@@ -68,14 +70,16 @@ PERF_STAT_EVENTS = (
 )
 
 MAX_CAPTURE_BYTES = 64 * 1024
+MAX_PERF_SCRIPT_BYTES = 64 * 1024 * 1024
 MAX_HISTORY_TAIL_LINES = 2_000
 MAX_TELEGRAM_CHARS = 3_800
-MAX_TELEGRAM_HEADLINE_CHARS = 240
 MAX_SCALE = 16
 MAX_RUNS = 50
 MAX_MAD_THRESHOLD_CAP_PCT = 25.0
 VM_SEVERE_LATENCY_THRESHOLD_PCT = 50.0
+DEADLINE_RESERVE_SECS = 20
 
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 TELEGRAM_TOKEN_RE = re.compile(r"^\d+:[A-Za-z0-9_-]{20,}$")
 TELEGRAM_URL_SECRET_RE = re.compile(r"(api\.telegram\.org/bot)[^\s/]+")
 TELEGRAM_RAW_TOKEN_RE = re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b")
@@ -83,10 +87,17 @@ AUTH_HEADER_SECRET_RE = re.compile(
     r"(?i)(Authorization\s*:\s*)(?:Bearer\s+|Basic\s+|Token\s+)?\S+"
 )
 BEARER_SECRET_RE = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
-KV_SECRET_RE = re.compile(
-    r"(?i)\b(token|api[_-]?key|secret|password|passwd|access[_-]?key)(\s*[=:]\s*)([^\s&\"',;]+)"
+ENV_ASSIGN_SECRET_RE = re.compile(
+    r"([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY|PRIVATE_KEY)[A-Z0-9_]*\s*=\s*)([^\s,;]+)"
 )
-URL_CRED_SECRET_RE = re.compile(r"(https?://)[^/\s:@]+:[^/\s@]+@")
+KV_SECRET_RE = re.compile(
+    r"(?i)\b(token|api[_-]?key|secret|password|passwd|access[_-]?key|private[_-]?key)(\s*[=:]\s*)([^\s&\"',;]+)"
+)
+JSON_SECRET_RE = re.compile(
+    r'(?i)("(?:token|secret|password|api_key|access_key|authorization)"\s*:\s*")([^"]*)(")'
+)
+URL_USERPASS_SECRET_RE = re.compile(r"(https?://)[^/\s:@]+:[^/\s@]+@")
+URL_SINGLE_CRED_SECRET_RE = re.compile(r"(https?://)[^/\s:@]+@")
 
 PHASE_OPTIMIZATION_HINTS: dict[str, str] = {
     "tx_engine_payment_dex_amm": (
@@ -120,6 +131,14 @@ EXIT_UNPINNED = 4
 
 class BenchTerminatedError(RuntimeError):
     """Raised on SIGTERM so main() persists a CRITICAL_BENCH_FAILURE report cleanly."""
+
+
+class SubprocessFailedError(RuntimeError):
+    """Structured subprocess failure carrying integer return_code without leaking to Telegram."""
+
+    def __init__(self, message: str, *, return_code: int | None = None) -> None:
+        super().__init__(message)
+        self.return_code = return_code
 
 
 @dataclasses.dataclass(frozen=True)
@@ -177,12 +196,22 @@ def read_bounded_stream(fh: Any, max_bytes: int = MAX_CAPTURE_BYTES) -> str:
     )
 
 
-def remaining_deadline_secs(deadline: float | None, stage: str, cap: int) -> int:
+def remaining_budget_sec(
+    deadline: float | None,
+    stage: str,
+    cap: int,
+    *,
+    reserve_secs: int = DEADLINE_RESERVE_SECS,
+) -> int:
+    """Compute remaining subprocess budget while reserving time for persistence + Telegram."""
     if deadline is None:
         return max(1, cap)
-    rem = deadline - time.monotonic()
+    rem = deadline - time.monotonic() - reserve_secs
     if rem <= 1.0:
-        raise TimeoutError(f"overall --max-wall-seconds deadline exceeded at stage '{stage}'")
+        raise TimeoutError(
+            f"overall --max-wall-seconds deadline exceeded at stage '{stage}' "
+            f"(reserving {reserve_secs}s for persistence/alerting)"
+        )
     return max(1, min(cap, int(rem)))
 
 
@@ -302,6 +331,69 @@ def run_process_with_rusage(
     return rc, stdout, stderr, rusage_metrics
 
 
+def run_streaming_to_file(
+    cmd: list[str],
+    out_path: Path,
+    *,
+    timeout: int = 120,
+    max_bytes: int = MAX_PERF_SCRIPT_BYTES,
+) -> tuple[int, str, bool]:
+    """Stream subprocess stdout directly to `out_path` capped at `max_bytes` (64 MiB default)."""
+    timed_out = threading.Event()
+    truncated = False
+    written = 0
+
+    with tempfile.TemporaryFile(mode="w+b") as err_f:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=err_f,
+            start_new_session=True,
+        )
+
+        def _kill_on_timeout() -> None:
+            timed_out.set()
+            kill_process_group(proc)
+
+        timer = threading.Timer(timeout, _kill_on_timeout)
+        timer.daemon = True
+        timer.start()
+        try:
+            assert proc.stdout is not None
+            with out_path.open("wb") as out_f:
+                while True:
+                    chunk = proc.stdout.read(65_536)
+                    if not chunk:
+                        break
+                    if written + len(chunk) > max_bytes:
+                        remaining = max_bytes - written
+                        if remaining > 0:
+                            out_f.write(chunk[:remaining])
+                            written += remaining
+                        truncated = True
+                        kill_process_group(proc)
+                        break
+                    out_f.write(chunk)
+                    written += len(chunk)
+            proc.stdout.close()
+            rc = proc.wait()
+        except BaseException:
+            timer.cancel()
+            kill_process_group(proc)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.SubprocessError:
+                pass
+            raise
+        finally:
+            timer.cancel()
+
+        if timed_out.is_set():
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+        stderr = read_bounded_stream(err_f)
+    return rc, stderr, truncated
+
+
 def probe_perf_capabilities(*, timeout: int = 10) -> PerfCapabilities:
     """Detect whether `perf stat` hardware/software PMCs are usable on this host."""
     perf_path = shutil.which("perf")
@@ -330,6 +422,8 @@ def probe_perf_capabilities(*, timeout: int = 10) -> PerfCapabilities:
     ]
     try:
         rc, _, stderr, _ = run_process_with_rusage(probe_cmd, timeout=timeout)
+    except (BenchTerminatedError, TimeoutError, KeyboardInterrupt):
+        raise
     except (OSError, subprocess.SubprocessError) as exc:
         return PerfCapabilities(
             perf_path=perf_path,
@@ -436,9 +530,10 @@ def run_bench_invocation(
 
         rc, stdout, stderr, rusage_metrics = run_process_with_rusage(cmd, timeout=timeout)
         if rc != 0:
-            raise RuntimeError(
+            raise SubprocessFailedError(
                 f"perf-factory-bench failed (mode={mode}, rc={rc}): "
-                f"{stderr.strip() or stdout.strip()}"
+                f"{stderr.strip() or stdout.strip()}",
+                return_code=rc,
             )
 
         payload = json.loads(json_path.read_text(encoding="utf-8"))
@@ -468,8 +563,35 @@ def run_bench_invocation(
 
 
 # ---------------------------------------------------------------------------
-# Fail-Closed Git & Binary Provenance + `--locked` Cargo Builds
+# Git Sync, Fail-Closed Provenance & Explicit `--target-dir` `--locked` Builds
 # ---------------------------------------------------------------------------
+
+
+def sync_origin_main(
+    repo_root: Path = REPO_ROOT, *, deadline: float | None = None
+) -> None:
+    """Fast-forward/reset dedicated checkout cleanly to latest `origin/main`."""
+    rc_fetch, out_fetch, err_fetch, _ = run_process_with_rusage(
+        ["git", "-C", str(repo_root), "fetch", "--prune", "origin", "main"],
+        timeout=remaining_budget_sec(deadline, "git_sync", 90),
+    )
+    if rc_fetch != 0:
+        raise SubprocessFailedError(
+            f"git fetch --prune origin main failed (rc={rc_fetch}): "
+            f"{err_fetch.strip() or out_fetch.strip()}",
+            return_code=rc_fetch,
+        )
+
+    rc_co, out_co, err_co, _ = run_process_with_rusage(
+        ["git", "-C", str(repo_root), "checkout", "-B", "main", "origin/main"],
+        timeout=remaining_budget_sec(deadline, "git_sync", 60),
+    )
+    if rc_co != 0:
+        raise SubprocessFailedError(
+            f"git checkout -B main origin/main failed (rc={rc_co}): "
+            f"{err_co.strip() or out_co.strip()}",
+            return_code=rc_co,
+        )
 
 
 def collect_git_state(repo_root: Path = REPO_ROOT, *, timeout: int = 10) -> GitState:
@@ -479,16 +601,18 @@ def collect_git_state(repo_root: Path = REPO_ROOT, *, timeout: int = 10) -> GitS
     )
     full_sha = out_sha.strip()
     if rc_sha != 0 or not full_sha or full_sha.lower() == "unknown":
-        raise RuntimeError(
-            f"failed to resolve git HEAD SHA (rc={rc_sha}): {err_sha.strip() or 'empty output'}"
+        raise SubprocessFailedError(
+            f"failed to resolve git HEAD SHA (rc={rc_sha}): {err_sha.strip() or 'empty output'}",
+            return_code=rc_sha,
         )
 
     rc_stat, out_stat, err_stat, _ = run_process_with_rusage(
         ["git", "-C", str(repo_root), "status", "--porcelain"], timeout=timeout
     )
     if rc_stat != 0:
-        raise RuntimeError(
-            f"failed to inspect git working tree status (rc={rc_stat}): {err_stat.strip()}"
+        raise SubprocessFailedError(
+            f"failed to inspect git working tree status (rc={rc_stat}): {err_stat.strip()}",
+            return_code=rc_stat,
         )
 
     dirty = bool(out_stat.strip())
@@ -521,8 +645,9 @@ def probe_binary_provenance(bench_bin: Path, *, timeout: int = 10) -> dict[str, 
         [str(bench_bin), "--version-json"], timeout=timeout
     )
     if rc != 0:
-        raise RuntimeError(
-            f"{bench_bin} --version-json failed (rc={rc}): {stderr.strip() or stdout.strip()}"
+        raise SubprocessFailedError(
+            f"{bench_bin} --version-json failed (rc={rc}): {stderr.strip() or stdout.strip()}",
+            return_code=rc,
         )
     try:
         data = json.loads(stdout.strip())
@@ -540,27 +665,32 @@ def probe_binary_provenance(bench_bin: Path, *, timeout: int = 10) -> dict[str, 
 
 
 def ensure_bench_binary(
-    bench_bin: Path,
+    bench_bin: Path | None,
     *,
+    cargo_target_dir: Path,
     force_build: bool,
     git_state: GitState,
     build_timeout: int = 300,
     deadline: float | None = None,
 ) -> tuple[Path, dict[str, Any]]:
-    """Ensure `perf-factory-bench` exists, matches checkout provenance, and rebuilds on dirty trees."""
-    is_default = bench_bin.resolve() == DEFAULT_BENCH_BIN.resolve()
+    """Ensure `perf-factory-bench` exists, matches checkout provenance, and rebuilds cleanly."""
+    managed_bin = cargo_target_dir / "release" / "perf-factory-bench"
+    target_bin = bench_bin if bench_bin is not None else managed_bin
+    is_managed = target_bin.resolve() == managed_bin.resolve()
     provenance: dict[str, Any] | None = None
 
-    # Any dirty tree ALWAYS forces a fresh rebuild because two dirty states share HEAD+dirty=true
-    needs_rebuild = force_build or not bench_bin.exists() or git_state.dirty
+    needs_rebuild = force_build or not target_bin.exists() or git_state.dirty
 
-    if bench_bin.exists() and not needs_rebuild:
+    if target_bin.exists() and not needs_rebuild:
         try:
             provenance = probe_binary_provenance(
-                bench_bin, timeout=remaining_deadline_secs(deadline, "provenance_probe", 10)
+                target_bin,
+                timeout=remaining_budget_sec(deadline, "provenance_check", 10),
             )
+        except (BenchTerminatedError, TimeoutError, KeyboardInterrupt, subprocess.TimeoutExpired):
+            raise
         except Exception:
-            if is_default:
+            if is_managed:
                 needs_rebuild = True
             else:
                 raise
@@ -569,22 +699,23 @@ def ensure_bench_binary(
                 provenance["build_git_sha"] != git_state.full_sha
                 or provenance["build_git_dirty"] is not git_state.dirty
             ):
-                if is_default:
+                if is_managed:
                     needs_rebuild = True
                 else:
                     raise RuntimeError(
-                        f"binary provenance mismatch for custom --bench-bin {bench_bin}: "
+                        f"binary provenance mismatch for custom --bench-bin {target_bin}: "
                         f"binary=({provenance['build_git_sha']}, dirty={provenance['build_git_dirty']}) "
                         f"!= repo=({git_state.full_sha}, dirty={git_state.dirty})"
                     )
 
     rebuilt = False
     if needs_rebuild:
-        if not is_default and not force_build:
+        if not is_managed and not force_build:
             raise RuntimeError(
-                f"cannot reuse custom --bench-bin {bench_bin} "
-                f"(missing={not bench_bin.exists()}, repo_dirty={git_state.dirty})"
+                f"cannot reuse custom --bench-bin {target_bin} "
+                f"(missing={not target_bin.exists()}, repo_dirty={git_state.dirty})"
             )
+        cargo_target_dir.mkdir(parents=True, exist_ok=True)
         cargo_path, build_env = resolve_cargo_bin()
         build_env["PERF_FACTORY_FORCE_REBUILD"] = str(time.time_ns())
         cmd = [
@@ -592,24 +723,28 @@ def ensure_bench_binary(
             "build",
             "--release",
             "--locked",
+            "--target-dir",
+            str(cargo_target_dir),
             "--manifest-path",
             str(BENCH_MANIFEST),
             "--bin",
             "perf-factory-bench",
         ]
-        step_timeout = remaining_deadline_secs(deadline, "cargo_build", build_timeout)
+        step_timeout = remaining_budget_sec(deadline, "cargo_build", build_timeout)
         rc, stdout, stderr, _ = run_process_with_rusage(
             cmd, timeout=step_timeout, env=build_env
         )
-        if rc != 0 or not DEFAULT_BENCH_BIN.exists():
-            raise RuntimeError(
+        if rc != 0 or not managed_bin.exists():
+            raise SubprocessFailedError(
                 f"cargo build --release --locked failed (rc={rc}): "
-                f"{stderr.strip() or stdout.strip()}"
+                f"{stderr.strip() or stdout.strip()}",
+                return_code=rc,
             )
-        bench_bin = DEFAULT_BENCH_BIN
+        target_bin = managed_bin
         rebuilt = True
         provenance = probe_binary_provenance(
-            bench_bin, timeout=remaining_deadline_secs(deadline, "provenance_reprobe", 10)
+            target_bin,
+            timeout=remaining_budget_sec(deadline, "provenance_check", 10),
         )
 
     assert provenance is not None
@@ -624,19 +759,20 @@ def ensure_bench_binary(
         )
 
     provenance["rebuilt"] = rebuilt
-    provenance["binary_path"] = str(bench_bin)
-    return bench_bin, provenance
+    provenance["binary_path"] = str(target_bin)
+    provenance["cargo_target_dir"] = str(cargo_target_dir)
+    return target_bin, provenance
 
 
 # ---------------------------------------------------------------------------
-# Folded Stack Capture & Diagnostic Analysis (`--profile-stacks`)
+# Streaming Folded Stack Capture & Diagnostic Analysis (`--profile-stacks`)
 # ---------------------------------------------------------------------------
 
 PERF_SCRIPT_FRAME_RE = re.compile(r"^\s+[0-9a-fA-F]+\s+(.+?)\s+\(([^)]*)\)\s*$")
 
 
-def collapse_perf_script_stacks(script_text: str) -> dict[str, int]:
-    """Collapse `perf script` text into Brendan Gregg folded stacks (`a;b;c -> count`)."""
+def collapse_perf_script_stream(lines: Iterable[str]) -> dict[str, int]:
+    """Stream-collapse `perf script` lines into Brendan Gregg folded stacks (`a;b;c -> count`)."""
     folded: dict[str, int] = {}
     current_comm: str | None = None
     current_frames: list[str] = []
@@ -651,17 +787,18 @@ def collapse_perf_script_stacks(script_text: str) -> dict[str, int]:
         current_comm = None
         current_frames = []
 
-    for raw_line in script_text.splitlines():
-        if not raw_line.strip():
+    for raw_line in lines:
+        line = raw_line.rstrip("\r\n")
+        if not line.strip():
             flush()
             continue
-        if not raw_line[0].isspace():
+        if not line[0].isspace():
             flush()
-            tokens = raw_line.strip().split()
+            tokens = line.strip().split()
             current_comm = tokens[0] if tokens else "unknown"
             current_frames = []
             continue
-        m = PERF_SCRIPT_FRAME_RE.match(raw_line)
+        m = PERF_SCRIPT_FRAME_RE.match(line)
         if m:
             sym = m.group(1).strip()
             dso = m.group(2).strip()
@@ -671,12 +808,17 @@ def collapse_perf_script_stacks(script_text: str) -> dict[str, int]:
                 sym = f"{sym}_[k]"
             current_frames.append(sym)
         else:
-            parts = raw_line.strip().split()
+            parts = line.strip().split()
             if len(parts) >= 2:
                 current_frames.append(parts[1])
 
     flush()
     return folded
+
+
+def collapse_perf_script_stacks(script_text: str) -> dict[str, int]:
+    """Collapse in-memory `perf script` text into Brendan Gregg folded stacks."""
+    return collapse_perf_script_stream(script_text.splitlines())
 
 
 def analyze_folded_stacks(
@@ -789,13 +931,16 @@ def capture_folded_stacks(
     perf_caps: PerfCapabilities,
     *,
     deadline: float | None = None,
+    max_script_bytes: int = MAX_PERF_SCRIPT_BYTES,
 ) -> dict[str, Any]:
-    """Capture 999 Hz folded stacks with `perf record` when permitted, else degrade cleanly."""
+    """Capture 999 Hz folded stacks via 64 MiB streaming temp file (never 64 KiB capped)."""
     if not perf_caps.perf_runnable or not perf_caps.perf_path:
         warns = [
             {
                 "code": "STACK_PROFILE_UNAVAILABLE",
-                "detail": perf_caps.fallback_reason or "perf unavailable on this host",
+                "detail": scrub_secrets(
+                    perf_caps.fallback_reason or "perf unavailable on this host"
+                ),
             }
         ]
         if (perf_caps.kptr_restrict is not None and perf_caps.kptr_restrict > 0) or (
@@ -813,18 +958,18 @@ def capture_folded_stacks(
             )
         return {
             "captured": False,
+            "truncated": False,
             "folded_path": None,
             "warnings": warns,
         }
 
-    perf_data = output_dir / f"perf_{mode}.data"
     folded_path = output_dir / f"stacks_{mode}.folded"
-    with tempfile.NamedTemporaryFile(
-        prefix=f"pf_stack_{mode}_", suffix=".json", delete=False
-    ) as tmp:
-        json_tmp = Path(tmp.name)
+    with tempfile.TemporaryDirectory(prefix=f"pf_stacks_{mode}_") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        perf_data = tmp_dir / "perf.data"
+        json_tmp = tmp_dir / "bench.json"
+        script_tmp = tmp_dir / "perf_script.txt"
 
-    try:
         bench_cmd = [
             str(bench_bin),
             "--mode",
@@ -853,37 +998,58 @@ def capture_folded_stacks(
         ]
         rc, _, stderr, _ = run_process_with_rusage(
             rec_cmd,
-            timeout=remaining_deadline_secs(deadline, "perf_record", 120),
+            timeout=remaining_budget_sec(deadline, "bench_exec", 120),
         )
         if rc != 0:
             return {
                 "captured": False,
+                "truncated": False,
                 "folded_path": None,
                 "warnings": [
                     {
                         "code": "STACK_PROFILE_UNAVAILABLE",
-                        "detail": stderr.strip() or f"perf record rc={rc}",
+                        "detail": scrub_secrets(stderr.strip() or f"perf record rc={rc}"),
                     }
                 ],
             }
 
-        scr_rc, scr_out, scr_err, _ = run_process_with_rusage(
+        scr_rc, scr_err, truncated = run_streaming_to_file(
             [perf_caps.perf_path, "script", "-i", str(perf_data)],
-            timeout=remaining_deadline_secs(deadline, "perf_script", 120),
+            script_tmp,
+            timeout=remaining_budget_sec(deadline, "bench_exec", 120),
+            max_bytes=max_script_bytes,
         )
+        if truncated:
+            return {
+                "captured": False,
+                "truncated": True,
+                "folded_path": None,
+                "warnings": [
+                    {
+                        "code": "STACK_PROFILE_TRUNCATED",
+                        "detail": (
+                            f"perf script output exceeded {max_script_bytes // (1024 * 1024)} MiB "
+                            "streaming limit; stack profile discarded"
+                        ),
+                    }
+                ],
+            }
         if scr_rc != 0:
             return {
                 "captured": False,
+                "truncated": False,
                 "folded_path": None,
                 "warnings": [
                     {
                         "code": "STACK_PROFILE_UNAVAILABLE",
-                        "detail": scr_err.strip() or f"perf script rc={scr_rc}",
+                        "detail": scrub_secrets(scr_err.strip() or f"perf script rc={scr_rc}"),
                     }
                 ],
             }
 
-        folded = collapse_perf_script_stacks(scr_out)
+        with script_tmp.open("r", encoding="utf-8", errors="replace") as sfh:
+            folded = collapse_perf_script_stream(sfh)
+
         folded_lines = [
             f"{stack} {count}"
             for stack, count in sorted(folded.items(), key=lambda kv: (-kv[1], kv[0]))
@@ -898,15 +1064,13 @@ def capture_folded_stacks(
             kptr_restrict=perf_caps.kptr_restrict,
         )
         analysis["captured"] = True
+        analysis["truncated"] = False
         analysis["folded_path"] = str(folded_path)
         return analysis
-    finally:
-        json_tmp.unlink(missing_ok=True)
-        perf_data.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------
-# Aggregation, Cohort-Keyed Rolling History & Speedrunner Table
+# Aggregation, Strict Clean Cohorts & Speedrunner Table
 # ---------------------------------------------------------------------------
 
 
@@ -960,7 +1124,6 @@ def aggregate_mode_runs(
     parity_states = [r.get("parity_ok") for r in run_reports]
 
     if expected_digest is not None:
-        # Pinned workload: EVERY run MUST explicitly assert `parity_ok is True`
         if not all(p is True for p in parity_states):
             parity_issues.append(
                 {
@@ -973,7 +1136,6 @@ def aggregate_mode_runs(
             )
         agg_parity_ok: bool | None = len(parity_issues) == 0
     else:
-        # Unpinned workload (e.g., scale != 1): fail if explicitly False, else None
         if any(p is False for p in parity_states):
             parity_issues.append(
                 {
@@ -1134,6 +1296,10 @@ def load_history(
     return entries
 
 
+def is_valid_hex64_digest(value: Any) -> bool:
+    return isinstance(value, str) and bool(HEX64_RE.fullmatch(value))
+
+
 def _is_valid_baseline_mode_entry(entry: Any) -> bool:
     if not isinstance(entry, dict):
         return False
@@ -1142,6 +1308,8 @@ def _is_valid_baseline_mode_entry(entry: Any) -> bool:
         val = entry.get(k)
         if not isinstance(val, (int, float)) or isinstance(val, bool):
             return False
+    if not is_valid_hex64_digest(entry.get("state_digest")):
+        return False
     return True
 
 
@@ -1160,15 +1328,7 @@ def compare_against_history(
     vm_p99_hard_threshold_pct: float = 25.0,
     strict_wall_clock: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Compare each mode against clean cohort-keyed rolling history.
-
-    Returns `(hard_regressions, latency_candidates, parity_divergences)`:
-    - `hard_regressions`: deterministic regressions (`alloc_bytes_per_tx`,
-      `alloc_count_per_tx`, PMC `instructions_per_op`).
-    - `latency_candidates`: wall-clock `ns_per_op` / `p99_us` breaches eligible
-      for confirming re-run and VM advisory classification.
-    - `parity_divergences`: `CRITICAL_PARITY_DIVERGENCE` findings.
-    """
+    """Compare each mode against strict clean cohort-keyed rolling history."""
     if window < 1:
         raise ValueError("history window must be >= 1")
 
@@ -1179,11 +1339,11 @@ def compare_against_history(
     for mode_id, current in modes.items():
         curr_pin = current.get("expected_state_digest")
 
-        # Require complete cohort metadata: (mode_id, scale, rayon_threads, expected_state_digest),
-        # clean ok=True, and git_dirty != True.
+        # Strictly require: ok is True, git_dirty is explicitly False (never missing/True),
+        # matching scale & rayon_threads, matching expected_state_digest, and valid 64-hex state_digest.
         clean_entries: list[dict[str, Any]] = []
         for h in history:
-            if h.get("ok") is not True or h.get("git_dirty") is True:
+            if h.get("ok") is not True or h.get("git_dirty") is not False:
                 continue
             if h.get("scale") != scale or h.get("rayon_threads") != rayon_threads:
                 continue
@@ -1193,8 +1353,7 @@ def compare_against_history(
             m_entry = h_modes[mode_id]
             if not _is_valid_baseline_mode_entry(m_entry):
                 continue
-            h_pin = m_entry.get("expected_state_digest")
-            if curr_pin != h_pin:
+            if m_entry.get("expected_state_digest") != curr_pin:
                 continue
             clean_entries.append(h)
 
@@ -1215,10 +1374,8 @@ def compare_against_history(
             continue
 
         base_modes = [h["modes"][mode_id] for h in clean_entries]
-        last_clean_digest = base_modes[-1].get("state_digest")
-        digest_matches_history = (
-            last_clean_digest is None or current["state_digest"] == last_clean_digest
-        )
+        last_clean_digest = base_modes[-1]["state_digest"]
+        digest_matches_history = current["state_digest"] == last_clean_digest
         if not digest_matches_history:
             current["parity_ok"] = False
             parity_divergences.append(
@@ -1276,7 +1433,6 @@ def compare_against_history(
             else None
         )
 
-        # Capped MAD threshold (`min(25%, max(base_thresh, 3*MAD))`) prevents unbounded drift
         if hw_pmc_available:
             noise_mode = "hardware_pmc"
             eff_ns_thresh = round(
@@ -1315,7 +1471,6 @@ def compare_against_history(
         mode_hard_regs: list[dict[str, Any]] = []
         mode_lat_cands: list[dict[str, Any]] = []
 
-        # 1. Deterministic 0-jitter heap allocation bytes & count gates (ALWAYS enforced)
         if alloc_delta is not None and alloc_delta > alloc_threshold_pct:
             mode_hard_regs.append(
                 {
@@ -1340,7 +1495,6 @@ def compare_against_history(
                     "threshold_pct": alloc_threshold_pct,
                 }
             )
-        # 2. Hardware PMC instruction count gate (when measured)
         if ins_delta is not None and ins_delta > instructions_threshold_pct:
             mode_hard_regs.append(
                 {
@@ -1353,7 +1507,6 @@ def compare_against_history(
                     "threshold_pct": instructions_threshold_pct,
                 }
             )
-        # 3. Wall-clock median ns/op & confirmed p99 latency candidates
         if ns_delta is not None and ns_delta > eff_ns_thresh:
             mode_lat_cands.append(
                 {
@@ -1459,8 +1612,9 @@ def classify_confirmed_latency(
     confirm_candidates: list[dict[str, Any]],
     hw_pmc_available: bool,
     strict_wall_clock: bool,
+    mode_has_alloc_regression: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    """Classify latency breaches after a confirming re-run into hard regressions vs advisories."""
+    """Classify latency breaches after confirming re-run into regressions vs advisories."""
     initial_by_metric = {c["metric"]: c for c in initial_candidates}
     confirm_by_metric = {c["metric"]: c for c in confirm_candidates}
     persisted_metrics = sorted(set(initial_by_metric) & set(confirm_by_metric))
@@ -1469,6 +1623,12 @@ def classify_confirmed_latency(
 
     regressions: list[dict[str, Any]] = []
     advisories: list[dict[str, str]] = []
+
+    alloc_note = (
+        "allocation regression also detected on this mode"
+        if mode_has_alloc_regression
+        else "deterministic alloc_bytes/tx within budget"
+    )
 
     for metric in persisted_metrics:
         c1 = initial_by_metric[metric]
@@ -1489,7 +1649,7 @@ def classify_confirmed_latency(
                     "detail": (
                         f"{mode_id}.{metric}: +{c1['delta_pct']:.2f}% then "
                         f"+{c2['delta_pct']:.2f}% (threshold +{c2['threshold_pct']:.1f}%, "
-                        "alloc_bytes/tx unchanged; advisory only without hardware PMCs)"
+                        f"{alloc_note}; advisory without hardware PMCs)"
                     ),
                 }
             )
@@ -1545,7 +1705,7 @@ def build_speedrunner_table(modes: dict[str, dict[str, Any]]) -> list[dict[str, 
 
 
 # ---------------------------------------------------------------------------
-# Secret Redaction, Markdown Digest & Bounded Telegram Alerts
+# Expanded Secret Redaction, Markdown Digest & Controlled Telegram Alerts
 # ---------------------------------------------------------------------------
 
 
@@ -1557,33 +1717,20 @@ def fmt_delta(val: float | None) -> str:
 
 
 def scrub_secrets(text: str, token: str | None = None) -> str:
-    """Scrub Telegram tokens, Bearer/Authorization headers, key=val secrets, and URL creds."""
+    """Scrub Telegram tokens, env assignments, JSON secrets, Bearer/Auth headers, and URL creds."""
     out = text
     if token:
         out = out.replace(token, "<REDACTED>")
     out = TELEGRAM_URL_SECRET_RE.sub(r"\1<REDACTED>", out)
     out = TELEGRAM_RAW_TOKEN_RE.sub("<REDACTED_TOKEN>", out)
-    out = URL_CRED_SECRET_RE.sub(r"\1<REDACTED>@", out)
+    out = URL_USERPASS_SECRET_RE.sub(r"\1<REDACTED>@", out)
+    out = URL_SINGLE_CRED_SECRET_RE.sub(r"\1<REDACTED>@", out)
+    out = JSON_SECRET_RE.sub(r"\1<REDACTED>\3", out)
     out = AUTH_HEADER_SECRET_RE.sub(r"\1<REDACTED>", out)
     out = BEARER_SECRET_RE.sub(r"\1<REDACTED>", out)
+    out = ENV_ASSIGN_SECRET_RE.sub(r"\1<REDACTED>", out)
     out = KV_SECRET_RE.sub(r"\1\2<REDACTED>", out)
     return out
-
-
-def make_sanitized_headline(text: str, max_chars: int = MAX_TELEGRAM_HEADLINE_CHARS) -> str:
-    """Extract a single sanitized error line capped at `max_chars` (no raw cargo dumps)."""
-    scrubbed = scrub_secrets(text)
-    first_line = ""
-    for line in scrubbed.splitlines():
-        s = line.strip()
-        if s:
-            first_line = s
-            break
-    if not first_line:
-        first_line = "unspecified failure"
-    if len(first_line) > max_chars:
-        return first_line[: max_chars - 3] + "..."
-    return first_line
 
 
 def render_markdown_report(report: dict[str, Any]) -> str:
@@ -1622,7 +1769,8 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         lines.append("")
         lines.append(
             f"- **Stage:** `{err_sum.get('stage', 'unknown')}` | "
-            f"**Headline:** `{err_sum.get('headline', make_sanitized_headline(str(report['error'])))}`"
+            f"**Category:** `{err_sum.get('error_category', 'Error')}` | "
+            f"**Return Code:** `{err_sum.get('return_code')}`"
         )
         lines.append("")
 
@@ -1752,7 +1900,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         lines.append("## Mechanism & Profiler Warnings")
         lines.append("")
         for w in report["warnings"]:
-            lines.append(f"- **`{w['code']}`**: {w['detail']}")
+            lines.append(f"- **`{w['code']}`**: {scrub_secrets(str(w['detail']))}")
         lines.append("")
 
     return "\n".join(lines)
@@ -1807,7 +1955,10 @@ def load_telegram_credentials(
 
 
 def format_telegram_alert(report: dict[str, Any]) -> str:
-    """Format a compact, secret-scrubbed Telegram alert strictly <= 3800 UTF-8 chars."""
+    """Format a controlled, secret-scrubbed Telegram alert strictly <= 3800 chars.
+
+    NEVER includes raw exception messages or child-process stdout/stderr text.
+    """
     status = report.get("status", "UNKNOWN")
     header_icon = {
         "PASS": "[OK]",
@@ -1825,15 +1976,16 @@ def format_telegram_alert(report: dict[str, Any]) -> str:
         f"Host: {host.get('hostname', 'unknown')} | runs={report.get('runs')} scale={report.get('scale')}",
     ]
 
-    # NEVER emit raw cargo/subprocess dumps into Telegram; emit only structured <=240-char headline
+    # Strictly controlled failure summary ONLY (stage + category + integer return_code + report path)
     err_sum = report.get("error_summary")
     if isinstance(err_sum, dict):
-        stage = err_sum.get("stage", "unknown")
-        exit_c = err_sum.get("exit_code", EXIT_CRITICAL)
-        headline = make_sanitized_headline(str(err_sum.get("headline", "failure")))
-        lines.append(f"! Stage={stage} exit={exit_c}: {headline}")
-    elif report.get("error"):
-        lines.append(f"! Error: {make_sanitized_headline(str(report['error']))}")
+        stage = str(err_sum.get("stage", "unknown"))
+        category = str(err_sum.get("error_category", "Error"))
+        rc_val = err_sum.get("return_code")
+        rc_part = f" rc={rc_val}" if isinstance(rc_val, int) else ""
+        rpath = err_sum.get("report_path")
+        path_part = f" | diagnostics: {rpath}" if rpath else ""
+        lines.append(f"! Failure stage={stage} category={category}{rc_part}{path_part}")
 
     for mode_id, m in (report.get("modes") or {}).items():
         bc = m.get("baseline_comparison") or {}
@@ -1869,7 +2021,7 @@ def format_telegram_alert(report: dict[str, Any]) -> str:
         lines.append(f"Top hotspots: {hot}")
 
     if report.get("warnings"):
-        codes = ", ".join(sorted({w["code"] for w in report["warnings"]}))
+        codes = ", ".join(sorted({str(w["code"]) for w in report["warnings"]}))
         lines.append(f"Warnings: {codes}")
 
     msg = scrub_secrets("\n".join(lines))
@@ -1946,6 +2098,7 @@ def persist_reports_and_history(
     report: dict[str, Any],
     *,
     append_history: bool,
+    seed_history_ok_override: bool = False,
 ) -> tuple[Path, Path]:
     """Atomically persist JSON + Markdown reports and conditionally append clean history."""
     json_out = output_dir / "latest_report.json"
@@ -1959,7 +2112,7 @@ def persist_reports_and_history(
             "as_of": report["as_of"],
             "git_sha": report["git_sha"],
             "git_dirty": bool(report.get("git_dirty", False)),
-            "ok": report["ok"],
+            "ok": True if seed_history_ok_override else bool(report["ok"]),
             "status": report["status"],
             "scale": report["scale"],
             "runs": report["runs"],
@@ -2006,10 +2159,16 @@ def deliver_telegram_post_persist(
     json_out: Path,
 ) -> tuple[str | None, dict[str, Any]]:
     """Handle Telegram dry-run or live delivery AFTER reports are safely persisted."""
+    has_vm_advisory = any(
+        w.get("code") == "VM_LATENCY_ADVISORY" for w in (report.get("warnings") or [])
+    )
     wants_dry_run = bool(args.telegram_dry_run)
     wants_live = bool(args.telegram) or (
         bool(args.alert_on_regression_only)
-        and report.get("status") not in ("PASS", "UNPINNED_EXPLORATORY")
+        and (
+            report.get("status") not in ("PASS", "UNPINNED_EXPLORATORY")
+            or has_vm_advisory
+        )
     )
 
     if not wants_dry_run and not wants_live:
@@ -2100,10 +2259,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Directory for latest_report.json, latest_report.md, and history.jsonl",
     )
     parser.add_argument(
+        "--cargo-target-dir",
+        type=Path,
+        default=DEFAULT_CARGO_TARGET_DIR,
+        help="Explicit Cargo target directory passed to --target-dir and binary lookup",
+    )
+    parser.add_argument(
         "--bench-bin",
         type=Path,
-        default=DEFAULT_BENCH_BIN,
-        help="Path to compiled perf-factory-bench binary",
+        default=None,
+        help="Optional custom path to compiled perf-factory-bench binary",
+    )
+    parser.add_argument(
+        "--sync-origin-main",
+        action="store_true",
+        help="Run `git fetch --prune origin main && git checkout -B main origin/main` before building",
     )
     parser.add_argument(
         "--build",
@@ -2160,7 +2330,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--allow-unpinned",
         action="store_true",
-        help="Allow unpinned scales (e.g. scale!=1) to PASS when matching a clean historical digest",
+        help="Allow unpinned scales (e.g. scale!=1) to PASS when matching a clean 64-hex historical digest",
+    )
+    parser.add_argument(
+        "--seed-unpinned-baseline",
+        action="store_true",
+        help="Explicitly seed an initial clean history row for an unpinned scale (e.g. scale!=1)",
     )
     parser.add_argument(
         "--record-dirty-history",
@@ -2185,7 +2360,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--alert-on-regression-only",
         action="store_true",
-        help="Send Telegram alert only if a regression, parity divergence, or failure occurs",
+        help="Send Telegram alert on regressions, advisories, parity divergence, or failures",
     )
     parser.add_argument(
         "--telegram-chat-id",
@@ -2236,7 +2411,7 @@ def _measure_single_mode(
     run_counters: list[dict[str, float]] = []
     observed_threads: int | None = None
     for _ in range(runs):
-        step_timeout = remaining_deadline_secs(deadline, f"bench_{cli_mode}", 180)
+        step_timeout = remaining_budget_sec(deadline, "bench_exec", 180)
         payload, counters = run_bench_invocation(
             bench_bin,
             cli_mode,
@@ -2260,8 +2435,8 @@ def _measure_single_mode(
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     as_of = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    deadline = time.monotonic() + max(10, int(args.max_wall_seconds))
-    current_stage = "init"
+    deadline = time.monotonic() + max(30, int(args.max_wall_seconds))
+    current_stage = "cli_validation"
 
     prev_sigterm = None
     sigterm_installed = False
@@ -2275,10 +2450,27 @@ def main(argv: list[str] | None = None) -> int:
 
     perf_caps: PerfCapabilities | None = None
     git_state: GitState | None = None
-    host_info: dict[str, Any] = collect_host_info(None)
+    # Minimal fallback initialized BEFORE try: so early host_probe failures still persist cleanly
+    host_info: dict[str, Any] = {
+        "hostname": "unknown",
+        "kernel": "unknown",
+        "arch": "unknown",
+        "cpu_model": "unknown",
+        "cpu_count": 1,
+        "perf_event_paranoid": None,
+        "kptr_restrict": None,
+    }
     binary_provenance: dict[str, Any] | None = None
     warnings: list[dict[str, str]] = []
-    should_append_history = not args.no_history_append
+    aggregated_modes: dict[str, dict[str, Any]] = {}
+    isolation_report: dict[str, Any] | None = None
+    regressions: list[dict[str, Any]] = []
+    parity_divergences: list[dict[str, Any]] = []
+    stack_profiles: dict[str, Any] = {}
+    observed_rayon_threads: int = args.threads or 1
+    fault_injected = bool(args.inject_regression_us > 0 or args.inject_parity_flip)
+    should_append_history = (not args.no_history_append) and (not fault_injected)
+    seed_history_ok = False
 
     try:
         current_stage = "cli_validation"
@@ -2292,16 +2484,21 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("--history-window must be >= 1")
         if args.build_timeout < 10:
             raise ValueError("--build-timeout must be >= 10")
-        if args.max_wall_seconds < 10:
-            raise ValueError("--max-wall-seconds must be >= 10")
+        if args.max_wall_seconds < 30:
+            raise ValueError("--max-wall-seconds must be >= 30")
         if args.threads is not None and args.threads < 1:
             raise ValueError("--threads must be >= 1")
 
         args.output_dir.mkdir(parents=True, exist_ok=True)
 
-        current_stage = "git_provenance"
+        if args.sync_origin_main:
+            current_stage = "git_sync"
+            sync_origin_main(REPO_ROOT, deadline=deadline)
+
+        current_stage = "git_probe"
         git_state = collect_git_state(
-            timeout=remaining_deadline_secs(deadline, "git_provenance", 10)
+            REPO_ROOT,
+            timeout=remaining_budget_sec(deadline, "git_probe", 10),
         )
         if git_state.dirty:
             warnings.append(
@@ -2316,36 +2513,38 @@ def main(argv: list[str] | None = None) -> int:
 
         current_stage = "pmc_probe"
         perf_caps = probe_perf_capabilities(
-            timeout=remaining_deadline_secs(deadline, "pmc_probe", 10)
+            timeout=remaining_budget_sec(deadline, "pmc_probe", 10)
         )
+
+        current_stage = "host_probe"
         host_info = collect_host_info(perf_caps)
+        observed_rayon_threads = args.threads or int(host_info.get("cpu_count") or 1)
 
         if not perf_caps.hw_pmc_available:
             warnings.append(
                 {
                     "code": "PERF_PMC_FALLBACK",
-                    "detail": (
+                    "detail": scrub_secrets(
                         f"{perf_caps.fallback_reason or 'hardware PMCs unavailable'}; "
                         "using kernel wait4() rusage + deterministic alloc_bytes/count telemetry"
                     ),
                 }
             )
 
-        current_stage = "cargo_build_and_provenance"
+        current_stage = "cargo_build"
         bench_bin, binary_provenance = ensure_bench_binary(
             args.bench_bin,
+            cargo_target_dir=args.cargo_target_dir,
             force_build=args.build,
             git_state=git_state,
             build_timeout=args.build_timeout,
             deadline=deadline,
         )
 
-        isolation_report: dict[str, Any] | None = None
         sandwich_mainnet_digest: str | None = None
         sandwich_alphanet_digest: str | None = None
-        observed_rayon_threads: int = args.threads or host_info["cpu_count"]
 
-        current_stage = "bench_warmup"
+        current_stage = "bench_exec"
         warmup_count = max(args.warmup, 1 if args.mode == "both" else 0)
         for w_idx in range(warmup_count):
             payload, _ = run_bench_invocation(
@@ -2355,7 +2554,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.threads,
                 perf_caps,
                 expected_git_state=git_state,
-                timeout=remaining_deadline_secs(deadline, "bench_warmup", 180),
+                timeout=remaining_budget_sec(deadline, "bench_exec", 180),
                 inject_regression_us=args.inject_regression_us,
                 inject_parity_flip=args.inject_parity_flip,
             )
@@ -2378,11 +2577,6 @@ def main(argv: list[str] | None = None) -> int:
         }
         reverse_cli_map = {v: k for k, v in mode_key_map.items()}
 
-        aggregated_modes: dict[str, dict[str, Any]] = {}
-        parity_divergences: list[dict[str, Any]] = []
-        stack_profiles: dict[str, Any] = {}
-
-        current_stage = "bench_measure"
         for cli_mode in target_modes:
             mode_id = mode_key_map[cli_mode]
             agg_mode, mode_parity, obs_t = _measure_single_mode(
@@ -2418,7 +2612,6 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
             if args.profile_stacks:
-                current_stage = f"profile_stacks_{cli_mode}"
                 sp = capture_folded_stacks(
                     bench_bin,
                     cli_mode,
@@ -2431,7 +2624,10 @@ def main(argv: list[str] | None = None) -> int:
                 stack_profiles[mode_id] = sp
                 for w in sp.get("warnings", []):
                     warnings.append(
-                        {"code": w["code"], "detail": f"{mode_id}: {w['detail']}"}
+                        {
+                            "code": w["code"],
+                            "detail": scrub_secrets(f"{mode_id}: {w['detail']}"),
+                        }
                     )
 
         # Fail-closed standalone vs sandwich parity checks for BOTH modes
@@ -2463,7 +2659,7 @@ def main(argv: list[str] | None = None) -> int:
         current_stage = "history_compare"
         history_path = args.output_dir / "history.jsonl"
         history = load_history(history_path)
-        regressions, latency_candidates, hist_parity = compare_against_history(
+        hard_regs, latency_candidates, hist_parity = compare_against_history(
             aggregated_modes,
             history,
             scale=args.scale,
@@ -2476,6 +2672,7 @@ def main(argv: list[str] | None = None) -> int:
             vm_latency_threshold_pct=args.vm_latency_threshold_pct,
             strict_wall_clock=args.strict_wall_clock,
         )
+        regressions.extend(hard_regs)
         parity_divergences.extend(hist_parity)
 
         # Trigger 1 confirming re-run for any mode with wall-clock latency candidates
@@ -2484,6 +2681,12 @@ def main(argv: list[str] | None = None) -> int:
             cands_by_mode: dict[str, list[dict[str, Any]]] = {}
             for cand in latency_candidates:
                 cands_by_mode.setdefault(cand["mode_id"], []).append(cand)
+
+            alloc_reg_modes = {
+                r["mode_id"]
+                for r in regressions
+                if r["metric"] in ("alloc_bytes_per_tx", "alloc_count_per_tx")
+            }
 
             for mode_id, init_cands in cands_by_mode.items():
                 cli_mode = reverse_cli_map[mode_id]
@@ -2532,6 +2735,7 @@ def main(argv: list[str] | None = None) -> int:
                     confirm_candidates=confirm_lat_cands,
                     hw_pmc_available=perf_caps.hw_pmc_available,
                     strict_wall_clock=args.strict_wall_clock,
+                    mode_has_alloc_regression=(mode_id in alloc_reg_modes),
                 )
                 regressions.extend(lat_regs)
                 warnings.extend(lat_advs)
@@ -2557,7 +2761,7 @@ def main(argv: list[str] | None = None) -> int:
             ):
                 mode_leakage = True
 
-        # Check unpinned exploratory status (scale != 1 / expected_state_digest is None)
+        # Strict unpinned scale qualification (scale != 1 / expected_state_digest is None)
         unpinned_modes = [
             mid
             for mid, m in aggregated_modes.items()
@@ -2565,22 +2769,26 @@ def main(argv: list[str] | None = None) -> int:
         ]
         unpinned_exploratory = False
         if unpinned_modes:
-            all_matched_history = all(
+            all_matched_clean_history = all(
                 (aggregated_modes[mid].get("baseline_comparison") or {}).get(
+                    "baseline_samples", 0
+                )
+                >= 1
+                and (aggregated_modes[mid].get("baseline_comparison") or {}).get(
                     "digest_matches_history"
                 )
                 is True
                 for mid in unpinned_modes
             )
-            if not (args.allow_unpinned and all_matched_history):
+            if not (args.allow_unpinned and all_matched_clean_history):
                 unpinned_exploratory = True
                 warnings.append(
                     {
                         "code": "UNPINNED_EXPLORATORY",
                         "detail": (
                             f"modes {unpinned_modes} have no pinned expected_state_digest "
-                            f"(scale={args.scale}); pass --allow-unpinned with a clean history "
-                            "baseline to gate"
+                            f"(scale={args.scale}); pass --seed-unpinned-baseline once on a "
+                            "clean tree and --allow-unpinned thereafter to gate"
                         ),
                     }
                 )
@@ -2603,14 +2811,31 @@ def main(argv: list[str] | None = None) -> int:
 
         speedrunner_table = build_speedrunner_table(aggregated_modes)
 
-        # Never pollute clean baseline history with dirty trees or unpinned exploratory runs
+        # Never pollute clean baseline history with dirty trees, fault injections,
+        # VM advisories, or unpinned runs (unless explicitly seeding an unpinned clean baseline)
+        has_vm_advisory = any(w.get("code") == "VM_LATENCY_ADVISORY" for w in warnings)
         if git_state.dirty and not args.record_dirty_history:
             should_append_history = False
-        if unpinned_exploratory:
+        if has_vm_advisory:
             should_append_history = False
+        if unpinned_exploratory:
+            if (
+                args.seed_unpinned_baseline
+                and not git_state.dirty
+                and not fault_injected
+                and not parity_divergences
+                and not mode_leakage
+                and not regressions
+                and not has_vm_advisory
+                and not args.no_history_append
+            ):
+                should_append_history = True
+                seed_history_ok = True
+            else:
+                should_append_history = False
 
         report: dict[str, Any] = {
-            "schema_version": 3,
+            "schema_version": 4,
             "ok": status == "PASS",
             "status": status,
             "as_of": as_of,
@@ -2645,11 +2870,23 @@ def main(argv: list[str] | None = None) -> int:
         safe_error = scrub_secrets(f"{type(exc).__name__}: {exc}")
         status = "CRITICAL_BENCH_FAILURE"
         exit_code = EXIT_CRITICAL
-        headline = make_sanitized_headline(safe_error)
-        if git_state is not None and git_state.dirty and not args.record_dirty_history:
-            should_append_history = False
+        fail_stage = (
+            "deadline"
+            if isinstance(exc, TimeoutError) and "deadline" in str(exc).lower()
+            else current_stage
+        )
+        rc_val = (
+            exc.return_code
+            if isinstance(exc, SubprocessFailedError)
+            else None
+        )
+        should_append_history = False
+        # Preserve any already-computed measurements & regressions if failure occurred mid-run
+        partial_table = (
+            build_speedrunner_table(aggregated_modes) if aggregated_modes else []
+        )
         report = {
-            "schema_version": 3,
+            "schema_version": 4,
             "ok": False,
             "status": status,
             "as_of": as_of,
@@ -2659,22 +2896,23 @@ def main(argv: list[str] | None = None) -> int:
             "binary_provenance": binary_provenance,
             "runs": args.runs,
             "scale": args.scale,
-            "rayon_threads": args.threads or host_info.get("cpu_count"),
+            "rayon_threads": observed_rayon_threads,
             "host": host_info,
             "pmc_status": dataclasses.asdict(perf_caps) if perf_caps else {},
             "error": safe_error,
             "error_summary": {
-                "stage": current_stage,
-                "exit_code": exit_code,
-                "headline": headline,
+                "stage": fail_stage,
+                "error_category": type(exc).__name__,
+                "return_code": rc_val,
+                "report_path": str(args.output_dir / "latest_report.json"),
             },
-            "modes": {},
-            "isolation": None,
-            "stack_profiles": None,
-            "regressions": [],
-            "parity_divergences": [],
+            "modes": aggregated_modes,
+            "isolation": isolation_report,
+            "stack_profiles": stack_profiles if stack_profiles else None,
+            "regressions": regressions,
+            "parity_divergences": parity_divergences,
             "warnings": warnings,
-            "speedrunner_table": [],
+            "speedrunner_table": partial_table,
             "telegram": {"mode": "none", "sent": False},
         }
     finally:
@@ -2687,6 +2925,7 @@ def main(argv: list[str] | None = None) -> int:
         args.output_dir,
         report,
         append_history=should_append_history,
+        seed_history_ok_override=seed_history_ok,
     )
     telegram_text, telegram_meta = deliver_telegram_post_persist(args, report, json_out)
 
@@ -2696,7 +2935,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     if report.get("error_summary"):
         es = report["error_summary"]
-        print(f"  error [{es['stage']}]: {es['headline']}")
+        print(
+            f"  error [stage={es['stage']} category={es['error_category']} "
+            f"rc={es.get('return_code')}]: see {json_out}"
+        )
     for mode_id, m in (report.get("modes") or {}).items():
         print(
             f"  {mode_id}: {m['ns_per_op']:,.1f} ns/op | "

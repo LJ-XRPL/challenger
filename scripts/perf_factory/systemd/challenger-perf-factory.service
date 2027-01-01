@@ -20,16 +20,18 @@ ProtectControlGroups=true
 ProtectKernelTunables=true
 RestrictSUIDSGID=true
 LockPersonality=true
-ReadWritePaths=/tmp -%h/.local/share/challenger-perf-factory -%h/challenger-perf-factory/bench/suite/target -%h/.cargo/registry -%h/.cargo/git
+ReadWritePaths=/tmp %h/challenger-perf-factory %h/.local/state/challenger-perf-factory -%h/.cargo/registry -%h/.cargo/git
 MemoryMax=4G
 TasksMax=128
-ExecStartPre=/usr/bin/mkdir -p %h/.local/share/challenger-perf-factory %h/challenger-perf-factory/bench/suite/target
+ExecStartPre=/usr/bin/mkdir -p %h/.local/state/challenger-perf-factory/target %h/.local/state/challenger-perf-factory/reports
 ExecStart=/usr/bin/python3 %h/challenger-perf-factory/scripts/perf_factory/run_perf_factory.py \
+    --sync-origin-main \
     --build \
+    --cargo-target-dir %h/.local/state/challenger-perf-factory/target \
+    --output-dir %h/.local/state/challenger-perf-factory/reports \
     --max-wall-seconds 480 \
     --build-timeout 300 \
     --runs 5 \
-    --output-dir %h/.local/share/challenger-perf-factory \
     --alert-on-regression-only
 TimeoutStartSec=900
 StandardOutput=journal

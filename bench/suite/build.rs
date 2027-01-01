@@ -1,7 +1,25 @@
 use std::path::Path;
 use std::process::Command;
 
-fn git_stdout(args: &[&str]) -> Option<String> {
+fn git_stdout_strict(args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to execute git {:?}: {e}", args));
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        panic!(
+            "git {:?} failed with status {}: {}",
+            args,
+            out.status,
+            stderr.trim()
+        );
+    }
+    String::from_utf8(out.stdout)
+        .unwrap_or_else(|e| panic!("git {:?} emitted non-UTF-8 output: {e}", args))
+}
+
+fn git_stdout_optional(args: &[&str]) -> Option<String> {
     let out = Command::new("git").args(args).output().ok()?;
     if !out.status.success() {
         return None;
@@ -19,19 +37,19 @@ fn emit_git_rerun_hints() {
     println!("cargo:rerun-if-changed=src/bin/perf_factory_bench.rs");
     println!("cargo:rerun-if-changed=Cargo.toml");
 
-    if let Some(head_path) = git_stdout(&["rev-parse", "--git-path", "HEAD"]) {
+    if let Some(head_path) = git_stdout_optional(&["rev-parse", "--git-path", "HEAD"]) {
         if Path::new(&head_path).exists() {
             println!("cargo:rerun-if-changed={head_path}");
         }
     }
-    if let Some(sym_ref) = git_stdout(&["symbolic-ref", "-q", "HEAD"]) {
-        if let Some(ref_path) = git_stdout(&["rev-parse", "--git-path", &sym_ref]) {
+    if let Some(sym_ref) = git_stdout_optional(&["symbolic-ref", "-q", "HEAD"]) {
+        if let Some(ref_path) = git_stdout_optional(&["rev-parse", "--git-path", &sym_ref]) {
             if Path::new(&ref_path).exists() {
                 println!("cargo:rerun-if-changed={ref_path}");
             }
         }
     }
-    if let Some(index_path) = git_stdout(&["rev-parse", "--git-path", "index"]) {
+    if let Some(index_path) = git_stdout_optional(&["rev-parse", "--git-path", "index"]) {
         if Path::new(&index_path).exists() {
             println!("cargo:rerun-if-changed={index_path}");
         }
@@ -41,11 +59,13 @@ fn emit_git_rerun_hints() {
 fn main() {
     emit_git_rerun_hints();
 
-    let sha = git_stdout(&["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".to_owned());
-    let dirty = match Command::new("git").args(["status", "--porcelain"]).output() {
-        Ok(out) if out.status.success() => !out.stdout.is_empty(),
-        _ => false,
-    };
+    let sha = git_stdout_strict(&["rev-parse", "HEAD"]).trim().to_owned();
+    assert!(
+        sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+        "git rev-parse HEAD returned unexpected SHA: {sha:?}"
+    );
+    let status_out = git_stdout_strict(&["status", "--porcelain"]);
+    let dirty = !status_out.trim().is_empty();
 
     println!("cargo:rustc-env=PERF_FACTORY_BUILD_GIT_SHA={sha}");
     println!("cargo:rustc-env=PERF_FACTORY_BUILD_GIT_DIRTY={dirty}");

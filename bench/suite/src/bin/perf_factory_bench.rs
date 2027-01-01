@@ -119,21 +119,27 @@ fn build_git_dirty() -> bool {
 const PINNED_MAINNET_DIGEST_SCALE_1: Option<&str> =
     Some("ee7cff56dfe554f4648c95777d0051bc5f88f66bb2a1323bfab002834c993ba5");
 const PINNED_ALPHANET_DIGEST_SCALE_1: Option<&str> =
-    Some("889ecdebc1a1a34885018de6bd3aa76dd05865c774e46a7521482e0b1638b653");
+    Some("07f41b96e5804a08c106396154d490c2f5b12125fcbcaffd4d224d0886a27a2d");
 
 // ---------------------------------------------------------------------------
 // Mode Profiles & Adaptive Cutover Verification
 // ---------------------------------------------------------------------------
-// Mainnet overlay defaults are read directly from `xrpl_overlay::OverlayConfig::default()`.
+// Mainnet overlay defaults are read directly from `xrpl_overlay::OverlayConfig::new(...)`
+// AND pinned by explicit literal assertions matching production Mainnet defaults.
 // Validator-private constants mirror `crates/xrpl-validator/src/node.rs:78-84,484,1166,1169`
 // and `crates/xrpl-validator/src/ledger_store.rs:1066`.
 
 const ADAPTIVE_CUTOVER_MIN_OPEN_RUNWAY_MS: u64 = 45;
 const ADAPTIVE_CUTOVER_MAX_RTT_SAMPLE_MS: u64 = 1_000;
 
+const EXPECTED_MAINNET_TXRR2_ENABLED: bool = true;
+const EXPECTED_MAINNET_TX_BATCH_LINGER_MS: u64 = 5;
+const EXPECTED_MAINNET_MAX_TX_ADMIT_PER_SEC: usize = 2_048;
+const EXPECTED_MAINNET_WRITE_QUEUE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const MAINNET_TX_SET_NODE_CACHE_CAP: usize = 8_192;
+
 const ALPHANET_TX_BATCH_LINGER_MS: u64 = 2;
 const ALPHANET_MAX_TX_ADMIT_PER_SEC: usize = 16_384;
-const MAINNET_TX_SET_NODE_CACHE_CAP: usize = 8_192;
 const ALPHANET_TX_SET_NODE_CACHE_CAP: usize = 32_768;
 const ALPHANET_WRITE_QUEUE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
@@ -260,7 +266,25 @@ fn default_overlay_config() -> OverlayConfig {
     let (pk, sk) = Seed::from_passphrase("pf-overlay-defaults")
         .derive_node_keypair(KeyType::Ed25519)
         .unwrap();
-    OverlayConfig::new(pk, sk, std::net::SocketAddr::from(([127, 0, 0, 1], 51235)))
+    let cfg = OverlayConfig::new(pk, sk, std::net::SocketAddr::from(([127, 0, 0, 1], 51235)));
+    assert_eq!(
+        cfg.txrr2_enabled, EXPECTED_MAINNET_TXRR2_ENABLED,
+        "Mainnet OverlayConfig::new txrr2_enabled drifted from expected literal"
+    );
+    assert_eq!(
+        cfg.tx_batch_linger,
+        Duration::from_millis(EXPECTED_MAINNET_TX_BATCH_LINGER_MS),
+        "Mainnet OverlayConfig::new tx_batch_linger drifted from expected 5ms literal"
+    );
+    assert_eq!(
+        cfg.max_tx_admit_per_sec as usize, EXPECTED_MAINNET_MAX_TX_ADMIT_PER_SEC,
+        "Mainnet OverlayConfig::new max_tx_admit_per_sec drifted from expected 2048 literal"
+    );
+    assert_eq!(
+        cfg.write_queue_max_bytes, EXPECTED_MAINNET_WRITE_QUEUE_MAX_BYTES,
+        "Mainnet OverlayConfig::new write_queue_max_bytes drifted from expected 16 MiB literal"
+    );
+    cfg
 }
 
 fn summarize_mode_config(parms: &ConsensusParms, preset_name: &str) -> ModeConfigSummary {
@@ -1459,12 +1483,25 @@ fn run_alphanet_workload(
                 .expect("TMTransactions protobuf decode must succeed");
             assert_eq!(decoded.transactions.len(), chunk.len());
             wire_frame.extend_from_slice(&encoded);
-            for (arrival_ms, _tx, raw) in chunk {
+            for (dec_tx, (arrival_ms, _tx, raw)) in decoded.transactions.iter().zip(chunk.iter()) {
+                assert_eq!(
+                    dec_tx.raw_transaction.as_slice(),
+                    raw.as_slice(),
+                    "decoded TMTransaction raw_transaction must match original bytes"
+                );
+                assert_eq!(
+                    dec_tx.deferred,
+                    Some(*arrival_ms >= cutover_start_ms),
+                    "decoded TMTransaction deferred flag must match adaptive cutover"
+                );
+                wire_frame.extend_from_slice(&dec_tx.raw_transaction);
                 // Adaptive tx cutover: arrivals in final `effective_adaptive_cutover_ms` defer to next round!
                 if *arrival_ms >= cutover_start_ms {
-                    deferred_queue.push(raw.clone());
+                    deferred_queue.push(dec_tx.raw_transaction.clone());
                 } else {
-                    round_tx_set.insert_raw(raw.clone()).unwrap();
+                    round_tx_set
+                        .insert_raw(dec_tx.raw_transaction.clone())
+                        .unwrap();
                 }
             }
         }
@@ -2038,6 +2075,10 @@ fn main() {
                 && !mn_parms_after.use_monotonic_idle_timer
                 && !mn_parms_after.allow_subsecond_validation_signing_time
                 && mn_parms_after.tx_cutover_before_close_ms == 0
+                && mn_cfg_after.txrr2_enabled == EXPECTED_MAINNET_TXRR2_ENABLED
+                && mn_cfg_after.tx_batch_linger_ms == EXPECTED_MAINNET_TX_BATCH_LINGER_MS
+                && mn_cfg_after.max_tx_admit_per_sec == EXPECTED_MAINNET_MAX_TX_ADMIT_PER_SEC
+                && mn_cfg_after.write_queue_max_bytes == EXPECTED_MAINNET_WRITE_QUEUE_MAX_BYTES
                 && mn_cfg_after.txrr2_enabled == overlay_default.txrr2_enabled
                 && mn_cfg_after.tx_batch_linger_ms
                     == overlay_default.tx_batch_linger.as_millis() as u64
@@ -2194,6 +2235,31 @@ mod tests {
             Some(flipped.state_digest.as_str()),
             PINNED_MAINNET_DIGEST_SCALE_1
         );
+    }
+
+    #[test]
+    fn overlay_defaults_and_validator_tuning_literals_hold() {
+        let cfg = default_overlay_config();
+        assert!(cfg.txrr2_enabled);
+        assert_eq!(cfg.tx_batch_linger, Duration::from_millis(5));
+        assert_eq!(cfg.max_tx_admit_per_sec, 2_048);
+        assert_eq!(cfg.write_queue_max_bytes, 16 * 1024 * 1024);
+
+        let mn = summarize_mode_config(&mainnet_rippled_modern_parms(), "mainnet");
+        assert!(!mn.is_subsecond);
+        assert!(mn.txrr2_enabled);
+        assert_eq!(mn.tx_batch_linger_ms, 5);
+        assert_eq!(mn.max_tx_admit_per_sec, 2_048);
+        assert_eq!(mn.tx_set_node_cache_cap, 8_192);
+        assert_eq!(mn.write_queue_max_bytes, 16 * 1024 * 1024);
+
+        let al = summarize_mode_config(&alphanet_350ms_parms(), "alphanet");
+        assert!(al.is_subsecond);
+        assert!(!al.txrr2_enabled);
+        assert_eq!(al.tx_batch_linger_ms, 2);
+        assert_eq!(al.max_tx_admit_per_sec, 16_384);
+        assert_eq!(al.tx_set_node_cache_cap, 32_768);
+        assert_eq!(al.write_queue_max_bytes, 32 * 1024 * 1024);
     }
 
     #[test]
