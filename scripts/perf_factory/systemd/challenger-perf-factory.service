@@ -1,0 +1,23 @@
+[Unit]
+Description=Challenger Dual-Mode Performance Factory (Mainnet rippled_modern + Alphanet 350ms)
+Documentation=https://github.com/LJ-XRPL/challenger
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/xrpl-rs
+Environment=RUST_LOG=warn
+Environment=CARGO_TERM_COLOR=never
+Nice=10
+CPUSchedulingPolicy=other
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+NoNewPrivileges=true
+PrivateTmp=true
+ExecStart=/usr/bin/python3 %h/xrpl-rs/scripts/perf_factory/run_perf_factory.py \
+    --runs 5 \
+    --output-dir %h/.local/share/challenger-perf-factory \
+    --alert-on-regression-only
+TimeoutStartSec=600
+StandardOutput=journal
+StandardError=journal

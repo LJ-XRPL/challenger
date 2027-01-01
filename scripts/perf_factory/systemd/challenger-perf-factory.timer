@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Challenger Dual-Mode Performance Factory every 4 hours
+
+[Timer]
+OnCalendar=00/4:00:00
+RandomizedDelaySec=180
+Persistent=true
+Unit=challenger-perf-factory.service
+
+[Install]
+WantedBy=timers.target
