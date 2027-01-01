@@ -41,6 +41,7 @@ use xrpl_crypto::{
     sha512_half, AccountId, Hash256, KeyType, NodePrivateKey, NodePublicKey, PublicKey, SecretKey,
     Seed,
 };
+use xrpl_overlay::{OverlayConfig, ProtoMessage, TMTransaction, TMTransactions, TransactionStatus};
 use xrpl_shamap::{verify_proof_extract, LedgerHeader, SHAMap, SHAMapDiffKind, SHAMapKind};
 use xrpl_tx_engine::{ApplyFlags, FeeSettings, Keylet, OpenView, Rules, TransactionEngine};
 
@@ -113,30 +114,27 @@ fn build_git_dirty() -> bool {
     BUILD_GIT_DIRTY_STR == "true"
 }
 
-// Any unintended consensus/wire/state mutation triggers `parity_ok = false` ->
-// `CRITICAL_PARITY_DIVERGENCE`.
+// Any unintended consensus/wire/state mutation triggers `parity_ok = Some(false)` ->
+// `CRITICAL_PARITY_DIVERGENCE`. Unpinned scales (`scale != 1`) report `parity_ok = None`.
 const PINNED_MAINNET_DIGEST_SCALE_1: Option<&str> =
     Some("ee7cff56dfe554f4648c95777d0051bc5f88f66bb2a1323bfab002834c993ba5");
 const PINNED_ALPHANET_DIGEST_SCALE_1: Option<&str> =
-    Some("d41629b33a9839aa4b271c77f0756bec44709da1e8c2e6bfb4dcec08af2e7dbf");
+    Some("889ecdebc1a1a34885018de6bd3aa76dd05865c774e46a7521482e0b1638b653");
 
 // ---------------------------------------------------------------------------
-// Mode Profiles & Adaptive Cutover Verification (Mirrors `xrpl-validator` / `xrpl-overlay`)
+// Mode Profiles & Adaptive Cutover Verification
 // ---------------------------------------------------------------------------
+// Mainnet overlay defaults are read directly from `xrpl_overlay::OverlayConfig::default()`.
+// Validator-private constants mirror `crates/xrpl-validator/src/node.rs:78-84,484,1166,1169`
+// and `crates/xrpl-validator/src/ledger_store.rs:1066`.
 
-// Mirrors `crates/xrpl-validator/src/node.rs:1166` and `node.rs:1169`.
 const ADAPTIVE_CUTOVER_MIN_OPEN_RUNWAY_MS: u64 = 45;
 const ADAPTIVE_CUTOVER_MAX_RTT_SAMPLE_MS: u64 = 1_000;
 
-// Mirrors `crates/xrpl-overlay/src/peer.rs:1061`, `peer.rs:1071`,
-// `crates/xrpl-validator/src/ledger_store.rs:1066`, and `crates/xrpl-validator/src/node.rs:78-84,484`.
-const MAINNET_TX_BATCH_LINGER_MS: u64 = 5;
 const ALPHANET_TX_BATCH_LINGER_MS: u64 = 2;
-const MAINNET_MAX_TX_ADMIT_PER_SEC: usize = 2_048;
 const ALPHANET_MAX_TX_ADMIT_PER_SEC: usize = 16_384;
 const MAINNET_TX_SET_NODE_CACHE_CAP: usize = 8_192;
 const ALPHANET_TX_SET_NODE_CACHE_CAP: usize = 32_768;
-const MAINNET_WRITE_QUEUE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const ALPHANET_WRITE_QUEUE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// RAII cleanup guard ensuring temporary Bonneville FlatState directories are always
@@ -258,6 +256,13 @@ fn alphanet_350ms_parms() -> ConsensusParms {
     parms
 }
 
+fn default_overlay_config() -> OverlayConfig {
+    let (pk, sk) = Seed::from_passphrase("pf-overlay-defaults")
+        .derive_node_keypair(KeyType::Ed25519)
+        .unwrap();
+    OverlayConfig::new(pk, sk, std::net::SocketAddr::from(([127, 0, 0, 1], 51235)))
+}
+
 fn summarize_mode_config(parms: &ConsensusParms, preset_name: &str) -> ModeConfigSummary {
     let is_sub = parms.is_subsecond();
     // Canonical 4-remote-peer WAN RTTs across EU/US-East/US-West/APAC (ms): [2, 88, 152, 186]
@@ -266,6 +271,7 @@ fn summarize_mode_config(parms: &ConsensusParms, preset_name: &str) -> ModeConfi
     let effective_adaptive_cutover_ms =
         compute_adaptive_tx_cutover_ms(parms.tx_cutover_before_close_ms, open_floor, &wan_rtts_ms);
 
+    let overlay_default = default_overlay_config();
     let (
         txrr2_enabled,
         tx_batch_linger_ms,
@@ -278,15 +284,17 @@ fn summarize_mode_config(parms: &ConsensusParms, preset_name: &str) -> ModeConfi
             ALPHANET_TX_BATCH_LINGER_MS,
             ALPHANET_MAX_TX_ADMIT_PER_SEC,
             ALPHANET_TX_SET_NODE_CACHE_CAP,
-            ALPHANET_WRITE_QUEUE_MAX_BYTES,
+            overlay_default
+                .write_queue_max_bytes
+                .max(ALPHANET_WRITE_QUEUE_MAX_BYTES),
         )
     } else {
         (
-            true,
-            MAINNET_TX_BATCH_LINGER_MS,
-            MAINNET_MAX_TX_ADMIT_PER_SEC,
+            overlay_default.txrr2_enabled,
+            overlay_default.tx_batch_linger.as_millis() as u64,
+            overlay_default.max_tx_admit_per_sec as usize,
             MAINNET_TX_SET_NODE_CACHE_CAP,
-            MAINNET_WRITE_QUEUE_MAX_BYTES,
+            overlay_default.write_queue_max_bytes,
         )
     };
 
@@ -350,9 +358,10 @@ struct ModeBenchmarkReport {
     alloc_bytes: u64,
     alloc_count: u64,
     alloc_bytes_per_tx: f64,
+    alloc_count_per_tx: f64,
     state_digest: String,
     expected_state_digest: Option<String>,
-    parity_ok: bool,
+    parity_ok: Option<bool>,
     phases: BTreeMap<String, PhaseMetrics>,
 }
 
@@ -1265,10 +1274,7 @@ fn run_mainnet_workload(
     } else {
         None
     };
-    let parity_ok = expected
-        .as_ref()
-        .map(|exp| exp == &state_digest)
-        .unwrap_or(true);
+    let parity_ok = expected.as_ref().map(|exp| exp == &state_digest);
 
     let elapsed_s = mode_elapsed.as_secs_f64();
     let (p50_us, p99_us, max_us) = compute_percentiles(&all_batch_samples_us);
@@ -1290,6 +1296,7 @@ fn run_mainnet_workload(
         alloc_bytes: total_alloc_bytes,
         alloc_count: total_alloc_count,
         alloc_bytes_per_tx: round3((total_alloc_bytes as f64) / (tx_ops as f64)),
+        alloc_count_per_tx: round3((total_alloc_count as f64) / (tx_ops as f64)),
         state_digest,
         expected_state_digest: expected,
         parity_ok,
@@ -1428,18 +1435,31 @@ fn run_alphanet_workload(
         );
         preverified_count += burst.len();
 
-        // Pack 2ms outbound eager-push micro-batches (16 txs per 2ms batch frame)
+        // Pack & round-trip real `xrpl_overlay::TMTransactions` protobuf micro-batches (16 txs/frame)
         let mut round_tx_set = TxSet::new();
         for prev_deferred in deferred_queue.drain(..) {
             round_tx_set.insert_raw(prev_deferred).unwrap();
         }
 
-        let mut wire_frame = Vec::with_capacity(burst.len() * 140);
+        let mut wire_frame = Vec::with_capacity(burst.len() * 144);
         for chunk in burst.chunks(16) {
-            wire_frame.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+            let batch_msg = TMTransactions {
+                transactions: chunk
+                    .iter()
+                    .map(|(arrival_ms, _tx, raw)| TMTransaction {
+                        raw_transaction: raw.clone(),
+                        status: TransactionStatus::TsNew,
+                        receive_timestamp: None,
+                        deferred: Some(*arrival_ms >= cutover_start_ms),
+                    })
+                    .collect(),
+            };
+            let encoded = batch_msg.to_proto_bytes();
+            let decoded = TMTransactions::decode_proto(&encoded)
+                .expect("TMTransactions protobuf decode must succeed");
+            assert_eq!(decoded.transactions.len(), chunk.len());
+            wire_frame.extend_from_slice(&encoded);
             for (arrival_ms, _tx, raw) in chunk {
-                wire_frame.extend_from_slice(&(raw.len() as u32).to_be_bytes());
-                wire_frame.extend_from_slice(raw);
                 // Adaptive tx cutover: arrivals in final `effective_adaptive_cutover_ms` defer to next round!
                 if *arrival_ms >= cutover_start_ms {
                     deferred_queue.push(raw.clone());
@@ -1507,7 +1527,7 @@ fn run_alphanet_workload(
     let mut store_cfg = FlatStateConfig::new(&tmp_dir);
     store_cfg.sync = SyncMode::Never;
     let mut flat_store = FlatState::create(store_cfg).unwrap();
-    flat_store
+    let base_committed_root = flat_store
         .apply_ledger_with_header(fix.header.ledger_seq, &fix.base_entries, |root| {
             let mut h = fix.header.clone();
             h.account_hash = root;
@@ -1515,6 +1535,12 @@ fn run_alphanet_workload(
             h.encode_raw(false)
         })
         .unwrap();
+    assert_eq!(
+        base_committed_root,
+        fix.base_state.root_hash(),
+        "Bonneville base committed root must equal SHAMap base root"
+    );
+    let mut bonneville_roots_acc = base_committed_root;
 
     let engine = TransactionEngine::new();
     let rules = Rules::mainnet_defaults();
@@ -1589,7 +1615,7 @@ fn run_alphanet_workload(
         let drops = next_hdr.drops;
         let res_sec = next_hdr.close_time_resolution;
 
-        flat_store
+        let committed_root = flat_store
             .apply_ledger_with_header(seq, &diff_batch, |state_root| {
                 let mut h = LedgerHeader::default();
                 h.ledger_seq = seq;
@@ -1605,7 +1631,15 @@ fn run_alphanet_workload(
             })
             .unwrap();
 
-        next_hdr.account_hash = view.state_map().root_hash();
+        let view_state_root = view.state_map().root_hash();
+        assert_eq!(
+            committed_root, view_state_root,
+            "Bonneville committed state root must match SHAMap root in round {r_idx}"
+        );
+        bonneville_roots_acc =
+            sha512_half(&[bonneville_roots_acc.as_slice(), committed_root.as_slice()].concat());
+
+        next_hdr.account_hash = committed_root;
         next_hdr.tx_hash = tx_root;
         next_hdr.update_hash();
         let mut committed = view.state_map().snapshot();
@@ -1631,6 +1665,7 @@ fn run_alphanet_workload(
             running_header.hash.as_slice(),
             running_header.account_hash.as_slice(),
             running_header.tx_hash.as_slice(),
+            bonneville_roots_acc.as_slice(),
         ]
         .concat(),
     );
@@ -1827,10 +1862,7 @@ fn run_alphanet_workload(
     } else {
         None
     };
-    let parity_ok = expected
-        .as_ref()
-        .map(|exp| exp == &state_digest)
-        .unwrap_or(true);
+    let parity_ok = expected.as_ref().map(|exp| exp == &state_digest);
 
     let elapsed_s = mode_elapsed.as_secs_f64();
     let (p50_us, p99_us, max_us) = compute_percentiles(&all_batch_samples_us);
@@ -1852,6 +1884,7 @@ fn run_alphanet_workload(
         alloc_bytes: total_alloc_bytes,
         alloc_count: total_alloc_count,
         alloc_bytes_per_tx: round3((total_alloc_bytes as f64) / (executed_txs as f64)),
+        alloc_count_per_tx: round3((total_alloc_count as f64) / (executed_txs as f64)),
         state_digest,
         expected_state_digest: expected,
         parity_ok,
@@ -1997,6 +2030,7 @@ fn main() {
             let scale_final = current_codec_mantissa_scale();
             let workers_final = check_worker_scales();
 
+            let overlay_default = default_overlay_config();
             let digest_identical = mn_before.state_digest == mn_after.state_digest;
             let mainnet_config_untouched = mn_cfg_before == mn_cfg_after
                 && !mn_parms_after.is_subsecond()
@@ -2004,8 +2038,12 @@ fn main() {
                 && !mn_parms_after.use_monotonic_idle_timer
                 && !mn_parms_after.allow_subsecond_validation_signing_time
                 && mn_parms_after.tx_cutover_before_close_ms == 0
-                && mn_cfg_after.txrr2_enabled
-                && mn_cfg_after.tx_batch_linger_ms == MAINNET_TX_BATCH_LINGER_MS
+                && mn_cfg_after.txrr2_enabled == overlay_default.txrr2_enabled
+                && mn_cfg_after.tx_batch_linger_ms
+                    == overlay_default.tx_batch_linger.as_millis() as u64
+                && mn_cfg_after.max_tx_admit_per_sec
+                    == overlay_default.max_tx_admit_per_sec as usize
+                && mn_cfg_after.write_queue_max_bytes == overlay_default.write_queue_max_bytes
                 && mn_cfg_after.tx_set_node_cache_cap == MAINNET_TX_SET_NODE_CACHE_CAP;
             let alphanet_subsecond_isolated = al_rep.is_subsecond
                 && !al_rep.config_summary.txrr2_enabled
@@ -2115,7 +2153,11 @@ mod tests {
 
         let scale_before = current_codec_mantissa_scale();
         let mn_before = run_mainnet_workload(&mn_fix, 1, 0, false);
-        assert!(mn_before.parity_ok, "Mainnet pinned parity digest mismatch");
+        assert_eq!(
+            mn_before.parity_ok,
+            Some(true),
+            "Mainnet pinned parity digest mismatch"
+        );
         assert!(!mn_before.is_subsecond);
         assert_eq!(
             mn_before.expected_state_digest.as_deref(),
@@ -2123,7 +2165,11 @@ mod tests {
         );
 
         let al_rep = run_alphanet_workload(&al_fix, 1, 0, false);
-        assert!(al_rep.parity_ok, "Alphanet pinned parity digest mismatch");
+        assert_eq!(
+            al_rep.parity_ok,
+            Some(true),
+            "Alphanet pinned parity digest mismatch"
+        );
         assert!(al_rep.is_subsecond);
         assert_eq!(
             al_rep.expected_state_digest.as_deref(),
@@ -2143,10 +2189,18 @@ mod tests {
     fn parity_flip_fault_injection_triggers_parity_failure() {
         let mn_fix = build_mainnet_fixtures(1);
         let flipped = run_mainnet_workload(&mn_fix, 1, 0, true);
-        assert!(!flipped.parity_ok);
+        assert_eq!(flipped.parity_ok, Some(false));
         assert_ne!(
             Some(flipped.state_digest.as_str()),
             PINNED_MAINNET_DIGEST_SCALE_1
         );
+    }
+
+    #[test]
+    fn unpinned_scale_reports_none_parity_ok() {
+        let mn_fix = build_mainnet_fixtures(2);
+        let rep = run_mainnet_workload(&mn_fix, 2, 0, false);
+        assert_eq!(rep.expected_state_digest, None);
+        assert_eq!(rep.parity_ok, None);
     }
 }

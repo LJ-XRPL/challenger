@@ -5,7 +5,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-WorkingDirectory=%h/xrpl-rs
+WorkingDirectory=%h/challenger-perf-factory
 Environment="PATH=%h/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 Environment=RUST_LOG=warn
 Environment=CARGO_TERM_COLOR=never
@@ -17,18 +17,20 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectControlGroups=true
-ProtectKernelModules=true
 ProtectKernelTunables=true
 RestrictSUIDSGID=true
 LockPersonality=true
-ReadWritePaths=/tmp %h/.local/share/challenger-perf-factory %h/xrpl-rs/bench/suite/target %h/.cargo
+ReadWritePaths=/tmp -%h/.local/share/challenger-perf-factory -%h/challenger-perf-factory/bench/suite/target -%h/.cargo/registry -%h/.cargo/git
 MemoryMax=4G
 TasksMax=128
-ExecStart=/usr/bin/python3 %h/xrpl-rs/scripts/perf_factory/run_perf_factory.py \
+ExecStartPre=/usr/bin/mkdir -p %h/.local/share/challenger-perf-factory %h/challenger-perf-factory/bench/suite/target
+ExecStart=/usr/bin/python3 %h/challenger-perf-factory/scripts/perf_factory/run_perf_factory.py \
     --build \
+    --max-wall-seconds 480 \
+    --build-timeout 300 \
     --runs 5 \
     --output-dir %h/.local/share/challenger-perf-factory \
     --alert-on-regression-only
-TimeoutStartSec=600
+TimeoutStartSec=900
 StandardOutput=journal
 StandardError=journal
