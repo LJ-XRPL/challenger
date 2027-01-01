@@ -238,6 +238,9 @@ fn mainnet_rippled_modern_parms() -> ConsensusParms {
 }
 
 fn alphanet_350ms_parms() -> ConsensusParms {
+    // Tighter sub-second 350ms Alphanet stress envelope (`min_consensus_ms = 175`,
+    // `ledger_granularity_ms = 20`) exercising `node.rs` `is_subsecond()` path vs the
+    // more conservative `180ms / 50ms` example in `docs/ALPHANET.md`.
     let parms = ConsensusParms {
         ledger_idle_interval_ms: 170,
         ledger_min_close_ms: 166,
@@ -2184,6 +2187,12 @@ mod tests {
         assert_eq!(
             compute_adaptive_tx_cutover_ms(95, 170, &[500, 900, 1_200, 5_000]),
             125
+        );
+        // Unclamped runway test (`open_floor_ms = 600`, `max_safe = 555`): verifies the
+        // 1,000 ms RTT sample cap returns `1000 / 2 + 15 = 515` (not `555`).
+        assert_eq!(
+            compute_adaptive_tx_cutover_ms(95, 600, &[5_000, 5_000, 5_000, 5_000]),
+            515
         );
     }
 

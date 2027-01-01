@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -383,15 +385,129 @@ class TestHardeningSignalsSecretsAndHistoryProtection(unittest.TestCase):
         self.assertIn("rc=101", msg)
         self.assertIn("/tmp/out/latest_report.json", msg)
 
-        # Expanded scrub_secrets catches env assignments, JSON secrets, and single-cred URLs
+        # Expanded linear-time scrub_secrets: ReDoS-safe (<50ms on 65KB), lowercase/quoted
+        # assignments, JSON secret fields, arbitrary URI schemes, and GitHub PATs
+        t0 = time.monotonic()
+        adversarial = ("TOKEN_" * 12_000) + "=top_secret_val"
+        scrubbed_adv = pf.scrub_secrets(adversarial)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        self.assertLess(elapsed_ms, 50.0, f"scrub_secrets took {elapsed_ms:.1f}ms (ReDoS risk!)")
+        self.assertNotIn("top_secret_val", scrubbed_adv)
+
         dirty_str = (
-            'MY_API_KEY=abc123secret {"authorization": "xyz999"} '
-            "https://ghp_supersecret123@github.com/org/repo.git"
+            'client_secret="foo bar baz" '
+            '{"access_token": "tok999", "bot_token": "bot888"} '
+            "postgres://admin:pgpass123@db.internal:5432/app "
+            "ssh://deploy@host.example.com/repo "
+            "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 "
+            "github_pat_11ABCDEFGH_0123456789abcdefghij"
         )
         scrubbed = pf.scrub_secrets(dirty_str)
-        self.assertNotIn("abc123secret", scrubbed)
-        self.assertNotIn("xyz999", scrubbed)
-        self.assertNotIn("ghp_supersecret123", scrubbed)
+        for leaked in (
+            "foo bar baz",
+            "tok999",
+            "bot888",
+            "pgpass123",
+            "deploy@",
+            "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+            "github_pat_11ABCDEFGH_0123456789abcdefghij",
+        ):
+            self.assertNotIn(leaked, scrubbed)
+
+        # probe_perf_capabilities scrubs secrets in fallback_reason for both JSON & Markdown
+        with (
+            mock.patch.object(pf.shutil, "which", return_value="/usr/bin/perf"),
+            mock.patch.object(
+                pf,
+                "run_process_with_rusage",
+                return_value=(1, "", "perf failed API_KEY=super_secret_key_99", {}),
+            ),
+        ):
+            caps = pf.probe_perf_capabilities()
+        self.assertIsNotNone(caps.fallback_reason)
+        self.assertNotIn("super_secret_key_99", caps.fallback_reason or "")
+        md = pf.render_markdown_report(
+            {
+                "status": "PASS",
+                "ok": True,
+                "as_of": "2027-01-01T00:00:00Z",
+                "git_sha": "afcd04d",
+                "runs": 1,
+                "scale": 1,
+                "host": {"hostname": "hermes"},
+                "pmc_status": pf.dataclasses.asdict(caps),
+                "modes": {
+                    "mainnet_rippled_modern": make_synthetic_mode(
+                        "mainnet_rippled_modern",
+                        is_subsecond=False,
+                        ns_per_op=10_000.0,
+                        p99_us=5_000.0,
+                        state_digest="11" * 32,
+                    )
+                },
+                "warnings": [],
+                "regressions": [],
+                "parity_divergences": [],
+                "speedrunner_table": [],
+            }
+        )
+        self.assertNotIn("super_secret_key_99", md)
+
+    def test_sync_origin_main_cleans_dirty_tree_and_reexecs_when_head_moves(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_git(cmd: list[str], **_kwargs: object) -> tuple[int, str, str, dict]:
+            calls.append(cmd)
+            if "rev-parse" in cmd:
+                # First call is pre-sync SHA, second call is post-sync SHA
+                sha = ("1" * 40) if sum("rev-parse" in c for c in calls) == 1 else ("2" * 40)
+                return (0, sha + "\n", "", {})
+            return (0, "", "", {})
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = Path(tmpdir)
+            with (
+                mock.patch.object(pf, "run_process_with_rusage", side_effect=fake_git),
+                mock.patch.object(
+                    pf.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(args=[], returncode=0),
+                ) as mock_reexec,
+                mock.patch.dict(os.environ, {}, clear=False),
+            ):
+                os.environ.pop("PERF_FACTORY_REEXECED", None)
+                rc = pf.main(
+                    [
+                        "--sync-origin-main",
+                        "--runs",
+                        "1",
+                        "--output-dir",
+                        str(out),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            git_subcmds = [c[3] for c in calls if len(c) > 3]
+            self.assertIn("fetch", git_subcmds)
+            self.assertIn("checkout", git_subcmds)
+            self.assertIn("reset", git_subcmds)
+            self.assertIn("clean", git_subcmds)
+            self.assertIn("status", git_subcmds)
+            mock_reexec.assert_called_once()
+            reexec_cmd = mock_reexec.call_args[0][0]
+            self.assertNotIn("--sync-origin-main", reexec_cmd)
+            self.assertEqual(
+                mock_reexec.call_args[1]["env"].get("PERF_FACTORY_REEXECED"), "1"
+            )
+
+    def test_unreadable_env_file_does_not_crash_credential_loader(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env_dir = Path(tmpdir) / "not_a_file"
+            env_dir.mkdir()
+            # Reading a directory raises IsADirectoryError (subclass of OSError)
+            tok, chat_id, diag = pf.load_telegram_credentials(env_dir)
+            self.assertIsNone(tok)
+            self.assertIsNone(chat_id)
+            self.assertIsNotNone(diag["env_read_error"])
 
     def test_fault_injection_and_vm_advisory_never_append_to_history(self) -> None:
         fake_git = pf.GitState(full_sha="e" * 40, short_sha="eeeeeee", dirty=False)

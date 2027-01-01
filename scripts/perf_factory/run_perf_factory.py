@@ -83,21 +83,32 @@ HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 TELEGRAM_TOKEN_RE = re.compile(r"^\d+:[A-Za-z0-9_-]{20,}$")
 TELEGRAM_URL_SECRET_RE = re.compile(r"(api\.telegram\.org/bot)[^\s/]+")
 TELEGRAM_RAW_TOKEN_RE = re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b")
+GITHUB_TOKEN_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")
 AUTH_HEADER_SECRET_RE = re.compile(
     r"(?i)(Authorization\s*:\s*)(?:Bearer\s+|Basic\s+|Token\s+)?\S+"
 )
 BEARER_SECRET_RE = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
-ENV_ASSIGN_SECRET_RE = re.compile(
-    r"([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY|PRIVATE_KEY)[A-Z0-9_]*\s*=\s*)([^\s,;]+)"
+# Linear O(N) identifier-assignment and JSON-field regexes (zero catastrophic backtracking)
+SECRET_KEY_KEYWORDS = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "api_key",
+    "apikey",
+    "access_key",
+    "private_key",
+    "client_key",
+    "auth",
 )
-KV_SECRET_RE = re.compile(
-    r"(?i)\b(token|api[_-]?key|secret|password|passwd|access[_-]?key|private[_-]?key)(\s*[=:]\s*)([^\s&\"',;]+)"
+IDENT_ASSIGN_RE = re.compile(
+    r"\b([A-Za-z_][A-Za-z0-9_]{0,127})(\s*=\s*)(\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;'\"&]+)"
 )
-JSON_SECRET_RE = re.compile(
-    r'(?i)("(?:token|secret|password|api_key|access_key|authorization)"\s*:\s*")([^"]*)(")'
+JSON_FIELD_RE = re.compile(
+    r'"([A-Za-z0-9_.-]{1,128})"(\s*:\s*)"[^"\r\n]*"'
 )
-URL_USERPASS_SECRET_RE = re.compile(r"(https?://)[^/\s:@]+:[^/\s@]+@")
-URL_SINGLE_CRED_SECRET_RE = re.compile(r"(https?://)[^/\s:@]+@")
+URI_CRED_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^\s/:@]+(?::[^\s/@]*)?@")
+MAX_SCRUB_CHARS = 65_536
 
 PHASE_OPTIMIZATION_HINTS: dict[str, str] = {
     "tx_engine_payment_dex_amm": (
@@ -432,7 +443,7 @@ def probe_perf_capabilities(*, timeout: int = 10) -> PerfCapabilities:
             sw_pmc_available=False,
             perf_event_paranoid=paranoid,
             kptr_restrict=kptr,
-            fallback_reason=f"perf probe failed: {exc}",
+            fallback_reason=scrub_secrets(f"perf probe failed: {exc}"),
         )
 
     parsed = parse_perf_stat_csv(stderr)
@@ -471,7 +482,7 @@ def probe_perf_capabilities(*, timeout: int = 10) -> PerfCapabilities:
         sw_pmc_available=sw_ok,
         perf_event_paranoid=paranoid,
         kptr_restrict=kptr,
-        fallback_reason="; ".join(reasons),
+        fallback_reason=scrub_secrets("; ".join(reasons)),
     )
 
 
@@ -569,35 +580,95 @@ def run_bench_invocation(
 
 def sync_origin_main(
     repo_root: Path = REPO_ROOT, *, deadline: float | None = None
-) -> None:
-    """Fast-forward/reset dedicated checkout cleanly to latest `origin/main`."""
-    rc_fetch, out_fetch, err_fetch, _ = run_process_with_rusage(
-        ["git", "-C", str(repo_root), "fetch", "--prune", "origin", "main"],
-        timeout=remaining_budget_sec(deadline, "git_sync", 90),
+) -> tuple[str | None, str]:
+    """Hard-sync dedicated checkout cleanly to latest `origin/main` and return `(pre_sha, post_sha)`."""
+    pre_sha: str | None = None
+    rc_pre, out_pre, _, _ = run_process_with_rusage(
+        ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+        timeout=remaining_budget_sec(deadline, "git_sync", 10),
     )
-    if rc_fetch != 0:
+    if rc_pre == 0 and out_pre.strip():
+        pre_sha = out_pre.strip()
+
+    for label, git_args, cap in (
+        ("fetch", ["fetch", "--prune", "origin", "main"], 90),
+        ("checkout", ["checkout", "-f", "-B", "main", "origin/main"], 60),
+        ("reset", ["reset", "--hard", "origin/main"], 60),
+        ("clean", ["clean", "-fd"], 60),
+    ):
+        rc, out, err, _ = run_process_with_rusage(
+            ["git", "-C", str(repo_root), *git_args],
+            timeout=remaining_budget_sec(deadline, "git_sync", cap),
+        )
+        if rc != 0:
+            raise SubprocessFailedError(
+                f"git {label} failed during --sync-origin-main (rc={rc}): "
+                f"{err.strip() or out.strip()}",
+                return_code=rc,
+            )
+
+    rc_stat, out_stat, err_stat, _ = run_process_with_rusage(
+        ["git", "-C", str(repo_root), "status", "--porcelain"],
+        timeout=remaining_budget_sec(deadline, "git_sync", 15),
+    )
+    if rc_stat != 0:
         raise SubprocessFailedError(
-            f"git fetch --prune origin main failed (rc={rc_fetch}): "
-            f"{err_fetch.strip() or out_fetch.strip()}",
-            return_code=rc_fetch,
+            f"git status --porcelain failed after --sync-origin-main (rc={rc_stat}): "
+            f"{err_stat.strip()}",
+            return_code=rc_stat,
+        )
+    if out_stat.strip():
+        raise RuntimeError(
+            f"working tree remained dirty after --sync-origin-main: {out_stat.strip()}"
         )
 
-    rc_co, out_co, err_co, _ = run_process_with_rusage(
-        ["git", "-C", str(repo_root), "checkout", "-B", "main", "origin/main"],
-        timeout=remaining_budget_sec(deadline, "git_sync", 60),
+    rc_post, out_post, err_post, _ = run_process_with_rusage(
+        ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+        timeout=remaining_budget_sec(deadline, "git_sync", 10),
     )
-    if rc_co != 0:
+    post_sha = out_post.strip()
+    if rc_post != 0 or not post_sha or post_sha.lower() == "unknown":
         raise SubprocessFailedError(
-            f"git checkout -B main origin/main failed (rc={rc_co}): "
-            f"{err_co.strip() or out_co.strip()}",
-            return_code=rc_co,
+            f"git rev-parse HEAD failed after --sync-origin-main (rc={rc_post}): "
+            f"{err_post.strip()}",
+            return_code=rc_post,
         )
+    return pre_sha, post_sha
 
 
-def collect_git_state(repo_root: Path = REPO_ROOT, *, timeout: int = 10) -> GitState:
-    """Resolve git HEAD SHA and dirty flag; FAIL CLOSED if git state is unavailable."""
+def _strip_sync_and_wall_args(raw_argv: list[str]) -> list[str]:
+    out: list[str] = []
+    i = 0
+    while i < len(raw_argv):
+        tok = raw_argv[i]
+        if tok == "--sync-origin-main":
+            i += 1
+            continue
+        if tok == "--max-wall-seconds":
+            i += 2
+            continue
+        if tok.startswith("--max-wall-seconds="):
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def collect_git_state(
+    repo_root: Path = REPO_ROOT,
+    *,
+    timeout: int = 10,
+    deadline: float | None = None,
+) -> GitState:
+    """Resolve git HEAD SHA and dirty flag with per-call deadline recalculation; FAIL CLOSED."""
+    t_sha = (
+        remaining_budget_sec(deadline, "git_probe", timeout)
+        if deadline is not None
+        else timeout
+    )
     rc_sha, out_sha, err_sha, _ = run_process_with_rusage(
-        ["git", "-C", str(repo_root), "rev-parse", "HEAD"], timeout=timeout
+        ["git", "-C", str(repo_root), "rev-parse", "HEAD"], timeout=t_sha
     )
     full_sha = out_sha.strip()
     if rc_sha != 0 or not full_sha or full_sha.lower() == "unknown":
@@ -606,8 +677,13 @@ def collect_git_state(repo_root: Path = REPO_ROOT, *, timeout: int = 10) -> GitS
             return_code=rc_sha,
         )
 
+    t_stat = (
+        remaining_budget_sec(deadline, "git_probe", timeout)
+        if deadline is not None
+        else timeout
+    )
     rc_stat, out_stat, err_stat, _ = run_process_with_rusage(
-        ["git", "-C", str(repo_root), "status", "--porcelain"], timeout=timeout
+        ["git", "-C", str(repo_root), "status", "--porcelain"], timeout=t_stat
     )
     if rc_stat != 0:
         raise SubprocessFailedError(
@@ -1716,20 +1792,36 @@ def fmt_delta(val: float | None) -> str:
     return f"{sign}{val:.2f}%"
 
 
+def _is_secret_key_name(key: str) -> bool:
+    low = key.lower()
+    return any(k in low for k in SECRET_KEY_KEYWORDS)
+
+
+def _redact_ident_assign(match: re.Match[str]) -> str:
+    if _is_secret_key_name(match.group(1)):
+        return f"{match.group(1)}{match.group(2)}[REDACTED]"
+    return match.group(0)
+
+
+def _redact_json_field(match: re.Match[str]) -> str:
+    if _is_secret_key_name(match.group(1)):
+        return f'"{match.group(1)}"{match.group(2)}"[REDACTED]"'
+    return match.group(0)
+
+
 def scrub_secrets(text: str, token: str | None = None) -> str:
-    """Scrub Telegram tokens, env assignments, JSON secrets, Bearer/Auth headers, and URL creds."""
-    out = text
+    """Linear-time O(N) secret scrubber (ReDoS-safe, bounded to 64 KiB)."""
+    out = text[:MAX_SCRUB_CHARS]
     if token:
-        out = out.replace(token, "<REDACTED>")
-    out = TELEGRAM_URL_SECRET_RE.sub(r"\1<REDACTED>", out)
-    out = TELEGRAM_RAW_TOKEN_RE.sub("<REDACTED_TOKEN>", out)
-    out = URL_USERPASS_SECRET_RE.sub(r"\1<REDACTED>@", out)
-    out = URL_SINGLE_CRED_SECRET_RE.sub(r"\1<REDACTED>@", out)
-    out = JSON_SECRET_RE.sub(r"\1<REDACTED>\3", out)
-    out = AUTH_HEADER_SECRET_RE.sub(r"\1<REDACTED>", out)
-    out = BEARER_SECRET_RE.sub(r"\1<REDACTED>", out)
-    out = ENV_ASSIGN_SECRET_RE.sub(r"\1<REDACTED>", out)
-    out = KV_SECRET_RE.sub(r"\1\2<REDACTED>", out)
+        out = out.replace(token, "[REDACTED]")
+    out = TELEGRAM_URL_SECRET_RE.sub(r"\1[REDACTED]", out)
+    out = TELEGRAM_RAW_TOKEN_RE.sub("[REDACTED_TOKEN]", out)
+    out = GITHUB_TOKEN_RE.sub("[REDACTED_TOKEN]", out)
+    out = URI_CRED_RE.sub(r"\1[REDACTED]@", out)
+    out = JSON_FIELD_RE.sub(_redact_json_field, out)
+    out = AUTH_HEADER_SECRET_RE.sub(r"\1[REDACTED]", out)
+    out = BEARER_SECRET_RE.sub(r"\1[REDACTED]", out)
+    out = IDENT_ASSIGN_RE.sub(_redact_ident_assign, out)
     return out
 
 
@@ -1911,17 +2003,24 @@ def load_telegram_credentials(
 ) -> tuple[str | None, str | None, dict[str, Any]]:
     """Read & validate Telegram credentials from env file without exposing secrets."""
     env_values: dict[str, str] = {}
-    exists = env_file.exists()
-    if exists:
-        for raw_line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            k = k.strip()
-            v = v.strip().strip('"').strip("'")
-            if k:
-                env_values[k] = v
+    exists = False
+    read_error: str | None = None
+    try:
+        exists = env_file.exists()
+        if exists:
+            for raw_line in env_file.read_text(
+                encoding="utf-8", errors="replace"
+            ).splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k:
+                    env_values[k] = v
+    except OSError as exc:
+        read_error = type(exc).__name__
 
     raw_token = (
         env_values.get("TELEGRAM_BOT_TOKEN")
@@ -1946,6 +2045,7 @@ def load_telegram_credentials(
     diagnostics = {
         "env_file_path": str(env_file),
         "env_file_exists": exists,
+        "env_read_error": read_error,
         "bot_token_present": bool(raw_token),
         "bot_token_format_valid": token_valid,
         "chat_id_present": bool(chat_id),
@@ -2493,12 +2593,34 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.sync_origin_main:
             current_stage = "git_sync"
-            sync_origin_main(REPO_ROOT, deadline=deadline)
+            pre_sha, post_sha = sync_origin_main(REPO_ROOT, deadline=deadline)
+            if (
+                pre_sha != post_sha
+                and os.environ.get("PERF_FACTORY_REEXECED") != "1"
+            ):
+                rem_wall = max(30, int(deadline - time.monotonic()))
+                raw_argv = list(argv) if argv is not None else list(sys.argv[1:])
+                reexec_argv = _strip_sync_and_wall_args(raw_argv) + [
+                    "--max-wall-seconds",
+                    str(rem_wall),
+                ]
+                updated_runner = (
+                    REPO_ROOT / "scripts" / "perf_factory" / "run_perf_factory.py"
+                )
+                reexec_env = dict(os.environ)
+                reexec_env["PERF_FACTORY_REEXECED"] = "1"
+                child = subprocess.run(
+                    [sys.executable, str(updated_runner), *reexec_argv],
+                    env=reexec_env,
+                    check=False,
+                )
+                return int(child.returncode)
 
         current_stage = "git_probe"
         git_state = collect_git_state(
             REPO_ROOT,
-            timeout=remaining_budget_sec(deadline, "git_probe", 10),
+            timeout=10,
+            deadline=deadline,
         )
         if git_state.dirty:
             warnings.append(
@@ -2867,6 +2989,9 @@ def main(argv: list[str] | None = None) -> int:
             "telegram": {"mode": "none", "sent": False},
         }
     except (Exception, BenchTerminatedError) as exc:
+        # Ignore late SIGTERM while scrubbing & persisting CRITICAL_BENCH_FAILURE reports
+        if sigterm_installed:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
         safe_error = scrub_secrets(f"{type(exc).__name__}: {exc}")
         status = "CRITICAL_BENCH_FAILURE"
         exit_code = EXIT_CRITICAL
