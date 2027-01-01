@@ -2454,6 +2454,10 @@ fn build_ledger_closed_event(tip: &crate::handle::PublishedTip) -> Value {
         .unwrap_or(0);
     let mut obj = serde_json::Map::new();
     obj.insert("type".to_owned(), json!("ledgerClosed"));
+    // Match xrpld (NetworkOPs.cpp publishLedgerStreams): ledgerClosed always carries the node's
+    // network id, 0 when unset (e.g. mainnet). This is the reporting field, distinct from the
+    // transaction NetworkID common field (which is the one only required at id > 1024).
+    obj.insert("network_id".to_owned(), json!(tip.network_id.unwrap_or(0)));
     obj.insert("ledger_index".to_owned(), json!(tip.validated_seq));
     obj.insert(
         "ledger_hash".to_owned(),
@@ -3239,6 +3243,45 @@ mod tests {
             ));
         std::fs::create_dir_all(&base).unwrap();
         base
+    }
+
+    fn tip_with_network_id(network_id: Option<u32>) -> crate::handle::PublishedTip {
+        crate::handle::PublishedTip {
+            validated_seq: 7,
+            validated_hash: xrpl_crypto::Hash256([0xAB; 32]),
+            lcl_seq: 0,
+            lcl_hash: xrpl_crypto::Hash256::ZERO,
+            validated_header: None,
+            validated_snapshot: None,
+            rules: xrpl_tx_engine::Rules::default(),
+            fees: xrpl_tx_engine::FeeSettings::default(),
+            durable_seq: 0,
+            durable_hash: xrpl_crypto::Hash256::ZERO,
+            ledger_closed_envelope: std::sync::Arc::from([]),
+            ledger_header_envelope: None,
+            header_raw_hex: None,
+            header_meta_json: None,
+            tx_store: std::sync::Arc::new(xrpl_nodestore::MemoryNodeStore::new()),
+            recent_validated: std::sync::Arc::from([]),
+            recent_snapshots: std::sync::Arc::from([]),
+            network_id,
+            complete_ledgers: std::sync::Arc::from("empty"),
+            validated_txn_count: None,
+        }
+    }
+
+    // xrpld (NetworkOPs.cpp publishLedgerStreams) always reports network_id on ledgerClosed,
+    // 0 when unset. Reserved ids (<= 1024, including mainnet's 0) must still appear.
+    #[test]
+    fn ledger_closed_always_reports_network_id() {
+        let ev = build_ledger_closed_event(&tip_with_network_id(None));
+        assert_eq!(ev["type"], "ledgerClosed");
+        assert_eq!(ev["network_id"], 0);
+        // A reserved id (<= 1024) must still be reported, not dropped.
+        let ev = build_ledger_closed_event(&tip_with_network_id(Some(1000)));
+        assert_eq!(ev["network_id"], 1000);
+        let ev = build_ledger_closed_event(&tip_with_network_id(Some(7777)));
+        assert_eq!(ev["network_id"], 7777);
     }
 
     #[tokio::test]
