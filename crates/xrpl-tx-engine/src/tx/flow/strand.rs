@@ -456,6 +456,7 @@ fn make_book_step(
         has_prev_step: prev_step.is_some(),
         quality_threshold,
         max_in,
+        amm_ctx: amm_ctx.clone(),
         amm_liquidity,
         inactive: false,
         offers_used: 0,

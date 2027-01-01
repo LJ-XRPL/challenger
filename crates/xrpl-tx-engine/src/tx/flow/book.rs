@@ -96,7 +96,7 @@ impl AmmContext {
         self.0.account
     }
 
-    fn multi_path(&self) -> bool {
+    pub(super) fn multi_path(&self) -> bool {
         self.0.multi_path.get()
     }
 
@@ -632,6 +632,7 @@ pub(super) struct BookStep {
     pub(super) has_prev_step: bool,
     pub(super) quality_threshold: Option<Quality>,
     pub(super) max_in: Option<u64>,
+    pub(super) amm_ctx: AmmContext,
     pub(super) amm_liquidity: Option<AmmLiquidity>,
     pub(super) inactive: bool,
     pub(super) offers_used: u32,
@@ -784,6 +785,24 @@ impl BookStep {
         }
     }
 
+    fn adjusted_tip_quality(
+        &self,
+        view: &dyn ReadView,
+        tip_q: Quality,
+        prev_dir: DebtDirection,
+        offer_type: OfferType,
+    ) -> Result<Option<Quality>, TxEngineError> {
+        match self.adjust_quality_with_fees(view, tip_q, prev_dir, offer_type) {
+            Ok(q) => Ok(Some(q)),
+            Err(TxEngineError::Codec(_))
+                if view.rules().enabled(&feature_ids::FIX_CLEANUP3_5_0) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub(super) fn quality_upper_bound(
         &self,
         view: &dyn ReadView,
@@ -797,8 +816,8 @@ impl BookStep {
         let Some((tip_q, offer_type, _)) = self.tip_offer(view)? else {
             return Ok((None, dir));
         };
-        let q = self.adjust_quality_with_fees(view, tip_q, prev_dir, offer_type)?;
-        Ok((Some(q), dir))
+        let q = self.adjusted_tip_quality(view, tip_q, prev_dir, offer_type)?;
+        Ok((q, dir))
     }
 
     pub(super) fn get_quality_func(
@@ -818,7 +837,11 @@ impl BookStep {
             let qf_inner = amm_ofr.get_quality_func()?;
             if !qf_inner.is_const() {
                 let q_one = Quality::one();
-                let q_adj = self.adjust_quality_with_fees(view, q_one, prev_dir, OfferType::Amm)?;
+                let Some(q_adj) =
+                    self.adjusted_tip_quality(view, q_one, prev_dir, OfferType::Amm)?
+                else {
+                    return Ok((None, dir));
+                };
                 if q_adj == q_one {
                     return Ok((Some(qf_inner), dir));
                 }
@@ -826,10 +849,14 @@ impl BookStep {
                 qf.combine(&qf_inner);
                 return Ok((Some(qf), dir));
             }
-            let q = self.adjust_quality_with_fees(view, tip_q, prev_dir, OfferType::Amm)?;
+            let Some(q) = self.adjusted_tip_quality(view, tip_q, prev_dir, OfferType::Amm)? else {
+                return Ok((None, dir));
+            };
             return Ok((Some(QualityFunction::clob_like(q)?), dir));
         }
-        let q = self.adjust_quality_with_fees(view, tip_q, prev_dir, offer_type)?;
+        let Some(q) = self.adjusted_tip_quality(view, tip_q, prev_dir, offer_type)? else {
+            return Ok((None, dir));
+        };
         Ok((Some(QualityFunction::clob_like(q)?), dir))
     }
 
@@ -997,6 +1024,7 @@ impl BookStep {
         book_cursor: &mut Hash256,
         book_end: &Hash256,
         offers_used: &mut u32,
+        raw_tip_quality: &mut Option<Quality>,
         fatal_ter: &mut Option<TER>,
     ) -> Result<Option<(ActiveOffer, Option<STAmount>)>, TxEngineError> {
         loop {
@@ -1018,6 +1046,10 @@ impl BookStep {
             else {
                 return Ok(None);
             };
+
+            if raw_tip_quality.is_none() {
+                *raw_tip_quality = Some(tip_q);
+            }
 
             if *offers_used >= K_MAX_OFFERS_PER_STEP {
                 return Ok(None);
@@ -1212,15 +1244,20 @@ impl BookStep {
         let is_mpt_in = matches!(self.book_in, Issue::Mpt { .. });
         let is_mpt_out = matches!(self.book_out, Issue::Mpt { .. });
         let mpt_v2 = sb.rules().enabled(&feature_ids::MP_TOKENS_V2);
+        let fix_350 = sb.rules().enabled(&feature_ids::FIX_CLEANUP3_5_0);
         let fix_reduced_v2 = sb.rules().enabled(&feature_ids::FIX_REDUCED_OFFERS_V2);
 
         let base = self.book_base();
         let book_end = Keylet::next(&base).key;
         let mut book_cursor = base.key;
 
+        let strands_ranked = self.amm_ctx.multi_path() && fix_350;
+        let mut step_ofrs_to_rm: Vec<Hash256> = Vec::new();
         let mut pending_delete: Option<(Hash256, STObject)> = None;
         let mut offer_attempted = false;
         let mut ofr_q: Option<Quality> = None;
+        let mut ranked_q: Option<Quality> = None;
+        let mut raw_tip_quality: Option<Quality> = None;
         let mut offers_used: u32 = 0;
 
         let mut exec_offer = |sb: &mut PaymentSandbox<'_>,
@@ -1233,7 +1270,12 @@ impl BookStep {
             let tip_q = offer.quality();
 
             match ofr_q {
-                None => ofr_q = Some(tip_q),
+                None => {
+                    ofr_q = Some(tip_q);
+                    if ranked_q.is_none() {
+                        ranked_q = ofr_q;
+                    }
+                }
                 Some(q) if q != tip_q => return Ok(false),
                 _ => {}
             }
@@ -1331,7 +1373,7 @@ impl BookStep {
             let stp_in_res = multiply_rate(&capped_in, ofr_in_rate, true);
             let mut stp_in = match stp_in_res {
                 Ok(v) => v,
-                Err(_e) if mpt_v2 && !offer.is_amm() => {
+                Err(TxEngineError::Codec(_)) if (mpt_v2 || fix_350) && !offer.is_amm() => {
                     if let ActiveOffer::Clob {
                         offer_key,
                         offer_sle,
@@ -1340,6 +1382,9 @@ impl BookStep {
                     {
                         ofrs_to_rm.push(offer_key);
                         *pending_delete = Some((offer_key, offer_sle));
+                    }
+                    if !offer_attempted {
+                        ofr_q = None;
                     }
                     return Ok(true);
                 }
@@ -1461,6 +1506,10 @@ impl BookStep {
                 return Ok(false);
             }
 
+            if strands_ranked && ofr_q != ranked_q && !ofrs_to_rm.is_empty() {
+                return Ok(false);
+            }
+
             offer_attempted = true;
             let (mut continue_stepping, fully_consumed) = callback(
                 sb,
@@ -1495,26 +1544,94 @@ impl BookStep {
         let first_clob = self.next_clob_offer(
             sb,
             af_view,
-            ofrs_to_rm,
+            &mut step_ofrs_to_rm,
             &mut pending_delete,
             &mut book_cursor,
             &book_end,
             &mut offers_used,
+            &mut raw_tip_quality,
             &mut fatal_ter,
         )?;
         if fatal_ter.is_some() {
+            ofrs_to_rm.extend(step_ofrs_to_rm);
             self.fatal_ter = fatal_ter;
             return Ok(());
         }
-        let lob_q = first_clob.as_ref().map(|(o, _)| o.quality());
 
-        let mut keep_going = true;
-        if self.domain.is_none() {
+        if let Some((clob0, funds0)) = first_clob {
+            let stale_tip = strands_ranked
+                && !step_ofrs_to_rm.is_empty()
+                && raw_tip_quality.is_some_and(|rq| rq != clob0.quality());
+            if stale_tip {
+                if self.domain.is_none() {
+                    let qt = raw_tip_quality.and_then(|q| self.quality_threshold_for(q));
+                    if let Some(amm_ofr) = self.get_amm_offer(sb, qt)? {
+                        let _ = exec_offer(
+                            sb,
+                            &mut step_ofrs_to_rm,
+                            &mut pending_delete,
+                            ActiveOffer::Amm(amm_ofr),
+                            None,
+                        )?;
+                    }
+                }
+            } else {
+                let mut keep_going = true;
+                if self.domain.is_none() {
+                    let qt = self.quality_threshold_for(clob0.quality());
+                    if let Some(amm_ofr) = self.get_amm_offer(sb, qt)? {
+                        keep_going = exec_offer(
+                            sb,
+                            &mut step_ofrs_to_rm,
+                            &mut pending_delete,
+                            ActiveOffer::Amm(amm_ofr),
+                            None,
+                        )?;
+                    }
+                }
+                if keep_going
+                    && exec_offer(sb, &mut step_ofrs_to_rm, &mut pending_delete, clob0, funds0)?
+                {
+                    while let Some((clob, funds)) = self.next_clob_offer(
+                        sb,
+                        af_view,
+                        &mut step_ofrs_to_rm,
+                        &mut pending_delete,
+                        &mut book_cursor,
+                        &book_end,
+                        &mut offers_used,
+                        &mut raw_tip_quality,
+                        &mut fatal_ter,
+                    )? {
+                        if !exec_offer(
+                            sb,
+                            &mut step_ofrs_to_rm,
+                            &mut pending_delete,
+                            clob,
+                            funds,
+                        )? {
+                            break;
+                        }
+                    }
+                    if fatal_ter.is_some() {
+                        ofrs_to_rm.extend(step_ofrs_to_rm);
+                        self.fatal_ter = fatal_ter;
+                        return Ok(());
+                    }
+                }
+            }
+        } else if self.domain.is_none() {
+            let ranked_tip_removed = strands_ranked && !step_ofrs_to_rm.is_empty();
+            let lob_q = if ranked_tip_removed {
+                raw_tip_quality
+            } else {
+                None
+            };
             let qt = lob_q.and_then(|q| self.quality_threshold_for(q));
             if let Some(amm_ofr) = self.get_amm_offer(sb, qt)? {
-                keep_going = exec_offer(
+                let _ = exec_offer(
                     sb,
-                    ofrs_to_rm,
+                    &mut step_ofrs_to_rm,
                     &mut pending_delete,
                     ActiveOffer::Amm(amm_ofr),
                     None,
@@ -1522,39 +1639,16 @@ impl BookStep {
             }
         }
 
-        if keep_going {
-            if let Some((clob0, funds0)) = first_clob {
-                if exec_offer(sb, ofrs_to_rm, &mut pending_delete, clob0, funds0)? {
-                    while let Some((clob, funds)) = self.next_clob_offer(
-                        sb,
-                        af_view,
-                        ofrs_to_rm,
-                        &mut pending_delete,
-                        &mut book_cursor,
-                        &book_end,
-                        &mut offers_used,
-                        &mut fatal_ter,
-                    )? {
-                        if !exec_offer(sb, ofrs_to_rm, &mut pending_delete, clob, funds)? {
-                            break;
-                        }
-                    }
-                    if fatal_ter.is_some() {
-                        self.fatal_ter = fatal_ter;
-                        return Ok(());
-                    }
-                }
-            }
-        }
-
         if let Some((del_key, del_sle)) = pending_delete.take() {
             let ter = offer_delete(sb, del_key, del_sle)?;
             if !ter.is_tes_success() {
+                ofrs_to_rm.extend(step_ofrs_to_rm);
                 self.fatal_ter = Some(ter);
                 return Ok(());
             }
         }
 
+        ofrs_to_rm.extend(step_ofrs_to_rm);
         self.offers_used = offers_used;
         if offers_used >= K_MAX_OFFERS_PER_STEP {
             self.inactive = true;

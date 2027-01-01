@@ -28,7 +28,8 @@ use crate::flags::{
 
 const LSF_ACCEPTED: u32 = 0x0001_0000;
 use crate::helpers::{
-    is_mpt_frozen, is_pseudo_account, mul_ratio, offer_delete, read_account, QUALITY_ONE,
+    account_funds, is_mpt_frozen, is_pseudo_account, mul_ratio, offer_delete, read_account,
+    FreezeHandling, QUALITY_ONE,
 };
 
 #[inline]
@@ -806,6 +807,7 @@ fn execute_strand<'a>(
             }
             if r.1.is_zero() || r.1.is_negative() {
                 let used = steps.iter().map(Step::offers_used).sum();
+                let inactive = steps.iter().any(Step::inactive);
                 return Ok(StrandExecResult {
                     success: false,
                     fatal_ter: None,
@@ -814,7 +816,7 @@ fn execute_strand<'a>(
                     sandbox: None,
                     ofrs_to_rm,
                     ofrs_used: used,
-                    inactive: false,
+                    inactive,
                 });
             }
 
@@ -839,6 +841,7 @@ fn execute_strand<'a>(
                 limit_step_out = fwd_r.1;
                 if fwd_r.1.is_zero() || fwd_r.1.is_negative() || fwd_r.0 != m {
                     let used = steps.iter().map(Step::offers_used).sum();
+                    let inactive = steps.iter().any(Step::inactive);
                     return Ok(StrandExecResult {
                         success: false,
                         fatal_ter: None,
@@ -847,7 +850,7 @@ fn execute_strand<'a>(
                         sandbox: None,
                         ofrs_to_rm,
                         ofrs_used: used,
-                        inactive: false,
+                        inactive,
                     });
                 }
                 step_out = fwd_r.0;
@@ -873,6 +876,7 @@ fn execute_strand<'a>(
                 limit_step_out = re_r.1;
                 if re_r.1.is_zero() || re_r.1.is_negative() || re_r.1 != step_out {
                     let used = steps.iter().map(Step::offers_used).sum();
+                    let inactive = steps.iter().any(Step::inactive);
                     return Ok(StrandExecResult {
                         success: false,
                         fatal_ter: None,
@@ -881,7 +885,7 @@ fn execute_strand<'a>(
                         sandbox: None,
                         ofrs_to_rm,
                         ofrs_used: used,
-                        inactive: false,
+                        inactive,
                     });
                 }
                 step_out = re_r.0;
@@ -910,6 +914,7 @@ fn execute_strand<'a>(
             }
             if r.1.is_zero() || r.1.is_negative() || r.0 != step_in {
                 let used = steps.iter().map(Step::offers_used).sum();
+                let inactive = steps.iter().any(Step::inactive);
                 return Ok(StrandExecResult {
                     success: false,
                     fatal_ter: None,
@@ -918,7 +923,7 @@ fn execute_strand<'a>(
                     sandbox: None,
                     ofrs_to_rm,
                     ofrs_used: used,
-                    inactive: false,
+                    inactive,
                 });
             }
             step_in = r.1;
@@ -997,6 +1002,58 @@ fn limit_out(
     } else {
         Ok(remaining_out)
     }
+}
+
+/// Matches `rippled`'s `StrandFlow.h::isRemovalCausedByPriorPasses` (`fixCleanup3_5_0`).
+fn is_removal_caused_by_prior_passes(
+    base_view: &dyn ApplyView,
+    view: &dyn ApplyView,
+    offer_key: Hash256,
+) -> Result<bool, TxEngineError> {
+    if !view.rules().enabled(&feature_ids::FIX_CLEANUP3_5_0) {
+        return Ok(false);
+    }
+    let Some(offer_sle) = base_view.read(&Keylet::offer_by_key(offer_key))? else {
+        return Ok(false);
+    };
+    if let Some(exp) = offer_sle.get_u32(&sf::EXPIRATION) {
+        if exp <= base_view.parent_close_time() {
+            return Ok(false);
+        }
+    }
+    let (Some(owner), Some(taker_gets)) = (
+        offer_sle.get_account(&sf::ACCOUNT),
+        offer_sle.get_amount(&sf::TAKER_GETS),
+    ) else {
+        return Ok(false);
+    };
+    let base_funds = account_funds(base_view, &owner, &taker_gets, FreezeHandling::ZeroIfFrozen)?;
+    let cur_funds = account_funds(view, &owner, &taker_gets, FreezeHandling::ZeroIfFrozen)?;
+    if base_funds != cur_funds {
+        return Ok(true);
+    }
+
+    let lp_token_authorized =
+        |v: &dyn ReadView, amt: &STAmount| -> Result<bool, TxEngineError> {
+            match amt.issue() {
+                Issue::Iou { issuer, .. } => {
+                    Ok(crate::tx::amm::check_amm_lpt_auth(v, &issuer, &owner)?.is_tes_success())
+                }
+                Issue::Xrp | Issue::Mpt { .. } => Ok(true),
+            }
+        };
+    let lost_auth = |amt: &STAmount| -> Result<bool, TxEngineError> {
+        Ok(lp_token_authorized(base_view, amt)? && !lp_token_authorized(view, amt)?)
+    };
+    if lost_auth(&taker_gets)? {
+        return Ok(true);
+    }
+    if let Some(taker_pays) = offer_sle.get_amount(&sf::TAKER_PAYS) {
+        if lost_auth(&taker_pays)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Executes XRPL liquidity flow (`Flow.cpp::flow`) inside `base_sb`.
@@ -1117,6 +1174,9 @@ pub fn flow(
 
         let mut iter_rm: Vec<Hash256> = Vec::new();
         let mut best_commit = None;
+        let fix_350 = work_sb.rules().enabled(&feature_ids::FIX_CLEANUP3_5_0);
+        let budget_left = offers_considered < K_MAX_OFFERS_TO_CONSIDER;
+        let mut retried = false;
 
         for pos in 0..cur_indices.len() {
             let idx = cur_indices[pos];
@@ -1141,6 +1201,7 @@ pub fn flow(
                     removable_offers: Vec::new(),
                 });
             }
+            let had_ofrs_to_rm = !res.ofrs_to_rm.is_empty();
             for k in res.ofrs_to_rm {
                 if !iter_rm.contains(&k) {
                     iter_rm.push(k);
@@ -1149,6 +1210,16 @@ pub fn flow(
             offers_considered = offers_considered.saturating_add(res.ofrs_used);
 
             if !res.success || res.out_amt.is_zero() {
+                if amm_ctx.multi_path()
+                    && budget_left
+                    && !res.inactive
+                    && had_ofrs_to_rm
+                    && fix_350
+                {
+                    next_indices.extend_from_slice(&cur_indices[pos..]);
+                    retried = true;
+                    break;
+                }
                 continue;
             }
 
@@ -1174,7 +1245,9 @@ pub fn flow(
             break;
         }
 
-        let should_break = best_commit.is_none() || offers_considered >= K_MAX_OFFERS_TO_CONSIDER;
+        let should_break =
+            !retried && (best_commit.is_none() || offers_considered >= K_MAX_OFFERS_TO_CONSIDER);
+        let check_funds = !saved_outs.is_empty() && fix_350;
 
         if let Some((b_in, b_out, commit)) = best_commit {
             saved_ins.push(b_in);
@@ -1220,7 +1293,9 @@ pub fn flow(
         }
 
         for k in iter_rm {
-            if !ofrs_to_rm_on_fail.contains(&k) {
+            let keep_on_fail = !check_funds
+                || !is_removal_caused_by_prior_passes(base_sb, &work_sb, k)?;
+            if keep_on_fail && !ofrs_to_rm_on_fail.contains(&k) {
                 ofrs_to_rm_on_fail.push(k);
             }
             if let Some(sle) = work_sb.peek(&Keylet::offer_by_key(k))? {
@@ -1780,5 +1855,174 @@ mod tests {
             p_in2.add(&post_in).unwrap().mantissa(),
             3_284_500_522_426_934
         );
+    }
+
+    #[test]
+    fn fix_cleanup_3_5_0_reranks_strands_after_removing_unusable_book_tip() {
+        use crate::amendments::Rules;
+        use crate::directory::{book_dir_add, owner_dir_add};
+        use crate::fees::FeeSettings;
+        use crate::flags::ApplyFlags;
+        use crate::helpers::create_account_root;
+        use crate::view::{OpenView, Sandbox};
+
+        let gw = AccountId([0x01; 20]);
+        let taker = AccountId([0x02; 20]);
+        let direct_maker = AccountId([0x03; 20]);
+        let bridge_maker1 = AccountId([0x04; 20]);
+        let bridge_maker2 = AccountId([0x05; 20]);
+        let expired_maker = AccountId([0x06; 20]);
+        let eur = Currency::from_iso("EUR").unwrap();
+        let usd = Currency::from_iso("USD").unwrap();
+
+        let add_line = |view: &mut OpenView, acct: AccountId, cur: Currency, bal: i128| {
+            let (low, high, stored) = if gw < acct { (gw, acct, -bal) } else { (acct, gw, bal) };
+            let mut line = STObject::new();
+            line.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16()).unwrap();
+            line.set_amount(sf::LOW_LIMIT, STAmount::iou(1_000_000, 0, cur, low).unwrap()).unwrap();
+            line.set_amount(sf::HIGH_LIMIT, STAmount::iou(1_000_000, 0, cur, high).unwrap()).unwrap();
+            line.set_amount(sf::BALANCE, STAmount::iou(stored, 0, cur, AccountId::NO_ACCOUNT).unwrap()).unwrap();
+            line.set_u32(sf::FLAGS, 0).unwrap();
+            view.raw_insert(Keylet::ripple_state(&low, &high, &cur).key, &line).unwrap();
+        };
+
+        let add_offer = |sb: &mut Sandbox<'_>,
+                         owner: AccountId,
+                         seq: u32,
+                         taker_pays: STAmount,
+                         taker_gets: STAmount,
+                         expiration: Option<u32>| {
+            let offer_k = Keylet::offer(&owner, seq);
+            let q = STAmount::get_rate(&taker_gets, &taker_pays);
+            let book_base = Keylet::book(&taker_pays.issue(), &taker_gets.issue(), None);
+            let book_dir = Keylet::quality(&book_base, q);
+            let mut ofr = STObject::new();
+            ofr.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Offer.as_u16()).unwrap();
+            ofr.set_account(sf::ACCOUNT, owner).unwrap();
+            ofr.set_u32(sf::SEQUENCE, seq).unwrap();
+            ofr.set_amount(sf::TAKER_PAYS, taker_pays).unwrap();
+            ofr.set_amount(sf::TAKER_GETS, taker_gets).unwrap();
+            ofr.set_h256(sf::BOOK_DIRECTORY, book_dir.key).unwrap();
+            ofr.set_u32(sf::FLAGS, 0).unwrap();
+            if let Some(exp) = expiration {
+                ofr.set_u32(sf::EXPIRATION, exp).unwrap();
+            }
+            let owner_page = owner_dir_add(sb, &owner, offer_k.key).unwrap().unwrap();
+            let book_page = book_dir_add(
+                sb,
+                &book_dir,
+                offer_k.key,
+                &taker_pays.issue(),
+                &taker_gets.issue(),
+                q,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            ofr.set_u64(sf::OWNER_NODE, owner_page).unwrap();
+            ofr.set_u64(sf::BOOK_NODE, book_page).unwrap();
+            sb.insert(offer_k.key, ofr).unwrap();
+            let mut acct = sb.peek(&Keylet::account(&owner)).unwrap().unwrap();
+            let oc = acct.get_u32(&sf::OWNER_COUNT).unwrap_or(0);
+            acct.set_u32(sf::OWNER_COUNT, oc + 1).unwrap();
+            sb.update(Keylet::account(&owner).key, acct).unwrap();
+            offer_k.key
+        };
+
+        let run_case = |enable_350: bool| -> (STAmount, bool) {
+            let mut rules = Rules::empty();
+            if enable_350 {
+                rules.enable(feature_ids::FIX_CLEANUP3_5_0);
+            }
+            let mut view = OpenView::genesis(rules, FeeSettings::default(), false);
+            for acct in [gw, taker, direct_maker, bridge_maker1, bridge_maker2, expired_maker] {
+                let sle = create_account_root(acct, 500_000_000, 1).unwrap();
+                view.raw_insert(Keylet::account(&acct).key, &sle).unwrap();
+            }
+            add_line(&mut view, taker, eur, 1000);
+            add_line(&mut view, taker, usd, 0);
+            add_line(&mut view, direct_maker, eur, 0);
+            add_line(&mut view, direct_maker, usd, 1000);
+            add_line(&mut view, bridge_maker1, eur, 0);
+            add_line(&mut view, bridge_maker2, usd, 1000);
+            add_line(&mut view, expired_maker, usd, 1000);
+
+            let mut base = Sandbox::new(&view, ApplyFlags::NONE);
+            // Direct EUR -> USD offer: 10 EUR for 10 USD (quality = 1.0 USD/EUR)
+            let direct_k = add_offer(
+                &mut base,
+                direct_maker,
+                1,
+                STAmount::iou(10, 0, eur, gw).unwrap(),
+                STAmount::iou(10, 0, usd, gw).unwrap(),
+                None,
+            );
+            // Autobridge leg 1 (EUR -> XRP): 20 EUR for 20 XRP
+            add_offer(
+                &mut base,
+                bridge_maker1,
+                1,
+                STAmount::iou(20, 0, eur, gw).unwrap(),
+                STAmount::xrp(20_000_000).unwrap(),
+                None,
+            );
+            // Autobridge leg 2 (XRP -> USD):
+            //   - Expired tip offer: 10 XRP for 20 USD (appears 2.0 USD/EUR -> ranks #1!)
+            add_offer(
+                &mut base,
+                expired_maker,
+                1,
+                STAmount::xrp(10_000_000).unwrap(),
+                STAmount::iou(20, 0, usd, gw).unwrap(),
+                Some(0),
+            );
+            //   - Funded deeper offer: 20 XRP for 10 USD (0.5 USD/EUR -> worse than direct 1.0!)
+            add_offer(
+                &mut base,
+                bridge_maker2,
+                1,
+                STAmount::xrp(20_000_000).unwrap(),
+                STAmount::iou(10, 0, usd, gw).unwrap(),
+                None,
+            );
+
+            let bridge_paths = PathSet(vec![vec![xrpl_codec::PathStep {
+                account: None,
+                currency: Some(Currency::XRP),
+                issuer: None,
+                mpt_id: None,
+            }]]);
+            let mut sb = PaymentSandbox::new(&base);
+            let res = flow(
+                &mut sb,
+                STAmount::iou(10, 0, usd, gw).unwrap(),
+                taker,
+                taker,
+                Some(&bridge_paths),
+                true,
+                true,
+                false,
+                OfferCrossing::Sell,
+                None,
+                Some(STAmount::iou(25, 0, eur, gw).unwrap()),
+                None,
+            )
+            .unwrap();
+            assert_eq!(res.ter, TER::TesSuccess);
+            let direct_still_exists = sb.exists(&Keylet::offer_by_key(direct_k)).unwrap();
+            (res.actual_in, direct_still_exists)
+        };
+
+        // Pre-fixCleanup3_5_0: autobridged strand skips expired tip and fills at worse offer (20 EUR for 10 USD),
+        // leaving the better direct offer untouched.
+        let (in_old, direct_exists_old) = run_case(false);
+        assert_eq!(in_old, STAmount::iou(20, 0, eur, gw).unwrap());
+        assert!(direct_exists_old);
+
+        // Post-fixCleanup3_5_0: expired tip is removed without filling at worse directory; strands re-rank,
+        // so direct offer fills at 10 EUR for 10 USD!
+        let (in_new, direct_exists_new) = run_case(true);
+        assert_eq!(in_new, STAmount::iou(10, 0, eur, gw).unwrap());
+        assert!(!direct_exists_new);
     }
 }
