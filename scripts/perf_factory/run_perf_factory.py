@@ -80,6 +80,7 @@ MAX_RUNS = 50
 MAX_MAD_THRESHOLD_CAP_PCT = 25.0
 VM_SEVERE_LATENCY_THRESHOLD_PCT = 50.0
 DEADLINE_RESERVE_SECS = 20
+REEXEC_SHUTDOWN_GRACE_SECS = 10
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 TELEGRAM_TOKEN_RE = re.compile(r"^\d+:[A-Za-z0-9_-]{20,}$")
@@ -190,6 +191,57 @@ def kill_process_group(proc: subprocess.Popen[Any]) -> None:
             proc.kill()
         except OSError:
             pass
+
+
+def _report_stat_sig(path: Path) -> tuple[int, int, int] | None:
+    """Return (st_mtime_ns, st_ino, st_dev) for report freshness checks, or None if missing."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_ino, st.st_dev)
+
+
+def _read_fresh_reexec_report(
+    report_path: Path,
+    pre_reexec_sig: tuple[int, int, int] | None,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Read re-exec child's report iff its (st_mtime_ns, st_ino, st_dev) changed."""
+    post_sig = _report_stat_sig(report_path)
+    if post_sig is None or post_sig == pre_reexec_sig:
+        return False, None
+    try:
+        parsed = json.loads(report_path.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            return True, parsed
+    except (OSError, json.JSONDecodeError):
+        pass
+    return True, None
+
+
+def _terminate_reexec_child(
+    proc: subprocess.Popen[Any],
+    *,
+    grace_seconds: float = REEXEC_SHUTDOWN_GRACE_SECS,
+) -> int | None:
+    """Forward SIGTERM to a re-exec child and wait briefly before SIGKILL fallback."""
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    try:
+        return int(proc.wait(timeout=grace_seconds))
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            return int(proc.wait(timeout=5))
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+    except OSError:
+        return proc.returncode
 
 
 def read_bounded_stream(fh: Any, max_bytes: int = MAX_CAPTURE_BYTES) -> str:
@@ -2638,30 +2690,53 @@ def main(argv: list[str] | None = None) -> int:
                     reexec_env = dict(os.environ)
                     reexec_env["PERF_FACTORY_REEXECED"] = "1"
                     report_path = args.output_dir / "latest_report.json"
-                    pre_reexec_mtime = (
-                        report_path.stat().st_mtime_ns if report_path.exists() else None
-                    )
-                    child = subprocess.run(
+                    pre_reexec_sig = _report_stat_sig(report_path)
+                    reexec_timeout = max(1, rem_wall)
+                    proc = subprocess.Popen(
                         [sys.executable, str(updated_runner), *reexec_argv],
                         env=reexec_env,
-                        check=False,
                     )
-                    child_rep: dict[str, Any] | None = None
-                    fresh_report = False
-                    if report_path.exists():
-                        post_mtime = report_path.stat().st_mtime_ns
-                        if pre_reexec_mtime is None or post_mtime != pre_reexec_mtime:
-                            fresh_report = True
-                            try:
-                                parsed = json.loads(
-                                    report_path.read_text(encoding="utf-8")
-                                )
-                                if isinstance(parsed, dict):
-                                    child_rep = parsed
-                            except (OSError, json.JSONDecodeError):
-                                child_rep = None
+                    try:
+                        child_rc = int(proc.wait(timeout=reexec_timeout))
+                    except subprocess.TimeoutExpired:
+                        if sigterm_installed:
+                            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                        grace_rc = _terminate_reexec_child(proc)
+                        fresh_report, child_rep = _read_fresh_reexec_report(
+                            report_path, pre_reexec_sig
+                        )
+                        if (
+                            grace_rc == EXIT_CRITICAL
+                            and fresh_report
+                            and child_rep is not None
+                            and str(child_rep.get("status", "")).startswith("CRITICAL_")
+                        ):
+                            return EXIT_CRITICAL
+                        raise TimeoutError(
+                            f"Re-executed runner exceeded --max-wall-seconds deadline ({reexec_timeout}s)"
+                        )
+                    except BaseException as exc:
+                        if sigterm_installed:
+                            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                        grace_rc = _terminate_reexec_child(proc)
+                        if isinstance(exc, BenchTerminatedError):
+                            fresh_report, child_rep = _read_fresh_reexec_report(
+                                report_path, pre_reexec_sig
+                            )
+                            if (
+                                grace_rc == EXIT_CRITICAL
+                                and fresh_report
+                                and child_rep is not None
+                                and str(child_rep.get("status", "")).startswith("CRITICAL_")
+                            ):
+                                return EXIT_CRITICAL
+                        raise
 
-                    if child.returncode in (EXIT_OK, EXIT_REGRESSION, EXIT_UNPINNED):
+                    fresh_report, child_rep = _read_fresh_reexec_report(
+                        report_path, pre_reexec_sig
+                    )
+
+                    if child_rc in (EXIT_OK, EXIT_REGRESSION, EXIT_UNPINNED):
                         if (
                             fresh_report
                             and child_rep is not None
@@ -2670,23 +2745,23 @@ def main(argv: list[str] | None = None) -> int:
                                 or child_rep.get("git_sha") == post_sha[:7]
                             )
                         ):
-                            return int(child.returncode)
+                            return child_rc
                         raise SubprocessFailedError(
-                            f"Re-executed runner exited {child.returncode} without persisting matching report",
-                            return_code=int(child.returncode),
+                            f"Re-executed runner exited {child_rc} without persisting matching report",
+                            return_code=child_rc,
                         )
 
                     if (
-                        child.returncode == EXIT_CRITICAL
+                        child_rc == EXIT_CRITICAL
                         and fresh_report
                         and child_rep is not None
                         and str(child_rep.get("status", "")).startswith("CRITICAL_")
                     ):
-                        return int(child.returncode)
+                        return child_rc
 
                     raise SubprocessFailedError(
-                        f"Re-executed runner exited {child.returncode} without persisting report",
-                        return_code=int(child.returncode),
+                        f"Re-executed runner exited {child_rc} without persisting report",
+                        return_code=child_rc,
                     )
 
             current_stage = "git_probe"

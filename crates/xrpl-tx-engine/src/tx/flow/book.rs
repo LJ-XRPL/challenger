@@ -1603,13 +1603,8 @@ impl BookStep {
                         &mut raw_tip_quality,
                         &mut fatal_ter,
                     )? {
-                        if !exec_offer(
-                            sb,
-                            &mut step_ofrs_to_rm,
-                            &mut pending_delete,
-                            clob,
-                            funds,
-                        )? {
+                        if !exec_offer(sb, &mut step_ofrs_to_rm, &mut pending_delete, clob, funds)?
+                        {
                             break;
                         }
                     }

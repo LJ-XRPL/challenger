@@ -1033,15 +1033,14 @@ fn is_removal_caused_by_prior_passes(
         return Ok(true);
     }
 
-    let lp_token_authorized =
-        |v: &dyn ReadView, amt: &STAmount| -> Result<bool, TxEngineError> {
-            match amt.issue() {
-                Issue::Iou { issuer, .. } => {
-                    Ok(crate::tx::amm::check_amm_lpt_auth(v, &issuer, &owner)?.is_tes_success())
-                }
-                Issue::Xrp | Issue::Mpt { .. } => Ok(true),
+    let lp_token_authorized = |v: &dyn ReadView, amt: &STAmount| -> Result<bool, TxEngineError> {
+        match amt.issue() {
+            Issue::Iou { issuer, .. } => {
+                Ok(crate::tx::amm::check_amm_lpt_auth(v, &issuer, &owner)?.is_tes_success())
             }
-        };
+            Issue::Xrp | Issue::Mpt { .. } => Ok(true),
+        }
+    };
     let lost_auth = |amt: &STAmount| -> Result<bool, TxEngineError> {
         Ok(lp_token_authorized(base_view, amt)? && !lp_token_authorized(view, amt)?)
     };
@@ -1210,11 +1209,7 @@ pub fn flow(
             offers_considered = offers_considered.saturating_add(res.ofrs_used);
 
             if !res.success || res.out_amt.is_zero() {
-                if amm_ctx.multi_path()
-                    && budget_left
-                    && !res.inactive
-                    && had_ofrs_to_rm
-                    && fix_350
+                if amm_ctx.multi_path() && budget_left && !res.inactive && had_ofrs_to_rm && fix_350
                 {
                     next_indices.extend_from_slice(&cur_indices[pos..]);
                     retried = true;
@@ -1293,8 +1288,8 @@ pub fn flow(
         }
 
         for k in iter_rm {
-            let keep_on_fail = !check_funds
-                || !is_removal_caused_by_prior_passes(base_sb, &work_sb, k)?;
+            let keep_on_fail =
+                !check_funds || !is_removal_caused_by_prior_passes(base_sb, &work_sb, k)?;
             if keep_on_fail && !ofrs_to_rm_on_fail.contains(&k) {
                 ofrs_to_rm_on_fail.push(k);
             }
@@ -1876,14 +1871,32 @@ mod tests {
         let usd = Currency::from_iso("USD").unwrap();
 
         let add_line = |view: &mut OpenView, acct: AccountId, cur: Currency, bal: i128| {
-            let (low, high, stored) = if gw < acct { (gw, acct, -bal) } else { (acct, gw, bal) };
+            let (low, high, stored) = if gw < acct {
+                (gw, acct, -bal)
+            } else {
+                (acct, gw, bal)
+            };
             let mut line = STObject::new();
-            line.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16()).unwrap();
-            line.set_amount(sf::LOW_LIMIT, STAmount::iou(1_000_000, 0, cur, low).unwrap()).unwrap();
-            line.set_amount(sf::HIGH_LIMIT, STAmount::iou(1_000_000, 0, cur, high).unwrap()).unwrap();
-            line.set_amount(sf::BALANCE, STAmount::iou(stored, 0, cur, AccountId::NO_ACCOUNT).unwrap()).unwrap();
+            line.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+                .unwrap();
+            line.set_amount(
+                sf::LOW_LIMIT,
+                STAmount::iou(1_000_000, 0, cur, low).unwrap(),
+            )
+            .unwrap();
+            line.set_amount(
+                sf::HIGH_LIMIT,
+                STAmount::iou(1_000_000, 0, cur, high).unwrap(),
+            )
+            .unwrap();
+            line.set_amount(
+                sf::BALANCE,
+                STAmount::iou(stored, 0, cur, AccountId::NO_ACCOUNT).unwrap(),
+            )
+            .unwrap();
             line.set_u32(sf::FLAGS, 0).unwrap();
-            view.raw_insert(Keylet::ripple_state(&low, &high, &cur).key, &line).unwrap();
+            view.raw_insert(Keylet::ripple_state(&low, &high, &cur).key, &line)
+                .unwrap();
         };
 
         let add_offer = |sb: &mut Sandbox<'_>,
@@ -1897,7 +1910,8 @@ mod tests {
             let book_base = Keylet::book(&taker_pays.issue(), &taker_gets.issue(), None);
             let book_dir = Keylet::quality(&book_base, q);
             let mut ofr = STObject::new();
-            ofr.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Offer.as_u16()).unwrap();
+            ofr.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Offer.as_u16())
+                .unwrap();
             ofr.set_account(sf::ACCOUNT, owner).unwrap();
             ofr.set_u32(sf::SEQUENCE, seq).unwrap();
             ofr.set_amount(sf::TAKER_PAYS, taker_pays).unwrap();
@@ -1935,7 +1949,14 @@ mod tests {
                 rules.enable(feature_ids::FIX_CLEANUP3_5_0);
             }
             let mut view = OpenView::genesis(rules, FeeSettings::default(), false);
-            for acct in [gw, taker, direct_maker, bridge_maker1, bridge_maker2, expired_maker] {
+            for acct in [
+                gw,
+                taker,
+                direct_maker,
+                bridge_maker1,
+                bridge_maker2,
+                expired_maker,
+            ] {
                 let sle = create_account_root(acct, 500_000_000, 1).unwrap();
                 view.raw_insert(Keylet::account(&acct).key, &sle).unwrap();
             }

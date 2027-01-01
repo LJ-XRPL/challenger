@@ -392,6 +392,12 @@ class TestHardeningSignalsSecretsAndHistoryProtection(unittest.TestCase):
         t0 = time.monotonic()
         adv_uri = ("a" * 65_000) + " https://user:pw@example.com"
         adv_tok = ("TOKEN_ " * 8_000) + "MY_TOKEN=top_secret_val"
+        synthetic_gh_classic = "_".join(
+            ["ghp", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"]
+        )
+        synthetic_gh_pat = "_".join(
+            ["github", "pat", "11ABCDEFGH", "0123456789abcdefghij"]
+        )
         dirty_str = (
             'client_secret="foo bar baz" '
             "password: s1 token: s2 api-key=s3 x-api-key: s4 "
@@ -399,8 +405,8 @@ class TestHardeningSignalsSecretsAndHistoryProtection(unittest.TestCase):
             '{"access_token": "tok999", "bot_token": "bot888"} '
             "postgres://admin:pgpass123@db.internal:5432/app "
             "ssh://deploy@host.example.com/repo "
-            "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 "
-            "github_pat_11ABCDEFGH_0123456789abcdefghij"
+            f"{synthetic_gh_classic} "
+            f"{synthetic_gh_pat}"
         )
         scrubbed_uri = pf.scrub_secrets(adv_uri)
         scrubbed_tok = pf.scrub_secrets(adv_tok)
@@ -423,8 +429,8 @@ class TestHardeningSignalsSecretsAndHistoryProtection(unittest.TestCase):
             "bot888",
             "pgpass123",
             "deploy@",
-            "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
-            "github_pat_11ABCDEFGH_0123456789abcdefghij",
+            synthetic_gh_classic,
+            synthetic_gh_pat,
         ):
             self.assertNotIn(leaked, scrubbed)
 
@@ -511,19 +517,31 @@ class TestHardeningSignalsSecretsAndHistoryProtection(unittest.TestCase):
 
             # 1. Happy path: child writes fresh report matching post_sha; verify exact remaining
             #    wall budget (< 30s) is passed without inflation to 30s!
-            def fake_child_ok(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
-                report_path.write_text(
-                    json.dumps(
-                        {
-                            "ok": True,
-                            "status": "PASS",
-                            "git_sha": "2222222",
-                            "git_full_sha": "2" * 40,
-                        }
-                    ),
-                    encoding="utf-8",
-                )
-                return subprocess.CompletedProcess(args=cmd, returncode=0)
+            observed_timeouts: list[float | None] = []
+
+            class FakeChildOkProc:
+                returncode = 0
+
+                def wait(self, timeout: float | None = None) -> int:
+                    observed_timeouts.append(timeout)
+                    report_path.write_text(
+                        json.dumps(
+                            {
+                                "ok": True,
+                                "status": "PASS",
+                                "git_sha": "2222222",
+                                "git_full_sha": "2" * 40,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    return 0
+
+                def terminate(self) -> None:
+                    pass
+
+                def kill(self) -> None:
+                    pass
 
             # 1000.0 (deadline init -> 1035.0), 8 git calls inside sync_origin_main at 1005.0,
             # then 1018.0 when computing rem_wall (= 17s < 30s, never inflated to 30s!)
@@ -532,7 +550,7 @@ class TestHardeningSignalsSecretsAndHistoryProtection(unittest.TestCase):
                 mock.patch.object(pf.time, "monotonic", side_effect=lambda: next(mono_seq, 1018.0)),
                 mock.patch.object(pf, "run_process_with_rusage", side_effect=fake_git),
                 mock.patch.object(
-                    pf.subprocess, "run", side_effect=fake_child_ok
+                    pf.subprocess, "Popen", return_value=FakeChildOkProc()
                 ) as mock_reexec,
                 mock.patch.dict(os.environ, {}, clear=False),
             ):
@@ -555,6 +573,7 @@ class TestHardeningSignalsSecretsAndHistoryProtection(unittest.TestCase):
             passed_wall = int(reexec_cmd[wall_idx + 1])
             self.assertLess(passed_wall, 30)
             self.assertGreaterEqual(passed_wall, 5)
+            self.assertEqual(observed_timeouts, [passed_wall])
             self.assertEqual(
                 mock_reexec.call_args[1]["env"].get("PERF_FACTORY_REEXECED"), "1"
             )
@@ -563,12 +582,25 @@ class TestHardeningSignalsSecretsAndHistoryProtection(unittest.TestCase):
             #    CRITICAL_BENCH_FAILURE and exits 3!
             calls.clear()
             report_path.unlink(missing_ok=True)
+
+            class FakeChildCrashProc:
+                returncode = 1
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return 1
+
+                def terminate(self) -> None:
+                    pass
+
+                def kill(self) -> None:
+                    pass
+
             with (
                 mock.patch.object(pf, "run_process_with_rusage", side_effect=fake_git),
                 mock.patch.object(
                     pf.subprocess,
-                    "run",
-                    return_value=subprocess.CompletedProcess(args=[], returncode=1),
+                    "Popen",
+                    return_value=FakeChildCrashProc(),
                 ),
                 mock.patch.dict(os.environ, {}, clear=False),
             ):
@@ -586,6 +618,269 @@ class TestHardeningSignalsSecretsAndHistoryProtection(unittest.TestCase):
             rep_crash = json.loads(report_path.read_text(encoding="utf-8"))
             self.assertEqual(rep_crash["status"], "CRITICAL_BENCH_FAILURE")
             self.assertEqual(rep_crash["error_summary"]["return_code"], 1)
+
+    def test_test_suite_contains_no_literal_github_token_patterns(self) -> None:
+        src = Path(__file__).read_text(encoding="utf-8")
+        match = pf.GITHUB_TOKEN_RE.search(src)
+        self.assertIsNone(
+            match,
+            f"Test file must not contain literal GitHub token patterns (matched {match.group(0)[:8] if match else ''})",
+        )
+
+    def test_reexec_timeout_and_sigterm_forward_graceful_shutdown(self) -> None:
+        pre_sha = "1" * 40
+        post_sha = "2" * 40
+
+        # 1. Hung re-exec child: times out at rem_wall, receives SIGTERM before SIGKILL,
+        #    and parent persists CRITICAL_BENCH_FAILURE (exit 3).
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = Path(tmpdir)
+            events: list[tuple[str, object]] = []
+            killed = False
+
+            class HungFakeProc:
+                returncode: int | None = None
+
+                def wait(self, timeout: float | None = None) -> int:
+                    events.append(("wait", timeout))
+                    if not killed:
+                        raise subprocess.TimeoutExpired(cmd=["python3"], timeout=timeout or 0)
+                    self.returncode = -signal.SIGKILL
+                    return self.returncode
+
+                def terminate(self) -> None:
+                    events.append(("terminate", None))
+
+                def kill(self) -> None:
+                    nonlocal killed
+                    killed = True
+                    events.append(("kill", None))
+
+            # deadline = 1000.0 + 35 = 1035.0; rem_wall = floor(1035.0 - 1018.0) = 17
+            mono_seq = iter([1000.0, 1018.0, 1018.0])
+            with (
+                mock.patch.object(
+                    pf.time, "monotonic", side_effect=lambda: next(mono_seq, 1018.0)
+                ),
+                mock.patch.object(
+                    pf, "sync_origin_main", return_value=(pre_sha, False, post_sha)
+                ),
+                mock.patch.object(
+                    pf.subprocess, "Popen", return_value=HungFakeProc()
+                ) as mock_popen,
+                mock.patch.dict(os.environ, {}, clear=False),
+            ):
+                os.environ.pop("PERF_FACTORY_REEXECED", None)
+                rc = pf.main(
+                    [
+                        "--sync-origin-main",
+                        "--max-wall-seconds",
+                        "35",
+                        "--runs",
+                        "1",
+                        "--output-dir",
+                        str(out),
+                    ]
+                )
+
+            mock_popen.assert_called_once()
+            self.assertEqual(rc, pf.EXIT_CRITICAL)
+            self.assertEqual(events[0], ("wait", 17))
+            event_names = [name for name, _ in events]
+            self.assertIn("terminate", event_names)
+            self.assertIn("kill", event_names)
+            self.assertLess(event_names.index("terminate"), event_names.index("kill"))
+            rep = json.loads((out / "latest_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["status"], "CRITICAL_BENCH_FAILURE")
+            self.assertEqual(rep["error_summary"]["error_category"], "TimeoutError")
+            self.assertEqual(rep["error_summary"]["stage"], "deadline")
+
+        # 2. SIGTERM delivered during re-exec: forwards SIGTERM via terminate() rather
+        #    than immediately calling kill(); persists CRITICAL_BENCH_FAILURE when child
+        #    did not write a fresh report.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = Path(tmpdir)
+            events2: list[tuple[str, object]] = []
+            wait_calls = 0
+
+            class SigtermGracefulProc:
+                returncode: int | None = None
+
+                def wait(self, timeout: float | None = None) -> int:
+                    nonlocal wait_calls
+                    wait_calls += 1
+                    events2.append(("wait", timeout))
+                    if wait_calls == 1:
+                        raise pf.BenchTerminatedError("received SIGTERM during stage 'git_sync'")
+                    self.returncode = pf.EXIT_CRITICAL
+                    return self.returncode
+
+                def terminate(self) -> None:
+                    events2.append(("terminate", None))
+
+                def kill(self) -> None:
+                    events2.append(("kill", None))
+
+            with (
+                mock.patch.object(
+                    pf, "sync_origin_main", return_value=(pre_sha, False, post_sha)
+                ),
+                mock.patch.object(
+                    pf.subprocess, "Popen", return_value=SigtermGracefulProc()
+                ) as mock_popen2,
+                mock.patch.dict(os.environ, {}, clear=False),
+            ):
+                os.environ.pop("PERF_FACTORY_REEXECED", None)
+                rc2 = pf.main(
+                    [
+                        "--sync-origin-main",
+                        "--max-wall-seconds",
+                        "60",
+                        "--runs",
+                        "1",
+                        "--output-dir",
+                        str(out),
+                    ]
+                )
+
+            mock_popen2.assert_called_once()
+            self.assertEqual(rc2, pf.EXIT_CRITICAL)
+            event_names2 = [name for name, _ in events2]
+            self.assertEqual(event_names2, ["wait", "terminate", "wait"])
+            self.assertNotIn("kill", event_names2)
+            rep2 = json.loads((out / "latest_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep2["status"], "CRITICAL_BENCH_FAILURE")
+            self.assertEqual(rep2["error_summary"]["error_category"], "BenchTerminatedError")
+
+        # 3. SIGTERM delivered during re-exec when child cleanly persists its own
+        #    CRITICAL_BENCH_FAILURE report: parent forwards SIGTERM, does not SIGKILL,
+        #    and does not overwrite child's report or duplicate alerts.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = Path(tmpdir)
+            report_path = out / "latest_report.json"
+            events3: list[tuple[str, object]] = []
+            wait_calls3 = 0
+
+            class SigtermChildPersistsProc:
+                returncode: int | None = None
+
+                def wait(self, timeout: float | None = None) -> int:
+                    nonlocal wait_calls3
+                    wait_calls3 += 1
+                    events3.append(("wait", timeout))
+                    if wait_calls3 == 1:
+                        raise pf.BenchTerminatedError("received SIGTERM during stage 'git_sync'")
+                    report_path.write_text(
+                        json.dumps(
+                            {
+                                "status": "CRITICAL_BENCH_FAILURE",
+                                "ok": False,
+                                "origin": "child_graceful_shutdown",
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    self.returncode = pf.EXIT_CRITICAL
+                    return self.returncode
+
+                def terminate(self) -> None:
+                    events3.append(("terminate", None))
+
+                def kill(self) -> None:
+                    events3.append(("kill", None))
+
+            with (
+                mock.patch.object(
+                    pf, "sync_origin_main", return_value=(pre_sha, False, post_sha)
+                ),
+                mock.patch.object(
+                    pf.subprocess, "Popen", return_value=SigtermChildPersistsProc()
+                ),
+                mock.patch.object(pf, "persist_reports_and_history") as mock_persist,
+                mock.patch.dict(os.environ, {}, clear=False),
+            ):
+                os.environ.pop("PERF_FACTORY_REEXECED", None)
+                rc3 = pf.main(
+                    [
+                        "--sync-origin-main",
+                        "--max-wall-seconds",
+                        "60",
+                        "--runs",
+                        "1",
+                        "--output-dir",
+                        str(out),
+                    ]
+                )
+
+            self.assertEqual(rc3, pf.EXIT_CRITICAL)
+            self.assertEqual([name for name, _ in events3], ["wait", "terminate", "wait"])
+            mock_persist.assert_not_called()
+            rep3 = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(rep3["origin"], "child_graceful_shutdown")
+
+    def test_reexec_freshness_detects_atomic_replace_with_same_mtime_ns(self) -> None:
+        pre_sha = "1" * 40
+        post_sha = "2" * 40
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = Path(tmpdir)
+            report_path = out / "latest_report.json"
+            report_path.write_text(
+                json.dumps({"ok": True, "status": "PASS", "git_full_sha": pre_sha}),
+                encoding="utf-8",
+            )
+            orig_st = report_path.stat()
+
+            class SameMtimeNewInodeProc:
+                returncode: int | None = None
+
+                def wait(self, timeout: float | None = None) -> int:
+                    tmp_rep = out / "latest_report.json.tmp"
+                    tmp_rep.write_text(
+                        json.dumps(
+                            {
+                                "ok": True,
+                                "status": "PASS",
+                                "git_sha": post_sha[:7],
+                                "git_full_sha": post_sha,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    os.utime(tmp_rep, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+                    os.replace(tmp_rep, report_path)
+                    self.returncode = 0
+                    return 0
+
+                def terminate(self) -> None:
+                    pass
+
+                def kill(self) -> None:
+                    pass
+
+            with (
+                mock.patch.object(
+                    pf, "sync_origin_main", return_value=(pre_sha, False, post_sha)
+                ),
+                mock.patch.object(
+                    pf.subprocess, "Popen", return_value=SameMtimeNewInodeProc()
+                ) as mock_popen,
+                mock.patch.dict(os.environ, {}, clear=False),
+            ):
+                os.environ.pop("PERF_FACTORY_REEXECED", None)
+                rc = pf.main(
+                    [
+                        "--sync-origin-main",
+                        "--max-wall-seconds",
+                        "60",
+                        "--runs",
+                        "1",
+                        "--output-dir",
+                        str(out),
+                    ]
+                )
+
+            mock_popen.assert_called_once()
+            self.assertEqual(rc, pf.EXIT_OK)
 
     def test_unreadable_env_file_does_not_crash_credential_loader(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

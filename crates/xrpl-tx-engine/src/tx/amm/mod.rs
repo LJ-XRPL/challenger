@@ -1338,14 +1338,28 @@ mod tests {
         let gw = acct(120);
         let alice = acct(121);
         let bob = acct(122);
-        let mut view = setup_view(&[(&gw, 1_000 * XRP), (&alice, 1_000 * XRP), (&bob, 1_000 * XRP)]);
+        let mut view = setup_view(&[
+            (&gw, 1_000 * XRP),
+            (&alice, 1_000 * XRP),
+            (&bob, 1_000 * XRP),
+        ]);
 
         // Enable DefaultRipple and RequireAuth on the IOU issuer before any lines exist.
-        let mut set_dr = base_tx(TransactionType::AccountSet, gw.id, next_seq(&view, &gw.id), 10);
+        let mut set_dr = base_tx(
+            TransactionType::AccountSet,
+            gw.id,
+            next_seq(&view, &gw.id),
+            10,
+        );
         set_dr.set_u32(sf::SET_FLAG, ASF_DEFAULT_RIPPLE).unwrap();
         assert_eq!(sign_and_apply(&mut view, set_dr, &gw), TER::TesSuccess);
 
-        let mut set_auth = base_tx(TransactionType::AccountSet, gw.id, next_seq(&view, &gw.id), 10);
+        let mut set_auth = base_tx(
+            TransactionType::AccountSet,
+            gw.id,
+            next_seq(&view, &gw.id),
+            10,
+        );
         set_auth.set_u32(sf::SET_FLAG, ASF_REQUIRE_AUTH).unwrap();
         assert_eq!(sign_and_apply(&mut view, set_auth, &gw), TER::TesSuccess);
 
@@ -1370,7 +1384,12 @@ mod tests {
             .unwrap();
         assert_eq!(sign_and_apply(&mut view, alice_ts, &alice), TER::TesSuccess);
 
-        let mut auth_alice = base_tx(TransactionType::TrustSet, gw.id, next_seq(&view, &gw.id), 10);
+        let mut auth_alice = base_tx(
+            TransactionType::TrustSet,
+            gw.id,
+            next_seq(&view, &gw.id),
+            10,
+        );
         auth_alice
             .set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_SET_F_AUTH)
             .unwrap();
@@ -1384,11 +1403,8 @@ mod tests {
 
         let mut pay = base_tx(TransactionType::Payment, gw.id, next_seq(&view, &gw.id), 10);
         pay.set_account(sf::DESTINATION, alice.id).unwrap();
-        pay.set_amount(
-            sf::AMOUNT,
-            STAmount::iou(2_000, 0, usd_cur, gw.id).unwrap(),
-        )
-        .unwrap();
+        pay.set_amount(sf::AMOUNT, STAmount::iou(2_000, 0, usd_cur, gw.id).unwrap())
+            .unwrap();
         assert_eq!(sign_and_apply(&mut view, pay, &gw), TER::TesSuccess);
 
         let mut create = base_tx(
@@ -1430,7 +1446,12 @@ mod tests {
         assert_eq!(sign_and_apply(&mut view, dep1, &bob), TER::TecNoLine);
 
         // 2. Bob creates a USD trustline, still unauthorized -> must return tecNO_AUTH.
-        let mut ts = base_tx(TransactionType::TrustSet, bob.id, next_seq(&view, &bob.id), 10);
+        let mut ts = base_tx(
+            TransactionType::TrustSet,
+            bob.id,
+            next_seq(&view, &bob.id),
+            10,
+        );
         ts.set_amount(
             sf::LIMIT_AMOUNT,
             STAmount::iou(1_000, 0, usd_cur, gw.id).unwrap(),
@@ -1441,7 +1462,12 @@ mod tests {
         assert_eq!(sign_and_apply(&mut view, dep2, &bob), TER::TecNoAuth);
 
         // 3. Issuer authorizes Bob's trustline -> single-asset XRP deposit succeeds.
-        let mut auth = base_tx(TransactionType::TrustSet, gw.id, next_seq(&view, &gw.id), 10);
+        let mut auth = base_tx(
+            TransactionType::TrustSet,
+            gw.id,
+            next_seq(&view, &gw.id),
+            10,
+        );
         auth.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_SET_F_AUTH)
             .unwrap();
         auth.set_amount(
