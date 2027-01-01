@@ -311,7 +311,10 @@ fn require_auth_asset(
                 return Ok(TER::TesSuccess);
             }
             let Some(sle_rs) = view.read(&Keylet::ripple_state(account, issuer, currency))? else {
-                return Ok(TER::TecNoAuth);
+                // Matches `rippled` `RippleStateHelpers.cpp::requireAuth`: when the
+                // issuer has `lsfRequireAuth` and the account has no trust line,
+                // return `tecNO_LINE` (not `tecNO_AUTH`).
+                return Ok(TER::TecNoLine);
             };
             let authorized = if account > issuer {
                 sle_rs.is_flag(LSF_LOW_AUTH)
@@ -1321,5 +1324,133 @@ mod tests {
             pf(&wd_tx, &AMMWithdraw, &rules_without_fix),
             TER::TesSuccess
         );
+    }
+
+    #[test]
+    fn amm_deposit_require_auth_returns_tec_no_line_without_trustline_and_tec_no_auth_when_unauth()
+    {
+        use crate::flags::{
+            ASF_DEFAULT_RIPPLE, ASF_REQUIRE_AUTH, TF_FULLY_CANONICAL_SIG, TF_SET_F_AUTH,
+        };
+        use crate::OpenView;
+        use xrpl_codec::Currency;
+
+        let gw = acct(120);
+        let alice = acct(121);
+        let bob = acct(122);
+        let mut view = setup_view(&[(&gw, 1_000 * XRP), (&alice, 1_000 * XRP), (&bob, 1_000 * XRP)]);
+
+        // Enable DefaultRipple and RequireAuth on the IOU issuer before any lines exist.
+        let mut set_dr = base_tx(TransactionType::AccountSet, gw.id, next_seq(&view, &gw.id), 10);
+        set_dr.set_u32(sf::SET_FLAG, ASF_DEFAULT_RIPPLE).unwrap();
+        assert_eq!(sign_and_apply(&mut view, set_dr, &gw), TER::TesSuccess);
+
+        let mut set_auth = base_tx(TransactionType::AccountSet, gw.id, next_seq(&view, &gw.id), 10);
+        set_auth.set_u32(sf::SET_FLAG, ASF_REQUIRE_AUTH).unwrap();
+        assert_eq!(sign_and_apply(&mut view, set_auth, &gw), TER::TesSuccess);
+
+        let usd_cur = Currency::from_iso("USD").unwrap();
+        let usd_issue = Issue::Iou {
+            currency: usd_cur,
+            issuer: gw.id,
+        };
+
+        // Alice sets up an authorized USD trustline, receives USD, and creates the XRP/USD AMM.
+        let mut alice_ts = base_tx(
+            TransactionType::TrustSet,
+            alice.id,
+            next_seq(&view, &alice.id),
+            10,
+        );
+        alice_ts
+            .set_amount(
+                sf::LIMIT_AMOUNT,
+                STAmount::iou(10_000, 0, usd_cur, gw.id).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(sign_and_apply(&mut view, alice_ts, &alice), TER::TesSuccess);
+
+        let mut auth_alice = base_tx(TransactionType::TrustSet, gw.id, next_seq(&view, &gw.id), 10);
+        auth_alice
+            .set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_SET_F_AUTH)
+            .unwrap();
+        auth_alice
+            .set_amount(
+                sf::LIMIT_AMOUNT,
+                STAmount::iou(0, 0, usd_cur, alice.id).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(sign_and_apply(&mut view, auth_alice, &gw), TER::TesSuccess);
+
+        let mut pay = base_tx(TransactionType::Payment, gw.id, next_seq(&view, &gw.id), 10);
+        pay.set_account(sf::DESTINATION, alice.id).unwrap();
+        pay.set_amount(
+            sf::AMOUNT,
+            STAmount::iou(2_000, 0, usd_cur, gw.id).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sign_and_apply(&mut view, pay, &gw), TER::TesSuccess);
+
+        let mut create = base_tx(
+            TransactionType::AMMCreate,
+            alice.id,
+            next_seq(&view, &alice.id),
+            2_000_000,
+        );
+        create
+            .set_amount(sf::AMOUNT, STAmount::xrp(100 * XRP).unwrap())
+            .unwrap();
+        create
+            .set_amount(
+                sf::AMOUNT2,
+                STAmount::iou(1_000, 0, usd_cur, gw.id).unwrap(),
+            )
+            .unwrap();
+        create.set_u16(sf::TRADING_FEE, 0).unwrap();
+        assert_eq!(sign_and_apply(&mut view, create, &alice), TER::TesSuccess);
+
+        let make_single_xrp_deposit = |view: &OpenView| {
+            let mut dep = base_tx(
+                TransactionType::AMMDeposit,
+                bob.id,
+                next_seq(view, &bob.id),
+                10,
+            );
+            dep.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_SINGLE_ASSET)
+                .unwrap();
+            dep.set_issue(sf::ASSET, Issue::Xrp).unwrap();
+            dep.set_issue(sf::ASSET2, usd_issue).unwrap();
+            dep.set_amount(sf::AMOUNT, STAmount::xrp(4 * XRP).unwrap())
+                .unwrap();
+            dep
+        };
+
+        // 1. Bob has NO USD trustline -> must return tecNO_LINE (not tecNO_AUTH).
+        let dep1 = make_single_xrp_deposit(&view);
+        assert_eq!(sign_and_apply(&mut view, dep1, &bob), TER::TecNoLine);
+
+        // 2. Bob creates a USD trustline, still unauthorized -> must return tecNO_AUTH.
+        let mut ts = base_tx(TransactionType::TrustSet, bob.id, next_seq(&view, &bob.id), 10);
+        ts.set_amount(
+            sf::LIMIT_AMOUNT,
+            STAmount::iou(1_000, 0, usd_cur, gw.id).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sign_and_apply(&mut view, ts, &bob), TER::TesSuccess);
+        let dep2 = make_single_xrp_deposit(&view);
+        assert_eq!(sign_and_apply(&mut view, dep2, &bob), TER::TecNoAuth);
+
+        // 3. Issuer authorizes Bob's trustline -> single-asset XRP deposit succeeds.
+        let mut auth = base_tx(TransactionType::TrustSet, gw.id, next_seq(&view, &gw.id), 10);
+        auth.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_SET_F_AUTH)
+            .unwrap();
+        auth.set_amount(
+            sf::LIMIT_AMOUNT,
+            STAmount::iou(0, 0, usd_cur, bob.id).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sign_and_apply(&mut view, auth, &gw), TER::TesSuccess);
+        let dep3 = make_single_xrp_deposit(&view);
+        assert_eq!(sign_and_apply(&mut view, dep3, &bob), TER::TesSuccess);
     }
 }
