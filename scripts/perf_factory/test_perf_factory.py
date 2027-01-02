@@ -882,6 +882,263 @@ class TestHardeningSignalsSecretsAndHistoryProtection(unittest.TestCase):
             mock_popen.assert_called_once()
             self.assertEqual(rc, pf.EXIT_OK)
 
+    @staticmethod
+    def _is_pid_dead(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        stat_path = Path(f"/proc/{pid}/stat")
+        try:
+            stat_text = stat_path.read_text(encoding="utf-8")
+            rparen = stat_text.rfind(")")
+            if rparen != -1:
+                fields = stat_text[rparen + 2 :].split()
+                if fields and fields[0] == "Z":
+                    return True
+        except OSError:
+            return True
+        return False
+
+    def _wait_for_pid_file(self, pid_file: Path, timeout: float = 5.0) -> int:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if pid_file.exists():
+                raw = pid_file.read_text(encoding="utf-8").strip()
+                if raw.isdigit():
+                    return int(raw)
+            time.sleep(0.02)
+        self.fail(f"Timed out waiting for PID file {pid_file}")
+
+    def _wait_for_pid_dead(self, pid: int, timeout: float = 3.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._is_pid_dead(pid):
+                return True
+            time.sleep(0.02)
+        return self._is_pid_dead(pid)
+
+    def test_handle_sigterm_immediately_disarms_sigterm_to_sig_ign(self) -> None:
+        fake_git = pf.GitState(full_sha="f" * 40, short_sha="fffffff", dirty=False)
+        observed_handler_on_raise: list[object] = []
+
+        def trigger_sigterm_and_inspect(*_args: object, **_kwargs: object) -> dict:
+            try:
+                os.kill(os.getpid(), signal.SIGTERM)
+            except pf.BenchTerminatedError:
+                observed_handler_on_raise.append(signal.getsignal(signal.SIGTERM))
+                raise
+            raise AssertionError("SIGTERM did not raise BenchTerminatedError")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = Path(tmpdir)
+            with (
+                mock.patch.object(pf, "collect_git_state", return_value=fake_git),
+                mock.patch.object(
+                    pf, "collect_host_info", side_effect=trigger_sigterm_and_inspect
+                ),
+            ):
+                rc = pf.main(["--runs", "1", "--output-dir", str(out)])
+
+            self.assertEqual(rc, pf.EXIT_CRITICAL)
+            self.assertEqual(
+                observed_handler_on_raise,
+                [signal.SIG_IGN],
+                "_handle_sigterm must disarm SIGTERM to SIG_IGN before raising",
+            )
+            rep = json.loads((out / "latest_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["status"], "CRITICAL_BENCH_FAILURE")
+            self.assertEqual(
+                rep["error_summary"]["error_category"], "BenchTerminatedError"
+            )
+
+    def test_reexec_spawns_new_session_and_sigkill_fallback_kills_process_group(
+        self,
+    ) -> None:
+        pre_sha = "1" * 40
+        post_sha = "2" * 40
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = Path(tmpdir)
+            report_path = out / "latest_report.json"
+
+            class FakeOkProc:
+                returncode = 0
+
+                def wait(self, timeout: float | None = None) -> int:
+                    report_path.write_text(
+                        json.dumps(
+                            {
+                                "ok": True,
+                                "status": "PASS",
+                                "git_sha": post_sha[:7],
+                                "git_full_sha": post_sha,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    return 0
+
+                def terminate(self) -> None:
+                    pass
+
+                def kill(self) -> None:
+                    pass
+
+            with (
+                mock.patch.object(
+                    pf, "sync_origin_main", return_value=(pre_sha, False, post_sha)
+                ),
+                mock.patch.object(
+                    pf.subprocess, "Popen", return_value=FakeOkProc()
+                ) as mock_popen,
+                mock.patch.dict(os.environ, {}, clear=False),
+            ):
+                os.environ.pop("PERF_FACTORY_REEXECED", None)
+                rc = pf.main(
+                    [
+                        "--sync-origin-main",
+                        "--max-wall-seconds",
+                        "60",
+                        "--runs",
+                        "1",
+                        "--output-dir",
+                        str(out),
+                    ]
+                )
+            self.assertEqual(rc, pf.EXIT_OK)
+            self.assertTrue(
+                mock_popen.call_args[1].get("start_new_session"),
+                "re-exec child must be spawned with start_new_session=True",
+            )
+
+            # Verify _terminate_reexec_child falls back to kill_process_group on SIGKILL
+            gc_pid_file = out / "gc.pid"
+            stubborn_script = (
+                "import pathlib, signal, subprocess, sys, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                f"pathlib.Path({str(gc_pid_file)!r}).write_text(str(gc.pid), encoding='utf-8')\n"
+                "time.sleep(60)\n"
+            )
+            proc = subprocess.Popen(
+                [sys.executable, "-c", stubborn_script],
+                start_new_session=True,
+            )
+            gc_pid: int | None = None
+            try:
+                gc_pid = self._wait_for_pid_file(gc_pid_file)
+                self.assertFalse(self._is_pid_dead(gc_pid))
+                pf._terminate_reexec_child(proc, grace_seconds=0.1)
+                self.assertTrue(
+                    self._wait_for_pid_dead(gc_pid),
+                    "SIGKILL fallback in _terminate_reexec_child must kill child process group",
+                )
+            finally:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                if gc_pid is not None:
+                    try:
+                        os.kill(gc_pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.SubprocessError:
+                    pass
+
+    def test_double_sigterm_during_unwinding_terminates_grandchild_and_persists_report(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = Path(tmpdir)
+            gc_pid_file = out / "grandchild.pid"
+            grandchild_script = (
+                "import pathlib, time, os\n"
+                f"pathlib.Path({str(gc_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+                "time.sleep(60)\n"
+            )
+            child_script = (
+                "import os, signal, sys\n"
+                "from unittest import mock\n"
+                f"sys.path.insert(0, {str(SCRIPT_DIR)!r})\n"
+                "import run_perf_factory as pf\n"
+                "orig_kill_pg = pf.kill_process_group\n"
+                "injected = {'done': False}\n"
+                "def spy_kill_pg(proc):\n"
+                "    if not injected['done']:\n"
+                "        injected['done'] = True\n"
+                "        os.kill(os.getpid(), signal.SIGTERM)\n"
+                "    return orig_kill_pg(proc)\n"
+                "def run_grandchild_in_stage(*_args, **_kwargs):\n"
+                f"    pf.run_process_with_rusage([sys.executable, '-c', {grandchild_script!r}], timeout=60)\n"
+                "    return {}\n"
+                "fake_git = pf.GitState(full_sha='a' * 40, short_sha='aaaaaaa', dirty=False)\n"
+                "with (\n"
+                "    mock.patch.object(pf, 'collect_git_state', return_value=fake_git),\n"
+                "    mock.patch.object(pf, 'collect_host_info', side_effect=run_grandchild_in_stage),\n"
+                "    mock.patch.object(pf, 'kill_process_group', side_effect=spy_kill_pg),\n"
+                "):\n"
+                f"    sys.exit(pf.main(['--runs', '1', '--output-dir', {str(out)!r}]))\n"
+            )
+            child = subprocess.Popen(
+                [sys.executable, "-c", child_script],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            gc_pid: int | None = None
+            try:
+                gc_pid = self._wait_for_pid_file(gc_pid_file)
+                self.assertFalse(self._is_pid_dead(gc_pid))
+                # Send two consecutive SIGTERM signals (and spy_kill_pg injects another
+                # SIGTERM right as run_process_with_rusage unwinds into kill_process_group).
+                child.send_signal(signal.SIGTERM)
+                child.send_signal(signal.SIGTERM)
+                stdout, stderr = child.communicate(timeout=10)
+                self.assertEqual(
+                    child.returncode,
+                    pf.EXIT_CRITICAL,
+                    f"expected EXIT_CRITICAL, got {child.returncode}; stdout={stdout!r} stderr={stderr!r}",
+                )
+                self.assertTrue(
+                    self._wait_for_pid_dead(gc_pid),
+                    f"start_new_session grandchild pid={gc_pid} was orphaned on double SIGTERM",
+                )
+                report_path = out / "latest_report.json"
+                self.assertTrue(report_path.exists(), "latest_report.json was not persisted")
+                rep = json.loads(report_path.read_text(encoding="utf-8"))
+                self.assertEqual(rep["status"], "CRITICAL_BENCH_FAILURE")
+                self.assertEqual(
+                    rep["error_summary"]["error_category"], "BenchTerminatedError"
+                )
+            finally:
+                if child.poll() is None:
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    try:
+                        child.wait(timeout=2)
+                    except subprocess.SubprocessError:
+                        pass
+                if child.stdout is not None:
+                    child.stdout.close()
+                if child.stderr is not None:
+                    child.stderr.close()
+                if gc_pid is not None:
+                    try:
+                        os.killpg(gc_pid, signal.SIGKILL)
+                    except OSError:
+                        try:
+                            os.kill(gc_pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+
     def test_unreadable_env_file_does_not_crash_credential_loader(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             env_dir = Path(tmpdir) / "not_a_file"

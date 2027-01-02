@@ -184,13 +184,17 @@ def read_sysctl_int(path: str) -> int | None:
 
 def kill_process_group(proc: subprocess.Popen[Any]) -> None:
     """Terminate an isolated child session/process group cleanly."""
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
+    pid = getattr(proc, "pid", None)
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
         try:
-            proc.kill()
-        except OSError:
+            os.killpg(pid, signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
             pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
 
 
 def _report_stat_sig(path: Path) -> tuple[int, int, int] | None:
@@ -232,10 +236,7 @@ def _terminate_reexec_child(
     try:
         return int(proc.wait(timeout=grace_seconds))
     except subprocess.TimeoutExpired:
-        try:
-            proc.kill()
-        except OSError:
-            pass
+        kill_process_group(proc)
         try:
             return int(proc.wait(timeout=5))
         except (subprocess.TimeoutExpired, OSError):
@@ -2617,6 +2618,7 @@ def main(argv: list[str] | None = None) -> int:
     sigterm_installed = False
 
     def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         raise BenchTerminatedError(f"received SIGTERM during stage '{current_stage}'")
 
     if threading.current_thread() is threading.main_thread():
@@ -2695,6 +2697,7 @@ def main(argv: list[str] | None = None) -> int:
                     proc = subprocess.Popen(
                         [sys.executable, str(updated_runner), *reexec_argv],
                         env=reexec_env,
+                        start_new_session=True,
                     )
                     try:
                         child_rc = int(proc.wait(timeout=reexec_timeout))
