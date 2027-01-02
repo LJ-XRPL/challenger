@@ -112,6 +112,8 @@ pub(crate) struct WsProposedTxWorkItem {
     tx_obj: xrpl_codec::STObject,
     acct: AccountId,
     engine_result: String,
+    // Current (open) ledger index, emitted as xrpld's `ledger_current_index`.
+    ledger_current_index: u32,
 }
 
 fn format_and_send_proposed_tx(
@@ -120,6 +122,7 @@ fn format_and_send_proposed_tx(
     tx_obj: &xrpl_codec::STObject,
     acct: AccountId,
     engine_result: &str,
+    ledger_current_index: u32,
 ) {
     if ws_streams.proposed_tx_tx.receiver_count() == 0 {
         return;
@@ -138,12 +141,31 @@ fn format_and_send_proposed_tx(
                 serde_json::Value::String(hex::encode_upper(tx_id.0)),
             );
         }
-        let ev = serde_json::json!({
-            "type": "transaction",
-            "validated": false,
-            "engine_result": engine_result,
-            "transaction": tx_val,
-        });
+        // Match xrpld's proposed-transaction stream: status "proposed" plus the
+        // numeric result code and human message beside the token.
+        let ter = TER::from_token(engine_result);
+        let mut ev = serde_json::Map::new();
+        ev.insert("type".to_owned(), serde_json::json!("transaction"));
+        ev.insert("status".to_owned(), serde_json::json!("proposed"));
+        ev.insert("validated".to_owned(), serde_json::json!(false));
+        ev.insert("engine_result".to_owned(), serde_json::json!(engine_result));
+        if let Some(ter) = ter {
+            ev.insert(
+                "engine_result_code".to_owned(),
+                serde_json::json!(ter.code()),
+            );
+            ev.insert(
+                "engine_result_message".to_owned(),
+                serde_json::json!(ter.human()),
+            );
+        }
+        // Match xrpld: the proposed-transaction stream carries the current (open) ledger index.
+        ev.insert(
+            "ledger_current_index".to_owned(),
+            serde_json::json!(ledger_current_index),
+        );
+        ev.insert("transaction".to_owned(), tx_val);
+        let ev = serde_json::Value::Object(ev);
         if let Ok(text) = serde_json::to_string(&ev) {
             let _ = ws_streams.send_proposed_tx_budgeted(text, accts.into());
         }
@@ -163,13 +185,17 @@ async fn run_ws_proposed_tx_worker(
             &item.tx_obj,
             item.acct,
             &item.engine_result,
+            item.ledger_current_index,
         );
     }
 }
 
 /// Work item delivered to the off-loop WebSocket validated-transaction broadcaster.
 pub(crate) enum WsTxWorkItem {
-    Ledger(Hash256, u32, Arc<xrpl_shamap::SHAMap>),
+    // (ledger hash, ledger sequence, transaction map, ledger close time, network id)
+    // close_time + network_id let the validated-tx stream emit xrpld's `close_time_iso`
+    // and `ctid`; network_id is the node's configured id (0 when unset, e.g. Mainnet).
+    Ledger(Hash256, u32, Arc<xrpl_shamap::SHAMap>, u32, u32),
     Gap,
     Idle(u64),
 }
@@ -205,7 +231,7 @@ async fn run_ws_tx_worker(
                 last_emitted_seq = None;
                 let _ = ws_streams.validated_tx_tx.send(ValidatedTxStreamItem::Gap);
             }
-            WsTxWorkItem::Ledger(ledger_hash, ledger_seq, tx_map) => {
+            WsTxWorkItem::Ledger(ledger_hash, ledger_seq, tx_map, close_time, network_id) => {
                 if let Some(prev) = last_emitted_seq {
                     if ledger_seq != prev.saturating_add(1) {
                         pending_gap.store(0, Ordering::Release);
@@ -214,7 +240,14 @@ async fn run_ws_tx_worker(
                 }
                 let ws_out = ws_streams.clone();
                 match tokio::task::spawn_blocking(move || {
-                    publish_validated_txs_blocking(ledger_hash, ledger_seq, &tx_map, &ws_out)
+                    publish_validated_txs_blocking(
+                        ledger_hash,
+                        ledger_seq,
+                        &tx_map,
+                        close_time,
+                        network_id,
+                        &ws_out,
+                    )
                 })
                 .await
                 {
@@ -1173,6 +1206,7 @@ const ADAPTIVE_CUTOVER_MAX_RTT_SAMPLE_MS: u64 = 1_000;
 pub(crate) fn format_validation_received_json(
     val: &SignedValidation,
     master_key: Option<&NodePublicKey>,
+    network_id: Option<u32>,
 ) -> String {
     let mut map = serde_json::Map::new();
     map.insert("type".to_owned(), serde_json::json!("validationReceived"));
@@ -1194,6 +1228,23 @@ pub(crate) fn format_validation_received_json(
         "validation_public_key".to_owned(),
         serde_json::json!(val.signer_pub_key.to_base58()),
     );
+    // Match xrpld (NetworkOPs.cpp pubValidation): validationReceived always carries the node's
+    // network id, 0 when unset (e.g. mainnet). This is the reporting field, distinct from the
+    // transaction NetworkID common field (which is the one only required at id > 1024).
+    map.insert(
+        "network_id".to_owned(),
+        serde_json::json!(network_id.unwrap_or(0)),
+    );
+    // Match xrpld: carry the raw serialized validation as upper-hex `data`.
+    map.insert(
+        "data".to_owned(),
+        serde_json::json!(hex::encode_upper(val.to_bytes())),
+    );
+    // Match xrpld: full validations carry the ledger close time (optional `sfCloseTime`);
+    // emit `close_time` when the field is present, as a number.
+    if let Some(ct) = val.stobject.get_u32(&xrpl_codec::sf::CLOSE_TIME) {
+        map.insert("close_time".to_owned(), serde_json::json!(ct));
+    }
     if let Some(mk) = master_key {
         map.insert("master_key".to_owned(), serde_json::json!(mk.to_base58()));
     }
@@ -1367,12 +1418,15 @@ fn publish_validated_txs_blocking(
     ledger_hash: Hash256,
     ledger_seq: u32,
     tx_map: &xrpl_shamap::SHAMap,
+    close_time: u32,
+    network_id: u32,
     ws: &WsBroadcastChannels,
 ) -> bool {
     if ws.validated_tx_tx.receiver_count() == 0 {
         return true;
     }
     let ledger_hash_hex = hex::encode_upper(ledger_hash.0);
+    let close_time_iso = crate::rpc::history::ripple_epoch_to_iso(close_time);
     let mut items: Vec<(u32, Hash256, xrpl_codec::STObject, xrpl_codec::STObject)> = Vec::new();
     for (tx_key, payload) in tx_map.iter() {
         let mut cursor = payload;
@@ -1394,7 +1448,7 @@ fn publish_validated_txs_blocking(
         items.push((tx_index, Hash256(*tx_key), tx_obj, meta_obj));
     }
     items.sort_by_key(|(idx, _, _, _)| *idx);
-    for (_, tx_hash, tx_obj, meta_obj) in items {
+    for (tx_index, tx_hash, tx_obj, meta_obj) in items {
         if ws.validated_tx_tx.receiver_count() == 0 {
             break;
         }
@@ -1421,6 +1475,10 @@ fn publish_validated_txs_blocking(
                 "hash".to_owned(),
                 serde_json::Value::String(hex::encode_upper(tx_hash.0)),
             );
+            // Match xrpld (transJson): validated transactions carry the ledger close time as
+            // `date` (Ripple epoch seconds) inside the transaction object, beside the
+            // top-level `close_time_iso` derived from the same close time.
+            obj.insert("date".to_owned(), serde_json::json!(close_time));
         }
         let mut ev = serde_json::Map::new();
         ev.insert("type".to_owned(), serde_json::json!("transaction"));
@@ -1431,12 +1489,41 @@ fn publish_validated_txs_blocking(
             .and_then(serde_json::Value::as_str)
         {
             ev.insert("engine_result".to_owned(), serde_json::json!(res));
+            // Match xrpld: the validated-transaction stream also carries the numeric
+            // result code and its human-readable message alongside the token.
+            if let Some(ter) = TER::from_token(res) {
+                ev.insert(
+                    "engine_result_code".to_owned(),
+                    serde_json::json!(ter.code()),
+                );
+                ev.insert(
+                    "engine_result_message".to_owned(),
+                    serde_json::json!(ter.human()),
+                );
+            }
         }
         ev.insert("ledger_index".to_owned(), serde_json::json!(ledger_seq));
         ev.insert(
             "ledger_hash".to_owned(),
             serde_json::json!(&ledger_hash_hex),
         );
+        // Match xrpld: the validated-transaction stream carries the ledger close time as
+        // ISO-8601 and the compact transaction id (CTID) encoding (ledger seq, transaction
+        // index, network id). rippled omits the CTID when any component overflows its field.
+        ev.insert(
+            "close_time_iso".to_owned(),
+            serde_json::json!(&close_time_iso),
+        );
+        // Match xrpld (transJson): the CTID network id is the transaction's own NetworkID
+        // when present, otherwise the node's configured network id.
+        let ctid_net = tx_obj.get_u32(&sf::NETWORK_ID).unwrap_or(network_id);
+        if ledger_seq <= 0x0FFF_FFFF && tx_index <= 0xFFFF && ctid_net <= 0xFFFF {
+            let ctid = (0xCu64 << 60)
+                | (u64::from(ledger_seq) << 32)
+                | (u64::from(tx_index) << 16)
+                | u64::from(ctid_net);
+            ev.insert("ctid".to_owned(), serde_json::json!(format!("{ctid:016X}")));
+        }
         ev.insert("transaction".to_owned(), tx_val);
         ev.insert("meta".to_owned(), meta_val);
         if let Ok(text) = serde_json::to_string(&serde_json::Value::Object(ev)) {
@@ -3850,6 +3937,7 @@ impl NodeRuntime {
         if self.ws_streams.proposed_tx_tx.receiver_count() == 0 {
             return;
         }
+        let ledger_current_index = self.open_view.seq();
         if let Some(work_tx) = &self.ws_proposed_tx_work_tx {
             if let Ok(permit) = work_tx.try_reserve() {
                 permit.send(WsProposedTxWorkItem {
@@ -3857,11 +3945,19 @@ impl NodeRuntime {
                     tx_obj: tx_obj.clone(),
                     acct,
                     engine_result: engine_result.to_owned(),
+                    ledger_current_index,
                 });
             }
             return;
         }
-        format_and_send_proposed_tx(&self.ws_streams, tx_id, tx_obj, acct, engine_result);
+        format_and_send_proposed_tx(
+            &self.ws_streams,
+            tx_id,
+            tx_obj,
+            acct,
+            engine_result,
+            ledger_current_index,
+        );
     }
 
     pub(crate) fn has_deferred_slot(&self, acct: AccountId, seq_proxy: SeqProxy) -> bool {
@@ -4511,7 +4607,7 @@ impl NodeRuntime {
             .validator_list
             .resolve_master_key(&val.signer_pub_key)
             .filter(|m| *m != val.signer_pub_key);
-        let text = format_validation_received_json(val, master_key.as_ref());
+        let text = format_validation_received_json(val, master_key.as_ref(), self.cfg.network_id);
         let _ = self.ws_streams.validation_tx.send(Arc::new(text));
     }
 
@@ -4606,14 +4702,21 @@ impl NodeRuntime {
                 self.signal_ws_tx_gap();
                 return;
             }
-            to_queue.push((h, seq, tx_map));
+            to_queue.push((h, seq, header.close_time, tx_map));
         }
-        for (h, seq, tx_map) in to_queue {
+        let network_id = self.cfg.network_id.unwrap_or(0);
+        for (h, seq, close_time, tx_map) in to_queue {
             let send_res = self
                 .ws_tx_work_tx
                 .as_ref()
                 .expect("checked ws_tx_work_tx is Some")
-                .try_send(WsTxWorkItem::Ledger(h, seq, Arc::new(tx_map)));
+                .try_send(WsTxWorkItem::Ledger(
+                    h,
+                    seq,
+                    Arc::new(tx_map),
+                    close_time,
+                    network_id,
+                ));
             if send_res.is_err() {
                 warn!(seq, %h, "WS validated-tx worker queue full; signaling gap");
                 self.signal_ws_tx_gap();
@@ -9360,7 +9463,7 @@ mod tests {
             amendments: None,
         };
         let signed = SignedValidation::build_and_sign(&payload, &pk, &sk).unwrap();
-        let json_str = format_validation_received_json(&signed, Some(&master_pk));
+        let json_str = format_validation_received_json(&signed, Some(&master_pk), None);
         let v: serde_json::Value = serde_json::from_str(&json_str).unwrap();
         assert_eq!(v["type"], "validationReceived");
         assert_eq!(v["full"], true);
@@ -9376,6 +9479,25 @@ mod tests {
         assert_eq!(v["reserve_inc"], 2_000_000);
         assert_eq!(v["load_fee"], 256);
         assert!(v["signature"].as_str().is_some_and(|s| !s.is_empty()));
+        // xrpld (NetworkOPs.cpp pubValidation) always reports network_id, 0 when unset, and
+        // carries the raw serialized validation as upper-hex `data`.
+        assert_eq!(v["network_id"], 0);
+        assert!(v["data"].as_str().is_some_and(|s| !s.is_empty()));
+        // A reserved network id (<= 1024) must still be reported, not dropped.
+        let json_reserved = format_validation_received_json(&signed, Some(&master_pk), Some(1000));
+        let v_reserved: serde_json::Value = serde_json::from_str(&json_reserved).unwrap();
+        assert_eq!(v_reserved["network_id"], 1000);
+        // close_time is carried only when the validation has sfCloseTime (xrpld emits it
+        // conditionally): absent above, present here.
+        assert!(v["close_time"].is_null());
+        let payload_ct = xrpl_consensus::ValidationPayload {
+            close_time: Some(851_584_200),
+            ..payload
+        };
+        let signed_ct = SignedValidation::build_and_sign(&payload_ct, &pk, &sk).unwrap();
+        let v_ct: serde_json::Value =
+            serde_json::from_str(&format_validation_received_json(&signed_ct, None, None)).unwrap();
+        assert_eq!(v_ct["close_time"], 851_584_200);
     }
 
     #[tokio::test]
@@ -9431,6 +9553,8 @@ mod tests {
                 lcl_hash,
                 lcl_seq,
                 Arc::new(lcl_snap.tx_map.clone()),
+                0,
+                0,
             ))
             .unwrap();
         rt.ws_tx_work_tx
@@ -9440,6 +9564,8 @@ mod tests {
                 lcl_hash,
                 lcl_seq,
                 Arc::new(lcl_snap.tx_map.clone()),
+                0,
+                0,
             ))
             .unwrap();
         rt.last_ws_streamed_validated_seq = lcl_seq;
@@ -9533,7 +9659,7 @@ mod tests {
         for is_subsecond in [false, true] {
             let ws = WsBroadcastChannels::new_for_mode(is_subsecond);
             let mut rx = ws.validated_tx_tx.subscribe();
-            publish_validated_txs_blocking(Hash256([0xAA; 32]), 42, &tx_map, &ws);
+            publish_validated_txs_blocking(Hash256([0xAA; 32]), 42, &tx_map, 0, 0, &ws);
             let mut received = 0usize;
             loop {
                 match rx.try_recv() {
@@ -9548,6 +9674,120 @@ mod tests {
             }
             assert_eq!(received, 4_200);
         }
+    }
+
+    // xrpld NetworkOPsImp::transJson (NetworkOPs.cpp) builds the validated-transaction stream
+    // event: type="transaction", validated=true, status="closed", engine_result token plus the
+    // numeric engine_result_code and human engine_result_message, ledger_index, ledger_hash,
+    // close_time_iso, ctid (encodeCTID of ledger seq, tx index, node network id), and
+    // transaction.date (ledger close time, Ripple epoch seconds, inside the tx object).
+    // Asserts each; fails on a tree missing any of them (i.e. before the stream-field change,
+    // or without the transaction.date line). Network id 0 = mainnet settings.
+    #[test]
+    fn validated_tx_stream_event_emits_added_transaction_fields() {
+        let mut tx_map = xrpl_shamap::SHAMap::new(SHAMapKind::TransactionWithMeta);
+        let mut tx = xrpl_codec::STObject::new();
+        tx.set_u16(
+            sf::TRANSACTION_TYPE,
+            xrpl_codec::TransactionType::AccountSet as u16,
+        )
+        .unwrap();
+        tx.set_account(sf::ACCOUNT, AccountId([0x44; 20])).unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+            .unwrap();
+        let tx_bytes = xrpl_codec::serialize(&tx).unwrap();
+        let mut meta = xrpl_codec::STObject::new();
+        meta.set_u32(sf::TRANSACTION_INDEX, 0).unwrap();
+        meta.set_u8(sf::TRANSACTION_RESULT, 0).unwrap(); // tesSUCCESS
+        let meta_bytes = xrpl_codec::serialize(&meta).unwrap();
+        let mut payload = Vec::new();
+        xrpl_codec::write_vl(&tx_bytes, &mut payload).unwrap();
+        xrpl_codec::write_vl(&meta_bytes, &mut payload).unwrap();
+        tx_map.insert([0u8; 32], payload).unwrap();
+
+        let close_time: u32 = 800_000_000;
+        let ledger_seq: u32 = 90_000_000;
+        let ledger_hash = Hash256([0xAB; 32]);
+        let ws = WsBroadcastChannels::new_for_mode(false);
+        let mut rx = ws.validated_tx_tx.subscribe();
+        publish_validated_txs_blocking(ledger_hash, ledger_seq, &tx_map, close_time, 0, &ws);
+
+        let json = match rx.try_recv().unwrap() {
+            ValidatedTxStreamItem::Event { json, .. } => json,
+            ValidatedTxStreamItem::Gap => panic!("unexpected Gap"),
+        };
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["type"], "transaction");
+        assert_eq!(v["validated"], true);
+        assert_eq!(v["status"], "closed");
+        assert_eq!(v["engine_result"], "tesSUCCESS");
+        assert_eq!(v["engine_result_code"], 0);
+        assert_eq!(
+            v["engine_result_message"],
+            "The transaction was applied. Only final in a validated ledger."
+        );
+        assert_eq!(v["ledger_index"], ledger_seq);
+        assert_eq!(v["ledger_hash"], hex::encode_upper(ledger_hash.0));
+        assert_eq!(
+            v["close_time_iso"],
+            crate::rpc::history::ripple_epoch_to_iso(close_time)
+        );
+        // CTID = 0xC<<60 | ledger_seq<<32 | tx_index<<16 | network_id, upper-hex, 16 chars.
+        let expected_ctid = format!("{:016X}", (0xCu64 << 60) | (u64::from(ledger_seq) << 32));
+        assert_eq!(v["ctid"], expected_ctid);
+        assert_eq!(v["transaction"]["date"], close_time);
+        assert_eq!(v["transaction"]["hash"], hex::encode_upper([0u8; 32]));
+        assert!(v.get("meta").is_some(), "validated event must carry meta");
+    }
+
+    // xrpld transJson for an unvalidated (proposed) tx: validated=false, status="proposed",
+    // ledger_current_index (the open ledger), engine_result token plus numeric code and human
+    // message, and NO ledger_hash / ctid (the ledger is still open, with no validated index).
+    // Fails on a tree missing the status / code / message / ledger_current_index fields.
+    #[test]
+    fn proposed_tx_stream_event_emits_added_transaction_fields() {
+        let ws = WsBroadcastChannels::new_for_mode(false);
+        let mut rx = ws.proposed_tx_tx.subscribe();
+        let mut tx = xrpl_codec::STObject::new();
+        tx.set_u16(
+            sf::TRANSACTION_TYPE,
+            xrpl_codec::TransactionType::AccountSet as u16,
+        )
+        .unwrap();
+        tx.set_account(sf::ACCOUNT, AccountId([0x44; 20])).unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+            .unwrap();
+        format_and_send_proposed_tx(
+            &ws,
+            Hash256([0x11; 32]),
+            &tx,
+            AccountId([0x44; 20]),
+            "tesSUCCESS",
+            42,
+        );
+
+        let ev = rx.try_recv().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&ev.json).unwrap();
+        assert_eq!(v["type"], "transaction");
+        assert_eq!(v["validated"], false);
+        assert_eq!(v["status"], "proposed");
+        assert_eq!(v["engine_result"], "tesSUCCESS");
+        assert_eq!(v["engine_result_code"], 0);
+        assert_eq!(
+            v["engine_result_message"],
+            "The transaction was applied. Only final in a validated ledger."
+        );
+        assert_eq!(v["ledger_current_index"], 42);
+        assert!(
+            v.get("ledger_hash").is_none(),
+            "proposed tx is in the open ledger: no ledger_hash"
+        );
+        assert!(
+            v.get("ctid").is_none(),
+            "proposed tx has no validated index: no ctid"
+        );
     }
 
     #[tokio::test]
@@ -9588,6 +9828,8 @@ mod tests {
                 Hash256([101; 32]),
                 101,
                 make_single_tx_map(101),
+                0,
+                0,
             ))
             .unwrap();
         work_tx
@@ -9595,6 +9837,8 @@ mod tests {
                 Hash256([102; 32]),
                 102,
                 make_single_tx_map(102),
+                0,
+                0,
             ))
             .unwrap();
         // Queue is full for ledger 103 -> sets pending_gap (no out-of-band Gap sent yet).
@@ -9603,6 +9847,8 @@ mod tests {
                 Hash256([103; 32]),
                 103,
                 make_single_tx_map(103),
+                0,
+                0,
             ))
             .is_err());
         pending_gap.store(1, Ordering::Release);
@@ -9621,6 +9867,8 @@ mod tests {
                 Hash256([104; 32]),
                 104,
                 make_single_tx_map(104),
+                0,
+                0,
             ))
             .await
             .unwrap();
@@ -10037,6 +10285,8 @@ mod tests {
                 Hash256([100; 32]),
                 100,
                 make_single_tx_map(100),
+                0,
+                0,
             ))
             .await
             .unwrap();
@@ -10056,6 +10306,8 @@ mod tests {
                 Hash256([102; 32]),
                 102,
                 make_single_tx_map(102),
+                0,
+                0,
             ))
             .await
             .unwrap();
