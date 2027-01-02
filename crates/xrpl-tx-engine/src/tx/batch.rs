@@ -42,7 +42,12 @@ fn check_inner_sig_fields(obj: &STObject) -> TER {
     TER::TesSuccess
 }
 
-fn calculate_base_fee_impl(view: &dyn ReadView, tx: &STObject, flags: ApplyFlags) -> Option<u64> {
+fn calculate_base_fee_impl(
+    view: &dyn ReadView,
+    tx: &STObject,
+    batch_id: Hash256,
+    flags: ApplyFlags,
+) -> Option<u64> {
     if flags.contains(ApplyFlags::BATCH) {
         return None;
     }
@@ -54,7 +59,6 @@ fn calculate_base_fee_impl(view: &dyn ReadView, tx: &STObject, flags: ApplyFlags
     }
     let batch_base = base.checked_add(base_fee)?;
 
-    let batch_id = transaction_id(tx).unwrap_or_default();
     let mut txn_fees: u64 = 0;
     if let Some(raw_txns) = tx.get_array(&sf::RAW_TRANSACTIONS) {
         if raw_txns.len() > K_MAX_BATCH_TX_COUNT {
@@ -169,6 +173,175 @@ fn check_batch_sign(ctx: &PreclaimContext<'_>) -> Result<TER, TxEngineError> {
     Ok(TER::TesSuccess)
 }
 
+/// Verifies `sfBatchSigners` structure and cryptographic signatures in preflight
+/// (`STTx::checkBatchSign`), suitable for parallel signature pre-verification.
+pub(crate) fn verify_batch_signers_preflight(tx: &STObject, flags: ApplyFlags) -> TER {
+    verify_batch_signers_impl(tx, flags, true)
+}
+
+fn verify_batch_signers_impl(tx: &STObject, flags: ApplyFlags, verify_crypto: bool) -> TER {
+    let Some(outer_account) = tx.get_account(&sf::ACCOUNT) else {
+        return TER::TemBadSrcAccount;
+    };
+    let Some(raw_txns) = tx.get_array(&sf::RAW_TRANSACTIONS) else {
+        return TER::TemMalformed;
+    };
+    if raw_txns.len() <= 1 {
+        return TER::TemArrayEmpty;
+    }
+    if raw_txns.len() > K_MAX_BATCH_TX_COUNT {
+        return TER::TemArrayTooLarge;
+    }
+
+    let mut required_set: BTreeSet<AccountId> = BTreeSet::new();
+    let mut tx_ids: Vec<Hash256> = if verify_crypto {
+        Vec::with_capacity(raw_txns.len())
+    } else {
+        Vec::new()
+    };
+    for (_w, inner_tx) in raw_txns.iter() {
+        if verify_crypto {
+            let Ok(id) = transaction_id(inner_tx) else {
+                return TER::TemMalformed;
+            };
+            tx_ids.push(id);
+        }
+
+        if let Some(authorizer) = get_initiator(inner_tx) {
+            if authorizer != outer_account {
+                required_set.insert(authorizer);
+            }
+        }
+        if let Some(counterparty) = inner_tx.get_account(&sf::COUNTERPARTY) {
+            if counterparty != outer_account {
+                required_set.insert(counterparty);
+            }
+        }
+        if let Some(sponsor) = inner_tx.get_account(&sf::SPONSOR) {
+            if inner_tx.contains(&sf::SPONSOR_SIGNATURE) && sponsor != outer_account {
+                required_set.insert(sponsor);
+            }
+        }
+    }
+    let required_signers: Vec<AccountId> = required_set.into_iter().collect();
+
+    let mut matched: usize = 0;
+    if let Some(signers) = tx.get_array(&sf::BATCH_SIGNERS) {
+        if signers.len() > K_MAX_BATCH_SIGNERS {
+            return TER::TemArrayTooLarge;
+        }
+        let mut last_signer: Option<AccountId> = None;
+        for (wrapper, signer) in signers.iter() {
+            if *wrapper != sf::BATCH_SIGNER {
+                return TER::TemBadSigner;
+            }
+            let Some(signer_acct) = signer.get_account(&sf::ACCOUNT) else {
+                return TER::TemBadSigner;
+            };
+            if signer_acct == outer_account {
+                return TER::TemBadSigner;
+            }
+            if last_signer.is_some_and(|prev| prev >= signer_acct) {
+                return TER::TemBadSigner;
+            }
+            last_signer = Some(signer_acct);
+            if matched >= required_signers.len() || required_signers[matched] != signer_acct {
+                return TER::TemBadSigner;
+            }
+            matched += 1;
+        }
+    }
+
+    if matched != required_signers.len() {
+        return TER::TemBadSigner;
+    }
+
+    // Verify BatchSigner structure and (unless preverified) cryptographic signatures (`STTx::checkBatchSign`).
+    if let Some(signers) = tx.get_array(&sf::BATCH_SIGNERS) {
+        let batch_msg = if verify_crypto {
+            let outer_seq = tx
+                .get_u32(&sf::TICKET_SEQUENCE)
+                .unwrap_or_else(|| tx.get_u32(&sf::SEQUENCE).unwrap_or(0));
+            Some(batch_signing_bytes(
+                &outer_account,
+                outer_seq,
+                tx.flags(),
+                &tx_ids,
+            ))
+        } else {
+            None
+        };
+
+        for (_w, signer) in signers.iter() {
+            let Some(signer_acct) = signer.get_account(&sf::ACCOUNT) else {
+                return TER::TemInvalid;
+            };
+            let spk = signer.get_vl(&sf::SIGNING_PUB_KEY).unwrap_or(&[]);
+            if flags.contains(ApplyFlags::DRY_RUN)
+                && spk.is_empty()
+                && !signer.contains(&sf::SIGNERS)
+                && !signer.contains(&sf::TXN_SIGNATURE)
+            {
+                continue;
+            }
+
+            if !spk.is_empty() {
+                if signer.contains(&sf::SIGNERS) {
+                    return TER::TemInvalid;
+                }
+                let Some(sig) = signer.get_vl(&sf::TXN_SIGNATURE) else {
+                    return TER::TemInvalid;
+                };
+                if let Some(msg) = batch_msg.as_deref() {
+                    if verify_batch_single_sign(msg, &signer_acct, spk, sig).is_err() {
+                        return TER::TemInvalid;
+                    }
+                }
+            } else {
+                if signer.contains(&sf::TXN_SIGNATURE) {
+                    return TER::TemInvalid;
+                }
+                let Some(nested_signers) = signer.get_array(&sf::SIGNERS) else {
+                    return TER::TemInvalid;
+                };
+                if nested_signers.is_empty() || nested_signers.len() > K_MAX_MULTI_SIGNERS {
+                    return TER::TemInvalid;
+                }
+                let mut prev_m: Option<AccountId> = None;
+                for (mw, m_signer) in nested_signers.iter() {
+                    if *mw != sf::SIGNER {
+                        return TER::TemInvalid;
+                    }
+                    let Some(m_acct) = m_signer.get_account(&sf::ACCOUNT) else {
+                        return TER::TemInvalid;
+                    };
+                    if m_acct == signer_acct {
+                        return TER::TemInvalid;
+                    }
+                    if prev_m.is_some_and(|p| p >= m_acct) {
+                        return TER::TemInvalid;
+                    }
+                    prev_m = Some(m_acct);
+                    let Some(m_pk) = m_signer.get_vl(&sf::SIGNING_PUB_KEY) else {
+                        return TER::TemInvalid;
+                    };
+                    let Some(m_sig) = m_signer.get_vl(&sf::TXN_SIGNATURE) else {
+                        return TER::TemInvalid;
+                    };
+                    if let Some(msg) = batch_msg.as_deref() {
+                        if verify_batch_multisign(msg, &signer_acct, &m_acct, m_pk, m_sig).is_err()
+                        {
+                            return TER::TemInvalid;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    TER::TesSuccess
+}
+
 /// `Batch` (`ttBATCH = 71`) transactor.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Batch;
@@ -186,7 +359,7 @@ impl Transactor for Batch {
     }
 
     fn calculate_base_fee(&self, ctx: &PreclaimContext<'_>) -> u64 {
-        calculate_base_fee_impl(ctx.view, ctx.tx, ctx.flags).unwrap_or(u64::MAX)
+        calculate_base_fee_impl(ctx.view, ctx.tx, ctx.tx_id, ctx.flags).unwrap_or(u64::MAX)
     }
 
     fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
@@ -341,150 +514,20 @@ impl Transactor for Batch {
             };
         }
 
-        let Some(outer_account) = ctx.tx.get_account(&sf::ACCOUNT) else {
-            return TER::TemBadSrcAccount;
-        };
-        let Some(raw_txns) = ctx.tx.get_array(&sf::RAW_TRANSACTIONS) else {
-            return TER::TemMalformed;
-        };
+        let verify_crypto = !ctx.flags.contains(ApplyFlags::PREVERIFIED_BATCH_SIG)
+            || ctx.flags.contains(ApplyFlags::DRY_RUN);
+        verify_batch_signers_impl(ctx.tx, ctx.flags, verify_crypto)
+    }
 
-        let mut required_set: BTreeSet<AccountId> = BTreeSet::new();
-        let mut tx_ids: Vec<Hash256> = Vec::with_capacity(raw_txns.len());
-        for (_w, inner_tx) in raw_txns.iter() {
-            let Ok(id) = transaction_id(inner_tx) else {
-                return TER::TemMalformed;
-            };
-            tx_ids.push(id);
-
-            if let Some(authorizer) = get_initiator(inner_tx) {
-                if authorizer != outer_account {
-                    required_set.insert(authorizer);
-                }
-            }
-            if let Some(counterparty) = inner_tx.get_account(&sf::COUNTERPARTY) {
-                if counterparty != outer_account {
-                    required_set.insert(counterparty);
-                }
-            }
-            if let Some(sponsor) = inner_tx.get_account(&sf::SPONSOR) {
-                if inner_tx.contains(&sf::SPONSOR_SIGNATURE) && sponsor != outer_account {
-                    required_set.insert(sponsor);
-                }
-            }
-        }
-        let required_signers: Vec<AccountId> = required_set.into_iter().collect();
-
-        let mut matched: usize = 0;
-        if let Some(signers) = ctx.tx.get_array(&sf::BATCH_SIGNERS) {
-            let mut last_signer: Option<AccountId> = None;
-            for (wrapper, signer) in signers.iter() {
-                if *wrapper != sf::BATCH_SIGNER {
-                    return TER::TemBadSigner;
-                }
-                let Some(signer_acct) = signer.get_account(&sf::ACCOUNT) else {
-                    return TER::TemBadSigner;
-                };
-                if signer_acct == outer_account {
-                    return TER::TemBadSigner;
-                }
-                if last_signer.is_some_and(|prev| prev >= signer_acct) {
-                    return TER::TemBadSigner;
-                }
-                last_signer = Some(signer_acct);
-                if matched >= required_signers.len() || required_signers[matched] != signer_acct {
-                    return TER::TemBadSigner;
-                }
-                matched += 1;
-            }
-        }
-
-        if matched != required_signers.len() {
-            return TER::TemBadSigner;
-        }
-
-        // Verify cryptographic BatchSigner signatures (`STTx::checkBatchSign`).
-        if let Some(signers) = ctx.tx.get_array(&sf::BATCH_SIGNERS) {
-            let outer_seq = ctx
-                .tx
-                .get_u32(&sf::TICKET_SEQUENCE)
-                .unwrap_or_else(|| ctx.tx.get_u32(&sf::SEQUENCE).unwrap_or(0));
-            let batch_msg = batch_signing_bytes(&outer_account, outer_seq, ctx.tx.flags(), &tx_ids);
-
-            for (_w, signer) in signers.iter() {
-                let Some(signer_acct) = signer.get_account(&sf::ACCOUNT) else {
-                    return TER::TemInvalid;
-                };
-                let spk = signer.get_vl(&sf::SIGNING_PUB_KEY).unwrap_or(&[]);
-                if ctx.flags.contains(ApplyFlags::DRY_RUN)
-                    && spk.is_empty()
-                    && !signer.contains(&sf::SIGNERS)
-                    && !signer.contains(&sf::TXN_SIGNATURE)
-                {
-                    continue;
-                }
-
-                if !spk.is_empty() {
-                    if signer.contains(&sf::SIGNERS) {
-                        return TER::TemInvalid;
-                    }
-                    let Some(sig) = signer.get_vl(&sf::TXN_SIGNATURE) else {
-                        return TER::TemInvalid;
-                    };
-                    if verify_batch_single_sign(&batch_msg, &signer_acct, spk, sig).is_err() {
-                        return TER::TemInvalid;
-                    }
-                } else {
-                    if signer.contains(&sf::TXN_SIGNATURE) {
-                        return TER::TemInvalid;
-                    }
-                    let Some(nested_signers) = signer.get_array(&sf::SIGNERS) else {
-                        return TER::TemInvalid;
-                    };
-                    if nested_signers.is_empty() || nested_signers.len() > K_MAX_MULTI_SIGNERS {
-                        return TER::TemInvalid;
-                    }
-                    let mut prev_m: Option<AccountId> = None;
-                    for (mw, m_signer) in nested_signers.iter() {
-                        if *mw != sf::SIGNER {
-                            return TER::TemInvalid;
-                        }
-                        let Some(m_acct) = m_signer.get_account(&sf::ACCOUNT) else {
-                            return TER::TemInvalid;
-                        };
-                        if m_acct == signer_acct {
-                            return TER::TemInvalid;
-                        }
-                        if prev_m.is_some_and(|p| p >= m_acct) {
-                            return TER::TemInvalid;
-                        }
-                        prev_m = Some(m_acct);
-                        let Some(m_pk) = m_signer.get_vl(&sf::SIGNING_PUB_KEY) else {
-                            return TER::TemInvalid;
-                        };
-                        let Some(m_sig) = m_signer.get_vl(&sf::TXN_SIGNATURE) else {
-                            return TER::TemInvalid;
-                        };
-                        if verify_batch_multisign(&batch_msg, &signer_acct, &m_acct, m_pk, m_sig)
-                            .is_err()
-                        {
-                            return TER::TemInvalid;
-                        }
-                    }
-                }
-            }
-        }
-
-        TER::TesSuccess
+    fn check_extra_sign(&self, ctx: &PreclaimContext<'_>) -> Result<TER, TxEngineError> {
+        check_batch_sign(ctx)
     }
 
     fn preclaim(&self, ctx: &PreclaimContext<'_>) -> TER {
-        if calculate_base_fee_impl(ctx.view, ctx.tx, ctx.flags).is_none() {
+        if calculate_base_fee_impl(ctx.view, ctx.tx, ctx.tx_id, ctx.flags).is_none() {
             return TER::TelInsufFeeP;
         }
-        match check_batch_sign(ctx) {
-            Ok(ter) => ter,
-            Err(_) => TER::TefInternal,
-        }
+        TER::TesSuccess
     }
 
     fn do_apply(&self, _ctx: &mut ApplyContext<'_, '_>) -> Result<TER, TxEngineError> {
@@ -522,7 +565,7 @@ mod tests {
         let oversized = vec![(sf::RAW_TRANSACTION, inner_pay.clone()); K_MAX_BATCH_TX_COUNT + 1];
         let oversized_batch = make_batch_tx(oversized);
         assert_eq!(
-            calculate_base_fee_impl(&view, &oversized_batch, ApplyFlags::NONE),
+            calculate_base_fee_impl(&view, &oversized_batch, Hash256::ZERO, ApplyFlags::NONE),
             None
         );
 
@@ -532,17 +575,19 @@ mod tests {
             nested = make_batch_tx(vec![(sf::RAW_TRANSACTION, nested)]);
         }
         assert_eq!(
-            calculate_base_fee_impl(&view, &nested, ApplyFlags::NONE),
+            calculate_base_fee_impl(&view, &nested, Hash256::ZERO, ApplyFlags::NONE),
             None
         );
 
         // 3. Direct call with ApplyFlags::BATCH returns None
         let valid_batch = make_batch_tx(vec![]);
         assert_eq!(
-            calculate_base_fee_impl(&view, &valid_batch, ApplyFlags::BATCH),
+            calculate_base_fee_impl(&view, &valid_batch, Hash256::ZERO, ApplyFlags::BATCH),
             None
         );
-        assert!(calculate_base_fee_impl(&view, &valid_batch, ApplyFlags::NONE).is_some());
+        assert!(
+            calculate_base_fee_impl(&view, &valid_batch, Hash256::ZERO, ApplyFlags::NONE).is_some()
+        );
     }
 
     #[test]
@@ -758,5 +803,273 @@ mod tests {
             Some(STAmount::xrp(100_000_000).unwrap())
         );
         assert_eq!(view_err.header().drops, pre_drops);
+    }
+
+    #[test]
+    fn batch_check_preflight_signatures_verifies_batch_signers_and_preverified_flag() {
+        use xrpl_codec::{sign_transaction, STArray};
+        use xrpl_crypto::{KeyType, Seed};
+
+        use crate::flags::TF_FULLY_CANONICAL_SIG;
+        use crate::helpers::create_account_root;
+        use crate::keylet::Keylet;
+        use crate::transactor::{check_preflight_batch_signatures, check_preflight_signatures};
+        use crate::tx::TransactionEngine;
+
+        let (apk, ask) = Seed::from_passphrase("batch_preverify_alice")
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap();
+        let (bpk, bsk) = Seed::from_passphrase("batch_preverify_bob")
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap();
+        let alice = apk.account_id();
+        let bob = bpk.account_id();
+
+        let make_inner = |acct: AccountId, seq: u32| {
+            let mut inner = STObject::new();
+            inner
+                .set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet.as_u16())
+                .unwrap();
+            inner.set_u32(sf::FLAGS, TF_INNER_BATCH_TXN).unwrap();
+            inner.set_account(sf::ACCOUNT, acct).unwrap();
+            inner.set_u32(sf::SEQUENCE, seq).unwrap();
+            inner
+                .set_amount(sf::FEE, STAmount::xrp(0).unwrap())
+                .unwrap();
+            inner.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+            inner
+        };
+
+        let i1 = make_inner(bob, 1);
+        let i2 = make_inner(bob, 2);
+        let tx_ids = vec![transaction_id(&i1).unwrap(), transaction_id(&i2).unwrap()];
+        let flags = TF_ALL_OR_NOTHING | TF_FULLY_CANONICAL_SIG;
+        let mut full = batch_signing_bytes(&alice, 1, flags, &tx_ids);
+        full.extend_from_slice(bob.as_bytes());
+        let b_sig = bsk
+            .as_secret_key()
+            .sign(bpk.as_public_key(), &full)
+            .unwrap()
+            .into_bytes();
+
+        let mut bs = STObject::new();
+        bs.set_account(sf::ACCOUNT, bob).unwrap();
+        bs.set_vl(sf::SIGNING_PUB_KEY, bpk.as_bytes().to_vec())
+            .unwrap();
+        bs.set_vl(sf::TXN_SIGNATURE, b_sig).unwrap();
+        let mut bs_arr = STArray::new();
+        bs_arr.push(sf::BATCH_SIGNER, bs).unwrap();
+
+        let mut raw_arr = STArray::new();
+        raw_arr.push(sf::RAW_TRANSACTION, i1).unwrap();
+        raw_arr.push(sf::RAW_TRANSACTION, i2).unwrap();
+
+        let mut batch = STObject::new();
+        batch
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Batch.as_u16())
+            .unwrap();
+        batch.set_u32(sf::FLAGS, flags).unwrap();
+        batch.set_account(sf::ACCOUNT, alice).unwrap();
+        batch.set_u32(sf::SEQUENCE, 1).unwrap();
+        batch
+            .set_amount(sf::FEE, STAmount::xrp(100).unwrap())
+            .unwrap();
+        batch.set_array(sf::RAW_TRANSACTIONS, raw_arr).unwrap();
+        batch.set_array(sf::BATCH_SIGNERS, bs_arr).unwrap();
+        batch
+            .set_vl(sf::SIGNING_PUB_KEY, apk.as_bytes().to_vec())
+            .unwrap();
+        sign_transaction(&mut batch, apk.as_public_key(), ask.as_secret_key()).unwrap();
+
+        let mut rules_with_batch = Rules::empty();
+        rules_with_batch.enable(feature_ids::BATCH_V1_1);
+
+        // 1. Outer signature check works even with Rules::empty() (e.g. stateless light client),
+        //    while check_preflight_batch_signatures enforces BatchV1_1 + BatchSigners crypto.
+        assert_eq!(
+            check_preflight_signatures(&batch, ApplyFlags::NONE, &Rules::empty()),
+            TER::TesSuccess
+        );
+        assert_eq!(
+            check_preflight_batch_signatures(&batch, ApplyFlags::NONE, &rules_with_batch),
+            TER::TesSuccess
+        );
+
+        // 2. Disabled BatchV1_1 returns TemDisabled on check_preflight_batch_signatures.
+        assert_eq!(
+            check_preflight_batch_signatures(&batch, ApplyFlags::NONE, &Rules::empty()),
+            TER::TemDisabled
+        );
+
+        // 3. Corrupted BatchSigner signature fails check_preflight_batch_signatures with TemInvalid,
+        //    AND is still rejected when only ApplyFlags::PREVERIFIED_SIG is passed (pit of success).
+        let mut bad_sig = batch.clone();
+        {
+            let arr = bad_sig.get_array_mut(&sf::BATCH_SIGNERS).unwrap();
+            let mut s = arr.0[0].1.get_vl(&sf::TXN_SIGNATURE).unwrap().to_vec();
+            s[0] ^= 0xff;
+            arr.0[0].1.set_vl(sf::TXN_SIGNATURE, s).unwrap();
+        }
+        sign_transaction(&mut bad_sig, apk.as_public_key(), ask.as_secret_key()).unwrap();
+        assert_eq!(
+            check_preflight_batch_signatures(&bad_sig, ApplyFlags::NONE, &rules_with_batch),
+            TER::TemInvalid
+        );
+
+        // 4. Missing required BatchSigner fails check_preflight_batch_signatures with TemBadSigner
+        //    AND is still rejected structurally even if PREVERIFIED_BATCH_SIG is passed.
+        let mut missing_signer = batch.clone();
+        missing_signer.remove(&sf::BATCH_SIGNERS);
+        sign_transaction(
+            &mut missing_signer,
+            apk.as_public_key(),
+            ask.as_secret_key(),
+        )
+        .unwrap();
+        assert_eq!(
+            check_preflight_batch_signatures(&missing_signer, ApplyFlags::NONE, &rules_with_batch),
+            TER::TemBadSigner
+        );
+
+        let mut view = OpenView::genesis(rules_with_batch, FeeSettings::default(), false);
+        view.raw_insert(
+            Keylet::account(&alice).key,
+            &create_account_root(alice, 100_000_000, 1).unwrap(),
+        )
+        .unwrap();
+        view.raw_insert(
+            Keylet::account(&bob).key,
+            &create_account_root(bob, 100_000_000, 1).unwrap(),
+        )
+        .unwrap();
+        let engine = TransactionEngine::new();
+        let bad_sig_res = engine
+            .apply(&mut view, &bad_sig, ApplyFlags::PREVERIFIED_SIG)
+            .unwrap();
+        assert_eq!(bad_sig_res.ter, TER::TemInvalid);
+        assert!(!bad_sig_res.applied);
+
+        let bad_res = engine
+            .apply(
+                &mut view,
+                &missing_signer,
+                ApplyFlags::PREVERIFIED_SIG | ApplyFlags::PREVERIFIED_BATCH_SIG,
+            )
+            .unwrap();
+        assert_eq!(bad_res.ter, TER::TemBadSigner);
+        assert!(!bad_res.applied);
+
+        // 5. Valid preverified Batch applies cleanly with PREVERIFIED_SIG | PREVERIFIED_BATCH_SIG.
+        let ok_res = engine
+            .apply(
+                &mut view,
+                &batch,
+                ApplyFlags::PREVERIFIED_SIG | ApplyFlags::PREVERIFIED_BATCH_SIG,
+            )
+            .unwrap();
+        assert_eq!(ok_res.ter, TER::TesSuccess);
+        assert!(ok_res.applied);
+        assert_eq!(view.tx_count(), 3); // 1 outer + 2 committed inner txs
+    }
+
+    #[test]
+    fn batch_check_batch_sign_runs_before_fee_check_matching_rippled() {
+        use xrpl_codec::{sign_transaction, STArray};
+        use xrpl_crypto::{KeyType, Seed};
+
+        use crate::flags::{LSF_DISABLE_MASTER, TF_FULLY_CANONICAL_SIG};
+        use crate::helpers::create_account_root;
+        use crate::keylet::Keylet;
+        use crate::tx::TransactionEngine;
+
+        let (apk, ask) = Seed::from_passphrase("batch_h1_payer")
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap();
+        let (bpk, bsk) = Seed::from_passphrase("batch_h1_signer")
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap();
+        let alice = apk.account_id();
+        let bob = bpk.account_id();
+
+        let make_inner = |seq: u32| {
+            let mut inner = STObject::new();
+            inner
+                .set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet.as_u16())
+                .unwrap();
+            inner.set_u32(sf::FLAGS, TF_INNER_BATCH_TXN).unwrap();
+            inner.set_account(sf::ACCOUNT, bob).unwrap();
+            inner.set_u32(sf::SEQUENCE, seq).unwrap();
+            inner
+                .set_amount(sf::FEE, STAmount::xrp(0).unwrap())
+                .unwrap();
+            inner.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+            inner
+        };
+
+        let i1 = make_inner(1);
+        let i2 = make_inner(2);
+        let tx_ids = vec![transaction_id(&i1).unwrap(), transaction_id(&i2).unwrap()];
+        let flags = TF_ALL_OR_NOTHING | TF_FULLY_CANONICAL_SIG;
+        let mut full = batch_signing_bytes(&alice, 1, flags, &tx_ids);
+        full.extend_from_slice(bob.as_bytes());
+        let b_sig = bsk
+            .as_secret_key()
+            .sign(bpk.as_public_key(), &full)
+            .unwrap()
+            .into_bytes();
+
+        let mut bs = STObject::new();
+        bs.set_account(sf::ACCOUNT, bob).unwrap();
+        bs.set_vl(sf::SIGNING_PUB_KEY, bpk.as_bytes().to_vec())
+            .unwrap();
+        bs.set_vl(sf::TXN_SIGNATURE, b_sig).unwrap();
+        let mut bs_arr = STArray::new();
+        bs_arr.push(sf::BATCH_SIGNER, bs).unwrap();
+
+        let mut raw_arr = STArray::new();
+        raw_arr.push(sf::RAW_TRANSACTION, i1).unwrap();
+        raw_arr.push(sf::RAW_TRANSACTION, i2).unwrap();
+
+        let mut batch = STObject::new();
+        batch
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Batch.as_u16())
+            .unwrap();
+        batch.set_u32(sf::FLAGS, flags).unwrap();
+        batch.set_account(sf::ACCOUNT, alice).unwrap();
+        batch.set_u32(sf::SEQUENCE, 1).unwrap();
+        // Fee (100 drops) exceeds alice's balance (50 drops), while bob's master key is disabled.
+        batch
+            .set_amount(sf::FEE, STAmount::xrp(100).unwrap())
+            .unwrap();
+        batch.set_array(sf::RAW_TRANSACTIONS, raw_arr).unwrap();
+        batch.set_array(sf::BATCH_SIGNERS, bs_arr).unwrap();
+        batch
+            .set_vl(sf::SIGNING_PUB_KEY, apk.as_bytes().to_vec())
+            .unwrap();
+        sign_transaction(&mut batch, apk.as_public_key(), ask.as_secret_key()).unwrap();
+
+        let mut rules = Rules::empty();
+        rules.enable(feature_ids::BATCH_V1_1);
+        let mut view = OpenView::genesis(rules, FeeSettings::default(), false);
+        view.raw_insert(
+            Keylet::account(&alice).key,
+            &create_account_root(alice, 50, 1).unwrap(),
+        )
+        .unwrap();
+        let mut bob_sle = create_account_root(bob, 100_000_000, 1).unwrap();
+        bob_sle.set_u32(sf::FLAGS, LSF_DISABLE_MASTER).unwrap();
+        view.raw_insert(Keylet::account(&bob).key, &bob_sle)
+            .unwrap();
+
+        let engine = TransactionEngine::new();
+        let res = engine.apply(&mut view, &batch, ApplyFlags::NONE).unwrap();
+        assert_eq!(res.ter, TER::TefMasterDisabled);
+        assert!(!res.applied);
+        let alice_after = read_account(&view, &alice).unwrap().unwrap();
+        assert_eq!(alice_after.get_u32(&sf::SEQUENCE), Some(1));
+        assert_eq!(
+            alice_after.get_amount(&sf::BALANCE),
+            Some(STAmount::xrp(50).unwrap())
+        );
     }
 }

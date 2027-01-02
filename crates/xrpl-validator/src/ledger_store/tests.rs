@@ -3724,3 +3724,708 @@ fn bonneville_pending_flat_persist_validated_pairs_and_tx_cache() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn block_stm_prefetch_extracts_batch_signers_and_inner_keys() {
+    let acct = |label: &str| {
+        Seed::from_passphrase(label)
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id()
+    };
+    let outer = acct("batch_pf_outer");
+    let signer = acct("batch_pf_signer");
+    let dest = acct("batch_pf_dest");
+    let issuer = acct("batch_pf_issuer");
+    let usd = xrpl_codec::Currency::from_bytes([
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b'U', b'S', b'D', 0, 0, 0, 0, 0,
+    ]);
+
+    let mut inner_pay = STObject::new();
+    inner_pay
+        .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+        .unwrap();
+    inner_pay.set_account(sf::ACCOUNT, signer).unwrap();
+    inner_pay.set_account(sf::DESTINATION, dest).unwrap();
+    inner_pay
+        .set_amount(
+            sf::AMOUNT,
+            xrpl_codec::STAmount::iou_from_u64(25, 0, false, usd, issuer).unwrap(),
+        )
+        .unwrap();
+
+    let mut bs = STObject::new();
+    bs.set_account(sf::ACCOUNT, signer).unwrap();
+    bs.set_array(sf::SIGNERS, xrpl_codec::STArray::new())
+        .unwrap();
+
+    let mut batch = STObject::new();
+    batch
+        .set_u16(sf::TRANSACTION_TYPE, TransactionType::Batch as u16)
+        .unwrap();
+    batch.set_account(sf::ACCOUNT, outer).unwrap();
+    batch
+        .set_array(
+            sf::BATCH_SIGNERS,
+            xrpl_codec::STArray(vec![(sf::BATCH_SIGNER, bs)]),
+        )
+        .unwrap();
+    batch
+        .set_array(
+            sf::RAW_TRANSACTIONS,
+            xrpl_codec::STArray(vec![(sf::RAW_TRANSACTION, inner_pay)]),
+        )
+        .unwrap();
+
+    let keys = super::close::collect_block_stm_prefetch_keys([&batch]);
+    let set: std::collections::HashSet<[u8; 32]> = keys.into_iter().collect();
+    assert!(set.contains(&Keylet::account(&outer).key.0));
+    assert!(set.contains(&Keylet::account(&signer).key.0));
+    assert!(set.contains(&Keylet::signers(&signer).key.0));
+    assert!(set.contains(&Keylet::account(&dest).key.0));
+    assert!(set.contains(&Keylet::account(&issuer).key.0));
+    assert!(set.contains(&Keylet::ripple_state(&signer, &issuer, &usd).key.0));
+    assert!(set.contains(&Keylet::ripple_state(&dest, &issuer, &usd).key.0));
+}
+
+#[test]
+fn block_stm_batch_parallel_matches_sequential_bit_for_bit() {
+    use xrpl_codec::{batch_signing_bytes, STArray};
+    use xrpl_tx_engine::flags::{
+        TF_ALL_OR_NOTHING, TF_FULLY_CANONICAL_SIG, TF_INDEPENDENT, TF_INNER_BATCH_TXN, TF_ONLY_ONE,
+        TF_UNTIL_FAILURE,
+    };
+
+    let dir_seq = temp_dir("block_stm_batch_seq");
+    let dir_par = temp_dir("block_stm_batch_par");
+
+    let make_mgr = |dir: &Path| {
+        let ini = format!(
+            "[node_db]\ntype = bonneville\npath = {}/nodes\n[database_path]\n{}/db\n[amendments]\n9F287AED3CDB50A7BD1ACEC24296A30C9B5230CCD136219317AC790E3B884377 BatchV1_1\n",
+            dir.display(),
+            dir.display()
+        );
+        let mut cfg = ValidatorConfig::from_ini_str(&ini, dir).unwrap();
+        cfg.start_fresh = true;
+        cfg.standalone = true;
+        let mgr = LedgerManager::open_or_init(&cfg).unwrap();
+        assert!(mgr.has_bonneville());
+        mgr
+    };
+
+    let mut mgr_seq = make_mgr(&dir_seq);
+    let mut mgr_par = make_mgr(&dir_par);
+
+    let (gen_pk, gen_sk) = Seed::from_passphrase("masterpassphrase")
+        .derive_account_keypair(KeyType::Secp256k1)
+        .unwrap();
+    let gen_id = gen_pk.account_id();
+
+    let sign_raw = |mut tx: STObject,
+                    pk: &xrpl_crypto::AccountPublicKey,
+                    sk: &xrpl_crypto::AccountPrivateKey|
+     -> (Hash256, Vec<u8>) {
+        tx.set_vl(sf::SIGNING_PUB_KEY, pk.as_bytes().to_vec())
+            .unwrap();
+        sign_transaction(&mut tx, pk.as_public_key(), sk.as_secret_key()).unwrap();
+        let raw = serialize(&tx).unwrap();
+        let id = transaction_id(&tx).unwrap();
+        (id, raw)
+    };
+
+    let make_payment = |src_id: AccountId, dst_id: AccountId, drops: u64, seq: u32| {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, src_id).unwrap();
+        tx.set_account(sf::DESTINATION, dst_id).unwrap();
+        tx.set_amount(sf::AMOUNT, xrpl_codec::STAmount::xrp(drops).unwrap())
+            .unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx
+    };
+
+    let make_inner_pay = |src_id: AccountId, dst_id: AccountId, drops: u64, seq: u32| {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+            .unwrap();
+        tx.set_u32(sf::FLAGS, TF_INNER_BATCH_TXN).unwrap();
+        tx.set_account(sf::ACCOUNT, src_id).unwrap();
+        tx.set_account(sf::DESTINATION, dst_id).unwrap();
+        tx.set_amount(sf::AMOUNT, xrpl_codec::STAmount::xrp(drops).unwrap())
+            .unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(0).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+        tx
+    };
+
+    let make_batch = |outer_pk: &xrpl_crypto::AccountPublicKey,
+                      outer_sk: &xrpl_crypto::AccountPrivateKey,
+                      outer_seq: u32,
+                      mode_flag: u32,
+                      inners: Vec<STObject>,
+                      extra_signers: &[(
+        &xrpl_crypto::AccountPublicKey,
+        &xrpl_crypto::AccountPrivateKey,
+    )]|
+     -> Vec<u8> {
+        let outer_id = outer_pk.account_id();
+        let flags = mode_flag | TF_FULLY_CANONICAL_SIG;
+        let tx_ids: Vec<Hash256> = inners.iter().map(|i| transaction_id(i).unwrap()).collect();
+
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Batch as u16)
+            .unwrap();
+        tx.set_u32(sf::FLAGS, flags).unwrap();
+        tx.set_account(sf::ACCOUNT, outer_id).unwrap();
+        tx.set_u32(sf::SEQUENCE, outer_seq).unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(200).unwrap())
+            .unwrap();
+
+        let mut raw_arr = STArray::new();
+        for inner in inners {
+            raw_arr.push(sf::RAW_TRANSACTION, inner).unwrap();
+        }
+        tx.set_array(sf::RAW_TRANSACTIONS, raw_arr).unwrap();
+
+        if !extra_signers.is_empty() {
+            let mut sorted: Vec<_> = extra_signers.to_vec();
+            sorted.sort_by_key(|(pk, _)| pk.account_id());
+            let batch_msg = batch_signing_bytes(&outer_id, outer_seq, flags, &tx_ids);
+            let mut bs_arr = STArray::new();
+            for (spk, ssk) in sorted {
+                let sid = spk.account_id();
+                let mut full = batch_msg.clone();
+                full.extend_from_slice(sid.as_bytes());
+                let sig = ssk
+                    .as_secret_key()
+                    .sign(spk.as_public_key(), &full)
+                    .unwrap()
+                    .into_bytes();
+                let mut bs = STObject::new();
+                bs.set_account(sf::ACCOUNT, sid).unwrap();
+                bs.set_vl(sf::SIGNING_PUB_KEY, spk.as_bytes().to_vec())
+                    .unwrap();
+                bs.set_vl(sf::TXN_SIGNATURE, sig).unwrap();
+                bs_arr.push(sf::BATCH_SIGNER, bs).unwrap();
+            }
+            tx.set_array(sf::BATCH_SIGNERS, bs_arr).unwrap();
+        }
+
+        sign_raw(tx, outer_pk, outer_sk).1
+    };
+
+    // Derive 36 outer accounts + 1 shared inner hub account (like Mainnet #109399849) + 4 recipients.
+    let outers: Vec<_> = (0..36u32)
+        .map(|i| {
+            Seed::from_passphrase(&format!("batch_stm_outer_{i}"))
+                .derive_account_keypair(KeyType::Ed25519)
+                .unwrap()
+        })
+        .collect();
+    let (hub_pk, hub_sk) = Seed::from_passphrase("batch_stm_shared_hub")
+        .derive_account_keypair(KeyType::Ed25519)
+        .unwrap();
+    let hub_id = hub_pk.account_id();
+    let sinks: Vec<AccountId> = (0..4u32)
+        .map(|i| {
+            Seed::from_passphrase(&format!("batch_stm_sink_{i}"))
+                .derive_account_keypair(KeyType::Ed25519)
+                .unwrap()
+                .0
+                .account_id()
+        })
+        .collect();
+
+    // Ledger 2: fund all outer accounts, hub, and sinks.
+    let mut fund_set = TxSet::new();
+    let mut gen_seq = 1u32;
+    for (pk, _) in &outers {
+        let (_, raw) = sign_raw(
+            make_payment(gen_id, pk.account_id(), 50_000_000, gen_seq),
+            &gen_pk,
+            &gen_sk,
+        );
+        fund_set.insert_raw(raw).unwrap();
+        gen_seq += 1;
+    }
+    let (_, raw) = sign_raw(
+        make_payment(gen_id, hub_id, 50_000_000, gen_seq),
+        &gen_pk,
+        &gen_sk,
+    );
+    fund_set.insert_raw(raw).unwrap();
+    gen_seq += 1;
+    for sink in &sinks {
+        let (_, raw) = sign_raw(
+            make_payment(gen_id, *sink, 20_000_000, gen_seq),
+            &gen_pk,
+            &gen_sk,
+        );
+        fund_set.insert_raw(raw).unwrap();
+        gen_seq += 1;
+    }
+    let fund_ordered = canonical_tx_order(&fund_set).unwrap();
+    let l1_hdr = mgr_seq.lcl_snapshot().unwrap().header;
+    let fund_req = CloseLedgerRequest {
+        parent_header: l1_hdr,
+        tx_set: fund_set,
+        ordered_txs: fund_ordered,
+        close_time: 100,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+    let l2_seq = mgr_seq.close_ledger(&fund_req).unwrap();
+    let l2_par = mgr_par.close_ledger(&fund_req).unwrap();
+    assert_eq!(l2_seq.hash, l2_par.hash);
+
+    // Ledger 3: mixed Batch + Payment workload modeled after Mainnet #109399849:
+    // - 20 outer accounts submitting tfAllOrNothing Batches with shared inner `hub` (BatchSigner):
+    //   * index 7 succeeds (both inner txs valid -> modifies `hub`, invalidating later readers)
+    //   * remaining 19 fail leg 2 (insufficient balance) and roll back to outer fee+seq only
+    // - 8 outer accounts executing succeeding multi-inner Batches across all 4 modes
+    //   (tfAllOrNothing, tfOnlyOne, tfUntilFailure, tfIndependent)
+    // - 8 regular Payments interleaved
+    let mut tx_set = TxSet::new();
+    for i in 0..20usize {
+        let (opk, osk) = &outers[i];
+        let leg2_drops = if i == 7 { 500_000 } else { 90_000_000 }; // > hub balance -> tecUNFUNDED_PAYMENT
+        let raw = make_batch(
+            opk,
+            osk,
+            2,
+            TF_ALL_OR_NOTHING,
+            vec![
+                make_inner_pay(hub_id, sinks[i % 4], 100_000 + i as u64, 2),
+                make_inner_pay(hub_id, sinks[(i + 1) % 4], leg2_drops, 3),
+            ],
+            &[(&hub_pk, &hub_sk)],
+        );
+        tx_set.insert_raw(raw).unwrap();
+    }
+
+    let modes = [
+        TF_ALL_OR_NOTHING,
+        TF_ONLY_ONE,
+        TF_UNTIL_FAILURE,
+        TF_INDEPENDENT,
+    ];
+    for i in 0..8usize {
+        let (opk, osk) = &outers[20 + i];
+        let oid = opk.account_id();
+        let mode = modes[i % modes.len()];
+        let leg1_drops = if mode == TF_ONLY_ONE || mode == TF_INDEPENDENT {
+            90_000_000 // fails leg 1 so leg 2 runs
+        } else {
+            250_000
+        };
+        let leg2_drops = if mode == TF_UNTIL_FAILURE {
+            90_000_000 // leg 1 commits, leg 2 fails
+        } else {
+            300_000
+        };
+        let raw = make_batch(
+            opk,
+            osk,
+            2,
+            mode,
+            vec![
+                make_inner_pay(oid, sinks[i % 4], leg1_drops, 3),
+                make_inner_pay(oid, sinks[(i + 1) % 4], leg2_drops, 4),
+            ],
+            &[],
+        );
+        tx_set.insert_raw(raw).unwrap();
+    }
+
+    for i in 0..8usize {
+        let (opk, osk) = &outers[28 + i];
+        let (_, raw) = sign_raw(
+            make_payment(opk.account_id(), sinks[i % 4], 150_000 + i as u64, 2),
+            opk,
+            osk,
+        );
+        tx_set.insert_raw(raw).unwrap();
+    }
+
+    let ordered_txs = canonical_tx_order(&tx_set).unwrap();
+    assert_eq!(ordered_txs.len(), 36);
+
+    let req = CloseLedgerRequest {
+        parent_header: l2_seq.clone(),
+        tx_set,
+        ordered_txs,
+        close_time: 110,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+
+    let (res_seq, prep_seq) = mgr_seq
+        .close_ledger_deferred_with_mode(&req, false)
+        .unwrap();
+    let (res_par, prep_par) = mgr_par.close_ledger_deferred_with_mode(&req, true).unwrap();
+
+    assert_eq!(res_seq.applied_txs.len(), 36);
+    assert_eq!(res_par.header.hash, res_seq.header.hash);
+    assert_eq!(res_par.header.account_hash, res_seq.header.account_hash);
+    assert_eq!(res_par.header.tx_hash, res_seq.header.tx_hash);
+    assert_eq!(res_par.header.drops, res_seq.header.drops);
+    assert_eq!(res_par.applied_txs, res_seq.applied_txs);
+    assert_eq!(res_par.failed_txs, res_seq.failed_txs);
+    assert_eq!(res_par.retried_txs, res_seq.retried_txs);
+
+    // Every outer + committed inner transaction (and its TransactionIndex / TxMeta) must match bit-for-bit!
+    let tx_map_seq = prep_seq.expect("seq prepared").tx_map;
+    let tx_map_par = prep_par.expect("par prepared").tx_map;
+    let leaves_seq: Vec<([u8; 32], Vec<u8>)> =
+        tx_map_seq.iter().map(|(k, v)| (*k, v.to_vec())).collect();
+    let leaves_par: Vec<([u8; 32], Vec<u8>)> =
+        tx_map_par.iter().map(|(k, v)| (*k, v.to_vec())).collect();
+    assert!(
+        leaves_seq.len() > res_seq.applied_txs.len(),
+        "expected committed inner batch transactions in tx_map (leaves={}, outer={})",
+        leaves_seq.len(),
+        res_seq.applied_txs.len()
+    );
+    assert_eq!(leaves_par, leaves_seq);
+
+    let _ = std::fs::remove_dir_all(dir_seq);
+    let _ = std::fs::remove_dir_all(dir_par);
+}
+
+#[test]
+fn block_stm_oversized_tx_and_duplicate_inner_batch_matches_sequential() {
+    use xrpl_codec::{batch_signing_bytes, STArray};
+    use xrpl_tx_engine::flags::{TF_ALL_OR_NOTHING, TF_FULLY_CANONICAL_SIG, TF_INNER_BATCH_TXN};
+
+    let dir_seq = temp_dir("block_stm_c1_seq");
+    let dir_par = temp_dir("block_stm_c1_par");
+
+    let make_mgr = |dir: &Path| {
+        let ini = format!(
+            "[node_db]\ntype = bonneville\npath = {}/nodes\n[database_path]\n{}/db\n[amendments]\n9F287AED3CDB50A7BD1ACEC24296A30C9B5230CCD136219317AC790E3B884377 BatchV1_1\n",
+            dir.display(),
+            dir.display()
+        );
+        let mut cfg = ValidatorConfig::from_ini_str(&ini, dir).unwrap();
+        cfg.start_fresh = true;
+        cfg.standalone = true;
+        LedgerManager::open_or_init(&cfg).unwrap()
+    };
+
+    let mut mgr_seq = make_mgr(&dir_seq);
+    let mut mgr_par = make_mgr(&dir_par);
+
+    let (gen_pk, gen_sk) = Seed::from_passphrase("masterpassphrase")
+        .derive_account_keypair(KeyType::Secp256k1)
+        .unwrap();
+    let gen_id = gen_pk.account_id();
+
+    let sign_raw = |mut tx: STObject,
+                    pk: &xrpl_crypto::AccountPublicKey,
+                    sk: &xrpl_crypto::AccountPrivateKey|
+     -> (Hash256, Vec<u8>) {
+        tx.set_vl(sf::SIGNING_PUB_KEY, pk.as_bytes().to_vec())
+            .unwrap();
+        sign_transaction(&mut tx, pk.as_public_key(), sk.as_secret_key()).unwrap();
+        let raw = serialize(&tx).unwrap();
+        let id = transaction_id(&tx).unwrap();
+        (id, raw)
+    };
+
+    let make_payment = |src_id: AccountId, dst_id: AccountId, drops: u64, seq: u32| {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, src_id).unwrap();
+        tx.set_account(sf::DESTINATION, dst_id).unwrap();
+        tx.set_amount(sf::AMOUNT, xrpl_codec::STAmount::xrp(drops).unwrap())
+            .unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx
+    };
+
+    let accounts: Vec<_> = (0..18u32)
+        .map(|i| {
+            Seed::from_passphrase(&format!("c1_acct_{i}"))
+                .derive_account_keypair(KeyType::Ed25519)
+                .unwrap()
+        })
+        .collect();
+    let (hub_pk, hub_sk) = Seed::from_passphrase("c1_shared_hub")
+        .derive_account_keypair(KeyType::Ed25519)
+        .unwrap();
+    let hub_id = hub_pk.account_id();
+    // Distinct destinations per Payment so conflict scheduling launches a full parallel wave
+    // containing the oversized tx and Batches (wave_indices.len() >= 16 >= BLOCK_STM_MIN_WAVE_SIZE).
+    let sinks: Vec<AccountId> = (0..18u32)
+        .map(|i| {
+            Seed::from_passphrase(&format!("c1_sink_{i}"))
+                .derive_account_keypair(KeyType::Ed25519)
+                .unwrap()
+                .0
+                .account_id()
+        })
+        .collect();
+    let sink_id = sinks[0];
+
+    // Ledger 2: fund accounts + hub + all sinks.
+    let mut fund_set = TxSet::new();
+    let mut gen_seq = 1u32;
+    for (pk, _) in &accounts {
+        let (_, raw) = sign_raw(
+            make_payment(gen_id, pk.account_id(), 50_000_000, gen_seq),
+            &gen_pk,
+            &gen_sk,
+        );
+        fund_set.insert_raw(raw).unwrap();
+        gen_seq += 1;
+    }
+    let (_, raw) = sign_raw(
+        make_payment(gen_id, hub_id, 50_000_000, gen_seq),
+        &gen_pk,
+        &gen_sk,
+    );
+    fund_set.insert_raw(raw).unwrap();
+    gen_seq += 1;
+    for sink in &sinks {
+        let (_, raw) = sign_raw(
+            make_payment(gen_id, *sink, 20_000_000, gen_seq),
+            &gen_pk,
+            &gen_sk,
+        );
+        fund_set.insert_raw(raw).unwrap();
+        gen_seq += 1;
+    }
+
+    let l1_hdr = mgr_seq.lcl_snapshot().unwrap().header;
+    let fund_req = CloseLedgerRequest {
+        parent_header: l1_hdr,
+        tx_set: fund_set.clone(),
+        ordered_txs: canonical_tx_order(&fund_set).unwrap(),
+        close_time: 100,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+    let l2_seq = mgr_seq.close_ledger(&fund_req).unwrap();
+    let l2_par = mgr_par.close_ledger(&fund_req).unwrap();
+    assert_eq!(l2_seq.hash, l2_par.hash);
+
+    // Ledger 3: create 2 tickets on hub (ticket seqs 2, 3) so Ledger 4 can test ticketed inners.
+    let mut tkt_tx = STObject::new();
+    tkt_tx
+        .set_u16(sf::TRANSACTION_TYPE, TransactionType::TicketCreate as u16)
+        .unwrap();
+    tkt_tx.set_account(sf::ACCOUNT, hub_id).unwrap();
+    tkt_tx.set_u32(sf::SEQUENCE, 2).unwrap();
+    tkt_tx.set_u32(sf::TICKET_COUNT, 2).unwrap();
+    tkt_tx
+        .set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+        .unwrap();
+    let (_, tkt_raw) = sign_raw(tkt_tx, &hub_pk, &hub_sk);
+    let mut tkt_set = TxSet::new();
+    tkt_set.insert_raw(tkt_raw).unwrap();
+    let tkt_req = CloseLedgerRequest {
+        parent_header: l2_seq,
+        tx_set: tkt_set.clone(),
+        ordered_txs: canonical_tx_order(&tkt_set).unwrap(),
+        close_time: 110,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+    let l3_seq = mgr_seq.close_ledger(&tkt_req).unwrap();
+    let l3_par = mgr_par.close_ledger(&tkt_req).unwrap();
+    assert_eq!(l3_seq.hash, l3_par.hash);
+
+    // Ledger 4 (>= 16 txs so Block-STM runs):
+    // 1. One oversized Payment (> MAX_VL_LEN = 918_744 bytes via two 470 KB memos) -> must fail
+    //    per-tx with tefTOO_BIG instead of aborting the parallel ledger close (C1 regression).
+    // 2. Two distinct outer Batches carrying the EXACT SAME ticketed inner transactions (shared
+    //    inner tx_id -> duplicate inner collision + ticketed inner execution parity).
+    // 3. 15 regular disjoint Payments.
+    let mut tx_set = TxSet::new();
+
+    let mut big_tx = make_payment(accounts[0].0.account_id(), sink_id, 100_000, 2);
+    let mut m1 = STObject::new();
+    m1.set_vl(sf::MEMO_DATA, vec![0x41u8; 470_000]).unwrap();
+    let mut m2 = STObject::new();
+    m2.set_vl(sf::MEMO_DATA, vec![0x42u8; 470_000]).unwrap();
+    big_tx
+        .set_array(sf::MEMOS, STArray(vec![(sf::MEMO, m1), (sf::MEMO, m2)]))
+        .unwrap();
+    let (big_id, big_raw) = sign_raw(big_tx, &accounts[0].0, &accounts[0].1);
+    assert!(big_raw.len() > xrpl_codec::MAX_VL_LEN);
+    tx_set.insert_raw(big_raw).unwrap();
+
+    let make_ticket_inner = |ticket_seq: u32, drops: u64| {
+        let mut inner = STObject::new();
+        inner
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+            .unwrap();
+        inner.set_u32(sf::FLAGS, TF_INNER_BATCH_TXN).unwrap();
+        inner.set_account(sf::ACCOUNT, hub_id).unwrap();
+        inner.set_account(sf::DESTINATION, sink_id).unwrap();
+        inner
+            .set_amount(sf::AMOUNT, xrpl_codec::STAmount::xrp(drops).unwrap())
+            .unwrap();
+        inner
+            .set_amount(sf::FEE, xrpl_codec::STAmount::xrp(0).unwrap())
+            .unwrap();
+        inner.set_u32(sf::SEQUENCE, 0).unwrap();
+        inner.set_u32(sf::TICKET_SEQUENCE, ticket_seq).unwrap();
+        inner.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+        inner
+    };
+    let shared_i1 = make_ticket_inner(2, 111_000);
+    let shared_i2 = make_ticket_inner(3, 222_000);
+    let shared_ids = vec![
+        transaction_id(&shared_i1).unwrap(),
+        transaction_id(&shared_i2).unwrap(),
+    ];
+    for (opk, osk) in &accounts[1..=2] {
+        let oid = opk.account_id();
+        let flags = TF_ALL_OR_NOTHING | TF_FULLY_CANONICAL_SIG;
+        let mut full = batch_signing_bytes(&oid, 2, flags, &shared_ids);
+        full.extend_from_slice(hub_id.as_bytes());
+        let b_sig = hub_sk
+            .as_secret_key()
+            .sign(hub_pk.as_public_key(), &full)
+            .unwrap()
+            .into_bytes();
+        let mut bs = STObject::new();
+        bs.set_account(sf::ACCOUNT, hub_id).unwrap();
+        bs.set_vl(sf::SIGNING_PUB_KEY, hub_pk.as_bytes().to_vec())
+            .unwrap();
+        bs.set_vl(sf::TXN_SIGNATURE, b_sig).unwrap();
+
+        let mut b = STObject::new();
+        b.set_u16(sf::TRANSACTION_TYPE, TransactionType::Batch as u16)
+            .unwrap();
+        b.set_u32(sf::FLAGS, flags).unwrap();
+        b.set_account(sf::ACCOUNT, oid).unwrap();
+        b.set_u32(sf::SEQUENCE, 2).unwrap();
+        b.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(200).unwrap())
+            .unwrap();
+        b.set_array(
+            sf::RAW_TRANSACTIONS,
+            STArray(vec![
+                (sf::RAW_TRANSACTION, shared_i1.clone()),
+                (sf::RAW_TRANSACTION, shared_i2.clone()),
+            ]),
+        )
+        .unwrap();
+        b.set_array(sf::BATCH_SIGNERS, STArray(vec![(sf::BATCH_SIGNER, bs)]))
+            .unwrap();
+        let (_, raw) = sign_raw(b, opk, osk);
+        tx_set.insert_raw(raw).unwrap();
+    }
+
+    // Also include a Batch whose outer sig is valid (and pre-cached in `verified_sigs`,
+    // simulating `node.rs` escalated-fee outer-only caching) but whose BatchSigner sig is
+    // corrupted -> MUST still be rejected into `failed_txs` on both sequential and parallel close.
+    let (bad_outer_pk, bad_outer_sk) = &accounts[3];
+    let bad_outer_id = bad_outer_pk.account_id();
+    let bad_i1 = make_ticket_inner(2, 111_000);
+    let bad_i2 = make_ticket_inner(3, 333_000);
+    let bad_flags = TF_ALL_OR_NOTHING | TF_FULLY_CANONICAL_SIG;
+    let mut bad_bs = STObject::new();
+    bad_bs.set_account(sf::ACCOUNT, hub_id).unwrap();
+    bad_bs
+        .set_vl(sf::SIGNING_PUB_KEY, hub_pk.as_bytes().to_vec())
+        .unwrap();
+    bad_bs.set_vl(sf::TXN_SIGNATURE, vec![0xde; 64]).unwrap();
+    let mut bad_batch = STObject::new();
+    bad_batch
+        .set_u16(sf::TRANSACTION_TYPE, TransactionType::Batch as u16)
+        .unwrap();
+    bad_batch.set_u32(sf::FLAGS, bad_flags).unwrap();
+    bad_batch.set_account(sf::ACCOUNT, bad_outer_id).unwrap();
+    bad_batch.set_u32(sf::SEQUENCE, 2).unwrap();
+    bad_batch
+        .set_amount(sf::FEE, xrpl_codec::STAmount::xrp(200).unwrap())
+        .unwrap();
+    bad_batch
+        .set_array(
+            sf::RAW_TRANSACTIONS,
+            STArray(vec![
+                (sf::RAW_TRANSACTION, bad_i1),
+                (sf::RAW_TRANSACTION, bad_i2),
+            ]),
+        )
+        .unwrap();
+    bad_batch
+        .set_array(sf::BATCH_SIGNERS, STArray(vec![(sf::BATCH_SIGNER, bad_bs)]))
+        .unwrap();
+    let (bad_batch_id, bad_batch_raw) = sign_raw(bad_batch, bad_outer_pk, bad_outer_sk);
+    tx_set.insert_raw(bad_batch_raw).unwrap();
+
+    // Poison verified_sigs on mgr_par with the outer-only-valid Batch before ledger close.
+    let active_rules = mgr_par.rules();
+    mgr_par.record_verified_sig(bad_batch_id, &active_rules);
+
+    for (i, (pk, sk)) in accounts.iter().enumerate().skip(4) {
+        let (_, raw) = sign_raw(
+            make_payment(pk.account_id(), sinks[i], 50_000 + i as u64, 2),
+            pk,
+            sk,
+        );
+        tx_set.insert_raw(raw).unwrap();
+    }
+
+    let req = CloseLedgerRequest {
+        parent_header: l3_seq,
+        tx_set: tx_set.clone(),
+        ordered_txs: canonical_tx_order(&tx_set).unwrap(),
+        close_time: 120,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+
+    let (res_seq, prep_seq) = mgr_seq
+        .close_ledger_deferred_with_mode(&req, false)
+        .unwrap();
+    let (res_par, prep_par) = mgr_par.close_ledger_deferred_with_mode(&req, true).unwrap();
+
+    // Oversized tx and corrupted-BatchSigner tx (even when outer-sig cached) must both fail
+    // into failed_txs without aborting ledger close or bypassing BatchSigners verification.
+    assert!(res_seq.failed_txs.contains(&big_id));
+    assert!(res_par.failed_txs.contains(&big_id));
+    assert!(res_seq.failed_txs.contains(&bad_batch_id));
+    assert!(res_par.failed_txs.contains(&bad_batch_id));
+    assert_eq!(res_par.header.hash, res_seq.header.hash);
+    assert_eq!(res_par.header.account_hash, res_seq.header.account_hash);
+    assert_eq!(res_par.header.tx_hash, res_seq.header.tx_hash);
+    assert_eq!(res_par.header.drops, res_seq.header.drops);
+    assert_eq!(res_par.applied_txs, res_seq.applied_txs);
+    assert_eq!(res_par.failed_txs, res_seq.failed_txs);
+    assert_eq!(res_par.retried_txs, res_seq.retried_txs);
+
+    let leaves_seq: Vec<([u8; 32], Vec<u8>)> = prep_seq
+        .unwrap()
+        .tx_map
+        .iter()
+        .map(|(k, v)| (*k, v.to_vec()))
+        .collect();
+    let leaves_par: Vec<([u8; 32], Vec<u8>)> = prep_par
+        .unwrap()
+        .tx_map
+        .iter()
+        .map(|(k, v)| (*k, v.to_vec()))
+        .collect();
+    assert_eq!(leaves_par, leaves_seq);
+
+    let _ = std::fs::remove_dir_all(dir_seq);
+    let _ = std::fs::remove_dir_all(dir_par);
+}

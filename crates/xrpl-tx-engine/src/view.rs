@@ -464,8 +464,21 @@ struct ViewLayer {
     sle_cache: BTreeMap<Hash256, Option<Arc<STObject>>>,
     dirty_keys: BTreeSet<Hash256>,
     pending_txs: Vec<([u8; 32], Vec<u8>)>,
+    spec_committed_txs: Option<Vec<SpeculativeCommittedTx>>,
     saved_in_memory_deferred: Option<bool>,
     write_log_len: usize,
+}
+
+/// Transaction committed into a speculative [`OpenView`] fork (outer tx plus any committed
+/// `Batch` inner txs), captured in exact execution order for deferred Block-STM commit.
+#[derive(Debug, Clone)]
+pub struct SpeculativeCommittedTx {
+    /// Transaction hash (`tx_id`).
+    pub tx_id: Hash256,
+    /// Canonical serialized transaction bytes.
+    pub raw_tx: Vec<u8>,
+    /// Built `TransactionMetaData` (present when `tx_map.kind() == TransactionWithMeta`).
+    pub meta: Option<TransactionMetaData>,
 }
 
 /// Key interval `(start, end]` or `(start, end)` scanned by [`ReadView::succ`].
@@ -484,14 +497,16 @@ pub struct SuccRange {
     pub end_inclusive: bool,
 }
 
-/// Lightweight read-set and `succ()` range log captured during a single speculative
-/// transaction execution.
+/// Lightweight read-set, `succ()` range, and `tx_exists()` log captured during a single
+/// speculative transaction execution.
 #[derive(Debug, Default)]
 pub struct SpeculativeTracker {
     /// State keys observed via [`ReadView::read`] or [`ReadView::exists`].
     pub read_keys: Vec<Hash256>,
     /// Key ranges scanned via [`ReadView::succ`].
     pub succ_ranges: Vec<SuccRange>,
+    /// Transaction IDs queried via [`ReadView::tx_exists`].
+    pub tx_exists_queries: Vec<Hash256>,
 }
 
 impl SpeculativeTracker {
@@ -501,6 +516,7 @@ impl SpeculativeTracker {
         Self {
             read_keys: Vec::with_capacity(reads),
             succ_ranges: Vec::with_capacity(succs),
+            tx_exists_queries: Vec::with_capacity(4),
         }
     }
 }
@@ -529,6 +545,9 @@ pub struct OpenView {
     /// Buffered `(tx_id, payload)` entries for `tx_map` added while layered; flushed to
     /// `tx_map` only when the outermost layer commits to the root view.
     pending_txs: Vec<([u8; 32], Vec<u8>)>,
+    /// Captured `(tx_id, raw_tx, meta)` entries on a speculative Block-STM fork (`Some` only on
+    /// `fork_speculative_layered`, `None` on normal views).
+    spec_committed_txs: Option<Vec<SpeculativeCommittedTx>>,
     /// Per-ledger decoded SLE write cache (`Some(Arc<sle>)` = live, `None` = erased).
     /// Stored as a `BTreeMap` with `Arc<STObject>` values so `snapshot_overlay()` avoids
     /// deep `STObject` clones and `succ()` runs in `O(log N)` instead of scanning all entries.
@@ -558,6 +577,7 @@ impl Clone for OpenView {
             frozen_overlay: self.frozen_overlay.clone(),
             parent_layers: self.parent_layers.clone(),
             pending_txs: self.pending_txs.clone(),
+            spec_committed_txs: self.spec_committed_txs.clone(),
             sle_cache: self.sle_cache.clone(),
             read_cache: Mutex::new(HashMap::new()),
             dirty_keys: self.dirty_keys.clone(),
@@ -608,6 +628,7 @@ impl OpenView {
             frozen_overlay: None,
             parent_layers: Vec::new(),
             pending_txs: Vec::new(),
+            spec_committed_txs: None,
             sle_cache: BTreeMap::new(),
             read_cache: Mutex::new(HashMap::new()),
             dirty_keys: BTreeSet::new(),
@@ -705,6 +726,7 @@ impl OpenView {
             frozen_overlay: None,
             parent_layers: Vec::new(),
             pending_txs: Vec::new(),
+            spec_committed_txs: None,
             sle_cache: BTreeMap::new(),
             read_cache: Mutex::new(HashMap::new()),
             dirty_keys: BTreeSet::new(),
@@ -743,6 +765,7 @@ impl OpenView {
             frozen_overlay: None,
             parent_layers: Vec::new(),
             pending_txs: Vec::new(),
+            spec_committed_txs: None,
             sle_cache: BTreeMap::new(),
             read_cache: Mutex::new(HashMap::new()),
             dirty_keys: BTreeSet::new(),
@@ -797,6 +820,7 @@ impl OpenView {
             frozen_overlay: None,
             parent_layers: Vec::new(),
             pending_txs: Vec::new(),
+            spec_committed_txs: None,
             sle_cache: BTreeMap::new(),
             read_cache: Mutex::new(HashMap::new()),
             dirty_keys: BTreeSet::new(),
@@ -838,6 +862,7 @@ impl OpenView {
             frozen_overlay: None,
             parent_layers: Vec::new(),
             pending_txs: Vec::new(),
+            spec_committed_txs: None,
             sle_cache: BTreeMap::new(),
             read_cache: Mutex::new(HashMap::new()),
             dirty_keys: BTreeSet::new(),
@@ -988,6 +1013,7 @@ impl OpenView {
             frozen_overlay,
             parent_layers: Vec::new(),
             pending_txs: Vec::new(),
+            spec_committed_txs: Some(Vec::new()),
             sle_cache: BTreeMap::new(),
             read_cache: Mutex::new(HashMap::new()),
             dirty_keys: BTreeSet::new(),
@@ -1013,6 +1039,21 @@ impl OpenView {
         out
     }
 
+    /// Returns `true` if this view is a speculative Block-STM fork capturing deferred tx commits.
+    #[inline]
+    pub(crate) fn is_speculative(&self) -> bool {
+        self.spec_committed_txs.is_some()
+    }
+
+    /// Extracts all transactions committed into a speculative fork (outer tx plus any committed
+    /// `Batch` inner txs) in exact execution order.
+    pub fn take_speculative_committed_txs(&mut self) -> Vec<SpeculativeCommittedTx> {
+        self.spec_committed_txs
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
     /// Commits a validated speculative transaction's state delta, burned drops, and `tx_id`
     /// reservation into `self` without serializing metadata or mutating `tx_map` yet.
     ///
@@ -1028,14 +1069,44 @@ impl OpenView {
         delta: Vec<(Hash256, Option<Arc<STObject>>)>,
         drops_burned: u64,
     ) -> Result<u32, TxEngineError> {
-        if self.tx_exists(&tx_id) {
+        self.commit_speculative_txs_deferred(&[tx_id], delta, drops_burned)
+    }
+
+    /// Commits one or more validated speculative transactions (e.g. an outer `Batch` plus its
+    /// committed inner transactions) atomically into `self`, reserving contiguous
+    /// `TransactionIndex` slots starting at the returned base index.
+    pub fn commit_speculative_txs_deferred(
+        &mut self,
+        tx_ids: &[Hash256],
+        delta: Vec<(Hash256, Option<Arc<STObject>>)>,
+        drops_burned: u64,
+    ) -> Result<u32, TxEngineError> {
+        if tx_ids.is_empty() {
             return Err(TxEngineError::InvalidViewOperation(
-                "duplicate transaction id in ledger",
+                "speculative commit requires at least one transaction id",
             ));
         }
-        let tx_index = self.tx_count;
-        self.tx_ids.insert(*tx_id.as_bytes());
-        self.tx_count = self.tx_count.saturating_add(1);
+        let add_count = u32::try_from(tx_ids.len()).map_err(|_| {
+            TxEngineError::InvalidViewOperation("speculative commit tx count overflow")
+        })?;
+        let new_tx_count =
+            self.tx_count
+                .checked_add(add_count)
+                .ok_or(TxEngineError::InvalidViewOperation(
+                    "ledger tx_count overflow",
+                ))?;
+        for (idx, tx_id) in tx_ids.iter().enumerate() {
+            if self.tx_exists(tx_id) || tx_ids[..idx].contains(tx_id) {
+                return Err(TxEngineError::InvalidViewOperation(
+                    "duplicate transaction id in ledger",
+                ));
+            }
+        }
+        let first_tx_index = self.tx_count;
+        for tx_id in tx_ids {
+            self.tx_ids.insert(*tx_id.as_bytes());
+        }
+        self.tx_count = new_tx_count;
         let fees_key = Keylet::fees().key;
         let mut fees_touched = false;
         for (key, val) in delta {
@@ -1055,7 +1126,7 @@ impl OpenView {
         if fees_touched {
             self.sync_fees()?;
         }
-        Ok(tx_index)
+        Ok(first_tx_index)
     }
 
     /// Bulk-inserts pre-encoded `(tx_id, payload)` entries into `self.tx_map` for transactions
@@ -1426,6 +1497,7 @@ impl OpenView {
             sle_cache: std::mem::take(&mut self.sle_cache),
             dirty_keys: std::mem::take(&mut self.dirty_keys),
             pending_txs: std::mem::take(&mut self.pending_txs),
+            spec_committed_txs: self.spec_committed_txs.as_mut().map(std::mem::take),
             saved_in_memory_deferred,
             write_log_len: self.write_log.as_ref().map_or(0, Vec::len),
         };
@@ -1444,6 +1516,7 @@ impl OpenView {
         self.sle_cache = parent.sle_cache;
         self.dirty_keys = parent.dirty_keys;
         self.pending_txs = parent.pending_txs;
+        self.spec_committed_txs = parent.spec_committed_txs;
         if let Some(log) = &mut self.write_log {
             log.truncate(parent.write_log_len);
         }
@@ -1515,9 +1588,11 @@ impl OpenView {
     pub fn commit_layer(&mut self) -> Result<(), TxEngineError> {
         if let [root] = self.parent_layers.as_slice() {
             let eager = root.saved_in_memory_deferred == Some(false);
-            if let Err(error) = self.persist_root_layer(eager) {
-                self.discard_layer();
-                return Err(error);
+            if self.spec_committed_txs.is_none() || eager || !self.pending_txs.is_empty() {
+                if let Err(error) = self.persist_root_layer(eager) {
+                    self.discard_layer();
+                    return Err(error);
+                }
             }
         }
         let Some(parent) = self.parent_layers.pop() else {
@@ -1527,6 +1602,8 @@ impl OpenView {
         let child_dirty_keys = std::mem::replace(&mut self.dirty_keys, parent.dirty_keys);
         let child_tx_ids = std::mem::replace(&mut self.tx_ids, parent.tx_ids);
         let child_pending_txs = std::mem::replace(&mut self.pending_txs, parent.pending_txs);
+        let child_spec_txs =
+            std::mem::replace(&mut self.spec_committed_txs, parent.spec_committed_txs);
 
         for (k, v) in child_sle_cache {
             self.sle_cache.insert(k, v);
@@ -1535,6 +1612,10 @@ impl OpenView {
         self.tx_ids.extend(child_tx_ids);
 
         self.pending_txs.extend(child_pending_txs);
+        if let (Some(parent_txs), Some(child_txs)) = (&mut self.spec_committed_txs, child_spec_txs)
+        {
+            parent_txs.extend(child_txs);
+        }
         Ok(())
     }
 
@@ -1643,6 +1724,58 @@ impl OpenView {
             self.tx_map.insert(*tx_id.as_bytes(), payload)?;
         } else {
             self.pending_txs.push((*tx_id.as_bytes(), payload));
+        }
+        self.tx_ids.insert(*tx_id.as_bytes());
+        self.tx_count = self.tx_count.saturating_add(1);
+        Ok(())
+    }
+
+    /// Records a committed transaction inside a speculative Block-STM fork without hashing or
+    /// mutating `self.tx_map` (metadata encoding and `tx_map` insertion happen in parallel at
+    /// ledger close commit time).
+    ///
+    /// Enforces the exact same `SHAMapKind` and `MAX_VL_LEN` preconditions as
+    /// `raw_tx_insert` -> `encode_tx_node_data` before mutating `self`, so oversized
+    /// transactions return `CodecError::VlLengthTooLarge` -> `tefTOO_BIG` per-tx instead of
+    /// failing deferred encoding for the whole ledger close.
+    pub(crate) fn raw_tx_insert_speculative(
+        &mut self,
+        tx_id: Hash256,
+        tx_bytes: &[u8],
+        meta: Option<TransactionMetaData>,
+        meta_bytes_len: usize,
+    ) -> Result<(), TxEngineError> {
+        if self.tx_exists(&tx_id) {
+            return Err(TxEngineError::InvalidViewOperation(
+                "duplicate transaction id in ledger",
+            ));
+        }
+        match self.tx_map.kind() {
+            SHAMapKind::TransactionWithMeta => {
+                if tx_bytes.len() > xrpl_codec::MAX_VL_LEN {
+                    return Err(TxEngineError::Codec(
+                        xrpl_codec::CodecError::VlLengthTooLarge(tx_bytes.len()),
+                    ));
+                }
+                if meta_bytes_len > xrpl_codec::MAX_VL_LEN {
+                    return Err(TxEngineError::Codec(
+                        xrpl_codec::CodecError::VlLengthTooLarge(meta_bytes_len),
+                    ));
+                }
+            }
+            SHAMapKind::TransactionNoMeta => {}
+            SHAMapKind::State => {
+                return Err(TxEngineError::InvalidViewOperation(
+                    "tx_map cannot have State kind",
+                ));
+            }
+        }
+        if let Some(txs) = &mut self.spec_committed_txs {
+            txs.push(SpeculativeCommittedTx {
+                tx_id,
+                raw_tx: tx_bytes.to_vec(),
+                meta,
+            });
         }
         self.tx_ids.insert(*tx_id.as_bytes());
         self.tx_count = self.tx_count.saturating_add(1);
@@ -1953,6 +2086,11 @@ impl ReadView for OpenView {
     }
 
     fn tx_exists(&self, tx_id: &Hash256) -> bool {
+        if let Some(tracker) = &self.spec_tracker {
+            if let Ok(mut guard) = tracker.lock() {
+                guard.tx_exists_queries.push(*tx_id);
+            }
+        }
         let raw = tx_id.as_bytes();
         self.tx_ids.contains(raw)
             || self
@@ -2332,7 +2470,12 @@ impl SandboxCommit {
                 }
             }
 
-            to.raw_tx_insert(tx_id, tx_bytes, meta_bytes.as_deref())?;
+            if to.is_speculative() {
+                let meta_len = meta_bytes.as_ref().map_or(0, Vec::len);
+                to.raw_tx_insert_speculative(tx_id, tx_bytes, meta.clone(), meta_len)?;
+            } else {
+                to.raw_tx_insert(tx_id, tx_bytes, meta_bytes.as_deref())?;
+            }
             for write in writes {
                 match write {
                     PreparedWrite::Insert(k, sle, bytes) => {

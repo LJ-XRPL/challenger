@@ -118,6 +118,34 @@ fn extract_tx_prefetch_keys(tx_obj: &STObject, keys: &mut Vec<[u8; 32]>) {
                 }
             }
         }
+        Some(TransactionType::Batch) => {
+            if let Some(signers) = tx_obj.get_array(&sf::BATCH_SIGNERS) {
+                for (_, signer) in signers
+                    .iter()
+                    .take(xrpl_tx_engine::tx::batch::K_MAX_BATCH_SIGNERS)
+                {
+                    if let Some(signer_acct) = signer.get_account(&sf::ACCOUNT) {
+                        keys.push(Keylet::account(&signer_acct).key.0);
+                        if signer.get(&sf::SIGNERS).is_some() {
+                            keys.push(Keylet::signers(&signer_acct).key.0);
+                        }
+                    }
+                }
+            }
+            if let Some(raw_txns) = tx_obj.get_array(&sf::RAW_TRANSACTIONS) {
+                for (_, inner_tx) in raw_txns
+                    .iter()
+                    .take(xrpl_tx_engine::tx::batch::K_MAX_BATCH_TX_COUNT)
+                {
+                    let inner_tt = inner_tx
+                        .get_u16(&sf::TRANSACTION_TYPE)
+                        .and_then(TransactionType::from_u16);
+                    if inner_tt != Some(TransactionType::Batch) {
+                        extract_tx_prefetch_keys(inner_tx, keys);
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -211,6 +239,7 @@ impl CloseLedgerJob {
                 raw_tx: &'a [u8],
                 tx_obj: std::borrow::Cow<'a, STObject>,
                 sig_preverified: bool,
+                batch_sig_preverified: bool,
             }
 
             struct SpeculativeExec {
@@ -219,6 +248,8 @@ impl CloseLedgerJob {
                 res: xrpl_tx_engine::ApplyResult,
                 read_keys: Vec<Hash256>,
                 succ_ranges: Vec<xrpl_tx_engine::SuccRange>,
+                tx_exists_queries: Vec<Hash256>,
+                committed_txs: Vec<xrpl_tx_engine::SpeculativeCommittedTx>,
                 delta: Vec<(Hash256, Option<Arc<STObject>>)>,
                 drops_burned: u64,
             }
@@ -227,7 +258,7 @@ impl CloseLedgerJob {
                 /// Not yet speculatively executed (or deferred due to same-sender in an earlier wave).
                 Pending,
                 /// Speculatively executed against `view` state at `base_cursor`.
-                Executed(SpeculativeExec),
+                Executed(Box<SpeculativeExec>),
                 /// Must execute sequentially when `cursor` reaches it (e.g. error or invariant).
                 ForceSequential,
             }
@@ -267,7 +298,7 @@ impl CloseLedgerJob {
                 })
             }
 
-            fn is_block_stm_barrier(tx_obj: &STObject) -> bool {
+            fn is_single_tx_block_stm_barrier(tx_obj: &STObject) -> bool {
                 if xrpl_tx_engine::is_pseudo_tx(tx_obj) {
                     return true;
                 }
@@ -284,6 +315,29 @@ impl CloseLedgerJob {
                             | TransactionType::UNLModify
                     )
                 )
+            }
+
+            fn is_block_stm_barrier(tx_obj: &STObject) -> bool {
+                if xrpl_tx_engine::is_pseudo_tx(tx_obj) {
+                    return true;
+                }
+                let Some(raw_type) = tx_obj.get_u16(&sf::TRANSACTION_TYPE) else {
+                    return true;
+                };
+                if TransactionType::from_u16(raw_type) == Some(TransactionType::Batch) {
+                    let Some(raw_txns) = tx_obj.get_array(&sf::RAW_TRANSACTIONS) else {
+                        return true;
+                    };
+                    if raw_txns.is_empty()
+                        || raw_txns.len() > xrpl_tx_engine::tx::batch::K_MAX_BATCH_TX_COUNT
+                    {
+                        return true;
+                    }
+                    return raw_txns.iter().any(|(wrapper, inner_tx)| {
+                        *wrapper != sf::RAW_TRANSACTION || is_single_tx_block_stm_barrier(inner_tx)
+                    });
+                }
+                is_single_tx_block_stm_barrier(tx_obj)
             }
 
             fn extract_block_stm_conflict_accounts(
@@ -316,6 +370,34 @@ impl CloseLedgerJob {
                 (out, len)
             }
 
+            fn extract_batch_inner_accounts(
+                tx_obj: &STObject,
+            ) -> (
+                [Option<AccountId>; xrpl_tx_engine::tx::batch::K_MAX_BATCH_TX_COUNT],
+                usize,
+            ) {
+                let mut out = [None; xrpl_tx_engine::tx::batch::K_MAX_BATCH_TX_COUNT];
+                let mut len = 0usize;
+                if tx_obj.get_u16(&sf::TRANSACTION_TYPE) != Some(TransactionType::Batch as u16) {
+                    return (out, len);
+                }
+                let Some(raw_txns) = tx_obj.get_array(&sf::RAW_TRANSACTIONS) else {
+                    return (out, len);
+                };
+                for (_, inner_tx) in raw_txns
+                    .iter()
+                    .take(xrpl_tx_engine::tx::batch::K_MAX_BATCH_TX_COUNT)
+                {
+                    if let Some(a) = inner_tx.get_account(&sf::ACCOUNT) {
+                        if len < out.len() && !out[..len].contains(&Some(a)) {
+                            out[len] = Some(a);
+                            len += 1;
+                        }
+                    }
+                }
+                (out, len)
+            }
+
             #[allow(clippy::too_many_arguments)]
             fn apply_one_sequential<'a>(
                 engine: &TransactionEngine,
@@ -327,11 +409,13 @@ impl CloseLedgerJob {
                 next_remaining: &mut Vec<PreparedTx<'a>>,
                 changes: &mut usize,
             ) -> Result<(), ConsensusError> {
-                let flags = if ptx.sig_preverified {
-                    base_flags | ApplyFlags::PREVERIFIED_SIG
-                } else {
-                    base_flags
-                };
+                let mut flags = base_flags;
+                if ptx.sig_preverified {
+                    flags |= ApplyFlags::PREVERIFIED_SIG;
+                }
+                if ptx.batch_sig_preverified {
+                    flags |= ApplyFlags::PREVERIFIED_BATCH_SIG;
+                }
                 // Match `rippled::BuildLedger` (`BuildLedger.cpp:168-173`): isolate per-tx
                 // execution errors into `failed_txs` instead of aborting the entire ledger close.
                 let res = match engine.apply_precomputed(
@@ -366,14 +450,16 @@ impl CloseLedgerJob {
                 Ok(())
             }
 
+            struct DeferredTxMeta<'a> {
+                tx_id: Hash256,
+                raw_tx: std::borrow::Cow<'a, [u8]>,
+                meta: Option<xrpl_tx_engine::TransactionMetaData>,
+                tx_index: u32,
+            }
+
             let mut applied_txs = Vec::new();
             let mut failed_txs = Vec::new();
-            let mut deferred_tx_metas: Vec<(
-                Hash256,
-                &[u8],
-                xrpl_tx_engine::TransactionMetaData,
-                u32,
-            )> = Vec::new();
+            let mut deferred_tx_metas: Vec<DeferredTxMeta<'_>> = Vec::new();
 
             let prep_rules = view.rules().clone();
             let rules_fp = prep_rules.fingerprint();
@@ -404,23 +490,37 @@ impl CloseLedgerJob {
                     }
                 };
                 let is_pseudo = xrpl_tx_engine::is_pseudo_tx(&tx_obj);
-                let sig_preverified = if is_pseudo {
-                    false
-                } else if preverified_ids.contains(&otx.tx_id) {
-                    true
+                let is_batch =
+                    tx_obj.get_u16(&sf::TRANSACTION_TYPE) == Some(TransactionType::Batch as u16);
+                let (sig_preverified, batch_sig_preverified) = if is_pseudo {
+                    (false, false)
                 } else {
-                    xrpl_tx_engine::check_preflight_signatures(
-                        &tx_obj,
-                        ApplyFlags::NONE,
-                        prep_rules,
-                    )
-                    .is_tes_success()
+                    // `verified_sigs` only caches outer signature verification (never BatchSigners),
+                    // so always verify `sfBatchSigners` in parallel here before setting
+                    // `PREVERIFIED_BATCH_SIG`.
+                    let outer_ok = preverified_ids.contains(&otx.tx_id)
+                        || xrpl_tx_engine::check_preflight_signatures(
+                            &tx_obj,
+                            ApplyFlags::NONE,
+                            prep_rules,
+                        )
+                        .is_tes_success();
+                    let batch_ok = outer_ok
+                        && is_batch
+                        && xrpl_tx_engine::check_preflight_batch_signatures(
+                            &tx_obj,
+                            ApplyFlags::NONE,
+                            prep_rules,
+                        )
+                        .is_tes_success();
+                    (outer_ok, batch_ok)
                 };
                 Ok(PreparedTx {
                     tx_id: otx.tx_id,
                     raw_tx: &otx.raw_tx,
                     tx_obj,
                     sig_preverified,
+                    batch_sig_preverified,
                 })
             }
 
@@ -448,7 +548,11 @@ impl CloseLedgerJob {
             }
             if let Ok(mut cache) = verified_sigs.lock() {
                 for ptx in &remaining {
-                    if ptx.sig_preverified && !preverified_ids.contains(&ptx.tx_id) {
+                    let is_batch = ptx.tx_obj.get_u16(&sf::TRANSACTION_TYPE)
+                        == Some(TransactionType::Batch as u16);
+                    let fully_preverified =
+                        ptx.sig_preverified && (!is_batch || ptx.batch_sig_preverified);
+                    if fully_preverified && !preverified_ids.contains(&ptx.tx_id) {
                         cache.insert(ptx.tx_id, rules_fp);
                     }
                 }
@@ -566,6 +670,24 @@ impl CloseLedgerJob {
                                 extract_block_stm_conflict_accounts(&ptx.tx_obj)
                             })
                             .collect();
+                        let batch_inner_accounts: Vec<(
+                            [Option<AccountId>; xrpl_tx_engine::tx::batch::K_MAX_BATCH_TX_COUNT],
+                            usize,
+                        )> = remaining_slots[win_start..win_end]
+                            .iter()
+                            .map(|slot| {
+                                let Some(ptx) = slot.as_ref() else {
+                                    return (
+                                        [None; xrpl_tx_engine::tx::batch::K_MAX_BATCH_TX_COUNT],
+                                        0,
+                                    );
+                                };
+                                extract_batch_inner_accounts(&ptx.tx_obj)
+                            })
+                            .collect();
+                        let mut invalidated_once: Vec<bool> = vec![false; win_len];
+                        let window_exec_budget = win_len.saturating_mul(2);
+                        let mut total_spec_execs: usize = 0;
                         let mut last_wave_size = 0usize;
                         let mut last_wave_commits = 0usize;
 
@@ -581,46 +703,79 @@ impl CloseLedgerJob {
                             };
 
                             if cursor_needs_exec && waves_run < BLOCK_STM_MAX_WAVES {
-                                // Adaptive wave backoff: if the previous wave suffered severe
-                                // contention (<2 commits out of >=4 speculative txs), stop
-                                // launching further waves in this window and finish sequentially.
-                                if waves_run > 0 && last_wave_size >= 4 && last_wave_commits < 2 {
+                                // Adaptive wave backoff: stop launching waves when remaining
+                                // budget cannot fit a minimal wave, or when a wave commits <2 txs,
+                                // or after 2+ waves with <25% commit ratio.
+                                let low_commits = last_wave_size >= 4 && last_wave_commits < 2;
+                                let low_ratio = waves_run >= 2
+                                    && last_wave_size >= 4
+                                    && last_wave_commits.saturating_mul(4) < last_wave_size;
+                                let remaining_budget =
+                                    window_exec_budget.saturating_sub(total_spec_execs);
+                                if (waves_run > 0 && (low_commits || low_ratio))
+                                    || remaining_budget < BLOCK_STM_MIN_WAVE_SIZE
+                                {
                                     waves_run = BLOCK_STM_MAX_WAVES;
                                 }
                             }
 
                             if cursor_needs_exec && waves_run < BLOCK_STM_MAX_WAVES {
                                 // Selectively schedule only pending or invalidated suffix txs
-                                // whose sender/destination accounts are not already claimed by an
-                                // earlier uncommitted tx in this window, preserving all still-valid
-                                // speculative results.
+                                // whose conflict accounts are not already claimed by an earlier
+                                // uncommitted tx in this window, preserving all still-valid
+                                // speculative results. Batches invalidated once also claim all
+                                // of their inner accounts to prevent repeated shared-inner
+                                // re-execution, and waves are strictly clamped to `2 * win_len`.
+                                let remaining_budget =
+                                    window_exec_budget.saturating_sub(total_spec_execs);
                                 let mut wave_indices: Vec<usize> =
-                                    Vec::with_capacity(win_len - cursor);
+                                    Vec::with_capacity((win_len - cursor).min(remaining_budget));
                                 let mut wave_accounts: HashSet<AccountId> = HashSet::new();
                                 for j in cursor..win_len {
                                     let (accts, acct_len) = tx_accounts[j];
-                                    let needs_exec = match &spec_slots[j] {
-                                        SpecSlot::Pending => true,
+                                    let (needs_exec, was_invalidated) = match &spec_slots[j] {
+                                        SpecSlot::Pending => (true, false),
                                         SpecSlot::Executed(spec) => {
-                                            is_spec_invalidated(spec, &last_write_cursor)
+                                            let inv = is_spec_invalidated(spec, &last_write_cursor);
+                                            (inv, inv)
                                         }
-                                        SpecSlot::ForceSequential => false,
+                                        SpecSlot::ForceSequential => (false, false),
+                                    };
+                                    if was_invalidated {
+                                        invalidated_once[j] = true;
+                                    }
+                                    let (inner_accts, inner_len) = if invalidated_once[j] {
+                                        batch_inner_accounts[j]
+                                    } else {
+                                        ([None; xrpl_tx_engine::tx::batch::K_MAX_BATCH_TX_COUNT], 0)
                                     };
                                     if !needs_exec {
-                                        for a in accts[..acct_len].iter().flatten() {
+                                        for a in accts[..acct_len]
+                                            .iter()
+                                            .chain(inner_accts[..inner_len].iter())
+                                            .flatten()
+                                        {
                                             wave_accounts.insert(*a);
                                         }
                                         continue;
                                     }
+                                    if wave_indices.len() >= remaining_budget {
+                                        break;
+                                    }
                                     let conflicts = accts[..acct_len]
                                         .iter()
+                                        .chain(inner_accts[..inner_len].iter())
                                         .flatten()
                                         .any(|a| wave_accounts.contains(a));
                                     if conflicts {
                                         spec_slots[j] = SpecSlot::Pending;
                                         continue;
                                     }
-                                    for a in accts[..acct_len].iter().flatten() {
+                                    for a in accts[..acct_len]
+                                        .iter()
+                                        .chain(inner_accts[..inner_len].iter())
+                                        .flatten()
+                                    {
                                         wave_accounts.insert(*a);
                                     }
                                     wave_indices.push(j);
@@ -628,6 +783,8 @@ impl CloseLedgerJob {
 
                                 if wave_indices.len() >= BLOCK_STM_MIN_WAVE_SIZE {
                                     waves_run += 1;
+                                    total_spec_execs =
+                                        total_spec_execs.saturating_add(wave_indices.len());
                                     last_wave_size = wave_indices.len();
                                     last_wave_commits = 0;
                                     let (frozen_overlay, active_overlay) = view.snapshot_overlays();
@@ -654,11 +811,13 @@ impl CloseLedgerJob {
                                                     active_overlay.clone(),
                                                     Arc::clone(&spec_tracker),
                                                 );
-                                                let flags = if ptx.sig_preverified {
-                                                    base_flags | ApplyFlags::PREVERIFIED_SIG
-                                                } else {
-                                                    base_flags
-                                                };
+                                                let mut flags = base_flags;
+                                                if ptx.sig_preverified {
+                                                    flags |= ApplyFlags::PREVERIFIED_SIG;
+                                                }
+                                                if ptx.batch_sig_preverified {
+                                                    flags |= ApplyFlags::PREVERIFIED_BATCH_SIG;
+                                                }
                                                 let Ok(res) = engine.apply_precomputed(
                                                     &mut spec_view,
                                                     &ptx.tx_obj,
@@ -668,40 +827,61 @@ impl CloseLedgerJob {
                                                 ) else {
                                                     return (j, SpecSlot::ForceSequential);
                                                 };
-                                                let Ok((mut read_keys, succ_ranges)) =
-                                                    spec_tracker.lock().map(|mut g| {
-                                                        (
-                                                            std::mem::take(&mut g.read_keys),
-                                                            std::mem::take(&mut g.succ_ranges),
-                                                        )
-                                                    })
-                                                else {
+                                                let Ok((
+                                                    mut read_keys,
+                                                    succ_ranges,
+                                                    mut tx_exists_queries,
+                                                )) = spec_tracker.lock().map(|mut g| {
+                                                    (
+                                                        std::mem::take(&mut g.read_keys),
+                                                        std::mem::take(&mut g.succ_ranges),
+                                                        std::mem::take(&mut g.tx_exists_queries),
+                                                    )
+                                                }) else {
                                                     return (j, SpecSlot::ForceSequential);
                                                 };
                                                 read_keys.sort_unstable();
                                                 read_keys.dedup();
+                                                tx_exists_queries.sort_unstable();
+                                                tx_exists_queries.dedup();
                                                 let delta = spec_view.take_speculative_delta();
+                                                let committed_txs =
+                                                    spec_view.take_speculative_committed_txs();
                                                 let drops_burned = base_drops
                                                     .saturating_sub(spec_view.header().drops);
+                                                let need_meta = view.tx_map().kind()
+                                                    == SHAMapKind::TransactionWithMeta;
                                                 let consistent = if res.applied {
-                                                    res.meta.is_some()
+                                                    !committed_txs.is_empty()
+                                                        && committed_txs.len()
+                                                            == spec_view.tx_count() as usize
+                                                        && committed_txs[0].tx_id == ptx.tx_id
+                                                        && (!need_meta
+                                                            || committed_txs
+                                                                .iter()
+                                                                .all(|t| t.meta.is_some()))
                                                 } else {
-                                                    delta.is_empty() && drops_burned == 0
+                                                    delta.is_empty()
+                                                        && drops_burned == 0
+                                                        && committed_txs.is_empty()
+                                                        && spec_view.tx_count() == 0
                                                 };
                                                 if !consistent {
                                                     return (j, SpecSlot::ForceSequential);
                                                 }
                                                 (
                                                     j,
-                                                    SpecSlot::Executed(SpeculativeExec {
+                                                    SpecSlot::Executed(Box::new(SpeculativeExec {
                                                         base_cursor,
                                                         wave_id: waves_run,
                                                         res,
                                                         read_keys,
                                                         succ_ranges,
+                                                        tx_exists_queries,
+                                                        committed_txs,
                                                         delta,
                                                         drops_burned,
-                                                    }),
+                                                    })),
                                                 )
                                             })
                                             .collect()
@@ -723,6 +903,14 @@ impl CloseLedgerJob {
                             let can_commit = match &slot {
                                 SpecSlot::Executed(spec) => {
                                     !view.tx_exists(&ptx.tx_id)
+                                        && spec
+                                            .tx_exists_queries
+                                            .iter()
+                                            .all(|id| !view.tx_exists(id))
+                                        && spec
+                                            .committed_txs
+                                            .iter()
+                                            .all(|t| !view.tx_exists(&t.tx_id))
                                         && !is_spec_invalidated(spec, &last_write_cursor)
                                 }
                                 SpecSlot::Pending | SpecSlot::ForceSequential => false,
@@ -741,21 +929,33 @@ impl CloseLedgerJob {
                                     for (k, _) in &spec.delta {
                                         last_write_cursor.insert(*k, cursor);
                                     }
-                                    let Some(meta) = spec.res.meta else {
-                                        return Err(ConsensusError::ExecutionFailed(
-                                            "applied speculative tx missing metadata".to_owned(),
-                                        ));
-                                    };
-                                    let tx_index = view
-                                        .commit_speculative_tx_deferred(
-                                            ptx.tx_id,
+                                    let commit_ids: Vec<Hash256> =
+                                        spec.committed_txs.iter().map(|t| t.tx_id).collect();
+                                    let first_tx_index = view
+                                        .commit_speculative_txs_deferred(
+                                            &commit_ids,
                                             spec.delta,
                                             spec.drops_burned,
                                         )
                                         .map_err(|e| {
                                             ConsensusError::ExecutionFailed(e.to_string())
                                         })?;
-                                    deferred_tx_metas.push((ptx.tx_id, ptx.raw_tx, meta, tx_index));
+                                    for (offset, committed) in
+                                        spec.committed_txs.into_iter().enumerate()
+                                    {
+                                        let tx_index = first_tx_index + offset as u32;
+                                        let raw_tx = if offset == 0 {
+                                            std::borrow::Cow::Borrowed(ptx.raw_tx)
+                                        } else {
+                                            std::borrow::Cow::Owned(committed.raw_tx)
+                                        };
+                                        deferred_tx_metas.push(DeferredTxMeta {
+                                            tx_id: committed.tx_id,
+                                            raw_tx,
+                                            meta: committed.meta,
+                                            tx_index,
+                                        });
+                                    }
                                     let _ = view.drain_tracked_writes();
                                     applied_txs.push(ptx.tx_id);
                                     changes += 1;
@@ -814,27 +1014,33 @@ impl CloseLedgerJob {
             }
             if !deferred_tx_metas.is_empty() {
                 let with_meta = view.tx_map().kind() == SHAMapKind::TransactionWithMeta;
-                let encode_one = |(tx_id, raw_tx, mut meta, tx_index): (
-                    Hash256,
-                    &[u8],
-                    xrpl_tx_engine::TransactionMetaData,
-                    u32,
-                )|
-                 -> Result<([u8; 32], Vec<u8>), ConsensusError> {
-                    let payload = if with_meta {
-                        meta.object
-                            .set_u32(sf::TRANSACTION_INDEX, tx_index)
-                            .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
-                        let meta_bytes = meta
-                            .to_bytes()
-                            .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
-                        xrpl_tx_engine::encode_tx_node_data(raw_tx, &meta_bytes)
-                            .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?
-                    } else {
-                        raw_tx.to_vec()
+                let encode_one =
+                    |entry: DeferredTxMeta<'_>| -> Result<([u8; 32], Vec<u8>), ConsensusError> {
+                        let DeferredTxMeta {
+                            tx_id,
+                            raw_tx,
+                            meta,
+                            tx_index,
+                        } = entry;
+                        let payload = if with_meta {
+                            let mut meta = meta.ok_or_else(|| {
+                                ConsensusError::ExecutionFailed(
+                                    "applied speculative tx missing metadata".to_owned(),
+                                )
+                            })?;
+                            meta.object
+                                .set_u32(sf::TRANSACTION_INDEX, tx_index)
+                                .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+                            let meta_bytes = meta
+                                .to_bytes()
+                                .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+                            xrpl_tx_engine::encode_tx_node_data(&raw_tx, &meta_bytes)
+                                .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?
+                        } else {
+                            raw_tx.into_owned()
+                        };
+                        Ok((*tx_id.as_bytes(), payload))
                     };
-                    Ok((*tx_id.as_bytes(), payload))
-                };
                 let encoded: Vec<([u8; 32], Vec<u8>)> =
                     if allow_parallel && deferred_tx_metas.len() >= PARALLEL_ENCODE_THRESHOLD {
                         use rayon::prelude::*;

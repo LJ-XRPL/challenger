@@ -27,6 +27,11 @@ impl ApplyFlags {
     /// Caller has already verified `check_preflight_signatures` for this transaction
     /// (e.g., in a parallel batch pre-verification pass before serial ledger close).
     pub const PREVERIFIED_SIG: Self = Self(0x4000);
+    /// Caller has already verified `check_preflight_batch_signatures` (`sfBatchSigners`
+    /// cryptographic signatures) for this `Batch` transaction in parallel pre-verification.
+    /// Kept distinct from [`Self::PREVERIFIED_SIG`] so callers that only pre-verify outer
+    /// signatures never skip `BatchSigners` verification.
+    pub const PREVERIFIED_BATCH_SIG: Self = Self(0x8000);
 
     /// Returns `true` if all bits in `other` are set.
     #[must_use]

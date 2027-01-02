@@ -103,6 +103,13 @@ pub trait Transactor {
         default_base_fee(ctx.view, ctx.tx)
     }
 
+    /// Additional account-state signature authorization check executed right after
+    /// `check_sign_with_sle` and BEFORE `check_fee_with_sle` (matching `rippled::Transactor::checkSign`,
+    /// e.g. `Batch::checkSign` -> `checkBatchSign`).
+    fn check_extra_sign(&self, _ctx: &PreclaimContext<'_>) -> Result<TER, TxEngineError> {
+        Ok(TER::TesSuccess)
+    }
+
     /// Read-only ledger preclaim checks (`preclaim`).
     fn preclaim(&self, _ctx: &PreclaimContext<'_>) -> TER {
         TER::TesSuccess
@@ -442,7 +449,26 @@ fn verify_single_tx_sig(tx: &STObject, rules: &Rules) -> Result<bool, CodecError
     verify_transaction_signature(tx)
 }
 
-/// Verifies transaction signatures in preflight (supports PQ `ML-DSA-44` when `Quantum` is enabled).
+/// Verifies `sfBatchSigners` cryptographic signatures for a non-proposal, non-dry-run `Batch`
+/// transaction (`STTx::checkBatchSign`). Only `Batch` transactions returning [`TER::TesSuccess`]
+/// may be applied with [`ApplyFlags::PREVERIFIED_BATCH_SIG`].
+pub fn check_preflight_batch_signatures(tx: &STObject, flags: ApplyFlags, rules: &Rules) -> TER {
+    if tx.get_u16(&sf::TRANSACTION_TYPE) != Some(TransactionType::Batch as u16) {
+        return TER::TemMalformed;
+    }
+    if flags.contains(ApplyFlags::BATCH)
+        || flags.contains(ApplyFlags::PROPOSAL)
+        || flags.contains(ApplyFlags::DRY_RUN)
+    {
+        return TER::TemInvalid;
+    }
+    if !rules.enabled(&feature_ids::BATCH_V1_1) {
+        return TER::TemDisabled;
+    }
+    crate::tx::batch::verify_batch_signers_preflight(tx, flags)
+}
+
+/// Verifies outer transaction signatures in preflight (supports PQ `ML-DSA-44` when `Quantum` is enabled).
 pub fn check_preflight_signatures(tx: &STObject, flags: ApplyFlags, rules: &Rules) -> TER {
     let Some(spk) = tx.get_vl(&sf::SIGNING_PUB_KEY) else {
         return TER::TemMalformed;
@@ -1660,6 +1686,9 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
         }
         if ter.is_tes_success() {
             ter = check_sign_with_sle(open_view, tx, flags, cached_sender)?;
+        }
+        if ter.is_tes_success() {
+            ter = transactor.check_extra_sign(&pc_ctx)?;
         }
         ter
     };

@@ -98,8 +98,7 @@ use crate::fees::LoadFeeTrack;
 use crate::flags::{ApplyFlags, TF_ALL_OR_NOTHING, TF_ONLY_ONE, TF_UNTIL_FAILURE};
 use crate::ter::TER;
 use crate::transactor::{
-    apply_with_transactor_with_batch, default_base_fee, run_preflight, PreclaimContext,
-    PreflightContext, Transactor,
+    default_base_fee, run_preflight, PreclaimContext, PreflightContext, Transactor,
 };
 pub use crate::transactor::{get_initiator, is_delegable_tx, permission_for_tx};
 use crate::view::{ApplyResult, OpenView, ReadView};
@@ -266,10 +265,12 @@ pub fn apply_inner_batch_tx(
             });
         }
     };
-    apply_with_transactor_with_batch(
+    crate::transactor::apply_with_transactor_precomputed(
         transactor,
         view,
         tx,
+        tx_id,
+        None,
         flags | ApplyFlags::BATCH,
         load_fee_track,
         network_id,
@@ -287,9 +288,11 @@ pub fn apply_batch_transactions(
     load_fee_track: Option<&LoadFeeTrack>,
     network_id: Option<u32>,
 ) -> Result<bool, TxEngineError> {
+    let parent_batch_id = transaction_id(batch_tx)?;
     apply_batch_transactions_with_flags(
         view,
         batch_tx,
+        parent_batch_id,
         ApplyFlags::NONE,
         load_fee_track,
         network_id,
@@ -299,6 +302,7 @@ pub fn apply_batch_transactions(
 fn apply_batch_transactions_with_flags(
     view: &mut OpenView,
     batch_tx: &STObject,
+    parent_batch_id: Hash256,
     outer_flags: ApplyFlags,
     load_fee_track: Option<&LoadFeeTrack>,
     network_id: Option<u32>,
@@ -309,7 +313,6 @@ fn apply_batch_transactions_with_flags(
     if raw_txs.is_empty() {
         return Ok(false);
     }
-    let parent_batch_id = transaction_id(batch_tx)?;
     let mode = batch_tx.get_u32(&sf::FLAGS).unwrap_or(0);
     // Match `rippled::applyBatchTransactions` (`apply.cpp:218`): inner batch transactions
     // receive ONLY `ApplyFlags::BATCH` (never outer `RETRY`, `FAIL_HARD`, or `UNLIMITED`).
@@ -472,7 +475,14 @@ impl TransactionEngine {
             if outcome.applied && outcome.ter.is_tes_success() {
                 // A failed Batch mode still charges the outer fee. Only engine
                 // errors roll back the outer transaction along with its children.
-                apply_batch_transactions_with_flags(target, tx, flags, track, self.network_id)?;
+                apply_batch_transactions_with_flags(
+                    target,
+                    tx,
+                    tx_id,
+                    flags,
+                    track,
+                    self.network_id,
+                )?;
             }
             Ok(outcome)
         })
